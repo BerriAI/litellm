@@ -26,7 +26,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT, OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
+from litellm.constants import (
+    BUDGET_HOLD_MAX_PDF_OPERATORS,
+    DEFAULT_IMAGE_TOKEN_COUNT,
+    OPENAI_CHAT_PDF_FILE_TOKENS,
+    PDF_DATA_URL_PREFIX,
+)
 from litellm.google_genai.adapters.transformation import (
     GOOGLE_GENAI_CONFIG_FIELDS,
     genai_media_part,
@@ -47,6 +52,7 @@ from litellm.litellm_core_utils.token_counter import (
     estimate_image_tokens,
     is_openai_model,
     messages_contain_input_audio_content_blocks,
+    pdf_count_budget,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
@@ -90,6 +96,7 @@ _OWN_HUGGINGFACE_TOKENIZERS: Final = frozenset({"cohere", "deepseek", "llama2", 
 class _Counting:
     custom_tokenizer: SelectTokenizerResponse | None = None
     use_default_image_token_count: bool = False
+    max_pdf_operators: int = BUDGET_HOLD_MAX_PDF_OPERATORS
 
 
 _ESTIMATE: Final = _Counting()
@@ -469,44 +476,47 @@ def count_input_tokens_for_model(
 ) -> int | None:
     tokenizer: Final = counting.custom_tokenizer
     try:
-        if "messages" in request_body:
-            messages: Final = _as_object(request_body.get("messages"))
-            try:
-                counted: Final = litellm.token_counter(
+        with pdf_count_budget(counting.max_pdf_operators):
+            if "messages" in request_body:
+                messages: Final = _as_object(request_body.get("messages"))
+                try:
+                    counted: Final = litellm.token_counter(
+                        model=model,
+                        custom_tokenizer=tokenizer,
+                        messages=request_body.get("messages") or (),
+                        tools=request_body.get("tools"),
+                        tool_choice=request_body.get("tool_choice"),
+                        use_default_image_token_count=counting.use_default_image_token_count,
+                    )
+                except ValueError:
+                    return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
+                # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
+                if messages_contain_input_audio_content_blocks(messages):
+                    return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
+                return counted
+            if "prompt" in request_body:
+                return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
+            if "input" in request_body:
+                return _count_responses_input_tokens(
                     model=model,
-                    custom_tokenizer=tokenizer,
-                    messages=request_body.get("messages") or (),
-                    tools=request_body.get("tools"),
-                    tool_choice=request_body.get("tool_choice"),
-                    use_default_image_token_count=counting.use_default_image_token_count,
+                    value=billable_input_since_newest_compaction(request_body.get("input")),
+                    counting=counting,
                 )
-            except ValueError:
-                return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
-            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
-            if messages_contain_input_audio_content_blocks(messages):
-                return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
-            return counted
-        if "prompt" in request_body:
-            return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
-        if "input" in request_body:
-            return _count_responses_input_tokens(
-                model=model, value=billable_input_since_newest_compaction(request_body.get("input")), counting=counting
-            )
-        if "query" in request_body or "documents" in request_body:
-            query_tokens: Final = _count_text_tokens(
-                model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
-            )
-            document_tokens: Final = _count_text_tokens(
-                model=model, text=request_body.get("documents"), custom_tokenizer=tokenizer
-            )
-            return query_tokens + document_tokens
-        if "contents" in request_body:
-            return _count_contents_tokens(
-                request_body=REQUEST_BODY_FIELDS.validate_python(request_body),
-                model=model,
-                served_models=served_models,
-                counting=counting,
-            )
+            if "query" in request_body or "documents" in request_body:
+                query_tokens: Final = _count_text_tokens(
+                    model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
+                )
+                document_tokens: Final = _count_text_tokens(
+                    model=model, text=request_body.get("documents"), custom_tokenizer=tokenizer
+                )
+                return query_tokens + document_tokens
+            if "contents" in request_body:
+                return _count_contents_tokens(
+                    request_body=REQUEST_BODY_FIELDS.validate_python(request_body),
+                    model=model,
+                    served_models=served_models,
+                    counting=counting,
+                )
     except Exception:
         verbose_proxy_logger.debug("Unable to count input tokens for budget reservation", exc_info=True)
     return None
@@ -555,7 +565,7 @@ def _responses_parts(items: object) -> Iterator[Mapping[str, object]]:
 
 
 def _part_fields(item: object) -> tuple[object, ...]:
-    fields: Final = str_keyed(_as_forwarded(item))
+    fields: Final = str_keyed(item)
     return tuple(fields.get(field) for field in _RESPONSES_PART_FIELDS)
 
 

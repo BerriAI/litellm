@@ -8,10 +8,13 @@ import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
+from operator import length_hint
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -813,11 +816,14 @@ class _PdfContent(Protocol):
     def get_data(self) -> bytes: ...
 
 
+_PdfOperatorVisitor: TypeAlias = Callable[[object, object, object, object], None]
+
+
 class _PdfPage(Protocol):
     @property
     def mediabox(self) -> _PdfBox: ...
 
-    def extract_text(self) -> str: ...
+    def extract_text(self, *, visitor_operand_before: _PdfOperatorVisitor | None = None) -> str: ...
 
     def get_contents(self) -> _PdfContent | None: ...
 
@@ -1851,12 +1857,12 @@ def _pdf_page_draws_raster_image(page: _PdfPage) -> bool:
 def _openai_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction) -> int:
     if _pdf_page_draws_raster_image(page):
         return _claude_pdf_page_tokens(page, count_function)
-    text: Final = page.extract_text() or ""
+    text: Final = _page_text(page)
     return count_function(text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if text.strip() else 0
 
 
 def _claude_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction) -> int:
-    return count_function(page.extract_text() or "") + _anthropic_rendered_page_image_tokens(
+    return count_function(_page_text(page)) + _anthropic_rendered_page_image_tokens(
         float(page.mediabox.width), float(page.mediabox.height)
     )
 
@@ -1869,10 +1875,45 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
 
 
+class PdfCountBudgetExceeded(Exception):
+    """An inline PDF runs more content operators than `pdf_count_budget` allows, so it has no count."""
+
+
+_pdf_operators_left: Final[ContextVar[Iterator[int] | None]] = ContextVar("pdf_operators_left", default=None)
+
+
+@contextmanager
+def pdf_count_budget(max_operators: int) -> Generator[None]:
+    """Counts inline PDFs only while their pages and form XObjects run at most `max_operators` content operators."""
+    token: Final = _pdf_operators_left.set(iter(range(max_operators, -1, -1)))
+    try:
+        yield
+    finally:
+        _pdf_operators_left.reset(token)
+
+
+def _spend_pdf_operator(operators_left: Iterator[int], *_: object) -> None:
+    if next(operators_left, 0) == 0:
+        raise PdfCountBudgetExceeded
+
+
+def _page_text(page: _PdfPage) -> str:
+    operators_left: Final = _pdf_operators_left.get()
+    if operators_left is None:
+        return page.extract_text() or ""
+    text: Final = page.extract_text(visitor_operand_before=partial(_spend_pdf_operator, operators_left)) or ""
+    # pypdf logs and skips a form XObject whose extraction raised, so a budget the page's last form ran out shows here
+    if length_hint(operators_left) == 0:
+        raise PdfCountBudgetExceeded
+    return text
+
+
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
     """`operation`'s result, or None when pypdf or the page pricing fails, which prices the document like one image."""
     try:
         return operation()
+    except PdfCountBudgetExceeded:
+        raise
     except Exception as e:
         verbose_logger.debug("Could not read the PDF document's pages (%s), so it is priced like one image", e)
         return None
@@ -1914,7 +1955,7 @@ class _ReadPdfPage:
 
 
 def _read_pdf_page(page: _PdfPage, count_function: TokenCounterFunction) -> _ReadPdfPage:
-    text: Final = page.extract_text() or ""
+    text: Final = _page_text(page)
     return _ReadPdfPage(page, bool(text.strip()), count_function(text))
 
 
@@ -2311,7 +2352,7 @@ def _count_anthropic_content(
         except Exception as e:
             if default_token_count is not None:
                 return default_token_count
-            if isinstance(e, UnsupportedContentTypeError):
+            if isinstance(e, (UnsupportedContentTypeError, PdfCountBudgetExceeded)):
                 raise
             raise (
                 UnsupportedContentTypeError(
@@ -2455,7 +2496,7 @@ def _count_content_list(
             return default_token_count
         raise (
             e
-            if isinstance(e, UnsupportedContentTypeError)
+            if isinstance(e, (UnsupportedContentTypeError, PdfCountBudgetExceeded))
             else ValueError(
                 f"Error getting number of tokens from content list: {e}, default_token_count={default_token_count}"
             )

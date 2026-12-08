@@ -15,10 +15,12 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.constants import PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
+    _Counting,
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
@@ -27,6 +29,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
 )
 from litellm.responses.litellm_completion_transformation.transformation import tool_output_to_chat_content
 from litellm.router import Router
+from tests.unit.litellm_core_utils.handbuilt_pdf import pdf_base64
 
 CL100K_MODEL: Final = "gpt-4"
 
@@ -372,6 +375,30 @@ async def test_a_responses_image_is_held_at_least_at_the_serving_models_image_es
     assert image_tokens >= calculate_img_tokens(data=image_url, mode="low" if detail == "low" else "auto")
 
 
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "tool_output",
+    [
+        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "file_id": "file-1"}]},
+        {"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "file_id": "file-1"}},
+    ],
+    ids=["function_call_output", "computer_call_output"],
+)
+@pytest.mark.asyncio
+async def test_an_uploaded_image_in_a_tool_output_is_held_at_least_like_the_same_image_in_a_message(
+    model: str, tool_output: dict[str, object]
+) -> None:
+    text: Final = {"role": "user", "content": [{"type": "input_text", "text": "Describe it."}]}
+    image: Final = {"type": "input_image", "file_id": "file-1"}
+    in_a_message: Final = {"input": [{"role": "user", "content": [*text["content"], image]}]}
+    in_a_tool_output: Final = {"input": [text, tool_output]}
+
+    message_count: Final = await count_input_tokens(request_body=in_a_message, raw_body=None, models=(model,))
+    tool_output_count: Final = await count_input_tokens(request_body=in_a_tool_output, raw_body=None, models=(model,))
+
+    assert tool_output_count[model] >= message_count[model]
+
+
 @pytest.mark.parametrize("part_type", [["input_image"], {"name": "input_image"}])
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
 @pytest.mark.asyncio
@@ -447,6 +474,87 @@ async def test_a_pdf_sent_as_a_responses_image_is_held_like_the_same_pdf_sent_as
         return counted[model], bound[model]
 
     assert await held({"type": "input_image", "image_url": pdf}) == await held({"type": "input_file", "file_data": pdf})
+
+
+def _pdf_with_a_form_drawn_on_its_page(form_operations: int) -> str:
+    form_stream: Final = b"BT /F1 12 Tf 72 700 Td (Appendix row.) Tj ET " * (form_operations // 5)
+    form: Final = (
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+        + f"/Length {len(form_stream)} >>\nstream\n".encode()
+        + form_stream
+        + b"\nendstream"
+    )
+    return f"data:application/pdf;base64,{pdf_base64(('Cover page.',), xobjects=(form,), drawing=b' /X0 Do')}"
+
+
+def _chat_pdf(pdf: str) -> dict[str, object]:
+    return {"messages": [{"role": "user", "content": [{"type": "file", "file": {"filename": "r.pdf", "file_data": pdf}}]}]}
+
+
+def _responses_pdf(pdf: str) -> dict[str, object]:
+    return {"input": [{"role": "user", "content": [{"type": "input_file", "filename": "r.pdf", "file_data": pdf}]}]}
+
+
+def _anthropic_tool_result_pdf(pdf: str) -> dict[str, object]:
+    document: Final = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": pdf.removeprefix(PDF_DATA_URL_PREFIX)},
+    }
+    return {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [document]}]}]}
+
+
+def _responses_tool_output_pdf(pdf: str) -> dict[str, object]:
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": pdf}
+    return {
+        "input": [
+            {"type": "function_call", "call_id": "call_1", "name": "fetch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [pdf_part]},
+        ]
+    }
+
+
+_PDF_REQUEST_SHAPES: Final = pytest.mark.parametrize(
+    "request_with_pdf",
+    [_chat_pdf, _responses_pdf, _anthropic_tool_result_pdf, _responses_tool_output_pdf],
+    ids=["chat_file", "responses_input_file", "anthropic_tool_result", "responses_tool_output"],
+)
+_PDFS_AND_THEIR_OPERATIONS: Final = pytest.mark.parametrize(
+    ("pdf", "operations"),
+    [
+        (f"{PDF_DATA_URL_PREFIX}{_pdf_base64(page_count=40)}", 40 * 5),
+        (_pdf_with_a_form_drawn_on_its_page(form_operations=200), 6 + 200),
+    ],
+    ids=["forty_text_pages", "one_page_drawing_a_form"],
+)
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@_PDF_REQUEST_SHAPES
+@_PDFS_AND_THEIR_OPERATIONS
+def test_a_pdf_is_counted_as_without_a_limit_up_to_the_operations_the_count_allows_and_left_unsized_past_them(
+    model: str, request_with_pdf: Callable[[str], dict[str, object]], pdf: str, operations: int
+) -> None:
+    body: Final = request_with_pdf(pdf)
+
+    def counted_within(max_pdf_operators: int) -> int | None:
+        counting: Final = _Counting(max_pdf_operators=max_pdf_operators)
+        return count_input_tokens_for_model(request_body=body, model=model, counting=counting)
+
+    assert counted_within(10**9) is not None
+    assert counted_within(operations) == counted_within(10**9)
+    assert counted_within(operations - 1) is None
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+def test_the_operation_limit_covers_every_pdf_in_a_request_together(model: str) -> None:
+    pdf: Final = f"{PDF_DATA_URL_PREFIX}{_pdf_base64(page_count=12)}"
+    one_pdf: Final = _chat_pdf(pdf)
+    file_part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": pdf}}
+    five_pdfs: Final = {"messages": [{"role": "user", "content": [file_part] * 5}]}
+    counting: Final = _Counting(max_pdf_operators=5 * 12 * 5 - 1)
+
+    assert count_input_tokens_for_model(request_body=one_pdf, model=model, counting=counting) is not None
+    assert count_input_tokens_for_model(request_body=five_pdfs, model=model, counting=counting) is None
 
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
