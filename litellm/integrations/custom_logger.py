@@ -4,7 +4,7 @@ import re
 import traceback
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -64,7 +64,7 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
 
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
-    logs_billed_stream_failures: ClassVar[bool] = False
+    billed_stream_failure_delivery: ClassVar[Literal["inline", "background"] | None] = None
     # Class variables or attributes
     server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset()
 

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.lago import LagoLogger
 from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import Usage
 
@@ -514,8 +516,10 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
     monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
     sent: Final[list[httpx.Request]] = []
+    release_sinks: Final = asyncio.Event()
 
-    def receive(request: httpx.Request) -> httpx.Response:
+    async def receive(request: httpx.Request) -> httpx.Response:
+        await release_sinks.wait()
         sent.append(request)
         return httpx.Response(200, json={})
 
@@ -541,15 +545,22 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
             "litellm_call_id": "call-refused",
         }
     )
-    if refused:
-        request.refuse_stream_success()
+    request.refuse_stream_success()
+    monkeypatch.setattr(request, "dynamic_success_callbacks", [{"invalid": "selector"}])
+    monkeypatch.setattr(request, "dynamic_async_success_callbacks", [{"invalid": "selector"}])
+    request.model_call_details["stream_guardrail_refused"] = refused
     request.record_partial_usage_for_failure(Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17), cost)
     error: Final = GuardrailRaisedException("blocked") if refused else RuntimeError("stream ended")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
         lago.async_http_handler = AsyncHTTPHandler(client=client)
         openmeter.async_http_handler = AsyncHTTPHandler(client=client)
-        await request.async_failure_handler(error, "", CALL_TIME, CALL_TIME)
+        try:
+            await asyncio.wait_for(request.async_failure_handler(error, "", CALL_TIME, CALL_TIME), timeout=2)
+            assert sent == []
+        finally:
+            release_sinks.set()
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=2)
 
     if not expected:
         assert sent == []
@@ -587,7 +598,7 @@ async def test_distinct_billed_refusals_with_the_same_call_id_have_distinct_cust
         "litellm_call_id": "shared-call-id",
         "litellm_params": {"metadata": {"user_api_key_user_id": "key-owner"}},
         "user": "",
-        "stream_success_refused": True,
+        "stream_guardrail_refused": True,
         "response_cost": 0.002,
         "combined_usage_object": Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17),
     }

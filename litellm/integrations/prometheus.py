@@ -385,7 +385,7 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 
 
 class PrometheusLogger(CustomLogger):
-    logs_billed_stream_failures = True
+    billed_stream_failure_delivery = "inline"
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
@@ -2692,7 +2692,12 @@ class PrometheusLogger(CustomLogger):
                     billed_usage,
                     standard_logging_payload["response_cost"],
                     _logged_fields(standard_logging_payload),
-                    replace(enum_values, org_id=user_api_key_org_id),
+                    replace(
+                        enum_values,
+                        org_id=user_api_key_org_id,
+                        user_email=standard_logging_payload["metadata"]["user_api_key_user_email"],
+                        service_tier=get_service_tier_from_standard_logging_payload(standard_logging_payload),
+                    ),
                     use_billed_model_group=True,
                 )
             await self._set_org_budget_metrics_after_api_request(

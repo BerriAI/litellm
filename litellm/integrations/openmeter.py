@@ -34,7 +34,7 @@ def get_utc_datetime():
 
 
 class OpenMeterLogger(CustomLogger):
-    logs_billed_stream_failures = True
+    billed_stream_failure_delivery = "background"
 
     def __init__(self) -> None:
         super().__init__()
