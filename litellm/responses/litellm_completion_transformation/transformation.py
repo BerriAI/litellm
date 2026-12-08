@@ -787,6 +787,26 @@ def _instruction_messages(messages: Sequence[SessionMessage]) -> tuple[SessionMe
     return tuple(filter(_is_instruction_message, messages))
 
 
+def _tool_output_image_block(part: object) -> ChatCompletionImageObject | None:
+    fields: Final = as_str_mapping(part)
+    source: Final = fields.get("image_url") or fields.get("url") if fields is not None else None
+    nested: Final = as_str_mapping(source)
+    url: Final = nested.get("url") if nested is not None else source
+    detail: Final = (nested.get("detail") if nested is not None else None) or (
+        fields.get("detail") if fields is not None else None
+    )
+    if not isinstance(url, str) or not url:
+        return None
+    return {
+        "type": "image_url",
+        "image_url": (
+            ChatCompletionImageUrlObject(url=url, detail=detail)
+            if isinstance(detail, str)
+            else ChatCompletionImageUrlObject(url=url)
+        ),
+    }
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list:
@@ -2345,18 +2365,8 @@ class LiteLLMCompletionResponsesConfig:
                             text_acc.append(txt)
                             normalized_blocks.append({"type": "text", "text": txt})
                     elif part_type in ("input_image", "image_url"):
-                        image_url_val = part.get("image_url") or part.get("url")
-                        if isinstance(image_url_val, dict):
-                            url = image_url_val.get("url")
-                            if isinstance(url, str) and url:
-                                normalized_blocks.append({"type": "image_url", "image_url": {"url": url}})
-                        elif isinstance(image_url_val, str) and image_url_val:
-                            normalized_blocks.append(
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": image_url_val},
-                                }
-                            )
+                        if (image_block := _tool_output_image_block(part)) is not None:
+                            normalized_blocks.append(image_block)
 
                 # Prefer structured blocks if we have images; otherwise return a string.
                 if any(b.get("type") == "image_url" for b in normalized_blocks):

@@ -1569,6 +1569,25 @@ def _sized_gemini_tool_file_part(
     return part if resolution is None else {**part, "media_resolution": resolution}
 
 
+def _gemini_tool_image_url(content: Mapping[str, object]) -> str:
+    source: Final = content.get("image_url")
+    nested: Final = as_str_mapping(source)
+    url: Final = nested.get("url") if nested is not None else source
+    return url if isinstance(url, str) else ""
+
+
+def _sized_gemini_tool_image_part(
+    part: FunctionResponsePartType, content: Mapping[str, object], model: str | None, custom_llm_provider: str | None
+) -> FunctionResponsePartType:
+    from litellm.llms.vertex_ai.gemini.transformation import gemini_image_detail_resolution
+
+    detail: Final = (as_str_mapping(content.get("image_url")) or content).get("detail")
+    resolution: Final = gemini_image_detail_resolution(
+        part, detail if isinstance(detail, str) else None, model, custom_llm_provider
+    )
+    return part if resolution is None else {**part, "media_resolution": resolution}
+
+
 def _gemini_anthropic_tool_image_part(source: object) -> FunctionResponsePartType | None:
     if not isinstance(source, dict) or source.get("type") != "base64":
         return None
@@ -1761,20 +1780,24 @@ def convert_to_gemini_tool_call_result(
                         media_parts.append(image_part)
                 elif content_type in ("input_image", "image_url"):
                     # Extract image for inline_data (for Computer Use screenshots and tool results)
-                    image_url_data = content.get("image_url", "")
-                    image_url = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
+                    image_url = _gemini_tool_image_url(content)
 
                     if image_url:
                         # Convert image to base64 blob format for Gemini
                         try:
                             image_obj = convert_to_anthropic_image_obj(image_url, format=None)
                             media_parts.append(
-                                {
-                                    "inline_data": BlobType(
-                                        data=image_obj["data"],
-                                        mime_type=image_obj["media_type"],
-                                    )
-                                }
+                                _sized_gemini_tool_image_part(
+                                    {
+                                        "inline_data": BlobType(
+                                            data=image_obj["data"],
+                                            mime_type=image_obj["media_type"],
+                                        )
+                                    },
+                                    content,
+                                    model,
+                                    custom_llm_provider,
+                                )
                             )
                         except Exception as e:
                             verbose_logger.warning("Failed to process image in tool response: %s", e)

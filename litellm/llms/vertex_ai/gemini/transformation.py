@@ -85,6 +85,7 @@ from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_rejects_part_media_resolution,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
@@ -173,6 +174,19 @@ def original_detail_resolution(
     return gemini_part_media_resolution(model, "ultra_high", custom_llm_provider=custom_llm_provider)
 
 
+def gemini_image_detail_resolution(
+    part: PartType | FunctionResponsePartType,
+    detail: str | None,
+    model: str | None,
+    custom_llm_provider: str | None,
+) -> Mapping[str, str] | None:
+    if not _is_image_part(part):
+        return None
+    return gemini_part_media_resolution(
+        model, "ultra_high" if detail == "original" else detail, custom_llm_provider=custom_llm_provider
+    )
+
+
 def _sized_for_original_detail(
     part: PartType,
     detail: str | None,
@@ -216,7 +230,7 @@ def gemini_part_media_resolution(
 
 
 def _extract_max_media_resolution_from_messages(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> str | None:
     """
     Extract the highest media resolution (detail) from image content in messages.
@@ -249,6 +263,24 @@ def _extract_max_media_resolution_from_messages(
                 if detail:
                     max_resolution = _get_highest_media_resolution(max_resolution, detail)
     return max_resolution
+
+
+def reject_unsupported_part_media_resolution(
+    messages: Sequence[AllMessageValues], model: str, custom_llm_provider: str, *, drop_params: bool
+) -> None:
+    if drop_params or not gemini_rejects_part_media_resolution(model, custom_llm_provider):
+        return
+    requested: Final = _extract_max_media_resolution_from_messages(messages)
+    if requested is None:
+        return
+    raise BadRequestError(
+        message=(
+            f"{model} takes no per-image media resolution, so detail={requested!r} cannot be sent. "
+            "Remove detail, or set drop_params=True."
+        ),
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
 
 
 def _apply_gemini_metadata(
@@ -1705,6 +1737,12 @@ def transform_request_body(
         drop_params=drops_unsupported_params(request_params.get("drop_params")),
         model=model,
         custom_llm_provider=custom_llm_provider,
+    )
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_params.get("drop_params")),
     )
     # Checks for 'response_schema' support - if passed in
     if "response_schema" in optional_params:

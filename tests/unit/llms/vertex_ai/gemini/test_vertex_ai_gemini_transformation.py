@@ -210,6 +210,70 @@ def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatc
     assert {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}} in result[-1]["parts"]
 
 
+def _image_request(detail: str | None) -> list[AllMessageValues]:
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U="} | ({} if detail is None else {"detail": detail})
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}]
+
+
+@pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
+def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
+    monkeypatch: pytest.MonkeyPatch, detail: str
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+
+    with pytest.raises(litellm.BadRequestError, match=f"detail='{detail}'"):
+        transform_request_body(
+            messages=_image_request(detail),
+            model=model,
+            optional_params={},
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+    dropped: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={"drop_params": True},
+        cached_content=None,
+    )
+
+    assert dropped["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+
+
+@pytest.mark.parametrize(
+    ("model", "part_resolution", "detail"),
+    [
+        ("gemini-4-argon-image", False, "original"),
+        ("gemini-4-argon-image", False, "auto"),
+        ("gemini-4-argon-image", False, None),
+        ("gemini-2.9-flash", False, "high"),
+        ("gemini-4-argon", True, "high"),
+        ("gemini-1.9-pro", None, "high"),
+    ],
+)
+def test_detail_a_model_can_take_needs_no_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, part_resolution: bool | None, detail: str | None
+) -> None:
+    if part_resolution is not None:
+        monkeypatch.setitem(
+            litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": part_resolution}
+        )
+
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0]["inline_data"] == {"data": "aW1hZ2U=", "mime_type": "image/png"}
+
+
 _PNG_PART: Final = {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
 _ULTRA_HIGH: Final = {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}}
 
@@ -248,6 +312,77 @@ def test_original_detail_sizes_a_gemini_tool_result_file_only_when_typed_as_an_i
     ]
 
     result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model=model)
+
+    assert result[-1]["parts"][-1] == expected
+
+
+def _responses_tool_result_image(image: Mapping[str, object]) -> list[AllMessageValues]:
+    return LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        [
+            {"role": "user", "content": "Open the screenshot"},
+            {"type": "function_call", "call_id": "call_view", "name": "view_image", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_view", "output": [{"type": "input_image", **image}]},
+        ],
+        {},
+    )
+
+
+_PNG_URL: Final = "data:image/png;base64,aW1hZ2U="
+_PDF_PART: Final = {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}}
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ({"image_url": _PNG_URL, "detail": "original"}, {**_PNG_PART, **_ULTRA_HIGH}),
+        ({"image_url": {"url": _PNG_URL, "detail": "original"}}, {**_PNG_PART, **_ULTRA_HIGH}),
+        ({"image_url": _PNG_URL, "detail": "low"}, {**_PNG_PART, "media_resolution": {"level": "MEDIA_RESOLUTION_LOW"}}),
+        ({"image_url": _PNG_URL, "detail": "auto"}, _PNG_PART),
+        ({"image_url": "data:application/pdf;base64,JVBERg==", "detail": "original"}, _PDF_PART),
+    ],
+)
+def test_responses_tool_result_image_keeps_its_detail_on_gemini(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, image: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    model: Final = "gemini-4-argon"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{custom_llm_provider}/{model}",
+        {"supports_part_media_resolution": True, "supports_media_in_tool_response": False},
+    )
+
+    result: Final = gemini_convert_messages_with_history(
+        _responses_tool_result_image(image), model=model, custom_llm_provider=custom_llm_provider
+    )
+
+    assert result[-1]["parts"][-1] == expected
+
+
+@pytest.mark.parametrize(("part_resolution", "expected"), [(True, {**_PNG_PART, **_ULTRA_HIGH}), (False, _PNG_PART)])
+def test_chat_tool_result_input_image_reads_detail_beside_its_url(
+    monkeypatch: pytest.MonkeyPatch, part_resolution: bool, expected: dict[str, object]
+) -> None:
+    model: Final = "gemini-4-argon"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {"supports_part_media_resolution": part_resolution, "supports_media_in_tool_response": False},
+    )
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open the screenshot"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_view", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_view",
+            "content": [{"type": "input_image", "image_url": _PNG_URL, "detail": "original"}],
+        },
+    ]
+
+    result: Final = gemini_convert_messages_with_history(messages, model=model, custom_llm_provider="vertex_ai")
 
     assert result[-1]["parts"][-1] == expected
 
