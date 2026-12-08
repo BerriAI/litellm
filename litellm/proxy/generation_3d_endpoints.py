@@ -33,6 +33,7 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import without_io_token_limits
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
     GENERATION_3D_OUTPUT_RATE,
@@ -42,7 +43,7 @@ from litellm.types.generation_3d import (
     Generation3DId,
     OutputFormat3D,
 )
-from litellm.types.router import Deployment
+from litellm.types.router import Deployment, RouterRateLimitError
 from litellm.utils import dispatch_success_logging
 
 if TYPE_CHECKING:
@@ -152,6 +153,26 @@ def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
     return payload
 
 
+async def _healthy_deployment_ids(llm_router: "Router", job: _JobToken, data: Mapping[str, object]) -> frozenset[str]:
+    try:
+        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
+    except (BadRequestError, RouterRateLimitError):
+        return frozenset()
+    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
+    return frozenset(
+        deployment_id
+        for deployment_id in (Deployment.model_validate(candidate).model_info.id for candidate in candidates)
+        if deployment_id
+    )
+
+
+async def _serves_existing_jobs(llm_router: "Router", job: _JobToken, data: Mapping[str, object]) -> bool:
+    if job.deployment in await _healthy_deployment_ids(llm_router, job, data):
+        return True
+    # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
+    return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
+
+
 def _secret(value: str | None) -> str | None:
     if value and value.startswith("os.environ/"):
         return get_secret_str(value.removeprefix("os.environ/"))
@@ -221,7 +242,9 @@ async def _run_3d(
         settings: Final = deployment.litellm_params
         output_rate: Final = _validated_output_rate(params, deployment)
         with llm_router.health().deployment_slot(selected, data):
-            await llm_router.async_routing_strategy_pre_call_checks(deployment=dict(selected), parent_otel_span=None)
+            await llm_router.async_routing_strategy_pre_call_checks(
+                deployment=dict(without_io_token_limits(selected)), parent_otel_span=None
+            )
             response: Final = await acreate_3d_generation(
                 settings.model,
                 image=params.image,
@@ -255,12 +278,7 @@ async def _run_3d(
     upstream: Final = Generation3DId.decode(job.id)
     if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
-    try:
-        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
-    except BadRequestError as exc:
-        raise HTTPException(status_code=404, detail="3D generation deployment not found") from exc
-    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
-    if not any(Deployment.model_validate(candidate).model_info.id == job.deployment for candidate in candidates):
+    if not await _serves_existing_jobs(llm_router, job, data):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
