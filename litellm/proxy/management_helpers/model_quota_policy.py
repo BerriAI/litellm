@@ -1,8 +1,6 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -10,11 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import litellm
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.access_windows import (
-    filter_reserved_deployments,
-    is_reserved_for_other_teams_at_some_time,
-    without_deployments_reserved_around_the_clock,
-)
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     inferred_provider,
@@ -22,7 +15,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.litellm_core_utils.routing_common_utils import (
-    enforced_endpoint_paths,
     provider_for_generic_call,
     team_may_use_deployment,
     wildcard_rank,
@@ -211,45 +203,22 @@ def _named_deployments(llm_router: "Router", model: str, team_id: str | None) ->
 
 
 def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
-    """The deployments ``model`` reaches. For a team `*` route, also the proxy-wide `*` deployments whose
-    ``wildcard_order`` serves the team on some endpoint or once an access window ends, and the team's own
-    while a window withholds the proxy-wide ones ahead of it."""
+    """The deployments ``model`` reaches. Where a proxy-wide `*` route the team may use carries a
+    ``wildcard_order``, which scope serves depends on the caller and the request, so both count."""
     target: Final = llm_router.registry().resolve(model)
     named: Final = _named_deployments(llm_router, target, team_id)
     if named:
         return named
-    served: Final = llm_router.registry().deployments(
-        target, source="wildcard", team_id=team_id, allowed_models=(target,)
-    )
-    team_route: Final = tuple(deployment for deployment in served if _is_team_deployment(deployment))
+    served: Final = llm_router.registry().deployments(target, source="wildcard", team_id=team_id)
     if team_id is None:
         return served
-    if not team_route:
-        return (*_team_route_while_reserved_for_other_teams(llm_router, target, team_id, served), *served)
-    proxy_wide: Final = _proxy_wide_route_for_team(llm_router, team_id, (target,))
+    proxy_wide: Final = _proxy_wide_route_for_team(
+        llm_router, team_id, _proxy_wide_spellings(llm_router, team_id, target)
+    )
+    if not _has_wildcard_order(proxy_wide):
+        return served
     listed: Final = frozenset(_deployment_id(deployment) for deployment in served)
-    return (
-        *served,
-        *{
-            _deployment_id(deployment): deployment
-            for deployment in chain.from_iterable(_proxy_wide_route_by_endpoint(team_id, proxy_wide, team_route))
-            if _deployment_id(deployment) not in listed
-        }.values(),
-    )
-
-
-def _team_route_while_reserved_for_other_teams(
-    llm_router: "Router", target: str, team_id: str, served: Sequence[Mapping[str, object]]
-) -> Sequence[Mapping[str, object]]:
-    """The team's own `*` route for ``target`` when an access window withholds a proxy-wide deployment ahead of
-    it from the team for part of the day, since the team route serves while that window is active."""
-    if not any(is_reserved_for_other_teams_at_some_time(deployment, team_id) for deployment in served):
-        return ()
-    return tuple(
-        deployment
-        for deployment in llm_router.registry().deployments(target, source="wildcard", team_id=team_id)
-        if _is_team_deployment(deployment)
-    )
+    return (*served, *(deployment for deployment in proxy_wide if _deployment_id(deployment) not in listed))
 
 
 def _deployment_owner(deployment: Mapping[str, object]) -> object:
@@ -339,41 +308,17 @@ def _proxy_wide_route_for_team(
     """The proxy-wide `*` route for the first of ``requests`` a pattern matches, less what the team may not use."""
     proxy_wide: Final = llm_router.registry().patterns()
     routed: Final = next((route for request in requests if (route := _route_as_spelled(proxy_wide, request))), ())
-    usable: Final = tuple(
-        deployment for deployment in routed if team_may_use_deployment(_deployment_owner(deployment), team_id)
-    )
-    return without_deployments_reserved_around_the_clock(usable, team_id, datetime.now(timezone.utc))
+    return tuple(deployment for deployment in routed if team_may_use_deployment(_deployment_owner(deployment), team_id))
 
 
-_Route: TypeAlias = Sequence[Mapping[str, object]]
-_UNLISTED_ENDPOINT: Final = ""
-
-
-def _serving_endpoint(route: _Route, endpoint: str) -> _Route:
-    return tuple(
-        deployment
-        for deployment in route
-        if (enforced := enforced_endpoint_paths(deployment.get("model_info"))) is None or endpoint in enforced
-    )
-
-
-def _proxy_wide_route_by_endpoint(team_id: str, proxy_wide: _Route, team_route: _Route) -> Sequence[_Route]:
-    """For each endpoint either route is held to, and one for every other endpoint, the proxy-wide deployments
-    serving the team's requests on it, none where the team route keeps them."""
-    open_to_team: Final = filter_reserved_deployments(team_route, team_id, datetime.now(timezone.utc)).deployments
-    endpoints: Final = frozenset((_UNLISTED_ENDPOINT,)).union(
-        *(enforced_endpoint_paths(deployment.get("model_info")) or () for deployment in (*proxy_wide, *open_to_team))
-    )
-
-    def serving(endpoint: str) -> _Route:
-        shared: Final = _serving_endpoint(proxy_wide, endpoint)
-        return shared if wildcard_rank(shared) < wildcard_rank(_serving_endpoint(open_to_team, endpoint)) else ()
-
-    return tuple(serving(endpoint) for endpoint in sorted(endpoints))
-
-
-def _proxy_wide_route_outranks(team_id: str, proxy_wide: _Route, team_route: _Route) -> bool:
-    return all(_proxy_wide_route_by_endpoint(team_id, proxy_wide, team_route))
+def _proxy_wide_spellings(llm_router: "Router", team_id: str, model: str) -> Sequence[str]:
+    """``model`` as the proxy-wide patterns are tried with it: as spelled, then under its provider when the team
+    has no `*` route for the spelling, as the router resolves it."""
+    provider: Final = inferred_provider(model)
+    team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
+    if provider is None or (team_router is not None and _route_as_spelled(team_router, model)):
+        return (model,)
+    return (model, f"{provider}/{model}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,20 +358,9 @@ def _team_pattern_request(
     return _TeamPatternRequest(requests[1], requests) if ordered else None
 
 
-def _proxy_wide_pattern_serves_instead(
-    llm_router: "Router", team_id: str, pattern: str, asked: _TeamPatternRequest, write: TeamRouteWrite
-) -> bool:
-    team_route: Final = _team_route_after(llm_router, team_id, pattern, write)
-    return not team_route or _proxy_wide_route_outranks(
-        team_id, _proxy_wide_route_for_team(llm_router, team_id, asked.proxy_wide_requests), team_route
-    )
-
-
 def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite) -> bool:
     asked: Final = _team_pattern_request(llm_router, team_id, pattern, model, write)
     if asked is None or _named_deployments(llm_router, model, team_id):
-        return False
-    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, asked, write):
         return False
     tried_before: Final = _patterns_tried_before(
         _team_patterns(llm_router, team_id), _ROUTER_PATTERNS.pattern_to_regex(pattern)
@@ -437,16 +371,14 @@ def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model
 def team_write_serves(
     llm_router: "Router | None", team_id: str, public_name: str, model: str, write: TeamRouteWrite
 ) -> bool:
-    """Whether a request from the team for ``model`` reaches the team route named ``public_name`` before or once
-    ``write`` applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows,
-    no team pattern the router tries first takes, and no proxy-wide pattern outranks by ``wildcard_order``. A model
-    the team route serves only before the write counts, as the write hands it to another route."""
+    """Whether a request from the team for ``model`` can reach the team route named ``public_name`` before or once
+    ``write`` applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows
+    and no team pattern the router tries first takes. A proxy-wide pattern ahead by ``wildcard_order`` does not
+    take the model from the team route, which still serves the callers and hours the proxy-wide one does not."""
     target: Final = _routable_name(llm_router, model)
     if "*" not in public_name or llm_router is None:
         return target == public_name
-    return _team_pattern_serves(llm_router, team_id, public_name, target, write) or _team_pattern_serves(
-        llm_router, team_id, public_name, target, _NO_WRITE
-    )
+    return _team_pattern_serves(llm_router, team_id, public_name, target, write)
 
 
 def _served_params(litellm_params: object, public_name: str, model: str) -> object:
@@ -475,25 +407,20 @@ def _served_under(litellm_params: object, regex: str, model: str) -> object:
 def _team_wildcard_route_after(
     llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite, team_params: Sequence[object]
 ) -> ModelRoute:
-    """What serves ``model`` once ``write`` leaves ``team_params`` on the team's `*` route: the proxy-wide
-    deployments open to the team where their ``wildcard_order`` is ahead of the team's, the team route otherwise."""
+    """What can serve ``model`` once ``write`` leaves ``team_params`` on the team's `*` route: the team route, and
+    the proxy-wide deployments the team may use where they carry a ``wildcard_order``."""
     asked: Final = _team_pattern_request(llm_router, team_id, pattern, model, write)
     proxy_wide: Final = (
         () if asked is None else _proxy_wide_route_for_team(llm_router, team_id, asked.proxy_wide_requests)
-    )
-    by_endpoint: Final = _proxy_wide_route_by_endpoint(
-        team_id, proxy_wide, _team_route_after(llm_router, team_id, pattern, write)
     )
     request: Final = model if asked is None else asked.request
     return ModelRoute(
         providers=frozenset(
             provider
-            for deployment in chain.from_iterable(by_endpoint)
+            for deployment in (proxy_wide if _has_wildcard_order(proxy_wide) else ())
             if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
         ),
-        team_deployments=frozenset()
-        if all(by_endpoint)
-        else frozenset(
+        team_deployments=frozenset(
             team_deployment(_served_params(litellm_params, pattern, request)) for litellm_params in team_params
         ),
     )
@@ -508,9 +435,9 @@ def team_route_after_write(
     model: str,
     write: TeamRouteWrite | None = None,
 ) -> ModelRoute | None:
-    """The route ``model`` has for the team once the write applies. With ``write``, a `*` team route a proxy-wide
-    pattern outranks after the write gives way to the proxy-wide deployments open to the team. A write removing
-    the last member reads the proxy-wide route as a caller with no team does."""
+    """The route ``model`` has for the team once the write applies. With ``write``, a `*` team route also counts
+    the proxy-wide deployments the team may use where they carry a ``wildcard_order``. A write removing the last
+    member reads the proxy-wide route as a caller with no team does."""
     deployments: Final = (
         () if llm_router is None else llm_router.registry().deployments(public_name, source="all", team_id=team_id)
     )

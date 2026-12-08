@@ -1737,95 +1737,39 @@ def test_quota_route_of_an_alias_reads_the_team_deployments_its_target_routes_to
     assert TeamDeployment(provider="vertex_ai", called_model="gemini-3.8-flash") in route_of("media").team_deployments
 
 
-def test_quota_route_of_a_listed_model_is_the_proxy_wide_wildcard_whose_order_serves_the_team():
-    router: Final = litellm.Router(
-        model_list=[
-            _team_deployment("or/*", "t1", {"model": "runwayml/*"}),
-            {
-                "model_name": "or/google/*",
-                "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
-                "model_info": {"wildcard_order": 1},
-            },
-        ]
-    )
-
-    assert router_model_routes(router, "media-team")("or/google/gemini") == ModelRoute(
-        providers=frozenset({"vertex_ai"})
-    )
+_EITHER_HALF_OF_THE_DAY: Final = (
+    {"start": "00:00", "end": "12:00", "timezone": "UTC"},
+    {"start": "12:00", "end": "00:00", "timezone": "UTC"},
+)
 
 
-def _windows_reserved_for(team_id: str, part_of_the_day: bool) -> list[dict[str, object]]:
-    if part_of_the_day:
-        return [{"start": "10:00", "end": "14:00", "timezone": "UTC", "team_ids": [team_id]}]
-    return [
-        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [team_id]},
-        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [team_id]},
-    ]
+def _windows_reserved_for(team_id: str, halves: Sequence[int]) -> list[dict[str, object]]:
+    return [{**_EITHER_HALF_OF_THE_DAY[half], "team_ids": [team_id]} for half in halves]
 
 
 _TEAM_WILDCARD_ROUTE: Final = frozenset({TeamDeployment(provider="runwayml", called_model="google/gemini")})
+_BOTH_WILDCARD_ROUTES: Final = ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE)
+_EMBEDDINGS_ONLY: Final = {
+    "wildcard_order": 1,
+    "supported_endpoints": ["/v1/embeddings"],
+    "enforce_supported_endpoints": True,
+}
 
 
-@pytest.mark.parametrize(
-    ("team_members", "shared_info", "expected"),
-    [
-        pytest.param(
-            ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", part_of_the_day=True)},
-            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="reserved-for-another-team-part-of-the-day",
-        ),
-        pytest.param(
-            ({},),
-            {
-                "wildcard_order": 1,
-                "access_windows": [
-                    {"start": "14:00", "end": "10:00", "timezone": "UTC", "team_ids": ["another-team"]}
-                ],
-            },
-            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="reserved-for-another-team-the-rest-of-the-day",
-        ),
-        pytest.param(
-            ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", part_of_the_day=False)},
-            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="reserved-for-another-team-around-the-clock",
-        ),
-        pytest.param(
-            ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("media-team", part_of_the_day=True)},
-            ModelRoute(providers=frozenset({"vertex_ai"})),
-            id="reserved-for-the-team-part-of-the-day",
-        ),
-        pytest.param(
-            (
-                {"wildcard_order": 1, "supported_endpoints": ["/v1/embeddings"], "enforce_supported_endpoints": True},
-                {"wildcard_order": 3},
-            ),
-            {"wildcard_order": 2},
-            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="ordered-between-the-team-members-of-two-endpoints",
-        ),
-        pytest.param(
-            ({},),
-            {"access_windows": _windows_reserved_for("another-team", part_of_the_day=True)},
-            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="no-orders",
-        ),
-    ],
-)
-def test_quota_route_of_a_listed_model_counts_every_wildcard_route_that_serves_the_team_at_some_hour_or_endpoint(
-    team_members: Sequence[Mapping[str, object]], shared_info: Mapping[str, object], expected: ModelRoute
-):
-    team_rows: Final = [
-        {**row, "model_info": {**row["model_info"], **member}}  # pyright: ignore[reportGeneralTypeIssues]  # model_info is the dict _team_deployment builds
-        for index, member in enumerate(team_members)
-        for row in (_team_deployment("or/*", f"t{index}", {"model": "runwayml/*"}),)
-    ]
-    router: Final = litellm.Router(
+def _team_wildcard_row(model_id: str, member: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model_name": f"model_name_media-team_{model_id}",
+        "litellm_params": {"model": "runwayml/*"},
+        "model_info": {"id": model_id, "team_id": "media-team", "team_public_model_name": "or/*", **member},
+    }
+
+
+def _team_and_proxy_wide_wildcard_router(
+    team_members: Sequence[Mapping[str, object]], shared_info: Mapping[str, object]
+) -> "litellm.Router":
+    return litellm.Router(
         model_list=[
-            *team_rows,
+            *(_team_wildcard_row(f"t{index}", member) for index, member in enumerate(team_members)),
             {
                 "model_name": "or/google/*",
                 "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
@@ -1834,7 +1778,101 @@ def test_quota_route_of_a_listed_model_counts_every_wildcard_route_that_serves_t
         ]
     )
 
+
+@pytest.mark.parametrize(
+    ("team_members", "shared_info", "expected"),
+    [
+        pytest.param(({},), {"wildcard_order": 1}, _BOTH_WILDCARD_ROUTES, id="ordered-ahead-of-the-team-route"),
+        pytest.param(
+            ({"wildcard_order": 0},), {"wildcard_order": 1}, _BOTH_WILDCARD_ROUTES, id="ordered-behind-the-team-route"
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(0,))},
+            _BOTH_WILDCARD_ROUTES,
+            id="reserved-for-another-team-one-half-of-the-day",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(1,))},
+            _BOTH_WILDCARD_ROUTES,
+            id="reserved-for-another-team-the-other-half-of-the-day",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(0, 1))},
+            _BOTH_WILDCARD_ROUTES,
+            id="reserved-for-another-team-around-the-clock",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("media-team", halves=(0,))},
+            _BOTH_WILDCARD_ROUTES,
+            id="reserved-for-the-team-half-of-the-day",
+        ),
+        pytest.param(
+            (_EMBEDDINGS_ONLY, {"wildcard_order": 3}),
+            {"wildcard_order": 2},
+            _BOTH_WILDCARD_ROUTES,
+            id="ordered-between-the-team-members-of-two-endpoints",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "team_id": "another-team"},
+            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="ordered-and-owned-by-another-team",
+        ),
+        pytest.param(
+            ({},),
+            {"access_windows": _windows_reserved_for("another-team", halves=(0,))},
+            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="no-orders",
+        ),
+        pytest.param(
+            ({"wildcard_order": 1},),
+            {},
+            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="an-order-on-the-team-route-alone",
+        ),
+    ],
+)
+def test_quota_route_of_a_team_wildcard_model_counts_the_proxy_wide_wildcard_the_team_may_use_when_it_carries_an_order(
+    team_members: Sequence[Mapping[str, object]], shared_info: Mapping[str, object], expected: ModelRoute
+):
+    router: Final = _team_and_proxy_wide_wildcard_router(team_members, shared_info)
+
     assert router_model_routes(router, "media-team")("or/google/gemini") == expected
+
+
+@pytest.mark.parametrize(
+    ("limited_provider", "shared_info"),
+    [
+        pytest.param("runwayml", {"wildcard_order": 1}, id="team-route-of-a-key-without-the-proxy-wide-grant"),
+        pytest.param("vertex_ai", {"wildcard_order": 1}, id="proxy-wide-route-ordered-ahead"),
+        pytest.param(
+            "runwayml",
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(0,))},
+            id="team-route-while-the-proxy-wide-one-is-reserved",
+        ),
+        pytest.param(
+            "vertex_ai",
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(1,))},
+            id="proxy-wide-route-once-its-reservation-ends",
+        ),
+    ],
+)
+def test_project_without_limits_is_refused_when_either_wildcard_route_that_can_serve_it_requires_them(
+    limited_provider: str, shared_info: Mapping[str, object]
+):
+    router: Final = _team_and_proxy_wide_wildcard_router(({},), shared_info)
+
+    error: Final = _quota_error(
+        ["or/google/gemini"],
+        setting={"default": [], "providers": {limited_provider: ["rpm", "tpm"]}},
+        route_of=router_model_routes(router, "media-team"),
+    )
+
+    assert error is not None and "or/google/gemini (model_rpm_limit and model_tpm_limit)" in error
 
 
 _SHARED_NAME_QUOTA_POLICY: Final = {"default": [], "models": {"or/google/*": ["rpm", "tpm"], "gemini": ["rpm"]}}
@@ -1870,45 +1908,38 @@ def test_quota_of_a_route_shared_by_team_and_proxy_wide_deployments_reads_the_pu
     assert (error is None) if expected is None else (error is not None and expected in error)
 
 
-def test_team_write_that_leaves_a_proxy_wide_wildcard_serving_one_endpoint_adds_the_limits_of_its_public_name_entry():
+@pytest.mark.parametrize(
+    "shared_info",
+    [
+        pytest.param({"wildcard_order": 1}, id="always-open"),
+        pytest.param(
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(0,))},
+            id="reserved-for-another-team-half-of-the-day",
+        ),
+        pytest.param(
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", halves=(0, 1))},
+            id="reserved-for-another-team-around-the-clock",
+        ),
+    ],
+)
+def test_team_wildcard_write_behind_a_proxy_wide_wildcard_order_adds_the_limits_of_the_team_route(
+    shared_info: Mapping[str, object],
+):
     from litellm.proxy.management_helpers.model_quota_policy import (
         TeamRouteWrite,
         limits_added_by_team_write,
         parse_model_quota_setting,
+        team_write_serves,
     )
 
-    embeddings_only: Final = {
-        "wildcard_order": 1,
-        "supported_endpoints": ["/v1/embeddings"],
-        "enforce_supported_endpoints": True,
-    }
-    team_rows: Final = [
-        {**row, "model_info": {**row["model_info"], **member}}  # pyright: ignore[reportGeneralTypeIssues]  # model_info is the dict _team_deployment builds
-        for model_id, member in (("t0", embeddings_only), ("t1", {"wildcard_order": 1}))
-        for row in (_team_deployment("or/*", model_id, {"model": "runwayml/*"}),)
-    ]
-    router: Final = litellm.Router(
-        model_list=[
-            *team_rows,
-            {
-                "model_name": "or/google/*",
-                "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
-                "model_info": {"wildcard_order": 2},
-            },
-        ]
-    )
-    policy: Final = parse_model_quota_setting(_SHARED_NAME_QUOTA_POLICY)
+    router: Final = _team_and_proxy_wide_wildcard_router((), shared_info)
+    policy: Final = parse_model_quota_setting({"default": [], "providers": {"runwayml": ["rpm", "tpm"]}})
+    write: Final = TeamRouteWrite(replaced_id=None, model_info={})
 
     assert policy is not None
+    assert team_write_serves(router, "media-team", "or/*", "or/google/gemini", write) is True
     assert limits_added_by_team_write(
-        policy,
-        router,
-        "media-team",
-        "or/*",
-        "t1",
-        {"model": "runwayml/*"},
-        "or/google/gemini",
-        TeamRouteWrite(replaced_id="t1", model_info={"wildcard_order": 3}),
+        policy, router, "media-team", "or/*", None, {"model": "runwayml/*"}, "or/google/gemini", write
     ) == frozenset({"rpm", "tpm"})
 
 
@@ -1972,7 +2003,7 @@ def _team_pattern_router() -> "litellm.Router":
         pytest.param("clip-*x", "clip-xx", True, id="the-first-registered-of-two-tied-team-patterns"),
         pytest.param("clip-x*", "clip-xx", False, id="a-tied-team-pattern-registered-first-takes-it"),
         pytest.param("cli*-xx", "clip-xx", False, id="a-new-pattern-tied-with-a-registered-one"),
-        pytest.param("audio-*", "audio-hd-1", False, id="a-proxy-wide-pattern-with-a-wildcard-order-takes-it"),
+        pytest.param("audio-*", "audio-hd-1", True, id="a-proxy-wide-pattern-with-a-wildcard-order-shares-it"),
         pytest.param("sound-*", "sound-hd-1", True, id="a-proxy-wide-pattern-without-a-wildcard-order-leaves-it"),
         pytest.param("audio-*", "audio-4k-1", True, id="a-wildcard-order-of-another-team-leaves-it"),
         pytest.param("voice-*", "voice-hd-1", True, id="a-wildcard-order-reserved-for-another-team-leaves-it"),
@@ -1994,35 +2025,24 @@ _ALL_DAY_FOR_ANOTHER_TEAM: Final = [
 
 
 @pytest.mark.parametrize(
-    ("team_orders", "replaced_id", "written_model_info", "served"),
+    ("team_orders", "replaced_id", "written_model_info"),
     [
-        pytest.param({}, None, {}, False, id="a-created-route-without-an-order"),
-        pytest.param({}, None, {"wildcard_order": 0}, True, id="a-created-route-ordered-before-the-proxy-wide-one"),
-        pytest.param({}, None, {"wildcard_order": 1}, True, id="a-created-route-tied-with-the-proxy-wide-one"),
-        pytest.param({}, None, {"wildcard_order": 2}, False, id="a-created-route-ordered-after-the-proxy-wide-one"),
+        pytest.param({}, None, {}, id="a-created-route-without-an-order"),
+        pytest.param({}, None, {"wildcard_order": 0}, id="a-created-route-ordered-before-the-proxy-wide-one"),
+        pytest.param({}, None, {"wildcard_order": 2}, id="a-created-route-ordered-after-the-proxy-wide-one"),
         pytest.param(
             {},
             None,
             {"wildcard_order": 0, "access_windows": _ALL_DAY_FOR_ANOTHER_TEAM},
-            False,
             id="a-created-route-reserved-for-another-team",
         ),
-        pytest.param({"t5": 5}, "t5", {"wildcard_order": 0}, True, id="an-update-replacing-a-later-order"),
-        pytest.param({"t5": 0}, "t5", {"wildcard_order": 5}, True, id="an-update-replacing-an-earlier-order"),
-        pytest.param({"t5": 0}, "t5", {"wildcard_order": 0}, True, id="a-partial-update-keeping-the-stored-order"),
-        pytest.param({"t5": 0, "t6": None}, "t5", {"wildcard_order": 5}, True, id="an-unordered-member-left-behind"),
-        pytest.param({"t5": 0, "t6": None}, "t6", {"wildcard_order": 5}, True, id="another-member-keeps-its-order"),
-        pytest.param({"t5": 0, "t6": None}, "t5", None, True, id="removing-the-ordered-member"),
-        pytest.param({"t5": 0, "t6": None}, "t6", None, True, id="removing-an-unordered-member"),
-        pytest.param({"t5": 0}, "t5", None, True, id="removing-the-only-member-of-a-route-that-serves"),
-        pytest.param({"t5": 5}, "t5", None, False, id="removing-the-only-member-of-a-route-that-does-not-serve"),
+        pytest.param({"t5": 0}, "t5", {"wildcard_order": 5}, id="an-update-replacing-an-earlier-order"),
+        pytest.param({"t5": 0, "t6": None}, "t5", None, id="removing-the-ordered-member"),
+        pytest.param({"t5": 5}, "t5", None, id="removing-the-only-member-of-a-route-ordered-after"),
     ],
 )
-def test_team_write_serves_by_the_wildcard_order_the_route_has_before_or_once_the_write_applies(
-    team_orders: Mapping[str, int | None],
-    replaced_id: str | None,
-    written_model_info: Mapping[str, object] | None,
-    served: bool,
+def test_team_write_serves_a_model_whatever_order_its_route_has_against_the_proxy_wide_one(
+    team_orders: Mapping[str, int | None], replaced_id: str | None, written_model_info: Mapping[str, object] | None
 ):
     from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
 
@@ -2050,7 +2070,7 @@ def test_team_write_serves_by_the_wildcard_order_the_route_has_before_or_once_th
     )
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
 
-    assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is served
+    assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is True
 
 
 def _bare_and_prefixed_router(team_id: str) -> "litellm.Router":
@@ -2217,7 +2237,7 @@ def _pausable_router(rows: Iterable[_PausableRow]) -> "litellm.Router":
             ),
             "t5",
             {"wildcard_order": 5},
-            False,
+            True,
             id="a-paused-proxy-wide-winner-keeps-its-order",
         ),
         pytest.param(
@@ -2271,7 +2291,7 @@ def _pausable_router(rows: Iterable[_PausableRow]) -> "litellm.Router":
             ),
             "t6",
             {},
-            False,
+            True,
             id="a-route-the-proxy-wide-order-outranks-before-and-after",
         ),
     ],
@@ -2351,52 +2371,49 @@ def test_a_write_without_a_wildcard_order_at_stake_leaves_a_bare_model_under_its
     assert team_write_serves(router, "media-team", "openai/gpt-*", "openai/gpt-4o-mini", write) is True
 
 
-_TEAM_AUDIO_ROUTE: Final = ModelRoute(
-    team_deployments=frozenset({TeamDeployment(provider="runwayml", called_model="hd-1")})
-)
+_TEAM_AUDIO_DEPLOYMENTS: Final = frozenset({TeamDeployment(provider="runwayml", called_model="hd-1")})
+_BOTH_AUDIO_ROUTES: Final = ModelRoute(providers=frozenset({"openai"}), team_deployments=_TEAM_AUDIO_DEPLOYMENTS)
 
 
 @pytest.mark.parametrize(
-    ("replaced_id", "written_model_info", "route"),
+    ("shared_order", "written_model_info", "route"),
     [
         pytest.param(
-            "t5",
-            {"wildcard_order": 0, "blocked": True},
-            _TEAM_AUDIO_ROUTE,
-            id="pausing-the-best-ranked-member-keeps-its-order-and-the-team-route",
+            1, {"wildcard_order": 0, "blocked": True}, _BOTH_AUDIO_ROUTES, id="pausing-the-best-ranked-member"
         ),
-        pytest.param("t5", {}, ModelRoute(providers=frozenset({"openai"})), id="clearing-the-last-order"),
+        pytest.param(1, {}, _BOTH_AUDIO_ROUTES, id="clearing-the-last-order"),
+        pytest.param(1, {"wildcard_order": 5}, _BOTH_AUDIO_ROUTES, id="an-order-behind-the-proxy-wide-one"),
+        pytest.param(1, {"wildcard_order": 0}, _BOTH_AUDIO_ROUTES, id="an-order-ahead-of-the-proxy-wide-one"),
         pytest.param(
-            "t5",
+            None,
             {"wildcard_order": 5},
-            ModelRoute(providers=frozenset({"openai"})),
-            id="a-worse-order-hands-the-model-to-the-proxy-wide-route",
+            ModelRoute(team_deployments=_TEAM_AUDIO_DEPLOYMENTS),
+            id="no-order-on-the-proxy-wide-route",
         ),
-        pytest.param("t5", {"wildcard_order": 1}, _TEAM_AUDIO_ROUTE, id="a-tied-order-keeps-the-team-route"),
     ],
 )
-def test_team_route_after_a_wildcard_write_is_the_route_the_router_serves(
-    replaced_id: str, written_model_info: Mapping[str, object], route: ModelRoute
+def test_team_route_after_a_wildcard_write_counts_the_proxy_wide_route_that_carries_an_order(
+    shared_order: int | None, written_model_info: Mapping[str, object], route: ModelRoute
 ):
     from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
 
     router: Final = _pausable_router(
         (
-            ("audio-hd-*", "shared", None, "openai", 1, False),
+            ("audio-hd-*", "shared", None, "openai", shared_order, False),
             ("audio-*", "t5", "media-team", "runwayml", 0, False),
             ("audio-*", "t6", "media-team", "runwayml", None, False),
         )
     )
-    write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+    write: Final = TeamRouteWrite(replaced_id="t5", model_info=written_model_info)
 
     after: Final = team_route_after_write(
-        router, "media-team", "audio-*", replaced_id, {"model": "runwayml/*"}, "audio-hd-1", write
+        router, "media-team", "audio-*", "t5", {"model": "runwayml/*"}, "audio-hd-1", write
     )
 
     assert after == route
 
 
-def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_open_to_the_team():
+def test_team_route_after_a_wildcard_write_counts_every_ordered_proxy_wide_deployment_the_team_may_use():
     from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
 
     router: Final = litellm.Router(
@@ -2410,6 +2427,11 @@ def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_op
                 "model_name": "audio-hd-*",
                 "litellm_params": {"model": "anthropic/*"},
                 "model_info": {"id": "reserved", "wildcard_order": 1, "access_windows": _ALL_DAY_FOR_ANOTHER_TEAM},
+            },
+            {
+                "model_name": "audio-hd-*",
+                "litellm_params": {"model": "mistral/*"},
+                "model_info": {"id": "owned", "wildcard_order": 1, "team_id": "another-team"},
             },
             *(
                 {
@@ -2432,7 +2454,7 @@ def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_op
         router, "media-team", "audio-*", "t5", {"model": "runwayml/*"}, "audio-hd-1", write
     )
 
-    assert after == ModelRoute(providers=frozenset({"openai"}))
+    assert after == ModelRoute(providers=frozenset({"openai", "anthropic"}), team_deployments=_TEAM_AUDIO_DEPLOYMENTS)
 
 
 @pytest.mark.parametrize(
