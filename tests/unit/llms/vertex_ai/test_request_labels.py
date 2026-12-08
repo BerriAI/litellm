@@ -125,6 +125,7 @@ SETTING_GATED_SURFACES: Final = [gemini_image_labels, multimodal_embedding_label
 ALL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
 CALLER_LABEL_SURFACES: Final = [*LABELLED_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
 BODY_SURFACES_ADDED_BY_THE_SETTING: Final = [gemini_image_labels, multimodal_embedding_labels]
+GOOGLE_MODEL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, *SETTING_GATED_SURFACES]
 
 
 def metadata(key: str = "metadata", **fields: JsonValue) -> dict[str, JsonValue]:
@@ -321,8 +322,7 @@ def test_a_single_field_written_as_text_turns_the_setting_on_for_that_field(
 def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
     surface: LabelSource, monkeypatch: pytest.MonkeyPatch
 ):
-    """Key and value rules from https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls (2026-10-28),
-    plus the 128-byte cap rawPredict enforced live on 2026-12-08"""
+    """Key and value rules from https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls (2026-10-28)"""
     monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
     spend_logs: Final = {
         "Owner": "Platform Team",
@@ -335,7 +335,6 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
         "équipe": "Données-2",
         "部門": "営業",
         "numerals": "ⅻ½",
-        "部署" * 40: "営業" * 40,
     }
     params: Final = metadata(
         user_api_key_alias="Chargeback Key",
@@ -353,7 +352,37 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
         "équipe": "données-2",
         "部門": "営業",
         "numerals": "ⅻ½",
+    }
+
+
+@pytest.mark.parametrize("surface", GOOGLE_MODEL_SURFACES)
+def test_google_model_labels_keep_63_multibyte_characters_past_128_bytes(
+    surface: LabelSource, monkeypatch: pytest.MonkeyPatch
+):
+    """Gemini on Vertex accepted a 150-byte label key and value, live on 2026-12-08"""
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
+    params: Final = metadata(user_api_key_alias="部署" * 40, spend_logs_metadata={"部署" * 40: "営業" * 40})
+
+    assert surface(params, {}) == {
+        "user_api_key_alias": ("部署" * 40)[:63],
+        ("部署" * 40)[:63]: ("営業" * 40)[:63],
+    }
+
+
+def test_claude_identity_and_spend_logs_labels_are_cut_to_the_128_bytes_raw_predict_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """rawPredict accepted a 128-byte label key and value and answered 400 for 129 bytes, live on 2026-12-08"""
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
+    exactly_128_bytes: Final = "ab" + "営" * 42
+    spend_logs: Final = {"部署" * 40: "営業" * 40, exactly_128_bytes: exactly_128_bytes}
+
+    labels: Final = claude_labels(metadata(user_api_key_alias="部署" * 40, spend_logs_metadata=spend_logs), {})
+
+    assert labels == {
+        "user_api_key_alias": "部署" * 21,
         "部署" * 21: "営業" * 21,
+        exactly_128_bytes: exactly_128_bytes,
     }
 
 
@@ -404,7 +433,8 @@ def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_googl
     monkeypatch: pytest.MonkeyPatch,
 ):
     """rawPredict answers 400 for one key, value, or count past these rules, or a key or value over 128 UTF-8 bytes,
-    checked live 2026-12-08: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls"""
+    checked live 2026-12-08:
+    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls"""
     monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
     requester_metadata: Final = {
         "team": "triage",
