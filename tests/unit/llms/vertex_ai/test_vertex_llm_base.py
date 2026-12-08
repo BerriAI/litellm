@@ -1818,6 +1818,49 @@ class TestVertexBase:
                 refresh_call_count == 1
             ), f"Expected 1 refresh call, got {refresh_call_count}"
 
+    def test_cold_credential_refresh_is_shared_across_event_loops(self) -> None:
+        from google.auth.credentials import Credentials, TokenState
+
+        vertex: Final = VertexBase()
+        project: Final = "test-project"
+        token: Final = "<ACCESS_TOKEN>"
+        refresh_started: Final = Event()
+        release_refresh: Final = Event()
+        credentials: Final = MagicMock(spec=Credentials, token=None, token_state=TokenState.INVALID)
+
+        def refresh(_request: object) -> None:
+            refresh_started.set()
+            assert release_refresh.wait(timeout=10)
+            credentials.token = token
+            credentials.token_state = TokenState.FRESH
+
+        credentials.refresh.side_effect = refresh
+
+        async def fetch(waiting: Event) -> tuple[str, str]:
+            task: Final = asyncio.create_task(vertex.get_access_token_async(None, project))
+            await asyncio.sleep(0)
+            waiting.set()
+            return await asyncio.wait_for(task, timeout=5)
+
+        def fetch_on_new_loop(waiting: Event) -> tuple[str, str]:
+            return asyncio.run(fetch(waiting))
+
+        first_waiter, second_waiter = Event(), Event()
+        with patch("google.auth.default", return_value=(credentials, project)), ThreadPoolExecutor(max_workers=3) as pool:
+            leader: Final = pool.submit(fetch_on_new_loop, Event())
+            try:
+                assert refresh_started.wait(timeout=5)
+                first: Final = pool.submit(fetch_on_new_loop, first_waiter)
+                assert first_waiter.wait(timeout=5)
+                second: Final = pool.submit(fetch_on_new_loop, second_waiter)
+                assert second_waiter.wait(timeout=5)
+            finally:
+                release_refresh.set()
+
+            assert tuple(call.result(timeout=6) for call in (leader, first, second)) == ((token, project),) * 3
+
+        credentials.refresh.assert_called_once()
+
     @pytest.mark.asyncio
     async def test_async_reauthentication_uses_async_single_flight(self):
         """Concurrent async reauth should reload once without using the sync path."""

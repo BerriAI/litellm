@@ -14,6 +14,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 from urllib.parse import urlparse
 
@@ -133,6 +134,37 @@ def _is_other_version_of_key_file(
     )
 
 
+class _CrossEventLoopAsyncLock:
+    """An async lock that notifies each waiter on its own event loop."""
+
+    def __init__(self) -> None:
+        self._state_lock = threading.Lock()
+        self._holder: Future[None] | None = None
+
+    def _try_acquire(self) -> Future[None] | None:
+        with self._state_lock:
+            holder: Final = self._holder
+            if holder is None:
+                self._holder = Future()
+            return holder
+
+    async def __aenter__(self) -> None:
+        while (holder := self._try_acquire()) is not None:
+            await asyncio.shield(asyncio.wrap_future(holder))
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        with self._state_lock:
+            holder: Final = self._holder
+            self._holder = None
+        if holder is not None:
+            holder.set_result(None)
+
+
 class VertexBase:
     def __init__(self) -> None:
         super().__init__()
@@ -146,7 +178,7 @@ class VertexBase:
         self._credentials_cache_lock = threading.RLock()
         self.project_id: str | None = None
         self.async_handler: AsyncHTTPHandler | None = None
-        # Per-credential-key asyncio.Lock for single-flight async refresh.
+        # Per-credential-key cross-event-loop lock for single-flight async refresh.
         # Prevents thundering herd when token expires under high concurrency.
         # Uses a regular dict (not WeakValueDictionary) so the lock identity is
         # stable across concurrent callers — a weak reference can be GC'd
@@ -155,7 +187,7 @@ class VertexBase:
         # each lock; the entry is pruned when the count reaches zero, so the
         # dict stays bounded even in long-running high-cardinality deployments
         # without depending on any private asyncio internals.
-        self._async_refresh_locks: dict[_VertexCredentialCacheKey, asyncio.Lock] = {}
+        self._async_refresh_locks: dict[_VertexCredentialCacheKey, _CrossEventLoopAsyncLock] = {}
         self._async_refresh_lock_refcounts: dict[_VertexCredentialCacheKey, int] = {}
         # Tracks in-flight background refresh tasks to avoid duplicate refreshes.
         self._background_refresh_tasks: dict[_VertexCredentialCacheKey, asyncio.Task[None]] = {}
@@ -500,34 +532,37 @@ class VertexBase:
 
         return isinstance(error, (RefreshError, TransportError))
 
-    def _acquire_async_refresh_lock(self, credential_cache_key: _VertexCredentialCacheKey) -> asyncio.Lock:
+    def _acquire_async_refresh_lock(self, credential_cache_key: _VertexCredentialCacheKey) -> _CrossEventLoopAsyncLock:
         """Increment the refcount and return the lock for ``credential_cache_key``.
 
         Every call must be paired with ``_release_async_refresh_lock`` once the
         caller is done with the lock so the entry can be pruned when no other
         coroutine is holding or waiting on it.
         """
-        lock: Final = self._async_refresh_locks.setdefault(credential_cache_key, asyncio.Lock())
-        self._async_refresh_lock_refcounts[credential_cache_key] = (
-            self._async_refresh_lock_refcounts.get(credential_cache_key, 0) + 1
-        )
-        return lock
+        with self._credentials_cache_lock:
+            lock: Final = self._async_refresh_locks.get(credential_cache_key) or _CrossEventLoopAsyncLock()
+            self._async_refresh_locks[credential_cache_key] = lock
+            self._async_refresh_lock_refcounts[credential_cache_key] = (
+                self._async_refresh_lock_refcounts.get(credential_cache_key, 0) + 1
+            )
+            return lock
 
-    def _release_async_refresh_lock(self, credential_cache_key: _VertexCredentialCacheKey, lock: asyncio.Lock) -> None:
+    def _release_async_refresh_lock(
+        self, credential_cache_key: _VertexCredentialCacheKey, lock: _CrossEventLoopAsyncLock
+    ) -> None:
         """Decrement the refcount and drop the lock entry when it reaches zero.
 
         Must be called only after the caller has released ``lock`` (i.e. once
-        the surrounding ``async with`` has exited). asyncio is cooperative, so
-        the decrement-then-pop sequence below runs atomically with respect to
-        other coroutines.
+        the surrounding ``async with`` has exited).
         """
-        remaining: Final = self._async_refresh_lock_refcounts.get(credential_cache_key, 0) - 1
-        if remaining > 0:
-            self._async_refresh_lock_refcounts[credential_cache_key] = remaining
-            return
-        self._async_refresh_lock_refcounts.pop(credential_cache_key, None)
-        if self._async_refresh_locks.get(credential_cache_key) is lock:
-            self._async_refresh_locks.pop(credential_cache_key, None)
+        with self._credentials_cache_lock:
+            remaining: Final = self._async_refresh_lock_refcounts.get(credential_cache_key, 0) - 1
+            if remaining > 0:
+                self._async_refresh_lock_refcounts[credential_cache_key] = remaining
+                return
+            self._async_refresh_lock_refcounts.pop(credential_cache_key, None)
+            if self._async_refresh_locks.get(credential_cache_key) is lock:
+                self._async_refresh_locks.pop(credential_cache_key, None)
 
     def _try_get_cached_token(
         self,
@@ -700,9 +735,13 @@ class VertexBase:
         Called when the token is still valid but nearing expiry (proactive refresh).
         Errors are logged but not raised — the current token is still usable.
         """
+        from google.auth.credentials import TokenState
+
         try:
             verbose_logger.debug("Background proactive credential refresh")
-            await asyncify(self.refresh_auth)(credentials)
+            await asyncify(self._refresh_if_still_needed)(
+                credentials, lambda loaded: self._get_token_state(loaded) != TokenState.FRESH
+            )
         except Exception:
             verbose_logger.debug(
                 "Background credential refresh failed, will retry on next request",
@@ -712,16 +751,15 @@ class VertexBase:
     async def _await_in_flight_background_refresh(self, credential_cache_key: _VertexCredentialCacheKey) -> None:
         """Wait for an in-flight background refresh to finish, if any.
 
-        google-auth's ``Credentials.refresh()`` is not safe to invoke
-        concurrently on the same credentials object. Coroutines that need a
-        blocking refresh must first drain any background refresh that was
-        scheduled while a previous STALE token was being served.
+        Only await tasks on the current loop. Across loops, the credential's
+        thread lock serializes refresh and checks if it is still needed.
         """
-        existing_task: Final = self._background_refresh_tasks.get(credential_cache_key)
-        if existing_task is None or existing_task.done():
+        with self._credentials_cache_lock:
+            existing_task: Final = self._background_refresh_tasks.get(credential_cache_key)
+        if existing_task is None or existing_task.get_loop() is not asyncio.get_running_loop() or existing_task.done():
             return
         try:
-            await existing_task
+            await asyncio.shield(existing_task)
         except Exception:
             # Background refresh failures are already logged inside
             # _background_refresh_credentials; the caller will fall through
@@ -739,18 +777,19 @@ class VertexBase:
         guards against removing a newer task that has replaced this one in the
         tracking dict (done_callbacks are scheduled via ``call_soon``).
         """
-        existing: Final = self._background_refresh_tasks.get(credential_cache_key)
-        if existing is not None and not existing.done():
-            return
-        self._background_refresh_tasks.pop(credential_cache_key, None)
-        task: Final = asyncio.create_task(self._background_refresh_credentials(credentials))
 
         def _drop_background_refresh_task(_fut: asyncio.Future[None]) -> None:
-            if self._background_refresh_tasks.get(credential_cache_key) is _fut:
-                self._background_refresh_tasks.pop(credential_cache_key, None)
+            with self._credentials_cache_lock:
+                if self._background_refresh_tasks.get(credential_cache_key) is _fut:
+                    self._background_refresh_tasks.pop(credential_cache_key, None)
 
-        task.add_done_callback(_drop_background_refresh_task)
-        self._background_refresh_tasks[credential_cache_key] = task
+        with self._credentials_cache_lock:
+            existing: Final = self._background_refresh_tasks.get(credential_cache_key)
+            if existing is not None and not existing.done():
+                return
+            task: Final = asyncio.create_task(self._background_refresh_credentials(credentials))
+            task.add_done_callback(_drop_background_refresh_task)
+            self._background_refresh_tasks[credential_cache_key] = task
 
     def _ensure_access_token(
         self,
