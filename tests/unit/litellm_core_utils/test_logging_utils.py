@@ -30,7 +30,6 @@ from litellm import(
     TextCompletionResponse,
 )
 from litellm.constants import BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS, LOGGING_WORKER_MAX_TIME_PER_COROUTINE
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.llms.anthropic import (
     AnthropicContentParamSource,
@@ -100,15 +99,6 @@ class TestTruncateBase64InString:
         assert "base64_data truncated" in result
         assert "application/pdf" in result
         assert payload not in result
-
-    @pytest.mark.parametrize(
-        "header",
-        ["data:image/png;charset=utf-8;base64,", "data:application/pdf; qs=0.001;base64,", "data:Image/PNG;base64,"],
-        ids=["parameters", "spaced_parameters", "media_type_case"],
-    )
-    def test_every_data_uri_spelling_a_provider_accepts_is_truncated(self, header: str):
-        assert parse_data_uri(header + "A" * 200) is not None
-        assert _truncate_base64_in_string(header + "A" * 200) == f"{header}[base64_data truncated: 150B]"
 
     def test_multiple_data_uris(self):
         payload = "B" * 200

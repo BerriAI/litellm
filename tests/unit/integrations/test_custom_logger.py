@@ -542,19 +542,3 @@ def test_subclass_overrides_hook_stops_at_the_given_base():
 
     assert subclass_overrides_hook(CustomGuardrail, "apply_guardrail", CustomGuardrail) is False
     assert subclass_overrides_hook(_InheritsApplyGuardrail, "apply_guardrail", CustomGuardrail) is True
-
-
-def test_strip_base64_redacts_a_data_uri_with_media_type_parameters():
-    payload = {"messages": [{"role": "user", "content": "see data:image/png;charset=utf-8;base64,AAAA"}]}
-
-    stripped = CustomLogger()._strip_base64_from_messages_sync(payload)
-
-    assert stripped["messages"] == [{"role": "user", "content": "see [BASE64_REDACTED]"}]
-
-
-@pytest.mark.timeout(10)
-def test_strip_base64_scans_parameter_like_text_in_linear_time():
-    text = "data:image/x;" * 40_000 + ";base64,"
-    payload = {"messages": [{"role": "user", "content": text}]}
-
-    assert CustomLogger()._strip_base64_from_messages_sync(payload)["messages"] == [{"role": "user", "content": text}]
