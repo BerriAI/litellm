@@ -302,15 +302,16 @@ class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
 
 
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
-    """The parent request's callback params, proxy-stamped callback vars, and session and trace ids, so a sub-call
-    logs in the same session and under the same message-logging and callback-disable settings as the request it
-    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``
-    only, never as metadata ``session_id``, which
-    deployment affinity and complexity router tier pins read. Of the parent's ``proxy_server_request`` only the
-    ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there: the router reads per-request
-    routing inputs from the rest, such as the Claude Code session that would pull a sub-call off its configured model,
-    and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it goes the Langfuse trace the parent
-    logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace without renaming it."""
+    """The parent request's callback params, proxy-stamped callback vars, and session and trace ids, so a sub-call logs
+    in the same session and under the same message-logging and callback-disable settings as the request it serves. The
+    session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id`` only, never as
+    metadata ``session_id``, which deployment affinity and complexity router tier pins read, and a session the proxy
+    minted does not go at all, since it is not the caller's and only the trace id groups the sub-call with its parent.
+    Of the parent's ``proxy_server_request`` only the ``x-litellm-disable-callbacks`` header is carried, since dispatch
+    reads it there: the router reads per-request routing inputs from the rest, such as the Claude Code session that
+    would pull a sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``.
+    Beside it goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in
+    that trace without renaming it."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (
@@ -349,10 +350,12 @@ def _parent_session(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingK
 
 
 def _parent_session_id(parent_kwargs: Mapping[str, object]) -> str | None:
+    litellm_metadata: Final = object_mapping(parent_kwargs.get("litellm_metadata"))
+    if litellm_metadata is not None and litellm_metadata.get(SESSION_ID_GENERATED_METADATA_KEY):
+        return None
     top_level: Final = parent_kwargs.get("litellm_session_id")
     if isinstance(top_level, str) and top_level:
         return top_level
-    litellm_metadata: Final = object_mapping(parent_kwargs.get("litellm_metadata"))
     in_metadata: Final = litellm_metadata.get("session_id") if litellm_metadata is not None else None
     return in_metadata if isinstance(in_metadata, str) and in_metadata else None
 
