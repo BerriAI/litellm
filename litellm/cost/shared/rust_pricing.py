@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.chat.providers.anthropic import priced_advisors
 from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
@@ -77,7 +78,7 @@ def rust_priced_cost(
 ) -> float | None:
     """``completion_cost`` of a Claude token call on the /v1/messages providers, priced in Rust. ``None`` where
     ``completion_cost`` prices the call the old way: another provider or call kind, built-in tools other than a
-    reported web search, a provider-stated cost, or a call the Rust core leaves to Python."""
+    reported web search, a provider-stated cost, an advisor iteration billed on its own model, or a call the Rust core leaves to Python."""
     if call_type not in _RUST_PRICED_CALL_TYPES or model is None or usage is None:
         return None
     if not isinstance(custom_llm_provider, str) or custom_llm_provider not in _RUST_PRICED_PROVIDERS:
@@ -88,6 +89,8 @@ def rust_priced_cost(
     if response is None:
         return None
     if reported_cost_applies and billed_usage_cost(response, custom_llm_provider) is not None:
+        return None
+    if custom_llm_provider == "anthropic" and priced_advisors(usage):
         return None
     hidden_params: Final = hidden_params_of(response)
     hidden_region: Final[object] = hidden_params.get("region_name", region_name)
