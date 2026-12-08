@@ -26,7 +26,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         port: options.get_port(),
         socket: None,
         username: "postgres".to_owned(),
-        password: Some(SecretValue::new("postgres")),
+        password: Some(SecretValue::new(postgres.password())),
         database: "postgres".to_owned(),
         ssl_mode: SslMode::Disable,
         ssl_root_cert: None,
@@ -37,6 +37,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(10.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },

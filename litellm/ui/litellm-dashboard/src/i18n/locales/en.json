@@ -10026,8 +10026,13 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "Could not load tools for {{serverName}} — it will be excluded from this message.",
-      "noServers": "No MCP servers configured"
+      "accessDenied": "You don’t have access to these tools. Check with your gateway admin.",
+      "retry": "Retry",
+      "toolsUnavailable": "Couldn’t load these tools. Try again.",
+      "unreachable": "The gateway couldn’t reach {{serverName}} to load its tools. Try again.",
+      "noTools": "No tools are available to you from this integration.",
+      "loadFailed": "Couldn’t load integrations.",
+      "noServers": "No integrations available to you."
     },
     "mcpAppsPanel": {
       "connect": "Connect",
