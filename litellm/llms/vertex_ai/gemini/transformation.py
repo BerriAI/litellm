@@ -1358,8 +1358,16 @@ def gemini_convert_messages_with_history(
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
     )
-    nests_media_resolution: Final = model is None or gemini_media_capability(
-        model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
+    # Top-level tool images can expose thoughts as text on Vertex 3.5 Flash and are rejected by 3.5 Flash-Lite and 3.8 Flash.
+    keeps_tool_images_nested: Final = custom_llm_provider in ("vertex_ai", "vertex_ai_beta") and (
+        signature_model or ""
+    ).rsplit("/", 1)[-1] in ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+    nests_media_resolution: Final = (
+        keeps_tool_images_nested
+        or model is None
+        or gemini_media_capability(
+            model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
+        )
     )
     gives_tool_media_own_turn: Final = supports_multimodal_function_responses and not nests_media_resolution
 

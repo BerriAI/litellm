@@ -228,7 +228,7 @@ def test_vertex_tool_result_images_get_their_own_user_turn_only_when_their_resol
 ) -> None:
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    model: Final = "gemini-3.5-flash"
+    model: Final = "gemini-3.1-pro-preview"
     monkeypatch.setitem(
         litellm.model_cost,
         f"vertex_ai/{model}",
@@ -314,7 +314,7 @@ def test_vertex_tool_result_images_preserve_resolution_and_call_order(
 ) -> None:
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    model: Final = "gemini-3.5-flash"
+    model: Final = "gemini-3.1-pro-preview"
     monkeypatch.setitem(
         litellm.model_cost,
         f"vertex_ai/{model}",
@@ -356,6 +356,49 @@ def test_vertex_tool_result_images_preserve_resolution_and_call_order(
         ]
     )
     assert result[2:] == tool_turns
+
+
+@pytest.mark.parametrize("model", ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"])
+def test_vertex_flash_keeps_the_image_inside_its_tool_response(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "supports_part_media_resolution": True,
+            "supports_media_in_tool_response": True,
+            "supports_media_resolution_in_tool_response": False,
+        },
+    )
+    first_id, second_id = tuple(_CALL_IMAGE_DATA)[:2]
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open the screenshots"},
+        {"role": "assistant", "tool_calls": [{"id": cid, **_VIEW_IMAGE_CALL} for cid in (first_id, second_id)]},
+        _tool_images_message(first_id, 0),
+        _tool_images_message(second_id, 1),
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    assert result[2:] == [
+        {
+            "role": "user",
+            "parts": [
+                {"function_response": {"id": first_id, "name": "view_image", "response": {"content": "done"}}},
+                {
+                    "function_response": {
+                        "id": second_id,
+                        "name": "view_image",
+                        "response": {"content": ""},
+                        "parts": [_ultra_high_image(second_id)],
+                    }
+                },
+            ],
+        }
+    ]
 
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
