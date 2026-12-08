@@ -20,6 +20,7 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.types.router import AllowedFailsPolicy, RetryPolicy
+from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     Call,
     ScriptedHost,
@@ -508,6 +509,57 @@ async def test_a_streaming_attempt_under_a_header_total_timeout_runs_unbounded(
 
     assert isinstance(failure, litellm.RateLimitError)
     assert len(host.calls_to("acompletion")) == 4
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expected_calls"),
+    [
+        ({"total_timeout": 5}, 1),
+        ({"total_timeout": 100}, 4),
+        ({"total_timeout": None}, 4),
+        ({"total_timeout": 5, "stream": True}, 4),
+    ],
+    ids=["first_backoff_outlasts_the_budget", "every_backoff_fits_the_budget", "none_is_unbounded", "a_stream_is_unbounded"],
+)
+def test_a_sync_retry_runs_only_while_its_backoff_fits_the_total_timeout_keyword_which_is_never_sent(
+    make_core: MakeCore, host: ScriptedHost, request_fields: Mapping[str, object], expected_calls: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    failure: Final = attempt_sync(core, **request_fields)
+
+    assert isinstance(failure, litellm.RateLimitError)
+    calls: Final = host.calls_to("completion")
+    assert len(calls) == expected_calls
+    assert [call for call in calls if "total_timeout" in call.kwargs] == []
+
+
+@pytest.mark.parametrize("total_timeout", [None, 5])
+def test_a_sync_call_that_answers_under_a_total_timeout_keyword_returns_the_answer_without_sending_it(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: float | None
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")])
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    response: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert [call for call in host.calls_to("completion") if "total_timeout" in call.kwargs] == []
+
+
+@pytest.mark.parametrize("total_timeout", [0, -1, "ten", float("inf")])
+def test_a_sync_call_given_an_invalid_total_timeout_keyword_is_refused_before_the_provider_is_called(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: object
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    refused: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert isinstance(refused, ValueError)
+    assert "total_timeout" in str(refused)
+    assert host.calls_to("completion") == []
 
 
 @pytest.mark.asyncio

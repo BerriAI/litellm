@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
@@ -7,6 +8,8 @@ from litellm.litellm_core_utils.total_deadline import (
     InvalidTotalTimeout,
     TotalTimeout,
     TotalTimeoutExpired,
+    current_total_deadline,
+    sync_total_deadline,
     total_deadline,
     total_timeout_from_request,
     total_timeout_held,
@@ -61,3 +64,20 @@ async def test_a_nested_hold_keeps_the_deadline_off_until_the_outermost_hold_exi
     with pytest.raises(TotalTimeoutExpired):
         await _yield_to_the_event_loop_inside_a_hold_that_wraps_a_finished_hold(finished)
     assert finished.is_set(), "the outer hold was interrupted after the inner hold exited"
+
+
+def test_a_sync_total_deadline_expires_once_its_clock_reaches_it_and_ends_with_its_block() -> None:
+    ticks: Final = iter([0.0, 4.9, 5.0])
+    with sync_total_deadline(5, clock=lambda: next(ticks)):
+        deadline: Final = current_total_deadline()
+        assert deadline is not None
+        assert [deadline.expired(), deadline.expired()] == [False, True]
+    assert current_total_deadline() is None
+
+
+async def test_a_hold_inside_a_sync_total_deadline_runs_its_block() -> None:
+    ran: Final = asyncio.Event()
+    with sync_total_deadline(5):
+        async with total_timeout_held():
+            ran.set()
+    assert ran.is_set()

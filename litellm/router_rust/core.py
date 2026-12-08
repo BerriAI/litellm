@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
     current_total_deadline,
     enforce_total_timeout_scope,
+    sync_total_timeout_keyword,
 )
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
@@ -3216,10 +3217,11 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            request_parent_otel_span(get_parent_otel_span_from_kwargs(request)),
-            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(request))),
+            sync_total_timeout_keyword(request) as routed,
+            request_parent_otel_span(get_parent_otel_span_from_kwargs(routed)),
+            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(routed))),
         ):
-            call, prepared = self._start(plan, request, overrides)
+            call, prepared = self._start(plan, routed, overrides)
             with picks_reserve(plan.endpoint not in _UNRESERVED_OPS):
                 driver, step = self._run_sync(plan, call, prepared, fresh=True)
             if step["kind"] == "failed":
@@ -3264,8 +3266,12 @@ class RustCore(
                 driver.log_outcomes_sync()
             match step["kind"]:
                 case "attempt":
+                    if (outlasted := _error_outlasting_total_timeout(driver, 0)) is not None:
+                        raise outlasted
                     outcome = driver.attempt_sync(step)
                 case "sleep":
+                    if (outlasted := _error_outlasting_total_timeout(driver, _sleep_seconds(step))) is not None:
+                        raise outlasted
                     self._host.sleep_sync(_sleep_seconds(step))
                     outcome = None
                 case "allow_fallback":
@@ -4185,8 +4191,8 @@ def _origin_level(origin: Mapping[str, object]) -> int:
 
 
 def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseException | None:
-    """The error a retry would have answered when its backoff outlasts the request's total_timeout: the
-    call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
+    """The error a retry or fallback would have answered when waiting ``seconds`` for it outlasts the request's
+    total_timeout: the call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
     deadline: Final = current_total_deadline()
     if deadline is None or deadline.allows_wait(seconds):
         return None

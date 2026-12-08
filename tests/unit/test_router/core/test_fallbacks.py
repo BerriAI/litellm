@@ -13,6 +13,7 @@ from litellm.exceptions import (
     GuardrailRaisedException,
     UnresolvablePreviousResponseError,
 )
+from litellm.litellm_core_utils.total_deadline import sync_total_deadline
 from litellm.responses.litellm_completion_transformation.transformation import (
     _redacted_history_error,
     previous_response_not_found,
@@ -22,6 +23,7 @@ from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.construction_precall_helpers import windowed
+from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     agentic_followup_failure,
@@ -1185,3 +1187,21 @@ def test_sync_completion_falls_back_like_async(make_core: MakeCore, host: Script
 
     assert host.deployments_called("completion") == ["a", "b"]
     assert headers(response)["x-litellm-attempted-fallbacks"] == 1
+
+
+@pytest.mark.parametrize(
+    ("budget", "deployments_called", "outcome_type"),
+    [(5, ["a"], litellm.RateLimitError), (100, ["a", "b"], litellm.ModelResponse)],
+    ids=["fallback_past_the_budget", "fallback_within_the_budget"],
+)
+def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
+    make_core: MakeCore, host: ScriptedHost, budget: float, deployments_called: list[str], outcome_type: type
+) -> None:
+    core = build(make_core, fallbacks=[{"a": ["b"]}])
+    host.answer("openai/a", rate_limit())
+
+    with sync_total_deadline(budget, clock=lambda: 10.0 * len(host.calls_to("completion"))):
+        outcome: Final = attempt_sync(core, model="a")
+
+    assert host.deployments_called("completion") == deployments_called
+    assert isinstance(outcome, outcome_type)

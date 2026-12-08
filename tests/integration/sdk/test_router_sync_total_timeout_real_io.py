@@ -44,7 +44,6 @@ def _router(api_base: str) -> Router:
 
 
 def test_sync_completion_sends_no_request_after_its_total_timeout() -> None:
-    pytest.skip("BUG: sync Router.completion ignores total_timeout and keeps retrying and falling back after it passes")
     with wire_server(_overloaded) as wire:
         with pytest.raises(litellm.InternalServerError, match="scripted 500"):
             _router(wire.url).completion(
