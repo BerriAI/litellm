@@ -234,6 +234,8 @@ struct Sent {
     unavailable: Option<AuthTable>,
     /// The client's TCP peer, which the IP allowlist reads.
     peer: Option<SocketAddr>,
+    /// A key sent as the bearer token.
+    key: Option<String>,
     /// Claims sent as a signed JWT bearer token.
     jwt: Option<Jwt>,
 }
@@ -298,12 +300,12 @@ impl Sent {
             (None, Some(raw)) => Body::from(raw.clone()),
             (None, None) => Body::empty(),
         };
-        let bearer = self.jwt.as_ref().map(|jwt| {
-            (
-                "authorization".to_owned(),
-                format!("Bearer {}", jwt::issue(&jwt.claims, jwt.expires_in)),
-            )
-        });
+        let token = self
+            .jwt
+            .as_ref()
+            .map(|jwt| jwt::issue(&jwt.claims, jwt.expires_in))
+            .or_else(|| self.key.clone());
+        let bearer = token.map(|token| ("authorization".to_owned(), format!("Bearer {token}")));
         self.headers
             .clone()
             .into_iter()
@@ -425,6 +427,8 @@ impl Sent {
 #[case::customer_apps("customer_apps")]
 #[case::customer_apps_undefined("customer_apps_undefined")]
 #[case::customer_apps_unread("customer_apps_unread")]
+#[case::decisions("decisions")]
+#[case::decisions_guardrails("decisions_guardrails")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
