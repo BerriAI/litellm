@@ -2987,7 +2987,6 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
         ("/v1/chat/completions", b'{"model":"qa-model"}', False, False),
         ("/v1/chat/completions", b'{"model":"qa-model"}', False, True),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid"}', False, False),
-        ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid","model":"qa-free-model"}', False, False),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"free"}', True, False),
     ],
 )
@@ -3029,22 +3028,6 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
     )
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
-    monkeypatch.setattr(
-        proxy_server,
-        "llm_router",
-        litellm.Router(
-            model_list=[
-                {
-                    "model_name": "qa-free-model",
-                    "litellm_params": {
-                        "model": "openai/qa-free-model",
-                        "input_cost_per_token": 0.0,
-                        "output_cost_per_token": 0.0,
-                    },
-                }
-            ]
-        ),
-    )
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(proxy_server, "premium_user", public)

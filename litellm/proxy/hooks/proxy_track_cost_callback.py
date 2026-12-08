@@ -1161,9 +1161,7 @@ class _ProxyDBLogger(CustomLogger):
                 callback_fields: Final = _BATCH_CALLBACK_FIELDS.validate_python(kwargs)
                 raw_call_type: Final = callback_fields.get("call_type")
                 call_type: Final = raw_call_type if isinstance(raw_call_type, str) else None
-                only_pattern_tags: Final = unattributed_pattern_budget_tags(
-                    callback_fields, call_metadata, end_user_id, call_type
-                )
+                only_pattern_tags: Final = unattributed_pattern_budget_tags(callback_fields, call_metadata, end_user_id)
                 if _should_track_cost_callback(
                     user_api_key=user_api_key,
                     user_id=user_id,
@@ -1523,10 +1521,8 @@ def _assigned_pattern_budget_tags(metadata: object) -> tuple[str, ...]:
 
 
 def unattributed_pattern_budget_tags(
-    kwargs: Mapping[str, object], metadata: Mapping[str, object], end_user_id: object, call_type: object
+    kwargs: Mapping[str, object], metadata: Mapping[str, object], end_user_id: object
 ) -> tuple[str, ...]:
-    if isinstance(call_type, str) and call_type in _UNATTRIBUTED_TRACKABLE_CALL_TYPES:
-        return ()
     identity: Final = (
         metadata.get("user_api_key"),
         metadata.get("user_api_key_user_id"),

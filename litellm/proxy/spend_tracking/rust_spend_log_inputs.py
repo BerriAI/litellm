@@ -174,7 +174,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
     end_user_max_budget: Final = metadata.get("user_api_end_user_max_budget")
     unbilled_interaction: Final = _is_unbilled_interaction_response(response)
     end_user_id: Final = _text(get_end_user_id_for_cost_tracking(dict(_mapping(kwargs.get("litellm_params")))))
-    only_pattern_tags: Final = unattributed_pattern_budget_tags(kwargs, metadata, end_user_id, kwargs.get("call_type"))
+    only_pattern_tags: Final = unattributed_pattern_budget_tags(kwargs, metadata, end_user_id)
     spend_kwargs: Final = pattern_budget_spend_kwargs(kwargs, only_pattern_tags) if only_pattern_tags else kwargs
     document: Final = {
         "kind": "success",

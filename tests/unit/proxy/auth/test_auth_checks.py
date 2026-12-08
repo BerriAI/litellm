@@ -2647,6 +2647,37 @@ def test_request_skips_budget_checks_for_mcp_tool_calls_that_cost_nothing(
     ), f"{route} {request_body}"
 
 
+def test_paid_mcp_tool_is_budget_checked_even_with_a_free_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.auth_checks import request_skips_budget_checks
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server: Final = _mcp_server(*_PAID_SERVER)
+    monkeypatch.setattr(  # test-quality-ok: the registry is a module singleton read by the budget check; no injection seam
+        global_mcp_server_manager, "config_mcp_servers", {server.server_id: server}
+    )
+    model: Final = "qa-free-model"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": f"openai/{model}",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                },
+            }
+        ]
+    )
+
+    assert is_model_cost_zero(model, router)
+    assert not request_skips_budget_checks(
+        route="/mcp-rest/tools/call",
+        model=model,
+        llm_router=router,
+        request_body={"name": "premium", "server_id": server.server_id, "model": model},
+    )
+
+
 @pytest.mark.asyncio
 async def test_get_skill_names_from_access_groups_reads_cached_group_rows():
     from litellm.proxy._types import LiteLLM_AccessGroupTable

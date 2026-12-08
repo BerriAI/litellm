@@ -4467,7 +4467,7 @@ async def test_anonymous_queued_completion_keeps_its_assigned_budget_for_billing
     assert response == {"id": "queued-completion"}
     metadata: Final = schedule.await_args.kwargs["metadata"]
     spend_input: Final = {"litellm_params": {"metadata": metadata}}
-    assert unattributed_pattern_budget_tags(spend_input, metadata, None, "acompletion") == (tag,)
+    assert unattributed_pattern_budget_tags(spend_input, metadata, None) == (tag,)
 
 
 @pytest.mark.asyncio

@@ -3810,15 +3810,20 @@ async def test_track_cost_callback_logs_unauthenticated_pass_through_request(cal
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trusted", [False, True])
-async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_identity(trusted: bool) -> None:
+@pytest.mark.parametrize(
+    "trusted,call_type",
+    [(False, CallTypes.acompletion.value), (True, CallTypes.acompletion.value), (True, CallTypes.call_mcp_tool.value)],
+)
+async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_identity(
+    trusted: bool, call_type: str
+) -> None:
     from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
     from litellm.types.router import BaggageMappedTagsStamp
 
     tag: Final = "litellm:budget:qa"
     stamp: Final = BaggageMappedTagsStamp(tags=(tag,)) if trusted else {"tags": [tag]}
     kwargs: Final = {
-        "call_type": "acompletion",
+        "call_type": call_type,
         "model": "qa-model",
         "litellm_params": {
             "metadata": {BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp, "tags": [tag, "unrelated"]},
