@@ -130,7 +130,9 @@ impl SpendReader {
     }
 
     /// The spend of a counter about to refuse once its row names a budget period later than `kept`,
-    /// seeded from the spend the same row read found. `None` leaves the refusal: `kept` has not
+    /// seeded from the spend the same row read found. The copy is dropped and seeded under the
+    /// counter's seed lock, which a memory-only charge also takes, so a charge landing meanwhile
+    /// adds to the seeded copy instead of starting a new copy without the row's spend. `None` leaves the refusal: `kept` has not
     /// passed, the row was read for this counter within [`FLOOR_TTL`], every read slot is taken,
     /// the read failed, or the period is the same.
     async fn roll_over(&self, counter: &SpendCounter, kept: IsoDateTime) -> Option<f64> {
@@ -139,6 +141,7 @@ impl SpendReader {
         let later = row
             .budget_reset_at
             .filter(|later| later.utc_microseconds() > kept.utc_microseconds())?;
+        let _seeding = self.store.lock_seeds(std::slice::from_ref(counter)).await;
         self.store
             .follow_period(counter, later)
             .and_then(|_| {
@@ -147,7 +150,6 @@ impl SpendReader {
             })
             .inspect_err(|error| tracing::debug!(%error, "rolling a spend counter over to its row's budget period failed"))
             .ok()?;
-        let _seeding = self.store.lock_seeds(std::slice::from_ref(counter)).await;
         Some(match self.read_cached_spend(counter).await {
             Some(current) => current,
             None => self
@@ -724,12 +726,24 @@ mod tests {
     /// A reader with no Redis on the clock `seconds` moves, starting on day 2, over a key whose row
     /// holds 12.5 against a budget of 10 in the period ending on day 1.
     fn refusing_without_redis() -> (SpendReader, Arc<AtomicU64>, Arc<Rows>) {
+        let (reader, seconds, rows, _) = refusing_without_redis_with_store();
+        (reader, seconds, rows)
+    }
+
+    /// `refusing_without_redis`, with the store it reads.
+    fn refusing_without_redis_with_store()
+    -> (SpendReader, Arc<AtomicU64>, Arc<Rows>, Arc<SpendCounters>) {
         let (clock, seconds) = clock();
+        let rows = Rows::holding(&key(), Some(12.5));
         seconds.store(2 * 86_400, Ordering::SeqCst);
         let store = Arc::new(SpendCounters::with_clock(None, clock));
-        let rows = Rows::holding(&key(), Some(12.5));
         rows.roll(&key(), 12.5, day(1));
-        (SpendReader::new(store, rows.clone()), seconds, rows)
+        (
+            SpendReader::new(store.clone(), rows.clone()),
+            seconds,
+            rows,
+            store,
+        )
     }
 
     /// The auth cache keeps the key's row from before Python's budget reset job rolled it over, so
@@ -755,6 +769,32 @@ mod tests {
         let read = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
 
         assert_eq!((before, read), (12.5, after));
+    }
+
+    /// A charge from a call admitted before the reset can land while a refusal rolls the copy over.
+    /// It waits on the seed lock the rollover holds, so the copy is seeded from the row's spend and
+    /// the rollover answers that spend, never a copy holding the charge alone.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_charge_landing_during_a_rollover_keeps_the_rows_spend() {
+        let (reader, seconds, rows, store) = refusing_without_redis_with_store();
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        rows.roll(&key(), 11.0, day(31));
+        seconds.fetch_add(FLOOR_TTL.as_secs() + 1, Ordering::SeqCst);
+        let charging = store.lock_seeds(&[key()]).await;
+        let reader = Arc::new(reader);
+        let rolling = tokio::spawn({
+            let reader = reader.clone();
+            async move { reader.current(&key(), 0.5, Some(10.0), Some(day(1))).await }
+        });
+        rows.until_period_reads(2).await;
+        tokio::task::yield_now().await;
+        store.increment_local(&key(), Number::Float(1.0)).unwrap();
+        drop(charging);
+
+        let read = rolling.await.unwrap();
+
+        assert_eq!(read, 11.0);
     }
 
     /// `/key/{key}/reset_spend` lowers the row's spend and leaves its period, and nothing reaches
