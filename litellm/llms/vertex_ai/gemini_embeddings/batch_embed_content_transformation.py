@@ -156,10 +156,7 @@ def _data_url_parts(data_url: str) -> tuple[str, str]:
 
 
 def _is_data_url(s: str) -> bool:
-    if s.startswith("data:") and ";base64," in s:
-        return True
-    parsed: Final = parse_data_uri(s)
-    return parsed is not None and parsed.is_base64
+    return s.startswith("data:") and ";base64," in s
 
 
 _DEFAULT_VIDEO_FPS: Final = 1.0

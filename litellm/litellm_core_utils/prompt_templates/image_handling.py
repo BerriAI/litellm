@@ -285,13 +285,21 @@ def has_data_scheme(url: str) -> bool:
     return url.strip(_URL_SURROUNDING_CHARS)[:5].lower() == "data:"
 
 
-def parse_data_uri(url: str) -> DataUri | None:
-    """The data URI spellings providers accept, which are the ones token counting and log trimming also read."""
-    trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
-    comma: Final = trimmed.find(",", 0, MAX_DATA_URI_HEADER_CHARS + 1) if trimmed.startswith("data:") else -1
+@dataclass(frozen=True, slots=True)
+class DataUriHeader:
+    media_type: str
+    is_base64: bool
+    parameters: tuple[str, ...]
+    payload_start: int
+
+
+def parse_data_uri_header(url: str) -> DataUriHeader | None:
+    """What `parse_data_uri` reads, without copying the payload, for callers that only need the media type."""
+    start: Final = next((index for index, character in enumerate(url) if character > " "), len(url))
+    comma: Final = url.find(",", start, start + MAX_DATA_URI_HEADER_CHARS + 1) if url.startswith("data:", start) else -1
     if comma < 0:
         return None
-    header: Final = trimmed[5:comma].replace("\\/", "/")
+    header: Final = url[start + 5 : comma].replace("\\/", "/")
     is_base64: Final = header.endswith(";base64")
     media_type, *parameters = header.removesuffix(";base64" if is_base64 else "").split(";")
     stripped_parameters: Final = tuple(parameter.strip() for parameter in parameters)
@@ -299,7 +307,16 @@ def parse_data_uri(url: str) -> DataUri | None:
         return None
     if len(stripped_parameters) > MAX_DATA_URI_PARAMETERS:
         return None
-    return DataUri(media_type.lower(), trimmed[comma + 1 :], is_base64, stripped_parameters)
+    return DataUriHeader(media_type.lower(), is_base64, stripped_parameters, comma + 1)
+
+
+def parse_data_uri(url: str) -> DataUri | None:
+    """The data URI spellings providers accept, which are the ones token counting and log trimming also read."""
+    header: Final = parse_data_uri_header(url)
+    if header is None:
+        return None
+    payload: Final = url[header.payload_start :].rstrip(_URL_SURROUNDING_CHARS)
+    return DataUri(header.media_type, payload, header.is_base64, header.parameters)
 
 
 _LENIENT_BASE64_MARKER: Final = re.compile(r"(?:^|;)\s*base64\s*(?:;|$)", re.IGNORECASE)
@@ -337,8 +354,13 @@ def pdf_data_uri_payload(data: str) -> str | None:
     return parsed.data if parsed is not None and parsed.is_base64 and parsed.media_type == "application/pdf" else None
 
 
+def is_pdf_data_uri(data: str) -> bool:
+    header: Final = parse_data_uri_header(data)
+    return header is not None and header.is_base64 and header.media_type == "application/pdf"
+
+
 def is_pdf_base64_source(media_type: str) -> bool:
-    return pdf_data_uri_payload(f"data:{media_type};base64,") is not None
+    return is_pdf_data_uri(f"data:{media_type};base64,")
 
 
 def is_pdf_media_type(media_type: str) -> bool:

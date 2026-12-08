@@ -704,3 +704,16 @@ async def test_async_nova_embedding_with_a_base64_encoding_format_returns_the_ve
 )
 def test_nova_reads_a_data_url_outside_the_strict_spelling_as_it_did_before(data_url: str, expected: tuple[str, str]):
     assert AmazonNovaEmbeddingConfig()._parse_data_url(data_url) == expected
+
+
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_nova_embeds_a_data_url_with_leading_space_as_text_like_the_input_token_estimate() -> None:
+    request = AmazonNovaEmbeddingConfig().transform_request(
+        input=" data:image/png;base64,iVBORw0KGgo=",
+        inference_params={},
+        async_invoke_route=False,
+    )
+
+    params = request["singleEmbeddingParams"]
+    assert "image" not in params
+    assert params["text"]["value"] == " data:image/png;base64,iVBORw0KGgo="

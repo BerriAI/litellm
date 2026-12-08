@@ -29,8 +29,10 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
     format_pdf_links,
     inline_remote_media,
+    is_pdf_data_uri,
     is_unformatted_pdf_link_image,
     parse_data_uri,
+    parse_data_uri_header,
     parse_data_uri_leniently,
     serves_pdf,
 )
@@ -1071,3 +1073,35 @@ def test_a_huge_data_uri_header_is_read_without_copying_it_many_times(read: Call
         tracemalloc.stop()
 
     assert peak < 4 * len(url)
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("data:application/pdf;base64,JVBERi0=", True),
+        ("data:Application/PDF;charset=utf-8;base64,JVBERi0=", True),
+        (" data:application/pdf;base64,JVBERi0=", True),
+        ("data:application/pdf;BASE64,JVBERi0=", False),
+        ("data:image/png;base64,iVBORw0KGgo=", False),
+        ("data:application/pdf,%PDF-", False),
+    ],
+)
+def test_is_pdf_data_uri_matches_the_pdf_payload_reader(url: str, expected: bool) -> None:
+    assert is_pdf_data_uri(url) is expected
+    assert (image_handling.pdf_data_uri_payload(url) is not None) is expected
+
+
+@pytest.mark.parametrize(
+    "read_header",
+    [is_pdf_data_uri, parse_data_uri_header],
+)
+def test_reading_only_the_media_type_does_not_copy_a_large_payload(read_header: Callable[[str], object]) -> None:
+    url: Final = "  data:image/png;base64," + "A" * 8_000_000 + "  "
+    tracemalloc.start()
+    try:
+        read_header(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 64_000
