@@ -3855,10 +3855,11 @@
     "panel": {
       "title": "Budgets",
       "description": "Create reusable budget templates with spend, TPM, and RPM limits for your keys, customers, organizations, projects, and tags. Build it once, assign it everywhere.",
-      "createButton": "Create Budget",
+      "createButton": "Create Template",
       "tabs": {
-        "budgets": "Budgets",
-        "examples": "Examples"
+        "budgets": "Budget Templates",
+        "examples": "Examples",
+        "applied": "Applied Budgets"
       },
       "toast": {
         "deleted": "Budget deleted.",
@@ -3894,6 +3895,52 @@
           "project": "Assign the budget when you create a project",
           "tag": "Assign the budget when you create a tag"
         }
+      }
+    },
+    "applied": {
+      "loading": "Loading applied budgets…",
+      "searchPlaceholder": "Search by name, ID, or budget template…",
+      "typeFilterLabel": "Filter by type",
+      "all": "All",
+      "inTeam": "in team {{team}}",
+      "errorTitle": "Could not load applied budgets",
+      "columns": {
+        "appliedTo": "Applied to",
+        "type": "Type",
+        "template": "Budget template",
+        "spend": "Spend / Max budget",
+        "resets": "Resets"
+      },
+      "types": {
+        "key": "Key",
+        "user": "User",
+        "customer": "Customer",
+        "organization": "Organization",
+        "team": "Team",
+        "teamMember": "Team member",
+        "project": "Project",
+        "tag": "Tag"
+      },
+      "typesPlural": {
+        "key": "Keys",
+        "user": "Users",
+        "customer": "Customers",
+        "organization": "Organizations",
+        "team": "Teams",
+        "teamMember": "Team members",
+        "project": "Projects",
+        "tag": "Tags"
+      },
+      "custom": {
+        "key": "Custom (set on the key)",
+        "user": "Custom (set on the user)",
+        "team": "Custom (set on the team)"
+      },
+      "empty": {
+        "title": "No budgets applied yet",
+        "description": "Assign a budget template to a key, customer, organization, project, or tag to see it here.",
+        "noMatchTitle": "No matching budgets",
+        "noMatchDescription": "Try a different search or type."
       }
     },
     "table": {

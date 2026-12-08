@@ -3823,10 +3823,11 @@
     "panel": {
       "title": "预算",
       "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
-      "createButton": "创建预算",
+      "createButton": "创建模板",
       "tabs": {
-        "budgets": "预算",
-        "examples": "示例"
+        "budgets": "预算模板",
+        "examples": "示例",
+        "applied": "已应用的预算"
       },
       "toast": {
         "deleted": "预算已删除。",
@@ -3862,6 +3863,52 @@
           "project": "在创建项目时分配预算",
           "tag": "在创建标签时分配预算"
         }
+      }
+    },
+    "applied": {
+      "loading": "正在加载已应用的预算…",
+      "searchPlaceholder": "按名称、ID 或预算模板搜索…",
+      "typeFilterLabel": "按类型筛选",
+      "all": "全部",
+      "inTeam": "所属团队 {{team}}",
+      "errorTitle": "无法加载已应用的预算",
+      "columns": {
+        "appliedTo": "应用对象",
+        "type": "类型",
+        "template": "预算模板",
+        "spend": "费用 / 最高预算",
+        "resets": "重置时间"
+      },
+      "types": {
+        "key": "密钥",
+        "user": "用户",
+        "customer": "客户",
+        "organization": "组织",
+        "team": "团队",
+        "teamMember": "团队成员",
+        "project": "项目",
+        "tag": "标签"
+      },
+      "typesPlural": {
+        "key": "密钥",
+        "user": "用户",
+        "customer": "客户",
+        "organization": "组织",
+        "team": "团队",
+        "teamMember": "团队成员",
+        "project": "项目",
+        "tag": "标签"
+      },
+      "custom": {
+        "key": "自定义(在密钥上设置)",
+        "user": "自定义(在用户上设置)",
+        "team": "自定义(在团队上设置)"
+      },
+      "empty": {
+        "title": "尚未应用任何预算",
+        "description": "将预算模板分配给密钥、客户、组织、项目或标签后,会显示在这里。",
+        "noMatchTitle": "没有匹配的预算",
+        "noMatchDescription": "请尝试其他搜索词或类型。"
       }
     },
     "table": {

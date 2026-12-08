@@ -116,6 +116,30 @@ describe("Budget Panel", () => {
     expect(example).toHaveTextContent('"budget_id": "<BUDGET_ID>"');
   });
 
+  it("offers Budget Templates, Examples, and Applied Budgets tabs", async () => {
+    renderPanel();
+
+    const tabs = within(await screen.findByRole("tablist")).getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Budget Templates", "Examples", "Applied Budgets"]);
+  });
+
+  it("loads applied budgets when the Applied Budgets tab is opened", async () => {
+    const user = userEvent.setup();
+    getMock.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === "/management/v1/budgets"
+          ? { data: DEFAULT_ROWS, meta: { total_count: 1, page: 1, page_size: 50, total_pages: 1 } }
+          : { data: [], meta: { total_count: 0, page: 1, page_size: 50, total_pages: 0 }, counts: {} },
+      ),
+    );
+    renderPanel();
+
+    await user.click(await screen.findByRole("tab", { name: "Applied Budgets" }));
+
+    await waitFor(() => expect(paths()).toContain("/management/v1/budgets/applied"));
+    expect(await screen.findByText("No budgets applied yet")).toBeInTheDocument();
+  });
+
   it("loads the first page of budgets, newest first", async () => {
     renderPanel();
     await waitFor(() => expect(getMock).toHaveBeenCalled());
@@ -128,12 +152,12 @@ describe("Budget Panel", () => {
     renderPanel();
 
     const controls = screen.getByRole("group", { name: "Page controls" });
-    expect(within(controls).getByRole("button", { name: "Create Budget" })).toBeInTheDocument();
+    expect(within(controls).getByRole("button", { name: "Create Template" })).toBeInTheDocument();
     expect(
-      within(screen.getByRole("tablist")).queryByRole("button", { name: "Create Budget" }),
+      within(screen.getByRole("tablist")).queryByRole("button", { name: "Create Template" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(within(controls).getByRole("button", { name: "Create Budget" }));
+    fireEvent.click(within(controls).getByRole("button", { name: "Create Template" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 

@@ -10299,6 +10299,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/budgets/applied": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Applied Budgets
+         * @description Every key, user, customer, organization, team, team member, project, and tag that has
+         *     a budget, one row each, with the limits in force on it and its own spend, for the
+         *     Applied Budgets tab.
+         *
+         *     Readable by a proxy admin or an admin viewer; anyone else is refused 403.
+         *
+         *     An entity is listed when it points at a budget template through `budget_id`, or, for
+         *     keys, users, and teams, when `max_budget` is set on the entity itself, in which case
+         *     `budget_id` is null. Budgets that reach an entity only through inheritance or a budget
+         *     scope are not expanded into rows.
+         *
+         *     Rows are ordered by `entity_type`, then `entity_id`. `sort` takes `entity_type` or
+         *     `-entity_type`. `q` is a case-insensitive substring match on `entity_id`,
+         *     `entity_name`, and `budget_id`. `filter[entity_type][in]` takes a comma-separated list
+         *     of `key`, `user`, `customer`, `organization`, `team`, `team_member`, `project`, and
+         *     `tag`. `page_size` defaults to 50 and is capped at 100.
+         *
+         *     Example curl:
+         *     ```
+         *     curl --location --globoff 'http://0.0.0.0:4000/management/v1/budgets/applied?filter[entity_type][in]=key,team&page_size=25'         --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     ```
+         */
+        get: operations["list_applied_budgets_management_v1_budgets_applied_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budgets/applied/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count Applied Budgets
+         * @description How many entities of each type have a budget, for the type filter on the Applied
+         *     Budgets tab. Takes the same `q` and `filter[entity_type][in]` as
+         *     `/management/v1/budgets/applied`, and the same roles may read it.
+         */
+        get: operations["count_applied_budgets_management_v1_budgets_applied_counts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/customer_budget_increase_requests": {
         parameters: {
             query?: never;
@@ -29452,6 +29514,48 @@ export interface components {
          * @enum {string}
          */
         AppResourceType: "team" | "project" | "virtual_key";
+        /** AppliedBudgetCounts */
+        AppliedBudgetCounts: {
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * AppliedBudgetItem
+         * @description One entity that has a budget, with the limits in force on it and its own spend.
+         *
+         *     `budget_id` is the budget template the entity points at, and is null when the limits
+         *     are set on the entity itself. A key's own limit wins over its template's, the same
+         *     precedence the key lookup applies.
+         */
+        AppliedBudgetItem: {
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Id */
+            budget_id?: string | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
+            /** Entity Id */
+            entity_id: string;
+            /** Entity Name */
+            entity_name?: string | null;
+            /**
+             * Entity Type
+             * @enum {string}
+             */
+            entity_type: "key" | "user" | "customer" | "organization" | "team" | "team_member" | "project" | "tag";
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Spend */
+            spend?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
         /** ApplyGuardrailRequest */
         ApplyGuardrailRequest: {
             /** Entities */
@@ -38501,6 +38605,13 @@ export interface components {
         ListPromptsResponse: {
             /** Prompts */
             prompts: components["schemas"]["PromptSpec"][];
+        };
+        /** ListResponse[AppliedBudgetItem] */
+        ListResponse_AppliedBudgetItem_: {
+            /** Data */
+            data: components["schemas"]["AppliedBudgetItem"][];
+            links: components["schemas"]["ListLinks"];
+            meta: components["schemas"]["ListMeta"];
         };
         /** ListResponse[BudgetIncreaseRequest] */
         ListResponse_BudgetIncreaseRequest_: {
@@ -73338,6 +73449,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListResponse_BudgetListItem_"];
+                };
+            };
+        };
+    };
+    list_applied_budgets_management_v1_budgets_applied_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListResponse_AppliedBudgetItem_"];
+                };
+            };
+        };
+    };
+    count_applied_budgets_management_v1_budgets_applied_counts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppliedBudgetCounts"];
                 };
             };
         };
