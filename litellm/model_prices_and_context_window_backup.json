@@ -131286,6 +131286,12 @@
         "output_cost_per_token": 7.5e-06,
         "output_cost_per_token_batches": 3.75e-06,
         "output_cost_per_token_priority": 1.35e-05,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "medium",
+            "high"
+        ],
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -131309,6 +131315,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": false,
+        "supports_sampling_params": false,
         "supports_system_messages": true,
         "supports_video_input": true,
         "supports_vision": true,
@@ -131334,6 +131341,12 @@
         "output_cost_per_token": 7.5e-06,
         "output_cost_per_token_batches": 3.75e-06,
         "output_cost_per_token_priority": 1.35e-05,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "medium",
+            "high"
+        ],
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -131358,6 +131371,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": false,
+        "supports_sampling_params": false,
         "supports_system_messages": true,
         "supports_video_input": true,
         "supports_vision": true,
