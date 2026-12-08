@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
-from litellm.litellm_core_utils.routing_common_utils import without_router_only_kwargs
+from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, without_router_only_kwargs
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
 from litellm.router_api import RoutingContext
@@ -1532,13 +1532,6 @@ def _has_mcp_config(params: Mapping[str, object]) -> bool:
     return any(as_dict(tool).get("type") == "mcp" for tool in validated)
 
 
-def _request_team_id(kwargs: Mapping[str, object]) -> str | None:
-    team_ids: Final = (
-        as_dict(kwargs.get(field)).get("user_api_key_team_id") for field in ("litellm_metadata", "metadata")
-    )
-    return next((team_id for team_id in team_ids if isinstance(team_id, str)), None)
-
-
 def _configures_mcp(*configured: Mapping[str, object]) -> bool:
     return any(_has_mcp_config(params) or _has_mcp_config(as_dict(params.get("extra_body"))) for params in configured)
 
@@ -1646,7 +1639,7 @@ def _start_generic_silent_experiments(
         if not _configures_mcp(
             *(
                 as_dict(deployment.get("litellm_params"))
-                for deployment in core.group_deployments(target, _request_team_id(kwargs)) or ()
+                for deployment in core.group_deployments(target, get_request_team_id(kwargs)) or ()
             )
         )
     )

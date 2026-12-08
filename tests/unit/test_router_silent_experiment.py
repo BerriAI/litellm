@@ -1122,7 +1122,12 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
         ],
         num_retries=0,
     )
-    _ = await router.aresponses(model="primary", input="hello", litellm_metadata={"user_api_key_team_id": "team-1"})
+    _ = await router.aresponses(
+        model="primary",
+        input="hello",
+        metadata={"user_api_key_team_id": "team-1"},
+        litellm_metadata={"user_api_key_team_id": ""},
+    )
     pending: Final = tuple(
         task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
     )
