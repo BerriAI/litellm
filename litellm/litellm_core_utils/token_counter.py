@@ -2129,8 +2129,10 @@ def _inline_pdf_data_url(block: Mapping[str, object]) -> str | None:
         case {"type": "file", "file": {"file_data": str() as data}} | {
             "type": "document",
             "source": {"type": "url", "url": str() as data},
-        } if (payload := pdf_data_uri_payload(data)) is not None:
-            return f"{PDF_DATA_URL_PREFIX}{payload}"
+        } if is_pdf_data_uri(data):
+            return (
+                data if data.startswith(PDF_DATA_URL_PREFIX) else f"{PDF_DATA_URL_PREFIX}{pdf_data_uri_payload(data)}"
+            )
         case {
             "type": "document",
             "source": {"type": "base64", "media_type": str() as media_type, "data": str() as data},
