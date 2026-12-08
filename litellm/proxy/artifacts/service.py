@@ -50,7 +50,7 @@ _WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
 
-class Visibility(str, Enum):
+class ArtifactVisibility(str, Enum):
     PRIVATE = "private"
     TEAM = "team"
     EVERYONE = "everyone"
@@ -95,7 +95,7 @@ class PublishRequest(BaseModel):
     html: str = Field(min_length=1, max_length=MAX_ARTIFACT_BYTES)
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
-    visibility: Visibility | None = None
+    visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
     @field_validator("html")
@@ -108,14 +108,14 @@ class PublishRequest(BaseModel):
         return html
 
 
-class SharingUpdate(BaseModel):
+class ArtifactSharingUpdate(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
-    visibility: Visibility | None = None
+    visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
 
-class Recipient(BaseModel):
+class ArtifactRecipient(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_id: str
@@ -129,10 +129,10 @@ class Artifact(BaseModel):
 
     artifact_id: str
     title: str
-    visibility: Visibility
+    visibility: ArtifactVisibility
     owner_user_id: str
     team_id: str | None
-    shared_with: tuple[Recipient, ...]
+    shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
     can_edit: bool
 
@@ -210,15 +210,15 @@ def can_edit(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> bool
 
 
 def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing) -> bool:
-    if sharing.public_links and row.visibility == Visibility.PUBLIC:
+    if sharing.public_links and row.visibility == ArtifactVisibility.PUBLIC:
         return True
     if viewer is None:
         return False
     if can_edit(row, viewer) or any(share.user_id == viewer.user_id for share in row.shares or ()):
         return True
-    if sharing.everyone and row.visibility == Visibility.EVERYONE:
+    if sharing.everyone and row.visibility == ArtifactVisibility.EVERYONE:
         return True
-    return row.visibility == Visibility.TEAM and row.team_id is not None and row.team_id in viewer.team_ids
+    return row.visibility == ArtifactVisibility.TEAM and row.team_id is not None and row.team_id in viewer.team_ids
 
 
 def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None:
@@ -230,10 +230,10 @@ def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None
         "OR": [
             {"user_id": viewer.user_id},
             {"shares": {"some": {"user_id": viewer.user_id}}},
-            *([{"visibility": Visibility.EVERYONE.value}] if sharing.everyone else []),
+            *([{"visibility": ArtifactVisibility.EVERYONE.value}] if sharing.everyone else []),
             # bounded-ok: the teams on one user row
             *(
-                [{"visibility": Visibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
+                [{"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
                 if viewer.team_ids
                 else []
             ),
@@ -246,11 +246,11 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
     return Artifact(
         artifact_id=row.artifact_id,
         title=row.title,
-        visibility=Visibility(row.visibility),
+        visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
         team_id=row.team_id,
         shared_with=tuple(
-            Recipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
+            ArtifactRecipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
             for share in (row.shares or ())
             if editable
         ),
@@ -320,12 +320,12 @@ async def _page(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSe
     return (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
 
 
-def _visibility_refused(visibility: Visibility, team_id: str | None, sharing: Sharing) -> Refused | None:
-    if visibility == Visibility.PUBLIC and not sharing.public_links:
+def _visibility_refused(visibility: ArtifactVisibility, team_id: str | None, sharing: Sharing) -> Refused | None:
+    if visibility == ArtifactVisibility.PUBLIC and not sharing.public_links:
         return Refused("Public links are disabled on this gateway")
-    if visibility == Visibility.TEAM and team_id is None:
+    if visibility == ArtifactVisibility.TEAM and team_id is None:
         return Refused("Team sharing needs an artifact published with a key that belongs to a team")
-    if visibility == Visibility.EVERYONE and not sharing.everyone:
+    if visibility == ArtifactVisibility.EVERYONE and not sharing.everyone:
         return Refused(
             "This gateway keeps its organizations separate, so a page cannot be shared with every signed-in user. "
             "Share it with your team or invite people instead."
@@ -470,12 +470,12 @@ def _url(stored: Mapping[str, object]) -> str | None:
 
 
 def _visibility_change(
-    requested: Visibility | None, existing: "prisma_models.LiteLLM_ArtifactTable | None"
-) -> Visibility | None:
+    requested: ArtifactVisibility | None, existing: "prisma_models.LiteLLM_ArtifactTable | None"
+) -> ArtifactVisibility | None:
     """The visibility this request sets, or None when it leaves it alone. The Share dialog and many agents send
     the current value back with every save, which must not be refused after the gateway's settings changed."""
     if requested is None:
-        return None if existing is not None else Visibility.PRIVATE
+        return None if existing is not None else ArtifactVisibility.PRIVATE
     return None if existing is not None and existing.visibility == requested.value else requested
 
 
@@ -511,7 +511,11 @@ async def opened(
 
 
 async def update_sharing(
-    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str, request: SharingUpdate
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    artifact_id: str,
+    request: ArtifactSharingUpdate,
 ) -> Artifact | Refused:
     existing: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
     if existing is None or not can_edit(existing, viewer):

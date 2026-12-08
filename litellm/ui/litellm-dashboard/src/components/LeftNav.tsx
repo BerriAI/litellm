@@ -66,6 +66,7 @@ import {
   Terminal,
   User,
   Users,
+  FileCode2,
   Wallet,
   Wrench,
   Workflow,
@@ -315,6 +316,7 @@ const menuGroups: MenuGroup[] = [
         ],
       },
       { key: "mcp-servers", page: "mcp-servers", label: "shell.nav.items.mcpServers", icon: <Server {...ICON} /> },
+      { key: "artifacts", page: "artifacts", label: "shell.nav.items.artifacts", icon: <FileCode2 {...ICON} /> },
       {
         key: "skills",
         page: "skills",

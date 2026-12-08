@@ -11,7 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
-from litellm.proxy.artifacts.service import Artifact, ArtifactSettings, PublishRequest, Refused, Viewer, Visibility
+from litellm.proxy.artifacts.service import (
+    Artifact,
+    ArtifactSettings,
+    ArtifactVisibility,
+    PublishRequest,
+    Refused,
+    Viewer,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -46,7 +53,7 @@ _ARTIFACT_TOOLS: Final = (
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
                 "visibility": {
                     "type": "string",
-                    "enum": [visibility.value for visibility in Visibility],
+                    "enum": [visibility.value for visibility in ArtifactVisibility],
                     "description": "private: only you and the people in share_with. team: the team of the key in "
                     "use. everyone: every signed-in user of this gateway. public: anyone with the link, when the "
                     "gateway admin allows public links.",

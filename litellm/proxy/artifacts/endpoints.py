@@ -14,9 +14,9 @@ from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
     Artifact,
     ArtifactSettings,
+    ArtifactSharingUpdate,
     OpenedArtifact,
     Refused,
-    SharingUpdate,
     Viewer,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -114,7 +114,7 @@ async def open_artifact(
 @router.patch("/artifact/{artifact_id}", tags=["artifacts"])
 async def share_artifact(
     artifact_id: str,
-    data: SharingUpdate,
+    data: ArtifactSharingUpdate,
     user_api_key_dict: Annotated[
         UserAPIKeyAuth,
         Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type

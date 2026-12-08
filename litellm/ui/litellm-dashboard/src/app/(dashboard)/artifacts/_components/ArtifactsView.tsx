@@ -1,0 +1,155 @@
+"use client";
+
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { FileCode2 } from "lucide-react";
+import React, { useCallback, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
+import {
+  Artifact,
+  ArtifactListResponse,
+  ArtifactVisibility,
+  deleteArtifact,
+  fetchArtifactList,
+  updateArtifactSharing,
+} from "../api";
+import { Button } from "@/components/ui/button";
+import { PageContent } from "@/components/shared/Page";
+import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
+import { toast } from "@/lib/toast";
+
+import { ArtifactShareDialog } from "./ArtifactShareDialog";
+import { ArtifactsTable } from "./ArtifactsTable";
+
+interface ArtifactsViewProps {
+  accessToken: string | null;
+}
+
+const ARTIFACT_LIST_KEY = "artifactList" as const;
+
+export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
+  const { t } = useTranslation();
+  const [search, setSearch] = useState("");
+  const [sharing, setSharing] = useState<Artifact | null>(null);
+  const [deleting, setDeleting] = useState<Artifact | null>(null);
+
+  const queryClient = useQueryClient();
+  const listQuery = {
+    queryKey: [ARTIFACT_LIST_KEY],
+    queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam),
+    initialPageParam: 0,
+    getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
+      return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
+    },
+    enabled: !!accessToken,
+  };
+  const { data, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery(listQuery);
+  const invalidateList = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY] }),
+    [queryClient],
+  );
+
+  const shareMutation = useMutation({
+    mutationFn: (args: { artifactId: string; visibility: ArtifactVisibility; shareWith: string[] }) => {
+      return updateArtifactSharing(args.artifactId, { visibility: args.visibility, share_with: args.shareWith });
+    },
+    onSuccess: (artifact) => {
+      toast.success(t("artifacts.view.toasts.shared", { name: artifact.title }));
+      setSharing(null);
+      invalidateList();
+    },
+    onError: (error: Error) => {
+      toast.error(t("artifacts.view.toasts.shareFailed", { error: error.message }));
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (artifact: Artifact) => deleteArtifact(artifact.artifact_id).then(() => artifact),
+    onSuccess: (artifact) => {
+      toast.success(t("artifacts.view.toasts.deleted", { name: artifact.title }));
+      setDeleting(null);
+      invalidateList();
+    },
+    onError: (error: Error) => {
+      toast.error(t("artifacts.view.toasts.deleteFailed", { error: error.message }));
+    },
+  });
+
+  const rows = useMemo(() => {
+    const wanted = search.trim().toLowerCase();
+    const loaded = data?.pages.flatMap((page) => page.artifacts) ?? [];
+    return wanted ? loaded.filter((artifact) => artifact.title.toLowerCase().includes(wanted)) : loaded;
+  }, [data, search]);
+
+  return (
+    <>
+      <PageContent>
+        <PageHeader>
+          <PageHeaderTitle>
+            <FileCode2 />
+            {t("artifacts.view.title")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>{t("artifacts.view.intro")}</PageHeaderDescription>
+        </PageHeader>
+
+        <ArtifactsTable
+          data={rows}
+          isLoading={isLoading}
+          isRefreshing={isFetching && !isLoading}
+          onRefresh={invalidateList}
+          searchValue={search}
+          onSearchChange={setSearch}
+          onShareClick={setSharing}
+          onDeleteClick={setDeleting}
+        />
+        {hasNextPage && (
+          <div className="flex justify-center">
+            <Button variant="outline" size="sm" disabled={isFetchingNextPage} onClick={() => fetchNextPage()}>
+              {t("artifacts.view.loadMore")}
+            </Button>
+          </div>
+        )}
+      </PageContent>
+
+      <ArtifactShareDialog
+        key={sharing?.artifact_id ?? "closed"}
+        artifact={sharing}
+        allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
+        allowSharingWithEveryone={data?.pages[0]?.allow_sharing_with_everyone ?? false}
+        isSaving={shareMutation.isPending}
+        onClose={() => setSharing(null)}
+        onSave={(nextVisibility, shareWith) => {
+          if (sharing) {
+            shareMutation.mutate({ artifactId: sharing.artifact_id, visibility: nextVisibility, shareWith });
+          }
+        }}
+      />
+
+      <DeleteResourceModal
+        isOpen={!!deleting}
+        title={t("artifacts.view.deleteModal.title")}
+        message={t("artifacts.view.deleteModal.message")}
+        resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
+        resourceInformation={
+          deleting
+            ? [
+                { label: t("artifacts.view.deleteModal.fields.title"), value: deleting.title },
+                { label: t("artifacts.view.deleteModal.fields.artifactId"), value: deleting.artifact_id, code: true },
+                { label: t("artifacts.view.deleteModal.fields.owner"), value: deleting.owner_user_id, code: true },
+              ]
+            : []
+        }
+        onCancel={() => {
+          if (!deleteMutation.isPending) setDeleting(null);
+        }}
+        onOk={() => {
+          if (deleting) deleteMutation.mutate(deleting);
+        }}
+        confirmLoading={deleteMutation.isPending}
+      />
+    </>
+  );
+}
+
+export default ArtifactsView;

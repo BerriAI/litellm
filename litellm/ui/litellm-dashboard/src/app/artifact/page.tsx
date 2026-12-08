@@ -1,0 +1,74 @@
+"use client";
+
+import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect } from "react";
+import { useTranslation } from "react-i18next";
+
+import { openArtifact } from "@/app/(dashboard)/artifacts/api";
+import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
+import { redirectToLogin } from "@/app/(dashboard)/hooks/redirectToLogin";
+import { getCookie } from "@/utils/cookieUtils";
+import { checkTokenValidity } from "@/utils/jwtUtils";
+import { uiHref } from "@/utils/uiHref";
+
+function Message({ title, body }: { title: string; body?: string }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex min-h-screen flex-col items-center justify-center gap-2 p-6 text-center">
+      <h1 className="text-base font-medium text-foreground">{title}</h1>
+      {body && <p className="text-sm text-muted-foreground">{body}</p>}
+      <a className="text-sm text-primary hover:underline" href={`${uiHref("")}?page=artifacts`}>
+        {t("artifacts.viewer.back")}
+      </a>
+    </div>
+  );
+}
+
+function ArtifactViewer() {
+  const { t } = useTranslation();
+  const artifactId = useSearchParams()?.get("id") ?? "";
+  const signedIn = typeof document !== "undefined" && checkTokenValidity(getCookie("token"));
+  const artifactQuery = {
+    queryKey: ["artifact", artifactId, signedIn],
+    queryFn: () => openArtifact(artifactId, signedIn),
+    enabled: !!artifactId,
+    retry: false,
+  };
+  const opened = useQuery(artifactQuery);
+  // A visitor with no session can open only a public artifact, so anything else sends them to sign in and back.
+  const mustSignIn = !!artifactId && !signedIn && opened.isError;
+  useEffect(() => {
+    if (mustSignIn) redirectToLogin();
+  }, [mustSignIn]);
+
+  if (!artifactId) return <Message title={t("artifacts.viewer.missingId")} />;
+  if (opened.isLoading || mustSignIn) {
+    return <div className="flex min-h-screen items-center justify-center">{t("artifacts.viewer.loading")}</div>;
+  }
+  if (!opened.data) {
+    return <Message title={t("artifacts.viewer.missingTitle")} body={t("artifacts.viewer.missingBody")} />;
+  }
+  return (
+    <div className="flex h-screen flex-col">
+      <div role="note" className="flex-none border-b bg-muted px-3 py-1.5 text-xs text-foreground">
+        {t("artifacts.viewer.notice", { owner: opened.data.owner_user_id })}
+      </div>
+      <iframe
+        title={t("artifacts.viewer.frameTitle", { title: opened.data.title })}
+        className="min-h-0 w-full flex-1 border-0"
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+        srcDoc={artifactFrameDocument(opened.data.html)}
+      />
+    </div>
+  );
+}
+
+export default function ArtifactPage() {
+  return (
+    <Suspense fallback={null}>
+      <ArtifactViewer />
+    </Suspense>
+  );
+}

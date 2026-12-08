@@ -11,10 +11,10 @@ from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
     Artifact,
     ArtifactSettings,
+    ArtifactSharingUpdate,
     PublishRequest,
     Refused,
     Sharing,
-    SharingUpdate,
     Viewer,
     load_artifact_settings,
 )
@@ -136,7 +136,7 @@ async def test_nobody_but_the_owner_or_an_admin_can_replace_share_or_delete_and_
 
     replaced = await _try_publish(prisma, viewer, artifact_id=published.artifact_id, html="<p>theirs</p>")
     shared = await service.update_sharing(
-        prisma, db_settings(), viewer, published.artifact_id, SharingUpdate(visibility="everyone")
+        prisma, db_settings(), viewer, published.artifact_id, ArtifactSharingUpdate(visibility="everyone")
     )
     deleted = await service.delete(prisma, db_settings(), viewer, published.artifact_id)
     missing = await service.delete(prisma, db_settings(), viewer, "no-such-artifact")
@@ -151,7 +151,7 @@ async def test_a_proxy_admin_can_share_and_delete_someone_elses_artifact():
     published = await _publish(prisma)
 
     shared = await service.update_sharing(
-        prisma, db_settings(), ADMIN, published.artifact_id, SharingUpdate(visibility="everyone")
+        prisma, db_settings(), ADMIN, published.artifact_id, ArtifactSharingUpdate(visibility="everyone")
     )
     opened_by_outsider = await _page(prisma, OUTSIDER, published.artifact_id)
     deleted = await service.delete(prisma, db_settings(), ADMIN, published.artifact_id)
@@ -247,10 +247,10 @@ async def test_invites_are_replaced_as_a_whole_and_never_include_the_owner_or_a_
     published = await _publish(prisma, share_with=["guest", "owner", "guest"])
 
     replaced = await service.update_sharing(
-        prisma, db_settings(), OWNER, published.artifact_id, SharingUpdate(share_with=("mate",))
+        prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate(share_with=("mate",))
     )
     cleared = await service.update_sharing(
-        prisma, db_settings(), OWNER, published.artifact_id, SharingUpdate(share_with=())
+        prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate(share_with=())
     )
 
     assert [invited.user_id for invited in published.shared_with] == ["guest"]
@@ -306,7 +306,11 @@ async def test_where_organizations_are_kept_apart_nobody_can_share_with_everyone
     new = await _try_publish(prisma, visibility="everyone")
     by_admin = await _try_publish(prisma, ADMIN, visibility="everyone")
     saved_unchanged = await service.update_sharing(
-        prisma, db_settings(), OWNER, shared_before.artifact_id, SharingUpdate(visibility="everyone", share_with=())
+        prisma,
+        db_settings(),
+        OWNER,
+        shared_before.artifact_id,
+        ArtifactSharingUpdate(visibility="everyone", share_with=()),
     )
 
     assert "cannot be shared with every signed-in user" in _refusal(new)

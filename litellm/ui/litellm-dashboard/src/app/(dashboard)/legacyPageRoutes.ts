@@ -18,6 +18,7 @@ const LEGACY_PAGE_ROUTES: ReadonlyMap<string, string> = new Map(
     "tag-management": "tag-management",
     "vector-stores": "vector-stores",
     memory: "memory",
+    artifacts: "artifacts",
     policies: "policies",
     guardrails: "guardrails",
     prompts: "prompts",
