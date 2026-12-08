@@ -9272,22 +9272,10 @@ class TestTeamMemberAutoRouterWrites:
                 "auto_router_default_model": "allowed",
                 "auto_router_embedding_model": "allowed",
             }, id="runtime-json"),
-            pytest.param("semantic", {
-                "auto_router_config_path": "routes.json",
-                "auto_router_config": '{"routes":[]}',
-                "auto_router_default_model": "allowed",
-                "auto_router_embedding_model": "allowed",
-            }, id="file-routes"),
-            pytest.param("semantic", {
-                "auto_router_config_path": "routes.yaml",
-                "auto_router_config": '{"routes":[]}',
-                "auto_router_default_model": "allowed",
-                "auto_router_embedding_model": "allowed",
-            }, id="file-routes-yaml"),
         ],
     )
     async def test_team_admin_router_write_authorizes_effective_targets(
-        self, endpoint: str, restricted: str | None, kind: str, target_fields: Mapping[str, object], tmp_path: Path
+        self, endpoint: str, restricted: str | None, kind: str, target_fields: Mapping[str, object]
     ) -> None:
         from litellm.proxy import proxy_server
         from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
@@ -9296,29 +9284,10 @@ class TestTeamMemberAutoRouterWrites:
         is_default_tier_case: Final = target_fields.get("complexity_router_config") == {}
         target: Final = "gpt-4o-mini" if is_default_tier_case else "target"
         allowed: Final = ["allowed", "gpt-4o", "claude-sonnet-4-20250514"] if is_default_tier_case else ["allowed"]
-        config_path: Final = tmp_path / str(target_fields.get("auto_router_config_path", "routes.json"))
-        if "auto_router_config_path" in target_fields:
-            if config_path.suffix == ".yaml":
-                config_path.write_text(
-                    "encoder_type: openai\n"
-                    "encoder_name: text-embedding-3-small\n"
-                    f"routes:\n  - name: {target}\n    utterances:\n      - example\n",
-                    encoding="utf-8",
-                )
-            else:
-                config_path.write_text(json.dumps({
-                    "encoder_type": "openai",
-                    "encoder_name": "text-embedding-3-small",
-                    "routes": [{"name": target, "utterances": ["example"]}],
-                }), encoding="utf-8")
-        submitted: Final = {
-            **target_fields,
-            **({"auto_router_config_path": str(config_path)} if "auto_router_config_path" in target_fields else {}),
-        }
         row: Final = self._row().model_copy(update={
             "created_by": "peer",
             "litellm_params": {"model": encrypt_value_helper(model), **{
-                field: encrypt_value_helper(value) for field, value in submitted.items()
+                field: encrypt_value_helper(value) for field, value in target_fields.items()
             }},
         })
         team: Final = self._team(enabled=False).model_copy(update={
@@ -9343,7 +9312,7 @@ class TestTeamMemberAutoRouterWrites:
         )
         operation: Final = (
             add_new_model(Deployment(
-                model_name="new-router", litellm_params=LiteLLM_Params(model=model, **submitted),
+                model_name="new-router", litellm_params=LiteLLM_Params(model=model, **target_fields),
                 model_info=ModelInfo(id=row.model_id, team_id=team.team_id),
             ), actor)
             if endpoint == "create"
@@ -9371,44 +9340,18 @@ class TestTeamMemberAutoRouterWrites:
         table.update.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "config",
-        ["invalid-json", "invalid-routes", "missing-file", "malformed-file", "malformed-yaml", "dynamic-file", "class-file"],
-    )
+    @pytest.mark.parametrize("config", ["invalid-json", "invalid-routes"])
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     async def test_team_admin_rejects_unenumerable_semantic_routes(
-        self, endpoint: str, config: str, tmp_path: Path
+        self, endpoint: str, config: str
     ) -> None:
         from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 
-        path: Final = tmp_path / ("routes.yaml" if config == "malformed-yaml" else "routes.json")
-        if config == "malformed-file":
-            path.write_text("{", encoding="utf-8")
-        elif config == "malformed-yaml":
-            path.write_text("routes: [", encoding="utf-8")
-        elif config in ("dynamic-file", "class-file"):
-            path.write_text(json.dumps({
-                "encoder_type": "openai",
-                "encoder_name": "text-embedding-3-small",
-                "routes": [{
-                    "name": "allowed",
-                    "utterances": ["example"],
-                    **(
-                        {"llm": {"module": "example.module", "class": "ExampleLLM", "model": "allowed"}}
-                        if config == "dynamic-file" else {"class": "ExampleLLM"}
-                    ),
-                }],
-            }), encoding="utf-8")
-        settings: Final = (
-            {"auto_router_config_path": str(path), "auto_router_config": '{"routes":[]}'}
-            if config.endswith("-file") or config == "malformed-yaml"
-            else {"auto_router_config": "{" if config == "invalid-json" else '{"routes":[{}]}'}
-        )
         params: Final = LiteLLM_Params(
             model="auto_router/semantic",
             auto_router_default_model="allowed",
             auto_router_embedding_model="allowed",
-            **settings,
+            auto_router_config="{" if config == "invalid-json" else '{"routes":[{}]}',
         )
         row: Final = self._row().model_copy(update={"litellm_params": params.model_dump(exclude_none=True)})
         team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
@@ -9432,6 +9375,59 @@ class TestTeamMemberAutoRouterWrites:
         assert (
             (failure.status_code, failure.detail) if isinstance(failure, HTTPException) else (int(failure.code), failure.message)
         ) == (403, "Auto-router dependencies could not be enumerated.")
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "patch-retained", "legacy", "legacy-retained"])
+    async def test_team_admin_rejects_file_backed_router_writes(self, endpoint: str, tmp_path: Path) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        path: Final = str(tmp_path / "routes.json")
+        base_params: Final = LiteLLM_Params(
+            model="auto_router/semantic",
+            auto_router_default_model="allowed",
+            auto_router_embedding_model="allowed",
+            auto_router_config='{"routes":[]}',
+        )
+        retained: Final = endpoint.endswith("-retained")
+        row: Final = self._row().model_copy(update={
+            "litellm_params": {
+                **base_params.model_dump(exclude_none=True),
+                **({"auto_router_config_path": encrypt_value_helper(path)} if retained else {}),
+            },
+        })
+        team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        database: Final = self._database(team, row)
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=team)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(max_tokens=100) if retained else updateLiteLLMParams(auto_router_config_path=path),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        operation: Final = (
+            add_new_model(Deployment(
+                model_name="new-router",
+                litellm_params=base_params.model_copy(update={"auto_router_config_path": path}),
+                model_info=ModelInfo(team_id=team.team_id),
+            ), actor)
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint.startswith("patch") else update_model(request, actor)
+        )
+        with (
+            self._environment(database, row),
+            patch.object(Path, "is_file", autospec=True) as stat_file,
+            patch.object(Path, "read_text", autospec=True) as read_file,
+            pytest.raises((HTTPException, ProxyException)) as denied,
+        ):
+            await operation
+        failure: Final = denied.value
+        assert (
+            (failure.status_code, failure.detail) if isinstance(failure, HTTPException) else (int(failure.code), failure.message)
+        ) == (403, "File-backed auto-router configs require a proxy admin.")
+        stat_file.assert_not_called()
+        read_file.assert_not_called()
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 

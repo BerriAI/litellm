@@ -7,6 +7,7 @@ import litellm
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
+    StrategyRouterDependencyFailure,
     capability_limit_violation,
     carries_complexity_router_settings,
     claimed_capabilities,
@@ -529,6 +530,19 @@ def test_strategy_router_dependencies_never_raises_on_a_malformed_config(config)
     assert (
         strategy_router_dependencies({"model": "auto_router/complexity_router", "complexity_router_config": config})
         == ()
+    )
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"model": "auto_router/semantic", "auto_router_config": "{"},
+        {"model": "auto_router/complexity_router", "complexity_router_config": {"tiers": {"SIMPLE": 7}}},
+    ],
+)
+def test_strategy_router_write_dependencies_return_invalid_config_failure(params: Mapping[str, object]) -> None:
+    assert strategy_router_dependencies(params, include_inline_targets=True) == StrategyRouterDependencyFailure(
+        "invalid_config"
     )
 
 

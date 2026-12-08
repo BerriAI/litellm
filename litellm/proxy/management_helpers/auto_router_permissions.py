@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, NoReturn
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
@@ -35,7 +35,7 @@ from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.router import Router
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
-    StrategyRouterDependencyEnumerationError,
+    StrategyRouterDependencyFailure,
     classify_strategy_router_model,
     strategy_router_dependencies,
 )
@@ -185,6 +185,16 @@ def _validate_member_auto_router_config_write(write: ComplexityRouterConfigWrite
         raise HTTPException(status_code=400, detail=f"Invalid member auto-router configuration at {location}.") from exc
 
 
+def _raise_auto_router_dependency_failure(failure: StrategyRouterDependencyFailure) -> NoReturn:
+    match failure.reason:
+        case "file_backed_config":
+            raise HTTPException(status_code=403, detail="File-backed auto-router configs require a proxy admin.")
+        case "invalid_config":
+            raise HTTPException(status_code=403, detail="Auto-router dependencies could not be enumerated.")
+        case _:
+            assert_never(failure.reason)
+
+
 async def authorize_auto_router_dependencies(
     *,
     litellm_params: Mapping[str, object],
@@ -222,16 +232,12 @@ async def authorize_auto_router_dependencies(
         ):
             raise HTTPException(status_code=403, detail="The auto router's project is unavailable.")
 
-    try:
-        dependencies: Final = strategy_router_dependencies(
-            litellm_params,
-            include_inline_targets=not enforce_member_access,
-        )
-    except StrategyRouterDependencyEnumerationError as exc:
-        raise HTTPException(
-            status_code=403,
-            detail="Auto-router dependencies could not be enumerated.",
-        ) from exc
+    dependencies: Final = strategy_router_dependencies(
+        litellm_params,
+        include_inline_targets=not enforce_member_access,
+    )
+    if isinstance(dependencies, StrategyRouterDependencyFailure):
+        _raise_auto_router_dependency_failure(dependencies)
     for dependency, model, deployments in (
         (
             dependency,
