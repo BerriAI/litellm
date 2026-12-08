@@ -101,6 +101,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 _DCR_CLAIMS_TARGET: Final = "mcp_dcr_claims"
 
@@ -218,6 +219,7 @@ class MintProxyCredential(Protocol):
         allowed_routes: Sequence[str] | None = None,
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -283,6 +285,7 @@ class AssertionIdentity(SubjectIdentity):
     replay_ttl_seconds: int = Field(gt=0)
     scope: str | None = None
     allowed_routes: tuple[str, ...] | None = None
+    agent: AgentStamp | None = None
 
 
 class ExchangeSubjectToken(Protocol):
@@ -302,7 +305,7 @@ class ConsentTeam(LiteLLMBaseModel):
 class LookupVendorCredential(Protocol):
     """Injected read of a user's vendor credential for one server."""
 
-    def __call__(self, user_id: str, server_id: str, /) -> Awaitable[VendorCredentialState]: ...
+    def __call__(self, user_id: str, server: MCPServer, /) -> Awaitable[VendorCredentialState]: ...
 
 
 class LookupServerReachability(Protocol):
@@ -322,6 +325,7 @@ async def _refuse_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -351,7 +355,7 @@ async def _refuse_assertion(
     )
 
 
-async def _unavailable_vendor_credential(user_id: str, server_id: str) -> VendorCredentialState:
+async def _unavailable_vendor_credential(user_id: str, server: MCPServer) -> VendorCredentialState:
     return "unavailable"
 
 
@@ -800,6 +804,17 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
+async def _connected_app_for(
+    redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
+) -> str | None:
+    """The connected hosted app's URL when every one of ``redirect_uris`` returns to its origin. A
+    sign-in does not record which callback it used, so a client that also lists any other address is
+    not that app's."""
+    connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
+    origin: Final = _origin_only(connected)
+    return connected if origin and {_origin_only(uri) for uri in redirect_uris} == {origin} else None
+
+
 async def native_client_authorize(
     request: Request,
     client_id: str,
@@ -825,8 +840,9 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
-    if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
-        await lookup_hosted_redirect_origin() or ""
+    if (
+        not is_loopback_redirect_host(urlparse(redirect_uri))
+        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
     ):
         return _oauth_error(
             400,
@@ -1087,7 +1103,7 @@ async def _describe_connect_flow_server(
     interactive: bool,
     lookup_vendor_credential: LookupVendorCredential,
 ) -> ConnectFlowServer | Response:
-    credential: Final = await lookup_vendor_credential(user_id, server.server_id) if interactive else "present"
+    credential: Final = await lookup_vendor_credential(user_id, server) if interactive else "present"
     if credential == "unavailable":
         return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
     return {
@@ -1169,7 +1185,7 @@ async def _describe_interactive_target(
     scopes: tuple[str, ...],
     lookup_vendor_credential: LookupVendorCredential,
 ) -> ConnectFlowDescription | Response:
-    credential: Final = await lookup_vendor_credential(flow.user_id, server.server_id)
+    credential: Final = await lookup_vendor_credential(flow.user_id, server)
     if credential == "unavailable":
         return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
     described: Final[ConnectFlowDescription] = {
@@ -1575,6 +1591,7 @@ class _ProxyCredentialTokenResponse(TypedDict):
     user_role: ReadOnly[str | None]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
+    agent_id: NotRequired[ReadOnly[str]]
 
 
 def proxy_credential_response(
@@ -1612,9 +1629,11 @@ def proxy_credential_response(
     return JSONResponse(status_code=200, content=exchanged, headers=TOKEN_NO_CACHE_HEADERS)
 
 
-def assertion_credential_response(minted: MintedProxyCredential, scope: str | None) -> Response:
+def assertion_credential_response(
+    minted: MintedProxyCredential, scope: str | None, agent: AgentStamp | None = None
+) -> Response:
     """The proxy-API token response for an assertion grant: the same access token, with the
-    scope the assertion carried, and no refresh token."""
+    scope the assertion carried, the agent it was stamped for, and no refresh token."""
     unscoped: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
         "token_type": "Bearer",
@@ -1623,7 +1642,10 @@ def assertion_credential_response(minted: MintedProxyCredential, scope: str | No
         "team_id": minted.team_id,
         "user_role": minted.user_role,
     }
-    credential: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    scoped: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    credential: Final[_ProxyCredentialTokenResponse] = (
+        scoped if agent is None else {**scoped, "agent_id": agent.agent_id}
+    )
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)
 
 
@@ -1707,6 +1729,7 @@ async def aggregate_token(
     assertion: str | None = None,
     client_secret: str | None = None,
     redeem_assertion: RedeemAssertion = _refuse_assertion,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The aggregate token verb: authorization_code and refresh_token grants for the
     identity-only session pair, or for the proxy-API credential when the grant was issued
@@ -1743,6 +1766,7 @@ async def aggregate_token(
             resource=resource,
             signing=signing,
             issue=issue,
+            lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
     if grant_type == TOKEN_EXCHANGE_GRANT_TYPE:
         return await _token_exchange_grant(
@@ -1934,11 +1958,11 @@ class _GrantIssuer:
         if refused is not None:
             return refused
         minted: Final = await self._mint_proxy_credential(
-            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes
+            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes, agent=identity.agent
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
-        return assertion_credential_response(minted, identity.scope)
+        return assertion_credential_response(minted, identity.scope, identity.agent)
 
     def _assertion_target_refusal(self) -> Response | None:
         """An ID-JAG names the proxy origin or its MCP resource (``{base}/mcp``) as ``aud``, and an RFC
@@ -2061,6 +2085,7 @@ async def _refresh_token_grant(
     resource: str | None,
     signing: SessionSigning,
     issue: _GrantIssuer,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
 ) -> Response:
     opened: Final = _open_presented_refresh_token(refresh_token, client_id, signing)
     if isinstance(opened, Response):
@@ -2071,6 +2096,12 @@ async def _refresh_token_grant(
     unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
     if isinstance(unproven, Response):
         return unproven
+    if bound_key is not None:
+        client: Final = open_gateway_dcr_client(client_id)
+        if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
+            return _oauth_error(
+                400, "invalid_grant", "the Moyai deployment this sign-in was issued to is not connected"
+            )
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

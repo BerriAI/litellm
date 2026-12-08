@@ -3847,6 +3847,145 @@ def test_openai_chat_does_not_judge_reasoning_fields_for_a_compatible_backend(
     assert {key: request_body[key] for key in extra_body} == extra_body
 
 
+_AZURE_CHAT_BASE: Final = "https://reasoning.openai.azure.com"
+_AZURE_MODE_REFUSING_DEPLOYMENTS: Final = (
+    pytest.param("gpt-6.1-standard-only", None, id="deployment-named-for-its-model"),
+    pytest.param("prod-reasoning", "gpt-6.1-standard-only", id="base-model"),
+    pytest.param("o_series/o9", None, id="o-series"),
+)
+
+
+@pytest.fixture
+def azure_chat_route(openai_chat_route: respx.Route, respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=rf"{_AZURE_CHAT_BASE}/openai/deployments/.*/chat/completions.*").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+
+
+def _azure_chat(
+    deployment: str, base_model: str | None = None, **params: object
+) -> litellm.ModelResponse | litellm.CustomStreamWrapper:
+    return litellm.completion(
+        model=f"azure/{deployment}",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base=_AZURE_CHAT_BASE,
+        api_version="2025-04-01-preview",
+        api_key="fake-key",
+        base_model=base_model,
+        **params,
+    )
+
+
+@pytest.mark.parametrize("deployment, base_model", _AZURE_MODE_REFUSING_DEPLOYMENTS)
+@pytest.mark.parametrize(
+    "reasoning_effort, refused_field",
+    [
+        (_REFUSED_MODE_REASONING, "mode"),
+        ({"mode": "pro"}, "mode"),
+        ({"effort": "low", "context": "bogus"}, "context"),
+    ],
+    ids=["mode", "mode-with-no-effort", "context"],
+)
+def test_azure_chat_rejects_a_reasoning_field_the_model_refuses_without_drop_params(
+    deployment: str,
+    base_model: str | None,
+    reasoning_effort: dict[str, str],
+    refused_field: str,
+    azure_chat_route: respx.Route,
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning_effort\.{refused_field}") as raised:
+        _azure_chat(deployment, base_model, reasoning_effort=reasoning_effort)
+
+    assert raised.value.status_code == 400
+    assert azure_chat_route.called is False
+
+
+@pytest.mark.parametrize("deployment, base_model", _AZURE_MODE_REFUSING_DEPLOYMENTS)
+@pytest.mark.parametrize(
+    "reasoning_effort, sent_effort",
+    [(_REFUSED_MODE_REASONING, "low"), ({"mode": "pro"}, None)],
+    ids=["mode", "mode-with-no-effort"],
+)
+def test_azure_chat_drops_a_refused_reasoning_mode_and_keeps_the_effort_under_drop_params(
+    deployment: str,
+    base_model: str | None,
+    reasoning_effort: dict[str, str],
+    sent_effort: str | None,
+    azure_chat_route: respx.Route,
+):
+    _azure_chat(deployment, base_model, reasoning_effort=reasoning_effort, drop_params=True)
+
+    assert json.loads(azure_chat_route.calls[0].request.content).get("reasoning_effort") == sent_effort
+
+
+@pytest.mark.parametrize(
+    "deployment, model_info",
+    [
+        pytest.param("gpt5_series/prod-reasoning", None, id="no-catalog-row"),
+        pytest.param("gpt-6.1-standard-only", {"reasoning_modes": ["standard", "pro"]}, id="deployment-declares-pro"),
+    ],
+)
+def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_params(
+    deployment: str, model_info: dict[str, list[str]] | None, azure_chat_route: respx.Route
+):
+    _azure_chat(deployment, reasoning_effort=_REFUSED_MODE_REASONING, model_info=model_info)
+
+    assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+_FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
+
+
+@pytest.fixture
+def foundry_chat_route(openai_chat_route: respx.Route, respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=rf"{_FOUNDRY_HOST}/.*chat/completions.*").respond(json=_OPENAI_CHAT_ANSWER)
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize("api_path", ["/openai/v1", "/models"])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_azure_ai_chat_on_a_foundry_host_follows_drop_params_for_a_refused_reasoning_mode(
+    model: str, api_path: str, drop_params: bool, foundry_chat_route: respx.Route
+):
+    def call() -> litellm.ModelResponse | litellm.CustomStreamWrapper:
+        return litellm.completion(
+            model=f"azure_ai/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=f"{_FOUNDRY_HOST}{api_path}",
+            api_key="fake-key",
+            reasoning_effort=_REFUSED_MODE_REASONING,
+            drop_params=drop_params,
+        )
+
+    if not drop_params:
+        with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.mode"):
+            call()
+        assert foundry_chat_route.called is False
+        return
+    call()
+    assert json.loads(foundry_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "reasoning_effort, drop_params, sent",
+    [
+        (_SUMMARY_REASONING, False, _SUMMARY_REASONING),
+        (_SUMMARY_REASONING, True, "low"),
+        (_ACCEPTED_REASONING, True, "low"),
+    ],
+    ids=["summary-without-drop-params", "summary-under-drop-params", "accepted-fields-under-drop-params"],
+)
+def test_azure_o_series_chat_sends_a_reasoning_object_as_its_effort_only_under_drop_params(
+    reasoning_effort: dict[str, str],
+    drop_params: bool,
+    sent: str | dict[str, str],
+    azure_chat_route: respx.Route,
+):
+    _azure_chat("o_series/o9", reasoning_effort=reasoning_effort, drop_params=drop_params)
+
+    assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == sent
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "model, route_kwargs, chat_url",
@@ -4494,6 +4633,370 @@ def test_responses_bridge_forwards_a_null_reasoning_field_instead_of_rejecting_i
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "mode": None}
 
 
+@pytest.mark.parametrize(
+    ("backend", "ignored"),
+    [
+        ("perplexity", {"mode": "pro"}),
+        ("perplexity", {"context": "every_turn"}),
+        ("xai", {"mode": "standard", "context": "all_turns"}),
+        ("fireworks_ai", {"context": "all_turns"}),
+        ("github_copilot", {"mode": "pro"}),
+    ],
+)
+def test_native_responses_rejects_reasoning_fields_the_backend_ignores_without_drop_params(
+    backend: str,
+    ignored: dict[str, str],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning\.{next(reversed(ignored))}") as raised:
+        litellm.responses(model=model, input="hello", reasoning={"effort": "low", **ignored}, **kwargs)
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning", "expected_reasoning"),
+    [
+        (
+            "perplexity",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        (
+            "perplexity",
+            {"effort": "low", "mode": "standard", "context": "every_turn"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "fireworks_ai",
+            {"effort": "low", "mode": "standard", "context": "all_turns"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        (
+            "github_copilot",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low", "context": "all_turns"}),
+        (
+            "openrouter",
+            {"effort": "low", "mode": "pro", "max_tokens": 64, "exclude": True},
+            {"effort": "low", "max_tokens": 64, "exclude": True},
+        ),
+    ],
+)
+def test_native_responses_drops_only_the_reasoning_fields_the_backend_refuses_under_drop_params(
+    backend: str,
+    reasoning: dict[str, object],
+    expected_reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(
+        model=model, input="hello", reasoning={**reasoning, "summary": "auto"}, drop_params=True, **kwargs
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {**expected_reasoning, "summary": "auto"}
+
+
+@pytest.mark.parametrize("backend", ["perplexity", "xai"])
+def test_native_responses_omits_reasoning_when_drop_params_leaves_nothing_to_send(
+    backend: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning={"mode": "pro"}, drop_params=True, **kwargs)
+
+    assert "reasoning" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning"),
+    [
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}),
+        ("openrouter", {"effort": "low", "mode": "pro", "max_tokens": 64}),
+        ("perplexity", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+        ("github_copilot", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+    ],
+)
+def test_native_responses_forwards_reasoning_unchanged_when_the_backend_answers_for_it_or_accepts_it(
+    backend: str,
+    reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning=reasoning, **kwargs)
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
+
+
+@pytest.mark.parametrize(
+    ("reasoning_param", "dropped"),
+    [
+        ("reasoning", "reasoning.mode"),
+        ("reasoning_effort", "reasoning.mode"),
+        ("reasoning_effort", "reasoning_effort.mode"),
+    ],
+)
+def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the_refused_field(
+    reasoning_param: str,
+    dropped: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        **{reasoning_param: {"effort": "low", "mode": "pro"}},
+        additional_drop_params=[dropped],
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected_reasoning"),
+    [(["reasoning.mode"], {"effort": "low"}), (["reasoning"], None)],
+    ids=["field", "object"],
+)
+@pytest.mark.parametrize(
+    "surface", ["responses-extra-body", "chat-top-level", "chat-extra-body", "chat-extra-body-reasoning-effort"]
+)
+def test_additional_drop_params_remove_a_reasoning_field_before_it_is_judged_wherever_reasoning_is_sent(
+    surface: str,
+    additional_drop_params: list[str],
+    expected_reasoning: dict[str, str] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+    reasoning: Final = {"effort": "low", "mode": "pro"}
+
+    match surface:
+        case "responses-extra-body":
+            litellm.responses(
+                model=model,
+                input="hello",
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case "chat-top-level":
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case "chat-extra-body":
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning_effort": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content).get("reasoning") == expected_reasoning
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected_reasoning"),
+    [(["reasoning_effort.mode"], {"effort": "low"}), (["reasoning_effort"], None)],
+    ids=["field", "object"],
+)
+def test_additional_drop_params_name_a_chat_extra_body_reasoning_effort_by_its_own_param(
+    additional_drop_params: list[str],
+    expected_reasoning: dict[str, str] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning_effort": {"effort": "low", "mode": "pro"}},
+        additional_drop_params=additional_drop_params,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content).get("reasoning") == expected_reasoning
+
+
+def test_native_responses_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning\.mode") as raised:
+        litellm.responses(
+            model=model, input="hello", extra_body={"reasoning": {"effort": "low", "mode": "pro"}}, **kwargs
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_native_responses_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        extra_body={"reasoning": {"effort": "low", "mode": "pro", "context": "all_turns"}, "vendor_field": 1},
+        drop_params=True,
+        **kwargs,
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body["reasoning"] == {"effort": "low", "context": "all_turns"}
+    assert request_body["vendor_field"] == 1
+
+
+def test_compact_responses_drops_the_reasoning_field_the_backend_ignores_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.compact_responses(
+        model=model, input="hello", reasoning={"effort": "low", "mode": "pro"}, drop_params=True, **kwargs
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+def test_compact_responses_rejects_the_reasoning_field_the_backend_ignores_without_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning\.mode"):
+        litellm.compact_responses(model=model, input="hello", reasoning={"effort": "low", "mode": "pro"}, **kwargs)
+
+    assert route.called is False
+
+
+def test_native_responses_judges_only_the_extra_body_reasoning_that_replaces_the_top_level_one(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        reasoning={"effort": "low", "mode": "pro"},
+        extra_body={"reasoning": {"effort": "low"}},
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+def test_native_responses_sends_no_top_level_reasoning_when_drop_params_empties_the_extra_body_override(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        reasoning={"effort": "high"},
+        extra_body={"reasoning": {"mode": "pro"}},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert "reasoning" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("base_source", ["argument", "env"])
+def test_native_openai_responses_judges_reasoning_fields_only_when_the_request_reaches_openai(
+    base_source: str,
+    openai_chat_route: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    openai_base: Final = "https://api.openai.com/v1"
+    compatible_base: Final = "https://compatible.example/v1"
+    routes: Final = {
+        base: respx_mock.post(f"{base}/responses").respond(
+            content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+        )
+        for base in (openai_base, compatible_base)
+    }
+    request: Final = {
+        "model": "openai/gpt-6.1-standard-only",
+        "input": "hello",
+        "reasoning": _REFUSED_MODE_REASONING,
+        "drop_params": True,
+        "api_key": "fake-key",
+    }
+
+    litellm.responses(**request)
+    if base_source == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", compatible_base)
+    litellm.responses(**request, api_base=compatible_base if base_source == "argument" else None)
+
+    assert json.loads(routes[openai_base].calls[0].request.content)["reasoning"] == {"effort": "low"}
+    assert json.loads(routes[compatible_base].calls[0].request.content)["reasoning"] == _REFUSED_MODE_REASONING
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"\.mode") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            extra_body={extra_body_key: {"effort": "low", "mode": "pro"}},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={extra_body_key: {"effort": "low", "mode": "pro", "context": "all_turns"}},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
+
+
 def test_chatgpt_bridge_keeps_a_reasoning_mode_its_catalog_row_declares_under_drop_params(
     non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
 ):
@@ -4571,7 +5074,9 @@ def test_azure_ai_bridge_judges_reasoning_fields_by_the_request_api_base_under_d
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
 
 
-@pytest.mark.parametrize("model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol"])
+@pytest.mark.parametrize(
+    "model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol", "azure/responses/gpt-5-1-codex"]
+)
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])
 def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_deployment_under_drop_params(
     model: str,
@@ -4589,6 +5094,37 @@ def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_dep
     )
 
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", **summary}
+
+
+@pytest.mark.parametrize(
+    "model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol", "azure/responses/gpt-5-1-codex"]
+)
+@pytest.mark.parametrize("surface", ["responses", "responses-extra-body", "chat-reasoning"])
+def test_native_responses_forward_reasoning_as_sent_to_an_azure_deployment_matching_no_known_model_under_drop_params(
+    model: str,
+    surface: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    _, kwargs, route = non_openai_responses_bridge("azure")
+    reasoning: Final = {"effort": "low", "mode": "pro", "context": "all_turns"}
+
+    match surface:
+        case "responses":
+            litellm.responses(model=model, input="hello", reasoning=reasoning, drop_params=True, **kwargs)
+        case "responses-extra-body":
+            litellm.responses(
+                model=model, input="hello", extra_body={"reasoning": reasoning}, drop_params=True, **kwargs
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                drop_params=True,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
 
 
 @pytest.mark.parametrize(
@@ -14029,6 +14565,106 @@ def _mock_pdf_chat_route(respx_mock: respx.MockRouter, api_base: str) -> respx.R
             },
         )
     )
+
+
+_AUDIO_FILE: Final = {"file_data": "data:audio/mpeg;base64,SUQz"}
+_AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_gemini_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12361/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="openai/qa-audio-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    sent_file: Final = _sent_messages(respx_mock)[0]["content"][1]["file"]
+    assert (sent_file["file_data"], sent_file.get("audio_metadata")) == (
+        _AUDIO_FILE["file_data"],
+        None if drop_params else _AUDIO_SLICE,
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_video_url_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    video_url: Final = {"url": "https://example.com/clip.mp4"}
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s", "content_layers": ["FRAMES"]}
+
+    litellm.completion(
+        model="openai/qa-video-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    _SUMMARIZE_TEXT_PART,
+                    {"type": "video_url", "video_url": {**video_url, "video_metadata": video_slice}},
+                ],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["video_url"] == (
+        video_url if drop_params else {**video_url, "video_metadata": video_slice}
+    )
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(respx_mock: respx.MockRouter) -> None:
+    api_base: Final = "http://localhost:12362"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    sliced_file: Final = {
+        **_AUDIO_FILE,
+        "audio_metadata": _AUDIO_SLICE,
+        "document_metadata": {"start_page": 2, "end_page": 3},
+        "video_metadata": {"start_offset": "0s", "end_offset": "10s", "content_layers": ["VISUAL"]},
+    }
+
+    litellm.completion(
+        model="litellm_proxy/my-gemini",
+        messages=[{"role": "user", "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": sliced_file}]}],
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["file"] == sliced_file
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-4-argon",
+        messages=[{"role": "user", "content": [{"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}]}],
+        api_key="fake_gemini_api_key",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][0]["parts"][0]["audio_metadata"] == {
+        "startOffset": "60s",
+        "endOffset": "90s",
+    }
 
 
 def test_drop_params_drops_a_pdf_the_model_cannot_read(respx_mock: respx.MockRouter) -> None:

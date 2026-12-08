@@ -763,12 +763,6 @@ class OpenTelemetryV2(CustomLogger):
         # as a root; anything with a parent emits regardless.
         if error_override is None and start_time is None and end_time is None and parent_otel_span is None:
             return None
-        if not self.emits_background_service_spans and not is_recordable_span(
-            get_current_span(resolve_parent_context(parent_otel_span))
-        ):
-            return None
-        if error_override is not None and data.error is None:
-            data = replace(data, error=SpanError(message=error_override))
         # Parent like every other span: ambient context first (so identity Baggage
         # rides along and the call nests under whatever request phase is active —
         # e.g. a DB lookup under the live ``auth`` span), falling back to the
@@ -777,6 +771,10 @@ class OpenTelemetryV2(CustomLogger):
         # that finished after the request span ended (linked back to it).
         end_time_ns: Final = to_ns(end_time)
         parent_context, links = resolve_service_span_context(threaded=parent_otel_span, end_time_ns=end_time_ns)
+        if self._drops_service_span(parent_context):
+            return None
+        if error_override is not None and data.error is None:
+            data = replace(data, error=SpanError(message=error_override))
         return self._emitter.emit(
             role,
             data,
@@ -845,6 +843,13 @@ class OpenTelemetryV2(CustomLogger):
         override: Final = self.background_service_spans_db_override
         return self.config.emit_background_service_spans if override is None else override
 
+    def _drops_service_span(self, parent_context: Context) -> bool:
+        return (
+            not self.emits_background_service_spans
+            and not request_traces_excluded()
+            and not is_recordable_span(get_current_span(parent_context))
+        )
+
     @contextmanager
     def start_background_job_span(self, job: str, start_time: float | None = None) -> "Generator[None]":
         span: Final = self._emitter.start_span(
@@ -862,9 +867,15 @@ class OpenTelemetryV2(CustomLogger):
 
         Parents like a service span: ambient first, and from the post-response phase
         it becomes a linked root that then adopts the calls made inside it, so the
-        response-cache write is one small trace rather than a scatter of roots.
+        response-cache write is one small trace rather than a scatter of roots. With
+        background service spans off, a phase that would start its own trace is dropped
+        like a parentless service span, so its service calls drop with it and its model
+        calls fall back to the request trace.
         """
         parent_context, links = resolve_service_span_context()
+        if self._drops_service_span(parent_context):
+            yield INVALID_SPAN
+            return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
             use_span(span, end_on_exit=True),
