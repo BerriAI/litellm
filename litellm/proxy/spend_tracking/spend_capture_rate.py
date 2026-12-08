@@ -27,14 +27,14 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS,
     SPEND_CAPTURE_RATE_DOCS_URL,
 )
-from litellm.llms.azure.cost_management import (
+from litellm.cost.billing.azure import (
     AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR,
     AzureCostManagementRequestFailed,
     AzureTokenProvider,
     azure_management_token,
     fetch_azure_daily_costs,
 )
-from litellm.llms.bedrock.cost_explorer import (
+from litellm.cost.billing.bedrock import (
     AWS_COST_EXPLORER_ENDPOINT_ENV_VAR,
     AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR,
     AwsCostExplorerRequestFailed,
@@ -44,8 +44,7 @@ from litellm.llms.bedrock.cost_explorer import (
     provider_billing_post,
     sign_cost_explorer_request,
 )
-from litellm.llms.custom_httpx.provider_billing import BillingHttpPostJson, provider_billing_post_json
-from litellm.llms.openai.organization_costs import (
+from litellm.cost.billing.openai import (
     OPENAI_ADMIN_API_BASE_ENV_VAR,
     OPENAI_ADMIN_KEY_ENV_VAR,
     BillingHttpGet,
@@ -53,6 +52,7 @@ from litellm.llms.openai.organization_costs import (
     fetch_openai_daily_costs,
     provider_billing_get,
 )
+from litellm.llms.custom_httpx.provider_billing import BillingHttpPostJson, provider_billing_post_json
 from litellm.llms.vertex_ai.billing_export import (
     GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR,
     GcpBillingExportRequestFailed,

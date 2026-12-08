@@ -10637,6 +10637,75 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "default", "upperbound", "expected_days"),
+    [
+        pytest.param({"duration": "1mo"}, None, None, 28, id="shorter-calendar-month"),
+        pytest.param({"duration": "35d"}, None, None, 30, id="longer"),
+        pytest.param({"duration": "1d"}, None, None, 1, id="shorter-than-team-long-form"),
+        pytest.param({"duration": "1day"}, None, None, 1, id="shorter-long-form-request"),
+        pytest.param({"duration": "tomorrow"}, None, None, 30, id="unparseable"),
+        pytest.param({"duration": "-1"}, None, None, 30, id="unlimited"),
+        pytest.param({}, "2d", None, 30, id="proxy-default"),
+        pytest.param({"duration": None}, "2d", "60d", 30, id="null-with-default"),
+        pytest.param({}, None, "60d", 30, id="proxy-upperbound-default"),
+    ],
+)
+async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, str | None],
+    default: str | None,
+    upperbound: str | None,
+    expected_days: int,
+) -> None:
+    import time_machine
+
+    now: Final = datetime(2026, 2, 1, 12, tzinfo=timezone.utc)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "30days"})
+
+    async def check_expiry(request: CustomKeyPolicyRequest) -> dict[str, object]:
+        assert request.effective_key.expires == now + timedelta(days=expected_days)
+        return {"decision": False, "message": "Stop before writing the key"}
+
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"duration": default})
+    monkeypatch.setattr(
+        litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration=upperbound)
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_key_policy", check_expiry)
+    with time_machine.travel(now, tick=False), pytest.raises(HTTPException, match="Stop before writing the key"):
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, **fields),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+
+
+async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time_machine
+
+    start: Final = datetime(2026, 2, 5, 12, tzinfo=timezone.utc)
+    expiry: Final = start + timedelta(days=28)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "60d"})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(start, tick=False) as clock:
+
+        async def approve(request: CustomKeyPolicyRequest) -> dict[str, object]:
+            assert request.effective_key.expires == expiry
+            clock.shift(timedelta(seconds=3))
+            return {"decision": True}
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_key_policy", approve)
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration="1mo"),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expiry
+
+
 async def test_default_key_generate_params_duration(monkeypatch):
     """
     Test that default_key_generate_params with 'duration' is applied
@@ -14561,6 +14630,35 @@ async def test_regenerate_rejects_when_custom_key_policy_denies_the_effective_ex
     assert isinstance(received[0].request, RegenerateKeyRequest)
     assert received[0].request.duration == "3000d"
     _assert_expires_in(received[0].effective_key, "3000d")
+
+
+@pytest.mark.asyncio
+async def test_regenerate_links_a_legacy_aliasless_key_to_its_initial_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.secret_managers.base_secret_manager import BaseSecretManager
+    from litellm.types.secret_managers.main import KeyManagementSettings
+
+    database: Final = _make_regenerate_mock_prisma()
+    archive: Final = database.db.litellm_deletedverificationtoken.create_many
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(store_virtual_keys=True))
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock(spec=BaseSecretManager))
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+
+    await _execute_virtual_key_regeneration(
+        prisma_client=database,
+        key_in_db=LiteLLM_VerificationToken(token="initial-token"),
+        hashed_api_key="initial-token",
+        key="initial-token",
+        data=None,
+        user_api_key_dict=_make_regenerate_user_api_key_dict(),
+        litellm_changed_by=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+    )
+
+    new_key_id: Final = database.db.litellm_verificationtoken.update.await_args.kwargs["data"]["key_id"]
+    assert str(UUID(new_key_id)) == new_key_id
+    archived: Final = archive.await_args.kwargs["data"][0]
+    assert (archived["token"], archived["key_id"]) == ("initial-token", new_key_id)
 
 
 @pytest.mark.asyncio
@@ -25102,6 +25200,11 @@ def test_key_generation_required_params_check() -> None:
         _key_generation_required_param_check(
             GenerateKeyRequest(tags=["test_tags"]),
             ["models"],
+        )
+    with pytest.raises(HTTPException, match="Required param team_id"):
+        _key_generation_required_param_check(
+            GenerateKeyRequest(team_id=None),
+            ["team_id"],
         )
 
 

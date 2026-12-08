@@ -97,6 +97,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_tool_search,
     deployment_model_info,
     requests_output_config_format,
+    resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -169,10 +170,20 @@ from ..common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
+UNRESOLVED_ARN_BASE_MODEL_EXAMPLE: Final = "us.anthropic.claude-fable-5-2"
+UNRESOLVED_ARN_BASE_MODEL_TARGET: Final = (
+    "the model the profile points at, either as its Bedrock model ID "
+    f"(for example `{UNRESOLVED_ARN_BASE_MODEL_EXAMPLE}`) or as the ARN of the system inference profile or "
+    "foundation model the profile was created from"
+)
+UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE: Final = (
+    "On a direct SDK call, pass that value as the `base_model` argument instead."
+)
 ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     "Sending adaptive `thinking` as a fixed thinking budget for model=%s: an application inference profile ARN "
-    "does not name its model, so LiteLLM cannot tell whether it supports adaptive thinking. Set `base_model` on "
-    "the deployment (for example `us.anthropic.claude-opus-4-8`) to send adaptive thinking as requested."
+    "does not name its model, so LiteLLM cannot tell whether it supports adaptive thinking. Set "
+    f"`model_info.base_model` on the deployment to {UNRESOLVED_ARN_BASE_MODEL_TARGET}. "
+    f"{UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE} LiteLLM then sends adaptive thinking as requested."
 )
 
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
@@ -242,8 +253,6 @@ def _tools_the_model_accepts(
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
 _DEEPSEEK_THINKING_REASON: Final = "DeepSeek on Bedrock reasons natively and takes no thinking field."
-BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
-_BEDROCK_SERVICE_TIER_ALIASES: Final = types.MappingProxyType({"standard": "default", "standard_only": "default"})
 _DEEPSEEK_R1_EFFORT_REASON: Final = "DeepSeek R1 on Bedrock always reasons and rejects reasoning_effort."
 _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
 
@@ -372,11 +381,6 @@ def _tools_field(value: object) -> list[Mapping[str, object]]:
         return list(_TOOLS_AS_SENT.validate_python(value))
     except ValidationError:
         raise _bad_request(f"tools must be a list of JSON objects, got {type(value).__name__}") from None
-
-
-def bedrock_service_tier_name(requested_tier: str) -> str:
-    tier: Final = requested_tier.lower()
-    return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
 def _has_native_text_format(output_config: object) -> bool:
@@ -1670,12 +1674,15 @@ class AmazonConverseConfig(BaseConfig):
             if param == "requestMetadata":
                 self._map_request_metadata_param(value, optional_params, drop_params)
             if param == "service_tier":
-                self._map_service_tier_param(
+                match resolve_bedrock_service_tier(
                     REQUEST_PARAMS.validate_python(request_params)["service_tier"],
-                    optional_params,
                     model,
                     drop_params,
-                )
+                ):
+                    case str(tier):
+                        optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
+                    case None:
+                        pass
 
             if param == "web_search_options" and isinstance(value, dict):
                 # Note: we use `isinstance(value, dict)` instead of `value and isinstance(value, dict)`
@@ -1728,27 +1735,6 @@ class AmazonConverseConfig(BaseConfig):
         # before the final _filter_context_management_for_bedrock_converse step.
         if mapped is not None:
             optional_params["context_management"] = mapped
-
-    def _map_service_tier_param(
-        self, value: object, optional_params: dict[str, object], model: str, drop_params: bool
-    ) -> None:
-        tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
-        if value is None or tier == "auto":
-            return
-        if tier in BEDROCK_SERVICE_TIERS:
-            optional_params["serviceTier"] = {"type": tier}
-            return
-        if not (litellm.drop_params or drop_params):
-            raise litellm.utils.UnsupportedParamsError(
-                message=(
-                    f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
-                    f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}"
-                ),
-                status_code=400,
-            )
-        verbose_logger.warning(
-            "Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model
-        )
 
     def _translate_response_format_param(
         self,

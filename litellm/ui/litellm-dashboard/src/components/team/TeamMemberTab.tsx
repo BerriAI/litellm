@@ -167,6 +167,10 @@ export default function TeamMemberTab({
   const disableTeamAdminDeleteTeamUser = Boolean(uiSettingsData?.values?.disable_team_admin_delete_team_user);
   const isUserTeamAdmin = isUserTeamAdminForSingleTeam(teamData.team_info.members_with_roles, userId || "");
   const isProxyAdmin = isProxyAdminRole(userRole || "");
+  const aiToolColumns = useMemo(
+    () => (canEditTeam && isProxyAdmin ? [{ key: "ai_tools" }] : []),
+    [canEditTeam, isProxyAdmin],
+  );
 
   const getUserAllowedModels = (userId: string | null): string[] | null => {
     if (!userId) return null;
@@ -194,22 +198,14 @@ export default function TeamMemberTab({
   };
 
   const extraColumns: NonNullable<ComponentProps<typeof MemberTable>["extraColumns"]> = [
-    ...(canEditTeam
-      ? [
-          {
-            title: t("teams.aiToolBudgets.column"),
-            key: "ai_tools",
-            render: (record: Member) =>
-              record.user_id && (
-                <AIToolBudgetCell
-                  teamId={teamData.team_id}
-                  userId={record.user_id}
-                  onOpen={() => openMemberEditor(record)}
-                />
-              ),
-          },
-        ]
-      : []),
+    ...aiToolColumns.map((column) => ({
+      ...column,
+      title: t("teams.aiToolBudgets.column"),
+      render: (record: Member) =>
+        record.user_id && (
+          <AIToolBudgetCell teamId={teamData.team_id} userId={record.user_id} onOpen={() => openMemberEditor(record)} />
+        ),
+    })),
     {
       title: (
         <span className="flex items-center gap-1">

@@ -40,8 +40,6 @@ pub enum SpendCounter {
         user_id: String,
         team_id: String,
     },
-    TeamAiTool(String),
-    TeamMemberAiTool(String),
     CustomerWindow {
         scope: CustomerScope,
         entity_id: String,
@@ -57,6 +55,7 @@ pub enum SpendCounter {
     Tag(String),
     Project(String),
     ModelAccessGroup(String),
+    Scope(String),
     ShadowEval(String),
     CustomerOrg(String),
     CustomerTeam(String),
@@ -87,8 +86,6 @@ impl SpendCounter {
             Self::TeamMember { user_id, team_id } => {
                 format!("spend:team_member:{user_id}:{team_id}")
             }
-            Self::TeamAiTool(id) => format!("spend:team_ai_tool:{id}"),
-            Self::TeamMemberAiTool(id) => format!("spend:team_member_ai_tool:{id}"),
             Self::CustomerWindow {
                 scope,
                 entity_id,
@@ -103,6 +100,7 @@ impl SpendCounter {
             Self::Tag(name) => format!("spend:tag:{name}"),
             Self::Project(id) => format!("spend:project:{id}"),
             Self::ModelAccessGroup(name) => format!("spend:model_access_group:{name}"),
+            Self::Scope(id) => format!("spend:scope:{id}"),
             Self::ShadowEval(job_id) => format!("spend:shadow_eval:{job_id}"),
             Self::CustomerOrg(id) => format!("spend:customer_org:{id}"),
             Self::CustomerTeam(id) => format!("spend:customer_team:{id}"),
@@ -194,8 +192,6 @@ impl SpendCounter {
                     team_id: team_id.to_owned(),
                 }
             }
-            "team_ai_tool" => Self::TeamAiTool(id.to_owned()),
-            "team_member_ai_tool" => Self::TeamMemberAiTool(id.to_owned()),
             "user" => Self::User(id.to_owned()),
             "user_window" => match id.rsplit_once(':') {
                 Some((user_id, window)) if !user_id.is_empty() && !window.is_empty() => {
@@ -211,6 +207,7 @@ impl SpendCounter {
             "tag" => Self::Tag(id.to_owned()),
             "project" => Self::Project(id.to_owned()),
             "model_access_group" => Self::ModelAccessGroup(id.to_owned()),
+            "scope" if !id.is_empty() => Self::Scope(id.to_owned()),
             "shadow_eval" => Self::ShadowEval(id.to_owned()),
             _ => return Err(invalid()),
         })
@@ -222,6 +219,7 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
+    #[case::scope("spend:scope:scope-id:user%3A1:1mo@2026-12-01")]
     #[case::member("spend:customer_member:member%3A1:window:1mo@2026-11-01T05:30:00+00:00")]
     #[case::team("spend:customer_team:team:window:12mo@2026-01-01T05:30:00+00:00")]
     #[case::organization("spend:customer_org:org:window:1mo@2026-11-01T00:00:00+00:00")]
@@ -261,18 +259,11 @@ mod tests {
     #[case::user_window("spend:user_window:u:1d", None)]
     #[case::tag("spend:tag:t", None)]
     #[case::team_member("spend:team_member:u:t", None)]
-    #[case::team_ai_tool(r#"spend:team_ai_tool:["team:a",null,"user-agent:custom"]"#, None)]
-    #[case::team_member_ai_tool(
-        r#"spend:team_member_ai_tool:["team:a","user:b","user-agent:custom"]"#,
-        None
-    )]
     fn committed_twins_exist_only_for_lifetime_entity_counters(
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let counter = SpendCounter::parse(key).unwrap();
-        assert_eq!(counter.key(), key);
-        let committed = counter.committed_twin();
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);

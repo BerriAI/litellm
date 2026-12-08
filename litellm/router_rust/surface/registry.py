@@ -61,13 +61,15 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import (
+from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
     bedrock_profile_pricing,
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
@@ -84,7 +86,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -151,6 +152,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
+    declares_foreign_provider,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -397,6 +399,28 @@ def _inherited_off_peak_base_rates(
     }
 
 
+def _inherited_base_rates_for_service_tier_only(
+    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
+) -> Mapping[str, object]:
+    """The whole backend entry copied by an entry whose only prices are service-tier rates."""
+    declared_prices: Final = tuple(
+        field
+        for field, value in model_info.items()
+        if value is not None
+        and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
+    )
+    if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
+        return {}
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
+    if backend_entry is None:
+        return {}
+    return {
+        field: copy.deepcopy(value)
+        for field, value in backend_entry.items()
+        if model_info.get(field) is None and value is not None
+    }
+
+
 def _inherited_tiered_output_rate(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -547,7 +571,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         deployment.litellm_params.model if profile_backend and contains_bedrock_arn(backend_model) else backend_model
     )
     with_profile: Final = {**priced, **profile_pricing}
-    off_peak: Final = {**with_profile, **_inherited_off_peak_base_rates(host, with_profile, rates_model, provider)}
+    tier_only: Final = {
+        **with_profile,
+        **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
+    }
+    off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
     cached: Final = (
         {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
         if off_peak.get("input_cost_per_token") is not None
@@ -653,8 +681,13 @@ def register_deployment_in_model_cost(
             add_to_provider_model_sets=False,
         )
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
+    catalog: Final = catalog_with_runtime_registrations()
+    if declares_foreign_provider(registered, model, custom_llm_provider) and any(
+        model_cost_registration_key(key) in catalog for key in backend_keys
+    ):
+        return
     shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
+        catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )
@@ -957,15 +990,21 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = lru_cache(  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_model_group_info)
-        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = lru_cache(
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_deployment_model_info)
-        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
-            self._deployment_tracks_usage
+        group_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_model_group_info)
+        deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
+        tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
+        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
+            model_cost_table.ScheduleCheckedCache(group_info, group_info.cache_clear, group_info.cache_info)
         )
+        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = (
+            model_cost_table.ScheduleCheckedCache(
+                deployment_info, deployment_info.cache_clear, deployment_info.cache_info
+            )
+        )
+        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = model_cost_table.ScheduleCheckedCache(
+            tracks_usage, tracks_usage.cache_clear, tracks_usage.cache_info
+        )
+        model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
     def __getattr__(self, name: str) -> object:
         from litellm.router_rust.core import RustCoreUnsupported
