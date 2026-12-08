@@ -2861,13 +2861,13 @@ async def run_centralized_common_checks(
     custom_auth_skips_common_checks: Final = user_custom_auth is not None and not general_settings.get(
         "custom_auth_run_common_checks", False
     )
-    if not force_virtual_key_checks and (
-        route in LiteLLMRoutes.public_routes.value
-        or route_in_additonal_public_routes(current_route=route)
-        or public_pass_through
-        or is_no_auth_dev_mode(master_key, general_settings)
-        or custom_auth_skips_common_checks
-    ):
+    public_route: Final = route in LiteLLMRoutes.public_routes.value or route_in_additonal_public_routes(
+        current_route=route
+    )
+    unauthenticated_route: Final = (
+        public_route or public_pass_through or is_no_auth_dev_mode(master_key, general_settings)
+    )
+    if not force_virtual_key_checks and (unauthenticated_route or custom_auth_skips_common_checks):
         from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
         from litellm.types.proxy.request_tag_mappings import PATTERN_BUDGET_TAG_PREFIX
 
