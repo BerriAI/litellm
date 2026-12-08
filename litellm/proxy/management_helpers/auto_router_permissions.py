@@ -35,6 +35,7 @@ from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.router import Router
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
+    StrategyRouterDependencyEnumerationError,
     classify_strategy_router_model,
     strategy_router_dependencies,
 )
@@ -221,7 +222,16 @@ async def authorize_auto_router_dependencies(
         ):
             raise HTTPException(status_code=403, detail="The auto router's project is unavailable.")
 
-    dependencies: Final = strategy_router_dependencies(litellm_params, include_inline_targets=not enforce_member_access)
+    try:
+        dependencies: Final = strategy_router_dependencies(
+            litellm_params,
+            include_inline_targets=not enforce_member_access,
+        )
+    except StrategyRouterDependencyEnumerationError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Auto-router dependencies could not be enumerated.",
+        ) from exc
     for dependency, model, deployments in (
         (
             dependency,

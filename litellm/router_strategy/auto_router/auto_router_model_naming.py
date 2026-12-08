@@ -10,18 +10,23 @@ the router silently dropping the deployment at load time under
 ``ignore_invalid_deployments``.
 """
 
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
+import yaml
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items
 from litellm.router_strategy.complexity_router.config import (
     COMPLEXITY_ROUTER_CONFIG_KEYS,
     DEFAULT_JEV_INSTRUCTIONS,
     LLM_CLASSIFIER_TYPES,
+    ComplexityRouterConfig,
     ComplexityTier,
     configured_local_heuristic,
     normalize_classifier_config_aliases,
@@ -42,6 +47,10 @@ class StrategyRouterDependency:
 
     model_name: str
     role: StrategyRouterDependencyRole
+
+
+class StrategyRouterDependencyEnumerationError(ValueError):
+    pass
 
 
 STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
@@ -114,8 +123,8 @@ def _pool(value: object, role: StrategyRouterDependencyRole) -> tuple[StrategyRo
 
 
 _NO_CONFIG: Final[Mapping[str, object]] = MappingProxyType({})
-_JSON: Final = TypeAdapter(object)
-_OBJECTS: Final = TypeAdapter(tuple[object, ...])
+_FILE_CONFIG: Final = TypeAdapter(dict[str, object])
+_FILE_ROUTES: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -124,26 +133,54 @@ def _mapping(value: object) -> Mapping[str, object]:
 
 def _semantic_route_dependencies(params: Mapping[str, object]) -> tuple[StrategyRouterDependency, ...]:
     inline: Final = params.get("auto_router_config")
-    if params.get("auto_router_config_path") or not isinstance(inline, str):
-        return ()
+    config_path: Final = params.get("auto_router_config_path")
     try:
-        routes: Final = _mapping(_JSON.validate_json(inline)).get("routes")
-    except ValidationError:
-        return ()
-    if not isinstance(routes, list):
-        return ()
-    return tuple(
-        chain.from_iterable(_named(_mapping(route).get("name"), "tier") for route in _OBJECTS.validate_python(routes))
-    )
+        if config_path and isinstance(config_path, str):
+            return _semantic_route_names_from_file(config_path)
+        if not config_path and isinstance(inline, str) and inline:
+            from litellm.router_strategy.auto_router.auto_router import (
+                load_inline_semantic_router_routes,  # pyright: ignore[reportUnknownVariableType]  # optional semantic-router extra
+            )
+
+            return _semantic_route_names(load_inline_semantic_router_routes(inline))  # pyright: ignore[reportUnknownArgumentType]  # optional semantic-router extra
+        raise ValueError("No semantic router configuration provided.")
+    except Exception:  # noqa: BLE001  # loader failures must deny the write
+        raise StrategyRouterDependencyEnumerationError("The semantic router routes could not be loaded.") from None
 
 
-def _complexity_tier_dependencies(tier: object) -> tuple[StrategyRouterDependency, ...]:
-    entries: Final = _OBJECTS.validate_python(tier) if isinstance(tier, (list, tuple)) else (tier,)
-    return tuple(
-        chain.from_iterable(
-            _named(entry if isinstance(entry, str) else _mapping(entry).get("model_name"), "tier") for entry in entries
-        )
+def _semantic_route_names(routes: object) -> tuple[StrategyRouterDependency, ...]:
+    return tuple(StrategyRouterDependency(_semantic_route_name(route), "tier") for route in iter_items(routes))
+
+
+def _semantic_route_names_from_file(config_path: str) -> tuple[StrategyRouterDependency, ...]:
+    path: Final = Path(config_path)
+    suffix: Final = path.suffix
+    if suffix not in (".json", ".yaml", ".yml"):
+        raise ValueError("Unsupported semantic router config file type.")
+    if not path.is_file():
+        raise ValueError("Semantic router config must be a regular file.")
+    contents: Final = path.read_text(encoding="utf-8")
+    config: Final = _FILE_CONFIG.validate_python(
+        json.loads(contents) if suffix == ".json" else yaml.safe_load(contents), strict=True
     )
+    routes: Final = _FILE_ROUTES.validate_python(config.get("routes"), strict=True)
+    return tuple(_static_semantic_route_dependency(route) for route in routes)
+
+
+def _static_semantic_route_dependency(route: Mapping[str, object]) -> StrategyRouterDependency:
+    if route.get("llm") is not None or "class" in route:
+        raise ValueError("Dynamic semantic router route entries are not allowed.")
+    name: Final = route.get("name")
+    if not isinstance(name, str):
+        raise TypeError("A semantic route has no model name.")
+    return StrategyRouterDependency(name, "tier")
+
+
+def _semantic_route_name(route: object) -> str:
+    name: Final = attribute_or_none(route, "name")
+    if not isinstance(name, str):
+        raise TypeError("A semantic route has no model name.")
+    return name
 
 
 def strategy_router_dependencies(
@@ -163,10 +200,9 @@ def strategy_router_dependencies(
     and the derived one is already covered as a tier. Management writes also check
     the config default when there is no deployment override.
 
-    Returns empty for a regular deployment. Management writes can opt into enumerating
-    raw inline targets. Routes in an external `auto_router_config_path` file are not
-    enumerable. Every field is read defensively, since a caller may hold a
-    config the router itself would refuse, and a health check must not raise on one.
+    Returns empty for a regular deployment. Management writes can opt into resolving
+    effective complexity defaults and loading semantic routes. The default path stays
+    defensive: health checks must not raise on a configuration the router would refuse.
     """
     kind: Final = classify_strategy_router_model(str(litellm_params.get("model", "")))
     if kind is None:
@@ -197,15 +233,24 @@ def strategy_router_dependencies(
                 )
             )
         )
-    complexity: Final = normalize_classifier_config_aliases(_mapping(litellm_params.get("complexity_router_config")))
+    raw_complexity: Final = normalize_classifier_config_aliases(
+        _mapping(litellm_params.get("complexity_router_config"))
+    )
+    try:
+        complexity: Final[Mapping[str, object]] = (
+            ComplexityRouterConfig.model_validate(raw_complexity).model_dump(exclude_none=True)
+            if include_inline_targets
+            else raw_complexity
+        )
+    except ValidationError:
+        raise StrategyRouterDependencyEnumerationError(
+            "The complexity router configuration could not be parsed."
+        ) from None
     classifier: Final = _mapping(complexity.get("classifier_llm_config"))
     decision_classifier: Final = _mapping(complexity.get("opensource_classifier_config"))
     decision_provider: Final = decision_classifier.get("provider", "jev")
     accounting_provider: Final = "typesafe" if decision_provider == "jev" else decision_provider
-    tier_dependencies: Final = (
-        _complexity_tier_dependencies(tier) if include_inline_targets else _pool(tier, "tier")
-        for tier in _mapping(complexity.get("tiers")).values()
-    )
+    tier_dependencies: Final = (_pool(tier, "tier") for tier in _mapping(complexity.get("tiers")).values())
     return tuple(
         dict.fromkeys(
             tuple(chain.from_iterable(tier_dependencies))

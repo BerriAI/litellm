@@ -740,10 +740,12 @@ def _effective_strategy_router_params(
     )
     stored: Final[Mapping[str, object]] = _decrypted_litellm_params(remaining) if remaining is not None else {}
     incoming: Final[Mapping[str, object]] = _dump_without_none(incoming_params) if incoming_params is not None else {}
-    effective: Final = {**stored, **incoming}
-    if is_complexity_router_model(_effective_model(incoming_params, remaining)):
-        effective["complexity_router_config"] = _effective_complexity_router_config(incoming_params, remaining)
-    return MappingProxyType(effective)
+    complexity_config: Final = (
+        {"complexity_router_config": _effective_complexity_router_config(incoming_params, remaining)}
+        if is_complexity_router_model(_effective_model(incoming_params, remaining))
+        else {}
+    )
+    return MappingProxyType({**stored, **incoming, **complexity_config})
 
 
 def _member_auto_router_marker_for_update(
@@ -2022,6 +2024,7 @@ async def patch_model(
             else patch_data.litellm_params
         )
         remaining_params: Final = db_model.litellm_params.model_copy(update=dict.fromkeys(removals))
+        destination_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=db_model,
             user_api_key_dict=user_api_key_dict,
@@ -2030,6 +2033,7 @@ async def patch_model(
             incoming_params=submitted_litellm_params(incoming_params),
             member_operation="update",
             incoming_model_params=patch_data,
+            destination_team_id=destination_team_id,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
         member_marker: Final = (
@@ -2095,9 +2099,7 @@ async def patch_model(
             removed_fields=frozenset(removals),
         )
 
-        written_team_id: Final = (
-            patch_data.model_info.team_id if patch_data.model_info else None
-        ) or db_model.model_info.team_id
+        written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
@@ -2928,6 +2930,30 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
+    async def _router_destination_team(
+        destination_team_id: str | None,
+        source: LiteLLM_TeamTable,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        premium_user: bool,
+    ) -> LiteLLM_TeamTable:
+        if destination_team_id is None or destination_team_id == source.team_id:
+            return source
+        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": destination_team_id})
+        if row is None:
+            raise HTTPException(
+                status_code=400, detail={"error": f"Team id={destination_team_id} does not exist in db"}
+            )
+        team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
+        ModelManagementAuthChecks.can_user_make_team_model_call(
+            team_id=destination_team_id,
+            user_api_key_dict=user_api_key_dict,
+            team_obj=team,
+            premium_user=premium_user,
+        )
+        return team
+
+    @staticmethod
     def can_user_make_team_model_call(
         team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
@@ -3132,6 +3158,7 @@ class ModelManagementAuthChecks:
         allow_missing_team: bool = False,
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
+        destination_team_id: str | None = None,
     ) -> Literal[True] | MemberAutoRouterWrite:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
@@ -3229,6 +3256,9 @@ class ModelManagementAuthChecks:
 
                     if catalog is None:
                         raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
+                    destination: Final = await ModelManagementAuthChecks._router_destination_team(
+                        destination_team_id, team_obj, user_api_key_dict, prisma_client, premium_user
+                    )
                     await authorize_auto_router_dependencies(
                         litellm_params=_effective_strategy_router_params(
                             written,
@@ -3236,7 +3266,7 @@ class ModelManagementAuthChecks:
                             _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
                         ),
                         user_api_key_dict=user_api_key_dict,
-                        team=team_obj,
+                        team=destination,
                         prisma_client=prisma_client,
                         llm_router=catalog,
                     )
