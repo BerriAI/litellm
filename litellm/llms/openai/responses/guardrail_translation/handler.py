@@ -106,6 +106,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import is_s
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALL_OUTPUT_ITEM_TYPES,
     LiteLLMCompletionResponsesConfig,
+    indexes_of_tool_outputs_sent_as_user_turns,
     tool_output_to_chat_content,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -1142,6 +1143,32 @@ def _texts_by_tool_row(
     )
 
 
+def _tool_output_items_sent_as_user_turns(
+    data: Mapping[str, object], messages: Sequence[Mapping[str, object]], input_data: "str | ResponseInputParam"
+) -> tuple[frozenset[int], frozenset[int]]:
+    """The tool output rows the bridge forwards as user turns, and the input items they came from. A follow-up
+    on a stored response is paired against history this handler does not see, so none is reported for it."""
+    if isinstance(input_data, str) or data.get("previous_response_id"):
+        return frozenset(), frozenset()
+    user_turn_rows: Final = indexes_of_tool_outputs_sent_as_user_turns(messages)
+    item_indices_by_call_id: Final = _grouped_by_call_id(
+        (str(stream_item_field(item, "call_id") or ""), index)
+        for index, item in enumerate(input_data)
+        if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
+    )
+    row_indices_by_call_id: Final = _grouped_by_call_id(
+        (str(message.get("tool_call_id") or ""), index)
+        for index, message in enumerate(messages)
+        if message.get("role") == "tool"
+    )
+    item_for_row: Final = chain.from_iterable(
+        zip(rows, item_indices_by_call_id[call_id], strict=True)
+        for call_id, rows in row_indices_by_call_id.items()
+        if len(rows) == len(item_indices_by_call_id.get(call_id, ()))
+    )
+    return user_turn_rows, frozenset(item for row, item in item_for_row if row in user_turn_rows)
+
+
 def _is_string_tool_row(message: Mapping[str, object]) -> bool:
     return message.get("role") == "tool" and isinstance(message.get("content"), str)
 
@@ -1385,10 +1412,20 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages(data)
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, input_data)
+        user_turn_rows, user_turn_items = (
+            _tool_output_items_sent_as_user_turns(data, all_messages, input_data)
+            if skip_tool
+            else (frozenset[int](), frozenset[int]())
+        )
         scoped_indices: Final = tuple(
             index
-            for index in scoped_structured_message_indices(
-                all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
+            for index in sorted(
+                {
+                    *scoped_structured_message_indices(
+                        all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
+                    ),
+                    *user_turn_rows,
+                }
             )
             if not _is_textless_tool_row(all_messages[index], texts_by_tool_row.get(index))
         )
@@ -1417,6 +1454,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_system=skip_system,
             skip_tool=skip_tool,
             scan_only=scan_only,
+            user_turn_items=user_turn_items,
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1507,6 +1545,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: bool = False,
         skip_tool: bool = False,
         scan_only: bool = False,
+        user_turn_items: frozenset[int] = frozenset(),
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -1529,7 +1568,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if role_out_of_guardrail_scope(
                     _input_item_role(message),
                     skip_system_message=skip_system,
-                    skip_tool_message=skip_tool,
+                    skip_tool_message=skip_tool and msg_idx not in user_turn_items,
                     scan_only_tool_results=scan_only,
                 ):
                     continue

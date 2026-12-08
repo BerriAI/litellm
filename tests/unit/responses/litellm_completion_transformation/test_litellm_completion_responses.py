@@ -9390,7 +9390,7 @@ def test_memory_for_pairing_tool_outputs_grows_linearly_with_back_to_back_assist
     assert _traced_peak_bytes(large) < 16 * _traced_peak_bytes(small)
 
 
-def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_with_the_tool_name_kept() -> None:
+def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_without_the_tool_name() -> None:
     from litellm.utils import validate_chat_completion_user_messages
 
     chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
@@ -9414,7 +9414,7 @@ def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_c
     )
 
     validate_chat_completion_user_messages(chat_request["messages"])
-    assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference: get_weather]")
+    assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference]")
 
 
 def _shell_call(call_id: str) -> dict[str, object]:

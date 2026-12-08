@@ -1291,6 +1291,28 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2] == tool_result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", [None, "", "call_unknown"], ids=["null", "empty", "answers_no_call"])
+    async def test_skip_tool_message_still_scans_a_tool_output_the_model_receives_as_a_user_turn(
+        self, call_id: str | None
+    ) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+        call_item, output_type = _TOOL_TURNS[0]
+        request: Final = _tool_result_request(call_item, output_type, "real forecast")
+        request["input"] = [
+            *request["input"],
+            {"type": "function_call_output", "call_id": call_id, "output": "card 4111"},
+        ]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert guardrail.seen_texts == [["Weather?", "card 4111"]]
+        assert "card 4111" in guardrail.seen_message_contents[0]
+        assert "real forecast" not in guardrail.seen_message_contents[0]
+        assert result["input"][2]["output"] == "real forecast"
+        assert result["input"][3]["output"] == "card 4111 [GUARDRAILED]"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("call_item", "output_type"), _TOOL_TURNS, ids=["function", "custom"])
     async def test_scan_only_tool_results_sends_only_the_tool_result(
         self, call_item: dict[str, str], output_type: str
@@ -4683,7 +4705,11 @@ class TestOpenAIResponsesHandlerNamespaceTools:
     @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
     async def test_scanning_tools_whose_chat_names_collide_leaves_them_for_the_route_to_judge(self, top_level: bool):
         namespace: Final = "mcp__codex_apps__codex_document_control"
-        long_member: Final = {"type": "function", "name": "_get_document_tool_schemas", "parameters": {"type": "object"}}
+        long_member: Final = {
+            "type": "function",
+            "name": "_get_document_tool_schemas",
+            "parameters": {"type": "object"},
+        }
         shortened: Final = chat_member_name(namespace, long_member["name"])
         colliding: Final = {
             "type": "function",
@@ -7730,7 +7756,6 @@ class TestRefusalPartsReachTextGuardrails:
         )
 
         assert (events[0].delta, events[1].refusal) == (_MASKED_REFUSAL, _MASKED_REFUSAL)
-
 
 
 def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:

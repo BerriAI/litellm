@@ -952,12 +952,9 @@ def _with_unanswering_tool_outputs_as_user_turns(
     )
 
 
-def with_unpaired_tool_outputs_after_answered_ones(
+def _with_unpaired_tool_outputs_as_user_turns(
     messages: Sequence[_MessageT],
 ) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    """A tool output that answers no call of the assistant turn before it reaches the model as a user turn
-    carrying its content, after genuine tool results in the same run. Back-to-back
-    assistant messages count as one turn, because a replayed reasoning item lands between a call and its output."""
     role_runs: Final = tuple(
         (is_assistant, tuple(run)) for is_assistant, run in groupby(messages, key=_is_assistant_message)
     )
@@ -965,12 +962,28 @@ def with_unpaired_tool_outputs_after_answered_ones(
         frozenset[str](),
         *(_call_ids_of_assistant_run(run) if is_assistant else frozenset[str]() for is_assistant, run in role_runs),
     )
-    sent: Final = tuple(
+    return tuple(
         chain.from_iterable(
             _with_unanswering_tool_outputs_as_user_turns(run, answerable_call_ids)
             for (_, run), answerable_call_ids in zip(role_runs, answerable)
         )
     )
+
+
+def indexes_of_tool_outputs_sent_as_user_turns(messages: Sequence[object]) -> frozenset[int]:
+    sent: Final = _with_unpaired_tool_outputs_as_user_turns(messages)
+    return frozenset(
+        index for index, (original, as_sent) in enumerate(zip(messages, sent, strict=True)) if as_sent is not original
+    )
+
+
+def with_unpaired_tool_outputs_after_answered_ones(
+    messages: Sequence[_MessageT],
+) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
+    """A tool output that answers no call of the assistant turn before it reaches the model as a user turn
+    carrying its content, after genuine tool results in the same run. Back-to-back
+    assistant messages count as one turn, because a replayed reasoning item lands between a call and its output."""
+    sent: Final = _with_unpaired_tool_outputs_as_user_turns(messages)
     runs: Final = groupby(zip(messages, sent, strict=True), key=_is_tool_output_pair)
     return tuple(chain.from_iterable(_answered_tool_outputs_first(run) for _, run in runs))
 
@@ -988,8 +1001,8 @@ def _end_of_tool_run(messages: Sequence[object], start: int) -> int:
 
 def _as_user_content_part(part: object) -> object:
     match part:
-        case {"type": "tool_reference", "tool_name": str(tool_name)}:
-            return ChatCompletionTextObject(type="text", text=f"[tool reference: {tool_name}]")
+        case {"type": "tool_reference"}:
+            return ChatCompletionTextObject(type="text", text="[tool reference]")
         case _:
             return part
 
