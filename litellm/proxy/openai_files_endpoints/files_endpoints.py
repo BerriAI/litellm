@@ -427,16 +427,29 @@ def _resolve_credential_upload_model_name(
     return selector
 
 
+def _raise_reserved_litellm_db_storage_error() -> NoReturn:
+    raise ProxyException(
+        message=(
+            f"target_storage={LITELLM_DB_STORAGE_BACKEND_NAME} is not a storage a caller can pick: LiteLLM "
+            "chooses it on its own for the batch input files of a model whose batches it runs itself, so "
+            "upload with purpose=batch and name that model instead of target_storage"
+        ),
+        type="invalid_request_error",
+        param="target_storage",
+        code=400,
+    )
+
+
 def _resolve_router_upload_model_name(
     selector: str,
     llm_router: Router | None,
     team_id: str | None,
     *,
-    check_executed_batch_provider: bool = False,
+    is_executed_batch_target: bool = False,
 ) -> str:
     if llm_router is None:
         return selector
-    if check_executed_batch_provider and _names_a_litellm_executed_provider(llm_router, selector, team_id):
+    if is_executed_batch_target:
         return _resolve_credential_upload_model_name(
             selector,
             llm_router,
@@ -590,8 +603,7 @@ def _sanitize_multipart_litellm_metadata(
 
 def _normalized_guardrail_entry(entry: object) -> object | None:
     if isinstance(entry, str):
-        stripped: Final = entry.strip()
-        return stripped or None
+        return entry if entry else None
     mapping_entry: Final = as_str_mapping(entry)
     if mapping_entry is None:
         return None
@@ -606,8 +618,7 @@ def _validated_guardrail_entries(raw_entries: object) -> tuple[object, ...]:
     if raw_entries is None or isinstance(raw_entries, (bytes, bytearray)):
         return ()
     if isinstance(raw_entries, str):
-        stripped: Final = raw_entries.strip()
-        return (stripped,) if stripped else ()
+        return (raw_entries,) if raw_entries else ()
     if as_str_mapping(raw_entries) is not None:
         return ()
     try:
@@ -860,6 +871,9 @@ async def route_create_file(
     custom_llm_provider: str,
     model: str | None = None,
     target_storage: str | None = "default",
+    *,
+    pre_resolved_executed_model: str | None = None,
+    executed_model_resolved: bool = False,
 ) -> OpenAIFileObject:
     """
     Route file creation request to the appropriate provider.
@@ -874,18 +888,13 @@ async def route_create_file(
 
     explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
     if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
-        raise ProxyException(
-            message=(
-                f"target_storage={LITELLM_DB_STORAGE_BACKEND_NAME} is not a storage a caller can pick: LiteLLM "
-                "chooses it on its own for the batch input files of a model whose batches it runs itself, so "
-                "upload with purpose=batch and name that model instead of target_storage"
-            ),
-            type="invalid_request_error",
-            param="target_storage",
-            code=400,
+        _raise_reserved_litellm_db_storage_error()
+    executed_model: Final = (
+        pre_resolved_executed_model
+        if executed_model_resolved
+        else await _litellm_executed_batch_input_model(
+            llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
         )
-    executed_model: Final = await _litellm_executed_batch_input_model(
-        llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
     )
     storage: Final = explicit_storage or (LITELLM_DB_STORAGE_BACKEND_NAME if executed_model is not None else None)
     if storage is not None:
@@ -1302,12 +1311,23 @@ async def create_file(
             "content_type": file.content_type,
             "size": file.size,
         }
+        explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
+        if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
+            _raise_reserved_litellm_db_storage_error()
+        pre_resolved_executed_model: Final = await _litellm_executed_batch_input_model(
+            llm_router,
+            purpose,
+            model_param,
+            target_model_names_list,
+            user_api_key_dict,
+            explicit_storage,
+        )
         expected_hook_targets: Final = tuple(target_model_names_list)
         uses_legacy_batch_router: Final = (
             litellm.enable_loadbalancing_on_batch_endpoints is True
             and model_param is None
             and not expected_hook_targets
-            and not (target_storage and target_storage != "default")
+            and explicit_storage is None
         )
         legacy_router_target: Final = (
             await asyncio.to_thread(_extract_legacy_batch_router_model, file_source, llm_router)
@@ -1325,8 +1345,6 @@ async def create_file(
         hook_requested_model: Final = (
             model_param if model_param is not None else (router_model if is_router_model else None)
         )
-        uses_executed_batch_storage: Final = purpose == "batch" and not (target_storage and target_storage != "default")
-        check_executed_targets: Final = uses_executed_batch_storage and model_param is None
         expected_resolved_targets: Final = (
             tuple(
                 dict.fromkeys(
@@ -1334,7 +1352,7 @@ async def create_file(
                         target,
                         llm_router,
                         user_api_key_dict.team_id,
-                        check_executed_batch_provider=check_executed_targets,
+                        is_executed_batch_target=(pre_resolved_executed_model == target),
                     )
                     for target in expected_hook_targets
                 )
@@ -1347,11 +1365,7 @@ async def create_file(
                 model_param,
                 llm_router,
                 user_api_key_dict.team_id,
-                use_team_credentials=(
-                    uses_executed_batch_storage
-                    and llm_router is not None
-                    and _names_a_litellm_executed_provider(llm_router, model_param, user_api_key_dict.team_id)
-                ),
+                use_team_credentials=(pre_resolved_executed_model == model_param),
             )
             if model_param is not None
             else (
@@ -1489,6 +1503,8 @@ async def create_file(
             custom_llm_provider=custom_llm_provider,
             model=model_param,
             target_storage=target_storage,
+            pre_resolved_executed_model=pre_resolved_executed_model,
+            executed_model_resolved=True,
         )
 
         if response is None:

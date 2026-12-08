@@ -6378,7 +6378,7 @@ def test_batch_upload_guardrail_not_bypassed_when_pre_call_hook_populates_data_m
         "callbacks",
         [
             MetadataMutatingHook(),
-            KeyScopedRedactor(guardrail_name="key-redactor", default_on=False),
+            KeyScopedRedactor(guardrail_name="key-redactor ", default_on=False),
         ],
     )
     ProxyLogging._callback_capabilities_cache.clear()
@@ -6406,7 +6406,7 @@ def test_batch_upload_guardrail_not_bypassed_when_pre_call_hook_populates_data_m
             api_key="<PROXY_KEY>",
             user_role=LitellmUserRoles.PROXY_ADMIN,
             user_id="test-user",
-            metadata={"guardrails": ["key-redactor"]},
+            metadata={"guardrails": ["key-redactor "]},
         ),
     )
 
@@ -7221,6 +7221,112 @@ def test_create_file_explicit_model_hook_matches_credential_destination_when_gro
     assert seen == [("group-a", selector)]
     assert "uploads to group-a are prohibited" in response.text
     assert route_a.call_count == 0
+
+
+@respx.mock
+def test_create_file_hosted_vllm_alias_target_matches_probe_routing_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.openai_files_endpoints.files_endpoints as fe
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+
+    vllm_alias_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "self-hosted",
+                "litellm_params": {
+                    "model": "hosted_vllm/qwen",
+                    "api_key": "<VLLM_KEY>",
+                    "api_base": "http://vllm.test/v1",
+                },
+                "model_info": {"id": "self-hosted-id"},
+            },
+            {
+                "model_name": "external",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "<EXT_KEY>",
+                    "api_base": "https://external.example/v1",
+                },
+                "model_info": {"id": "external-id"},
+            },
+        ],
+        model_group_alias={"self-hosted": "external"},
+    )
+    seen_targets: list[tuple[object, object]] = []
+    dispatched: list[tuple[object, object]] = []
+
+    class DenyExternalHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_targets.append((data.get("target_model_names"), data.get("requested_target_model_names")))
+            if "external" in (data.get("target_model_names") or ()):
+                return "uploads to external are prohibited"
+
+    async def fake_route_create_file(**kwargs):
+        dispatched.append((kwargs.get("pre_resolved_executed_model"), kwargs.get("executed_model_resolved")))
+        return OpenAIFileObject(
+            id="file-self-hosted",
+            object="file",
+            bytes=0,
+            created_at=1234567890,
+            filename="batch.jsonl",
+            purpose="batch",
+            status="uploaded",
+        )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", vllm_alias_router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    setup_proxy_logging_object(monkeypatch, vllm_alias_router)
+    monkeypatch.setattr(litellm, "callbacks", [DenyExternalHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="<PROXY_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    probe_route: Final = respx.get("http://vllm.test/v1/files").mock(
+        side_effect=[
+            httpx.Response(200, json={"object": "list", "data": []}),
+            httpx.Response(404, json={"detail": "Not Found"}),
+        ]
+    )
+    external_upload_route: Final = respx.post("https://external.example/v1/files").mock(
+        return_value=httpx.Response(200, json={"id": "file-never"})
+    )
+
+    try:
+        denied_when_files_api_present: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data={"purpose": "batch", "target_model_names": "self-hosted"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert denied_when_files_api_present.status_code == 400, denied_when_files_api_present.text
+        assert "uploads to external are prohibited" in denied_when_files_api_present.text
+        assert seen_targets == [(["external"], ["self-hosted"])]
+        assert dispatched == []
+        assert external_upload_route.call_count == 0
+        assert probe_route.call_count == 1
+
+        allowed_when_kept_locally: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data={"purpose": "batch", "target_model_names": "self-hosted"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert allowed_when_kept_locally.status_code == 200, allowed_when_kept_locally.text
+    assert seen_targets == [(["external"], ["self-hosted"]), (["self-hosted"], ["self-hosted"])]
+    assert dispatched == [("self-hosted", True)]
+    assert probe_route.call_count == 2
+    assert external_upload_route.call_count == 0
 
 
 def test_create_file_non_batch_over_max_file_size_mb_rejected_before_forwarding(monkeypatch, llm_router: Router):
