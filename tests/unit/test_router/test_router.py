@@ -5915,6 +5915,64 @@ def test_the_lower_wildcard_order_serves_a_team_and_its_own_wins_a_tie(
 
 
 @pytest.mark.parametrize(
+    ("shared_members", "paused", "error", "expected"),
+    [
+        pytest.param(
+            1,
+            True,
+            litellm.InternalServerError(message="boom", model="gemini", llm_provider="openai"),
+            (litellm.InternalServerError, "LiteLLM Retried: 2 times"),
+            id="a-server-error-is-retried",
+        ),
+        pytest.param(
+            2,
+            False,
+            litellm.AuthenticationError(message="bad key", model="gemini", llm_provider="openai"),
+            (litellm.AuthenticationError, "bad key"),
+            id="an-authentication-error-is-raised-as-it-is",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_teams_failed_chat_call_is_retried_as_its_own_route_when_the_ordered_proxy_wide_wildcard_refuses_chat(
+    shared_members: int, paused: bool, error: Exception, expected: tuple[type[Exception], str]
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/*", "api_key": "k"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": "or/*"},
+            },
+            *(
+                {
+                    "model_name": "or/google/*",
+                    "litellm_params": {"model": "openai/*", "api_key": "k"},
+                    "model_info": {
+                        "id": f"shared-{index}",
+                        "blocked": paused,
+                        "wildcard_order": 1,
+                        "enforce_supported_endpoints": True,
+                        "supported_endpoints": ["/v1/embeddings"],
+                    },
+                }
+                for index in range(shared_members)
+            ),
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with pytest.raises(expected[0], match=expected[1]):
+        await router.acompletion(
+            model="or/google/gemini",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_team_id": "team-a"},
+            mock_response=error,
+        )
+
+
+@pytest.mark.parametrize(
     ("routes", "expected_ids"),
     [
         pytest.param(

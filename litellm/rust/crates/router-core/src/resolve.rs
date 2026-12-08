@@ -32,6 +32,9 @@ pub struct Caller<'a> {
     pub allowed_models: &'a [String],
     /// The endpoint the pick runs under (`endpoint_selection`), which deployments may refuse.
     pub endpoint: Option<&'a str>,
+    /// The request's endpoint where a count leaves `endpoint` out, so the count ranks a team's
+    /// wildcard against the proxy-wide one as the attempt does.
+    pub ranking_endpoint: Option<&'a str>,
     /// The model `endpoint_selection` was given: the name an endpoint refusal reads.
     pub requested: &'a str,
     /// `f"{provider}/{model}"`, the spelling `PatternMatchRouter.get_pattern` tries when no
@@ -316,6 +319,7 @@ pub fn routable(
         proxy_admin: request.proxy_admin,
         allowed_models: &request.allowed_models,
         endpoint: request.endpoint.as_deref(),
+        ranking_endpoint: None,
         requested: &request.model,
         wildcard_request: request.wildcard_request.as_deref().filter(|_| {
             wildcard_name(registry, &request.model, false, request.team_id.as_deref()).is_some()
@@ -413,8 +417,12 @@ pub fn resolve_request(
                 .find(|(_, deployments)| !deployments.is_empty())
         });
         let proxy_wide = wildcard_route(registry, model, caller.wildcard_request);
+        let ranking = Caller {
+            endpoint: caller.endpoint.or(caller.ranking_endpoint),
+            ..caller
+        };
         let eligible = |route: Vec<Arc<Deployment>>| {
-            filter_reserved_deployments(model, route, caller, now).unwrap_or_default()
+            filter_reserved_deployments(model, route, ranking, now).unwrap_or_default()
         };
         let overriding = team_owned.as_ref().zip(proxy_wide.as_ref()).and_then(
             |((_, team), (pattern, shared))| {
@@ -953,6 +961,37 @@ mod tests {
             None,
             None,
             "2026-01-01T09:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(ids(resolution.unwrap()), [served_by]);
+    }
+
+    #[rstest]
+    #[case::refusing_the_requests_endpoint(&["/v1/embeddings"], "team")]
+    #[case::serving_the_requests_endpoint(&["/v1/chat/completions"], "shared")]
+    fn a_count_ranks_a_proxy_wide_wildcard_order_by_the_requests_endpoint(
+        #[case] supported_endpoints: &[&str],
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "wildcard_order": 1, "enforce_supported_endpoints": true,
+                            "supported_endpoints": supported_endpoints}},
+        ]));
+        let counting = Caller {
+            team_id: Some("T"),
+            ranking_endpoint: Some("/v1/chat/completions"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "or/google/gemini",
+            false,
+            counting,
+            None,
+            None,
+            Timestamp::now(),
         );
         assert_eq!(ids(resolution.unwrap()), [served_by]);
     }
