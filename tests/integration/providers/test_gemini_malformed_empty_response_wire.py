@@ -23,6 +23,8 @@ _MODEL_PATH: Final = f"/v1/projects/{_PROJECT}/locations/{_LOCATION}/publishers/
 _ANSWER: Final = "Paris is sunny today."
 _THOUGHT: Final = "The user wants the weather, so I should call the lookup tool."
 _TOOL_NAME: Final = "lookup_weather"
+_RESPONSE_ID: Final = "gemini-wire-response"
+_REQUEST_ID: Final = "gemini-wire-request"
 _TOOL_ARGUMENTS: Final[Mapping[str, JsonValue]] = MappingProxyType({"city": "Paris"})
 _TAG: Final = re.compile(r"<scenario ([a-z0-9-]+)>")
 _SPEND_QUERY: Final = (
@@ -59,7 +61,11 @@ class _Upstream:
 
     def body(self) -> bytes:
         return json.dumps(
-            {"candidates": [dict(c) for c in self.candidates], "usageMetadata": dict(self.usage)}
+            {
+                "responseId": _RESPONSE_ID,
+                "candidates": [dict(c) for c in self.candidates],
+                "usageMetadata": dict(self.usage),
+            }
         ).encode()
 
     def prompt(self) -> str:
@@ -143,7 +149,7 @@ def _respond(request: Request) -> Reply:
     upstream: Final = _UPSTREAMS.get(found.group(1)) if found is not None else None
     if upstream is None or ":generateContent" not in request.target:
         return Reply(status=404, body=json.dumps({"error": f"no scenario for {request.target}"}).encode())
-    return Reply(body=upstream.body())
+    return Reply(body=upstream.body(), headers={"x-goog-request-id": _REQUEST_ID, "retry-after": "7"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,10 +230,20 @@ def _assert_server_error_naming(response: httpx.Response, native_finish_reason: 
         *(pytest.param(upstream, "chat", id=f"{upstream.tag}-chat") for upstream in _EMPTY_MALFORMED[1:]),
     ),
 )
-def test_regression_malformed_empty_candidate_is_a_server_error_naming_the_native_finish_reason(
+def test_regression_malformed_empty_candidate_is_a_server_error_with_provider_details(
     rig: _Rig, upstream: _Upstream, endpoint: Endpoint, provider: Provider
 ) -> None:
-    _assert_server_error_naming(_send(rig, endpoint, provider, upstream), upstream.native_finish_reason)
+    response: Final = _send(rig, endpoint, provider, upstream)
+    _assert_server_error_naming(response, upstream.native_finish_reason)
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    error: Final = JSON_OBJECT.validate_python(payload["error"])
+    assert error["provider_specific_fields"] == {
+        "native_finish_reason": upstream.native_finish_reason,
+        "response_id": _RESPONSE_ID,
+        "request_id": _REQUEST_ID,
+    }
+    assert "x-goog-request-id" not in response.headers
+    assert "retry-after" not in response.headers
 
 
 @pytest.mark.parametrize("provider", _PROVIDERS)
