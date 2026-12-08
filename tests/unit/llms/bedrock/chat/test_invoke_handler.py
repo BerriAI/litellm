@@ -16,6 +16,7 @@ import pytest
 import litellm
 from litellm import AmazonInvokeConfig
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -2885,3 +2886,82 @@ async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose(
     await anext(stream)
     await aclose_if_supported(stream)
     assert source_closed.is_set()
+
+
+class _LoggedCall(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Future[Mapping[str, object]]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.logged.done():
+            self.logged.set_result(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "served_url"),
+    [
+        pytest.param(
+            {
+                "model": "bedrock/amazon.nova-pro-v1:0",
+                "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/amazon\.nova-pro-v1%3A0/converse-stream",
+            id="aws-host-over-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us-east-1/amazon.nova-pro-v1:0",
+                "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/arn[^/]+/converse-stream",
+            id="model-id-arn-region-over-the-model-path-region",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
+    deployment: Mapping[str, str], served_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    callback: Final = _LoggedCall()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    served: Final[list[str]] = []
+    events: Final = b"".join(
+        (
+            _converse_event_frame("messageStart", {"role": "assistant"}),
+            _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            _converse_event_frame(
+                "metadata", {"usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}, "metrics": {}}
+            ),
+        )
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        served.append(str(request.url))
+        return httpx.Response(200, content=events, headers=_event_stream_headers())
+
+    stream: Final = await litellm.acompletion(
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        **deployment,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+    logged: Final = await asyncio.wait_for(callback.logged, timeout=10)
+    price: Final = litellm.model_cost["bedrock/eu-west-2/amazon.nova-pro-v1:0"]
+
+    assert text == "hi"
+    assert [url for url in served if re.fullmatch(served_url, url)] == served
+    assert logged["response_cost"] == pytest.approx(
+        1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
+    )
