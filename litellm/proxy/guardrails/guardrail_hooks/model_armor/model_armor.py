@@ -822,7 +822,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             metadata.get("_model_armor_response"),
             self._build_logging_response(armor_response),
         )
-        metadata["_model_armor_status"] = "blocked" if blocked else "success"
+        metadata["_model_armor_status"] = (
+            "blocked" if blocked or metadata.get("_model_armor_status") == "blocked" else "success"
+        )
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         if blocked:
             raise HTTPException(
