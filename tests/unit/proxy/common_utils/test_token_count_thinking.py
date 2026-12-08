@@ -1,5 +1,5 @@
-import time
-from collections.abc import Mapping
+import itertools
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -171,16 +171,17 @@ def test_a_native_responses_count_reads_only_the_fields_the_host_reads_on_its_re
 _UNMATCHED_NESTED_DROPS: Final = tuple(f"extra_body.unused_{index}" for index in range(2_000))
 
 
-@pytest.mark.parametrize(
-    ("additional_drop_params", "expected"),
-    [
-        (_UNMATCHED_NESTED_DROPS, False),
-        ((*_UNMATCHED_NESTED_DROPS, "extra_body.chat_template_kwargs"), True),
-    ],
-)
-def test_a_chat_count_applies_thousands_of_nested_drop_paths_to_a_large_body_quickly(
-    additional_drop_params: tuple[str, ...], expected: bool
-) -> None:
+class _DeepCopyCountingTurn:
+    def __init__(self, copies: Iterator[int]) -> None:
+        self._copies: Final = copies
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_DeepCopyCountingTurn":
+        next(self._copies)
+        return self
+
+
+def _thinking_and_body_copies(additional_drop_params: tuple[str, ...]) -> tuple[bool, int]:
+    copies: Final = itertools.count()
     deployment: Final = CountedDeployment(
         model="deepseek-ai/DeepSeek-V4.1-Flash",
         custom_llm_provider="together_ai",
@@ -199,18 +200,23 @@ def test_a_chat_count_applies_thousands_of_nested_drop_paths_to_a_large_body_qui
         params={
             "extra_body": {
                 "chat_template_kwargs": {"thinking": False},
-                "history": [{"turn": index} for index in range(10_000)],
+                "history": [_DeepCopyCountingTurn(copies)],
             }
         }
     )
-
-    thinks(ChatCount(params={}), deployment)
-    started: Final = time.perf_counter()
     counted_as_thinking: Final = thinks(request, deployment)
-    elapsed_seconds: Final = time.perf_counter() - started
+    return counted_as_thinking, next(copies)
 
-    assert counted_as_thinking is expected
-    assert elapsed_seconds < 5
+
+@pytest.mark.parametrize(("matched_drops", "expected"), [((), False), (("extra_body.chat_template_kwargs",), True)])
+def test_a_chat_count_copies_the_body_as_often_with_thousands_of_nested_drop_paths_as_with_one(
+    matched_drops: tuple[str, ...], expected: bool
+) -> None:
+    with_one_path: Final = _thinking_and_body_copies((*_UNMATCHED_NESTED_DROPS[:1], *matched_drops))
+    with_thousands: Final = _thinking_and_body_copies((*_UNMATCHED_NESTED_DROPS, *matched_drops))
+
+    assert with_thousands[0] is expected
+    assert with_thousands == with_one_path
 
 
 def _counted_deployment(model: str, custom_llm_provider: str, *, thinks_by_default: bool) -> CountedDeployment:

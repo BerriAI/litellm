@@ -10,7 +10,6 @@ import json
 import logging
 import socket
 import threading
-import time
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
@@ -10566,8 +10565,7 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
 
 
-def _slow_v41_deployment() -> CountedDeployment:
-    time.sleep(0.5)
+def _v41_deployment() -> CountedDeployment:
     return CountedDeployment(
         model="deepseek-v4-1-flash-1017",
         custom_llm_provider="mistral",
@@ -10584,48 +10582,44 @@ def _slow_v41_deployment() -> CountedDeployment:
     )
 
 
-async def _thinking_state(settings: TokenCountSettings) -> object:
-    return await _thinks_when_counted(settings, lambda: ChatCount(params={}), _slow_v41_deployment)
+async def _thinking_state(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
+    return await _thinks_when_counted(settings, lambda: ChatCount(params={}), deployment)
 
 
-async def _sent_effort_counter(settings: TokenCountSettings) -> object:
+async def _sent_effort_counter(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
     counter: Final = MistralTokenCounter()
     sent: Final = await _counter_with_sent_effort(
-        counter, settings, lambda: ChatCount(params={"reasoning_effort": "high"}), _slow_v41_deployment
+        counter, settings, lambda: ChatCount(params={"reasoning_effort": "high"}), deployment
     )
     return sent is not counter
 
 
 @pytest.mark.parametrize("resolve", [_thinking_state, _sent_effort_counter])
-def test_a_count_resolves_what_the_host_gets_without_stalling_other_requests_or_their_executor(
-    resolve: Callable[[TokenCountSettings], Coroutine[object, object, object]],
+def test_a_count_resolves_what_the_host_gets_without_holding_the_event_loop_or_the_default_executor(
+    resolve: Callable[[TokenCountSettings, Callable[[], CountedDeployment]], Coroutine[object, object, object]],
 ) -> None:
     settings: Final = TokenCountSettings(
         framing=None,
         count_model=None,
         thinking=ThinkingFraming(thinking=24, not_thinking=0, thinks_by_default=True),
     )
+    count_started: Final = threading.Event()
+    release_count: Final = threading.Event()
 
-    async def other_request() -> float:
-        await asyncio.sleep(0.05)
-        return time.perf_counter()
+    def held_v41_deployment() -> CountedDeployment:
+        count_started.set()
+        release_count.wait(timeout=30)
+        return _v41_deployment()
 
-    async def chat_request_on_the_default_executor() -> float:
-        await asyncio.sleep(0.05)
-        return await asyncio.get_running_loop().run_in_executor(None, time.perf_counter)
-
-    async def count_beside_other_requests_on_a_one_thread_default_pool() -> tuple[object, float, float]:
-        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
-        started: Final = time.perf_counter()
-        resolved, other_request_done, chat_request_done = await asyncio.gather(
-            resolve(settings), other_request(), chat_request_on_the_default_executor()
+    async def count_beside_a_chat_job_on_a_one_thread_default_pool() -> tuple[object, bool, bool]:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        count: Final = asyncio.ensure_future(resolve(settings, held_v41_deployment))
+        chat_job_ran_while_the_count_was_held: Final = await loop.run_in_executor(
+            None, lambda: count_started.wait(timeout=30) and not release_count.is_set()
         )
-        return resolved, other_request_done - started, chat_request_done - started
+        loop_ran_while_the_count_was_held: Final = not count.done()
+        release_count.set()
+        return await count, chat_job_ran_while_the_count_was_held, loop_ran_while_the_count_was_held
 
-    resolved, other_request_wait, chat_request_wait = asyncio.run(
-        count_beside_other_requests_on_a_one_thread_default_pool()
-    )
-
-    assert resolved is True
-    assert other_request_wait < 0.4
-    assert chat_request_wait < 0.4
+    assert asyncio.run(count_beside_a_chat_job_on_a_one_thread_default_pool()) == (True, True, True)
