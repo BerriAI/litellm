@@ -176,32 +176,35 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsGuardrailConfigModel
 
 
-_BOOL_SETTING_STRINGS: Final[Mapping[str, bool]] = MappingProxyType(
-    {"true": True, "yes": True, "on": True, "1": True, "false": False, "no": False, "off": False, "0": False}
-)
-
-
 def _parse_bool_setting(name: str, value: object) -> bool:
-    """Read an on/off setting strictly, because the dashboard and Pydantic extras can pass any type through.
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, str):
+        from litellm.secret_managers.main import str_to_bool
 
-    Accepts a bool, None (unset, read as false), the integers 1 and 0, or one of the strings in
-    ``_BOOL_SETTING_STRINGS`` in any letter case. Anything else raises, naming the setting and the value's type but
-    never the value itself.
-    """
-    match value:
-        case bool():
-            return value
-        case None:
-            return False
-        case int() if value in (0, 1):
-            return value == 1
-        case str() if (parsed := _BOOL_SETTING_STRINGS.get(value.strip().lower())) is not None:
+        parsed: Final = str_to_bool(value)
+        if parsed is not None:
             return parsed
-        case _:
-            raise ValueError(
-                f"PANW Prisma AIRS: {name} must be true or false, 1 or 0, or one of the strings yes, no, on, off, "
-                f"1, and 0, but got a value of type {type(value).__name__}"
-            )
+    raise ValueError(f"PANW Prisma AIRS: {name} must be true or false, got {value!r}")
+
+
+_MASK_SETTING: Final = TypeAdapter(bool)
+
+
+def _parse_mask_setting(name: str, value: object) -> bool:
+    if value is None:
+        return False
+    try:
+        return _MASK_SETTING.validate_python(value)
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "PANW Prisma AIRS: %s must be true or false but got a value of type %s, so masking stays off for it",
+            name,
+            type(value).__name__,
+        )
+        return False
 
 
 class PanwPrismaAirsHandler(CustomGuardrail):
@@ -253,13 +256,13 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     ):
         """Initialize PANW Prisma AIRS guardrail handler."""
 
-        # Masking configuration - mask_on_block enables both for backwards compatibility.
-        self.mask_on_block = _parse_bool_setting("mask_on_block", mask_on_block)
+        # Masking configuration - mask_on_block enables both for backwards compatibility
+        self.mask_on_block = _parse_mask_setting("mask_on_block", mask_on_block)
         _mask_request_content: Final = (
-            _parse_bool_setting("mask_request_content", mask_request_content) or self.mask_on_block
+            _parse_mask_setting("mask_request_content", mask_request_content) or self.mask_on_block
         )
         _mask_response_content: Final = (
-            _parse_bool_setting("mask_response_content", mask_response_content) or self.mask_on_block
+            _parse_mask_setting("mask_response_content", mask_response_content) or self.mask_on_block
         )
 
         # Initialize parent CustomGuardrail with masking flags
