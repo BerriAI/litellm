@@ -3092,18 +3092,19 @@ async def call_gateway_native_tool(
     from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
 
     start_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
-    request_data: Final = {"name": name, "arguments": dict(logged_arguments)}
+    called: Final = {"name": name, "arguments": dict(logged_arguments), "litellm_call_id": str(uuid.uuid4())}
     logging_obj, _ = function_setup(
         original_function=CallTypes.call_mcp_tool.value,
         rules_obj=Rules(),
         start_time=start_time,
         **await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
-            data={**request_data, "litellm_call_id": str(uuid.uuid4())},
+            data=dict(called),
             request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
             user_api_key_dict=user_api_key_auth,
             proxy_config=proxy_config,
         ),
     )
+    request_data: Final = {**called, "litellm_logging_obj": logging_obj}
     logging_obj.model = f"MCP: {name}"
     logging_obj.model_call_details["model"] = f"MCP: {name}"
     logging_obj.model_call_details["mcp_tool_call_metadata"] = StandardLoggingMCPToolCall(

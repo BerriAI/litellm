@@ -479,13 +479,9 @@ def _visibility_change(
     return None if existing is not None and existing.visibility == requested.value else requested
 
 
-async def list_visible(
-    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, *, offset: int = 0, mine: bool = False
+async def _page_of(
+    prisma_client: "PrismaClient", where: Mapping[str, object] | None, viewer: Viewer, offset: int
 ) -> ArtifactPage:
-    """One page of the artifacts the viewer can open, newest first, or only the viewer's own with ``mine``."""
-    where: Final = (
-        {"user_id": viewer.user_id} if mine else _listed_for(viewer, await sharing_for(prisma_client, settings))
-    )
     rows: Final = await _table(prisma_client).find_many(
         where=where,
         include=_WITH_SHARES,
@@ -497,6 +493,18 @@ async def list_visible(
         artifacts=tuple(_as_artifact(row, viewer) for row in rows[:MAX_LISTED_ARTIFACTS]),
         has_more=len(rows) > MAX_LISTED_ARTIFACTS,
     )
+
+
+async def list_own(prisma_client: "PrismaClient", viewer: Viewer, *, offset: int = 0) -> ArtifactPage:
+    """One page of the artifacts the viewer published, newest first."""
+    return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset)
+
+
+async def list_visible(
+    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0
+) -> ArtifactPage:
+    """One page of the artifacts the viewer can open, newest first."""
+    return await _page_of(prisma_client, _listed_for(viewer, sharing), viewer, offset)
 
 
 async def opened(

@@ -175,6 +175,25 @@ async def test_a_tool_call_closes_the_log_entry_its_pre_call_hook_was_given(
 
 
 @pytest.mark.asyncio
+async def test_each_refused_call_is_reported_as_a_failure_under_its_own_call_id(prisma, monkeypatch):
+    """The spend log keys a failure row on the call id it is given. Refused calls reported without one all
+    landed on the same row, so only the first of them was kept."""
+    reported = []
+
+    async def recording_hook(request_data, **_):
+        reported.append(request_data)
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", recording_hook)
+
+    await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
+    await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
+
+    first, second = reported
+    assert first["litellm_call_id"] and first["litellm_call_id"] != second["litellm_call_id"]
+    assert first["litellm_logging_obj"].model == "MCP: delete_artifact"
+
+
+@pytest.mark.asyncio
 async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma, monkeypatch):
     entries = []
 

@@ -197,7 +197,7 @@ async def _run(
                 else _result(_listed(published).model_dump_json())
             )
         case _ListArguments():
-            page: Final = await service.list_visible(prisma_client, settings, viewer, offset=call.offset, mine=True)
+            page: Final = await service.list_own(prisma_client, viewer, offset=call.offset)
             return _result(
                 _ArtifactListing(
                     artifacts=tuple(_listed(artifact) for artifact in page.artifacts), has_more=page.has_more

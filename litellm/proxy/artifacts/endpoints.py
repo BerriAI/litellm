@@ -80,8 +80,8 @@ async def list_artifacts(
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows."""
     prisma_client, settings = _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
-    page: Final = await service.list_visible(prisma_client, settings, viewer, offset=offset)
     sharing: Final = await service.sharing_for(prisma_client, settings)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset)
     return ArtifactListResponse(
         artifacts=page.artifacts,
         has_more=page.has_more,

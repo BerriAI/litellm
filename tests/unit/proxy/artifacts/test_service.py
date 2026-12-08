@@ -60,8 +60,13 @@ async def _page(
     return None if opened is None else opened.html
 
 
-async def _titles(prisma: SimpleNamespace, viewer: Viewer, **options: object) -> list[str]:
-    return sorted(a.title for a in (await service.list_visible(prisma, db_settings(), viewer, **options)).artifacts)
+async def _visible(prisma: SimpleNamespace, viewer: Viewer, offset: int = 0) -> service.ArtifactPage:
+    sharing = await service.sharing_for(prisma, db_settings())
+    return await service.list_visible(prisma, viewer, sharing, offset=offset)
+
+
+async def _titles(prisma: SimpleNamespace, viewer: Viewer) -> list[str]:
+    return sorted(a.title for a in (await _visible(prisma, viewer)).artifacts)
 
 
 def _keep_organizations_apart(prisma: SimpleNamespace) -> None:
@@ -223,7 +228,7 @@ async def test_listing_shows_own_and_shared_artifacts_and_the_tools_can_ask_for_
     await _publish(prisma, TEAMMATE, title="not shared")
 
     assert await _titles(prisma, OWNER) == ["from a teammate", "mine"]
-    assert await _titles(prisma, OWNER, mine=True) == ["mine"]
+    assert [a.title for a in (await service.list_own(prisma, OWNER)).artifacts] == ["mine"]
     assert await _titles(prisma, ADMIN) == ["from a teammate", "mine", "not shared"]
 
 
@@ -234,8 +239,8 @@ async def test_listing_pages_through_more_artifacts_than_one_page_holds(monkeypa
     for title in ("a", "b", "c"):
         await _publish(prisma, title=title)
 
-    first = await service.list_visible(prisma, db_settings(), OWNER)
-    second = await service.list_visible(prisma, db_settings(), OWNER, offset=2)
+    first = await _visible(prisma, OWNER)
+    second = await _visible(prisma, OWNER, offset=2)
 
     assert ([a.title for a in first.artifacts], first.has_more) == (["a", "b"], True)
     assert ([a.title for a in second.artifacts], second.has_more) == (["c"], False)
