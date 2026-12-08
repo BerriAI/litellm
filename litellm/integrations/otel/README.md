@@ -320,13 +320,18 @@ nothing here imports outside it:
   or as a string under the top-level `environment_variables` in `config.yaml`.
   That YAML value replaces the process value at startup. The default is empty, and
   the setting accepts the same datastore names and aliases listed above. Unknown
-  names are logged and ignored. It applies to generic OTLP and vendor presets, and
-  keeps request, auth, route, cache phase, and model spans under the default full
-  scope. It only filters LiteLLM service calls, not third-party instrumentation.
+  names are logged and ignored. Restart the proxy to apply changes. The setting
+  applies to LiteLLM-managed OTel v2 operator exporters, including generic OTLP
+  and vendor presets. It filters LiteLLM datastore service calls, not third-party
+  instrumentation, legacy OTel v1, or caller-supplied tracer providers. Request,
+  auth, route, cache phase, and model spans are kept under the default full scope.
   To also suppress standalone LiteLLM service and job traces, set
   `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`. Tenant exclusions still apply
   separately. If an operator and a tenant export to the same account, the account
-  can still receive one tenant-authorized copy of a span the operator excludes.
+  can still receive one copy of a span the operator excludes if tenant routing
+  allows it. Tenant exclusions still identify datastores by span attributes, so
+  this can happen even when both exclude the datastore if SDK limits drop or
+  truncate the identifying attributes.
 - [`baggage.py`](./model/baggage.py) — the single definition of which request-identity
   values are promoted into Baggage (so child spans inherit them) and under which
   attribute keys. A team or key destination can list extra `requester_metadata.<key>`

@@ -1019,10 +1019,10 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         drain_pool: _DrainPool | None = None,
         langfuse_mapped: bool = True,
         *,
-        operator_excluded_db_systems: frozenset[str] = frozenset(),
+        operator_datastore_sinks: "Mapping[str, Mapping[_SinkKey, OtelSpanScope]]" = MappingProxyType({}),
     ) -> None:
         self._operator_sinks: Final = operator_sinks
-        self._operator_excluded_db_systems: Final = operator_excluded_db_systems
+        self._operator_datastore_sinks: Final = operator_datastore_sinks
         self._langfuse_mapped: Final = langfuse_mapped
         self._excluded_db_systems: Final = excluded_db_systems
         self._default_capture: Final = default_capture
@@ -1236,12 +1236,12 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         sink: Final = _sink_key(destination.endpoint, destination.headers)
         if destination.callback_name in suppressed or sink is None:
             return False
-        operator_scope: Final = self._operator_sinks.get(sink)
-        return (
-            operator_scope is not None
-            and _in_scope(span, operator_scope)
-            and not _operator_excludes_datastore(span, self._operator_excluded_db_systems)
+        system: Final = ending_datastore_for(span.context) if self._operator_datastore_sinks else None
+        sinks: Final = (
+            self._operator_datastore_sinks.get(system, self._operator_sinks) if system else self._operator_sinks
         )
+        operator_scope: Final = sinks.get(sink)
+        return operator_scope is not None and _in_scope(span, operator_scope)
 
     def shutdown(self) -> None:
         """Close every destination processor, once the spans in flight have landed.
@@ -1918,6 +1918,12 @@ class _RequestExclusionSampler(Sampler):
         return f"RequestExclusion({self.delegate.get_description()})"
 
 
+class _OperatorTracerProvider(TracerProvider):
+    def __init__(self, config: OpenTelemetryV2Config, excluded_db_systems: frozenset[str]) -> None:
+        super().__init__(resource=build_resource(config))
+        self.excluded_db_systems: Final = excluded_db_systems
+
+
 def build_tracer_provider(
     config: OpenTelemetryV2Config,
     exporter: SpanExporter | None = None,
@@ -1955,7 +1961,14 @@ def build_tracer_provider(
     prints only under ``console_default``, which the ``otel`` callback passes: a
     vendor preset or the proxy's background global logger was never asked to print.
     """
-    provider: Final = TracerProvider(resource=build_resource(config))
+    excluded_db_systems: Final[frozenset[str]] = (
+        operator_excluded_db_systems_from_env() if tenant_overrides and exporter is None else frozenset()
+    )
+    provider: Final = (
+        _OperatorTracerProvider(config, excluded_db_systems)
+        if tenant_overrides and exporter is None
+        else TracerProvider(resource=build_resource(config))
+    )
     provider.sampler = _RequestExclusionSampler(provider.sampler)
     if baggage_processor is None:
         baggage_processor = LiteLLMBaggageSpanProcessor(allowed_keys=config.baggage_promoted_keys)
@@ -1966,9 +1979,6 @@ def build_tracer_provider(
         provider.add_span_processor(_processor_for(exporter, use_simple_processor))
         return provider
 
-    excluded_db_systems: Final[frozenset[str]] = (
-        operator_excluded_db_systems_from_env() if tenant_overrides else frozenset()
-    )
     langfuse_mapped: Final = _maps_langfuse(config)
     # ``config._normalize`` guarantees at least one spec (it folds the top-level
     # ``exporter``/``endpoint``/``headers`` fields in when ``exporters`` is empty).
@@ -2011,31 +2021,42 @@ _FAN_OUT_ATTACH_LOCK: Final = threading.Lock()
 
 
 def attach_tenant_fan_out(
-    provider: TracerProvider, *configs: OpenTelemetryV2Config, excluded_db_systems: frozenset[str] = frozenset()
+    provider: TracerProvider,
+    *configs: OpenTelemetryV2Config,
+    excluded_db_systems: frozenset[str] = frozenset(),
+    other_operators: Sequence[tuple[TracerProvider, OpenTelemetryV2Config]] = (),
 ) -> None:
     """Give ``provider`` the fan-out that delivers spans to key/team destinations.
 
     Called on the one provider published as the OTel global, and idempotent so a
     second publish (a test, a re-initialized proxy) cannot double-export. Concurrent
     first calls (requests racing to anchor before any publish) serialize on one lock
-    so exactly one fan-out lands. ``configs`` name the operator's own exporters, one
-    config per v2 logger since each keeps its own provider and still writes its
-    account, so an additive destination pointing at any of them is delivered once
-    rather than twice. The first is the config of the logger that owns ``provider``,
-    whose model calls the fan-out carries. ``excluded_db_systems`` only filters what
-    the fan-out delivers, never the operator's own exporters.
+    so exactly one fan-out lands. ``configs`` name the exporters on ``provider``;
+    ``other_operators`` pair each sibling logger's provider and config. Dedup uses
+    each provider's effective policy even if the environment has since changed.
+    ``excluded_db_systems`` filters tenant delivery, never operator exporters.
     """
     with _FAN_OUT_ATTACH_LOCK:
         if any(isinstance(processor, TenantFanOutSpanProcessor) for processor in _attached_processors(provider)):
             return
+        operators: Final = (*((provider, config) for config in configs), *other_operators)
+        operator_configs: Final = tuple(config for _, config in operators)
+        policies: Final[tuple[tuple[OpenTelemetryV2Config, frozenset[str]], ...]] = tuple(
+            (config, source.excluded_db_systems if isinstance(source, _OperatorTracerProvider) else frozenset())
+            for source, config in operators
+        )
+        systems: Final = frozenset[str]().union(*(policy for _, policy in policies))
         provider.add_span_processor(
             TenantFanOutSpanProcessor(
-                operator_sinks=operator_sink_scopes(*configs),
-                operator_excluded_db_systems=operator_excluded_db_systems_from_env(),
+                operator_sinks=operator_sink_scopes(*operator_configs),
+                operator_datastore_sinks={
+                    system: operator_sink_scopes(*(config for config, policy in policies if system not in policy))
+                    for system in systems
+                },
                 excluded_db_systems=excluded_db_systems,
-                default_capture=_operator_capture_mode(configs),
-                default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(configs))),
-                langfuse_mapped=any(_maps_langfuse(config) for config in configs[:1]),
+                default_capture=_operator_capture_mode(operator_configs),
+                default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(operator_configs))),
+                langfuse_mapped=any(_maps_langfuse(config) for config in operator_configs[:1]),
             )
         )
 

@@ -3735,6 +3735,91 @@ def test_tenant_receives_datastore_spans_the_operator_drops_when_eligible(
         provider.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("built_policy", "later_policy", "expected"),
+    [
+        pytest.param("redis,unknown_snapshot_service", "", (("request",), ("redis get",)), id="removed"),
+        pytest.param("", "redis", (("redis get", "request"),), id="added"),
+    ],
+)
+def test_same_sink_dedup_uses_the_operator_provider_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    built_policy: str,
+    later_policy: str,
+    expected: tuple[tuple[str, ...], ...],
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", built_policy)
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    sibling: Final = build_tracer_provider(OpenTelemetryV2Config(), tenant_overrides=True)
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", later_policy)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    destination: Final = OtelDestination(
+        endpoint="https://operator.example", headers=MappingProxyType({}), callback_name="arize"
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            SpanEmitter(tracer, config).emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            expected
+        )
+        assert sum("unknown_snapshot_service" in record.getMessage() for record in caplog.records) == bool(built_policy)
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
+        sibling.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("service", "system", "limit", "value"),
+    [
+        pytest.param("redis", "redis", "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0", id="missing-datastore-attribute"),
+        pytest.param("postgres", "postgresql", "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8", id="truncated-system"),
+    ],
+)
+def test_same_sink_tenant_exclusions_still_require_datastore_attributes(
+    monkeypatch: pytest.MonkeyPatch, service: str, system: str, limit: str, value: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", service)
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    monkeypatch.setenv(limit, value)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    destination: Final = OtelDestination(
+        endpoint="https://operator.example",
+        headers=MappingProxyType({}),
+        callback_name="arize",
+        excluded_db_systems=frozenset({system}),
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            SpanEmitter(tracer, config).emit(SpanRole.DB_CALL, ServiceSpanData(service, call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            ("request",),
+            (f"{service} get",),
+        )
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
+
+
 class TestArizeTenantOnly:
     """An operator whose teams each bring their own Arize space keeps no Arize
     credentials of their own; the preset then exports nowhere for traffic without a

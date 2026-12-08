@@ -500,8 +500,13 @@ def excluded_db_systems_from(value: object) -> frozenset[str]:
 
 
 def operator_excluded_db_systems_from_env() -> frozenset[str]:
+    return _operator_excluded_db_systems(os.getenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES"))
+
+
+@lru_cache(maxsize=1)
+def _operator_excluded_db_systems(value: str | None) -> frozenset[str]:
     return _normalize_excluded_services(
-        excluded_service_names(os.getenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES")),
+        excluded_service_names(value),
         setting="LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES",
     )
 
