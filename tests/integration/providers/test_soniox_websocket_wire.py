@@ -383,11 +383,23 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             assert reserved.value.response.status_code == 403
             scenario.model(
                 name=MODEL,
+                model_info={"access_groups": ["soniox-native"]},
                 model=MODEL,
                 api_base=provider_env["SONIOX_REALTIME_API_BASE"],
                 api_key="oidc/env/SONIOX_API_KEY",
                 region_name="us",
             )
+            scenario.model(
+                name=MODEL,
+                model_info={"access_groups": ["soniox-other-backend"]},
+                model="openai/gpt-4o-mini",
+            )
+            other_backend_key: Final = scenario.key(models=["soniox-other-backend"])
+            soniox_group_key: Final = scenario.key(models=["soniox-native"])
+            with pytest.raises(InvalidStatus) as wrong_group:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {other_backend_key}"}):
+                    pytest.fail("A key granted only the other backend's access group opened a Soniox socket")
+            assert wrong_group.value.response.status_code == 403
             eu_customer: Final = uuid4().hex
             us_customer: Final = uuid4().hex
             for customer, region in ((eu_customer, "eu"), (us_customer, "us")):
@@ -404,6 +416,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 {"api_key": "<deployment credential>"},
                 {"api_key": "oidc/env/MISSING_SONIOX_CREDENTIAL"},
                 {"max_budget": 1.0, "budget_duration": "1d"},
+                {"max_parallel_requests": 1},
             ):
                 conflicting_id = uuid4().hex
                 proxy.post(
@@ -452,7 +465,11 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                         "Virtual key expired before Soniox setup",
                     )
                 async with connect(
-                    endpoint, additional_headers={**second_headers, "x-litellm-end-user-id": us_customer}
+                    endpoint,
+                    additional_headers={
+                        "Authorization": f"Bearer {soniox_group_key}",
+                        "x-litellm-end-user-id": us_customer,
+                    },
                 ) as recovered:
                     await recovered.send('{"model":"stt-rt-v5"}')
                     assert await recovered.recv() == FINISHED

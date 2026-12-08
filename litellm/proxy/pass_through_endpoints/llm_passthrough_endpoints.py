@@ -68,7 +68,6 @@ from litellm.exceptions import (
     ServiceUnavailableError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
-from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
@@ -258,7 +257,12 @@ from litellm.types.utils import (
     credential_api_key_secret_reference,
 )
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_ManagedVectorStoreIndex
-from litellm.utils import ProviderConfigManager, aresolve_api_key_secret_reference, with_named_credential
+from litellm.utils import (
+    ProviderConfigManager,
+    aresolve_api_key_secret_reference,
+    calculate_max_parallel_requests,
+    with_named_credential,
+)
 from litellm.vector_stores.fallbacks import native_store_id
 
 from .passthrough_endpoint_router import PassthroughEndpointRouter
@@ -4616,9 +4620,17 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
     )
 
 
-def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target: str, api_key: str) -> bool:
+def _soniox_deployment_matches_upstream(
+    deployment: DeploymentTypedDict, target: str, api_key: str, default_parallel_limit: int | None
+) -> bool:
     params: Final = deployment["litellm_params"]
-    if params.get("litellm_credential_name") is not None or params.get("max_budget") is not None:
+    parallel_limit: Final = calculate_max_parallel_requests(
+        max_parallel_requests=params.get("max_parallel_requests"),
+        rpm=params.get("rpm"),
+        tpm=params.get("tpm"),
+        default_max_parallel_requests=default_parallel_limit,
+    )
+    if params.get("litellm_credential_name") is not None or params.get("max_budget") is not None or parallel_limit:
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
@@ -4643,16 +4655,35 @@ def _soniox_has_enabled_deployment(llm_router: Router | None, auth: UserAPIKeyAu
     """Require a fixed upstream that honors the eligible deployments and the end user's region."""
     if llm_router is None:
         return False
-    provider_budgets: Final = llm_router.settings().provider_budget_config
+    settings: Final = llm_router.settings()
+    provider_budgets: Final = settings.provider_budget_config
     if provider_budgets is not None and "soniox" in provider_budgets:
         return False
-    deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
-    available: Final = filter_reserved_deployments(deployments, auth.team_id, datetime.now(timezone.utc))
-    eligible: Final = tuple(filter(_is_proxy_wide_soniox_deployment, available.deployments))
+    registry: Final = llm_router.registry()
+    routable: Final = registry.deployments(
+        SONIOX_REALTIME_REGISTRY_KEY,
+        source="routable",
+        request={
+            "model": SONIOX_REALTIME_REGISTRY_KEY,
+            "metadata": {"user_api_key_auth": auth, "user_api_key_team_id": auth.team_id},
+        },
+    )
+    allowed_ids: Final = frozenset(
+        deployment_id
+        for row in routable
+        if isinstance(deployment_id := (as_str_mapping(row.get("model_info")) or {}).get("id"), str)
+    )
+    # Intersect with the exact configured name to exclude aliases, wildcard routes and defaults.
+    eligible: Final = tuple(
+        deployment
+        for deployment in registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
+        if _is_proxy_wide_soniox_deployment(deployment)
+        and (as_str_mapping(deployment.get("model_info")) or {}).get("id") in allowed_ids
+    )
     allowed_region: Final = auth.allowed_model_region
     return bool(eligible) and all(
         (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
-        and _soniox_deployment_matches_upstream(deployment, target, api_key)
+        and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
         for deployment in eligible
     )
 
