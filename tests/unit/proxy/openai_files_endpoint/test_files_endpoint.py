@@ -7064,6 +7064,165 @@ def test_create_file_exposes_legacy_loadbalanced_batch_model_to_pre_call_hook(
     assert provider_route.call_count == 0
 
 
+def test_create_file_rejects_legacy_batch_route_drift_after_guardrail_drops_first_row(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+) -> None:
+    import litellm.proxy.openai_files_endpoints.files_endpoints as fe
+    import litellm.proxy.proxy_server as ps
+    from litellm.exceptions import GuardrailRaisedException
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class RowDroppingGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            for message in data.get("messages") or []:
+                if isinstance(message.get("content"), str) and "DROP_ROW" in message["content"]:
+                    raise GuardrailRaisedException(
+                        guardrail_name="row-dropper",
+                        message="blocked content",
+                        blocked_content=True,
+                    )
+            return data
+
+    forwarded: list[str | None] = []
+
+    async def fake_route_create_file(**kwargs):
+        forwarded.append(kwargs.get("router_model"))
+        return OpenAIFileObject(
+            id="file-surviving",
+            object="file",
+            bytes=0,
+            created_at=1234567890,
+            filename="batch.jsonl",
+            purpose="batch",
+            status="uploaded",
+        )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(litellm, "enable_loadbalancing_on_batch_endpoints", True)
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [RowDroppingGuardrail(guardrail_name="row-dropper", default_on=True)],
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="<PROXY_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    drifted_rows: Final = (
+        b'{"custom_id":"row-1","method":"POST","url":"/v1/chat/completions",'
+        b'"body":{"model":"unknown-external","messages":[{"role":"user","content":"DROP_ROW"}]}}\n'
+        b'{"custom_id":"row-2","method":"POST","url":"/v1/chat/completions",'
+        b'"body":{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"keep me"}]}}\n'
+    )
+    consistent_rows: Final = (
+        b'{"custom_id":"row-1","method":"POST","url":"/v1/chat/completions",'
+        b'"body":{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"DROP_ROW"}]}}\n'
+        b'{"custom_id":"row-2","method":"POST","url":"/v1/chat/completions",'
+        b'"body":{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"keep me"}]}}\n'
+    )
+    try:
+        drifted_resp: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", drifted_rows, "application/jsonl")},
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert drifted_resp.status_code == 400, drifted_resp.text
+        assert drifted_resp.json()["error"]["param"] == "model"
+        assert forwarded == []
+
+        consistent_resp: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", consistent_rows, "application/jsonl")},
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert consistent_resp.status_code == 200, consistent_resp.text
+    assert forwarded == ["gpt-3.5-turbo"]
+
+
+@pytest.mark.parametrize("selector", ["group-a", "group-a-id"])
+@respx.mock
+def test_create_file_explicit_model_hook_matches_credential_destination_when_group_overlaps_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+
+    overlapping_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group-a",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY_A>",
+                    "api_base": "https://group-a.example/v1",
+                },
+                "model_info": {"id": "group-a-id"},
+            },
+            {
+                "model_name": "group-b",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "<API_KEY_B>",
+                    "api_base": "https://group-b.example/v1",
+                },
+                "model_info": {"id": "group-b-id"},
+            },
+        ],
+        model_group_alias={"group-a": "group-b"},
+    )
+    seen: list[tuple[object, object]] = []
+
+    class DenyGroupAHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen.append((data.get("model"), data.get("requested_model")))
+            if data.get("model") == "group-a":
+                return "uploads to group-a are prohibited"
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", overlapping_router)
+    setup_proxy_logging_object(monkeypatch, overlapping_router)
+    monkeypatch.setattr(litellm, "callbacks", [DenyGroupAHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="<PROXY_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+    route_a: Final = respx.post("https://group-a.example/v1/files").mock(
+        return_value=respx.MockResponse(status_code=200, json={"id": "file-never"})
+    )
+
+    try:
+        response: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data={"purpose": "batch", "model": selector},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert seen == [("group-a", selector)]
+    assert "uploads to group-a are prohibited" in response.text
+    assert route_a.call_count == 0
+
+
 def test_create_file_non_batch_over_max_file_size_mb_rejected_before_forwarding(monkeypatch, llm_router: Router):
     """max_file_size_mb applies to every purpose, unlike the batch-only max_batch_file_size_mb."""
     import litellm.proxy.proxy_server as ps

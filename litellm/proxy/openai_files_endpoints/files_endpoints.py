@@ -404,21 +404,57 @@ def _enforce_target_model_limit(targets: Sequence[str]) -> None:
         )
 
 
-def _resolve_upload_selector_model_name(
+def _resolve_credential_upload_model_name(
     selector: str,
     llm_router: Router | None,
     team_id: str | None,
+    *,
+    use_team_credentials: bool = False,
 ) -> str:
     if llm_router is None:
         return selector
     registry: Final = llm_router.registry()
     by_id: Final = registry.deployment(selector)
     if by_id is not None:
-        return registry.resolve(by_id.model_name, kind="group")
-    matched: Final = registry.credentials(selector, form="deployment", team_id=team_id)
+        return by_id.model_name
+    matched: Final = (
+        registry.credentials(selector, form="deployment", team_id=team_id)
+        if use_team_credentials
+        else registry.credentials(selector, form="deployment")
+    )
     if matched is not None and "*" not in matched.model_name:
-        return registry.resolve(matched.model_name, kind="group")
-    return registry.resolve(selector, kind="group")
+        return matched.model_name
+    return selector
+
+
+def _resolve_router_upload_model_name(
+    selector: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    *,
+    check_executed_batch_provider: bool = False,
+) -> str:
+    if llm_router is None:
+        return selector
+    if check_executed_batch_provider and _names_a_litellm_executed_provider(llm_router, selector, team_id):
+        return _resolve_credential_upload_model_name(
+            selector,
+            llm_router,
+            team_id,
+            use_team_credentials=True,
+        )
+    registry: Final = llm_router.registry()
+    by_id: Final = registry.deployment(selector)
+    if by_id is not None:
+        return by_id.model_name
+    routed: Final = registry.resolve(selector, kind="group")
+    routed_by_id: Final = registry.deployment(routed)
+    if routed_by_id is not None:
+        return routed_by_id.model_name
+    matched: Final = registry.credentials(routed, form="deployment", team_id=team_id)
+    if matched is not None and "*" not in matched.model_name:
+        return matched.model_name
+    return routed
 
 
 async def _upload_team_object(user_api_key_dict: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
@@ -747,9 +783,9 @@ def _extract_legacy_batch_router_model(
     if json_obj is None:
         return None, False
     candidate_model: Final = get_model_from_json_obj(json_object=json_obj)
-    if not isinstance(candidate_model, str):
+    if not isinstance(candidate_model, str) or not is_known_model(model=candidate_model, llm_router=llm_router):
         return None, False
-    return candidate_model, is_known_model(model=candidate_model, llm_router=llm_router)
+    return candidate_model, True
 
 
 def _rewrite_alias_rows_to_deployment_model(
@@ -1289,10 +1325,17 @@ async def create_file(
         hook_requested_model: Final = (
             model_param if model_param is not None else (router_model if is_router_model else None)
         )
+        uses_executed_batch_storage: Final = purpose == "batch" and not (target_storage and target_storage != "default")
+        check_executed_targets: Final = uses_executed_batch_storage and model_param is None
         expected_resolved_targets: Final = (
             tuple(
                 dict.fromkeys(
-                    _resolve_upload_selector_model_name(target, llm_router, user_api_key_dict.team_id)
+                    _resolve_router_upload_model_name(
+                        target,
+                        llm_router,
+                        user_api_key_dict.team_id,
+                        check_executed_batch_provider=check_executed_targets,
+                    )
                     for target in expected_hook_targets
                 )
             )
@@ -1300,9 +1343,22 @@ async def create_file(
             else ()
         )
         expected_resolved_model: Final = (
-            _resolve_upload_selector_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
-            if hook_requested_model is not None
-            else None
+            _resolve_credential_upload_model_name(
+                model_param,
+                llm_router,
+                user_api_key_dict.team_id,
+                use_team_credentials=(
+                    uses_executed_batch_storage
+                    and llm_router is not None
+                    and _names_a_litellm_executed_provider(llm_router, model_param, user_api_key_dict.team_id)
+                ),
+            )
+            if model_param is not None
+            else (
+                _resolve_router_upload_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
+                if hook_requested_model is not None
+                else None
+            )
         )
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
@@ -1373,6 +1429,20 @@ async def create_file(
         )
         if upload_source is not file_source:
             spools.append(upload_source)
+            if uses_legacy_batch_router:
+                surviving_router_target: Final = await asyncio.to_thread(
+                    _extract_legacy_batch_router_model, upload_source, llm_router
+                )
+                if surviving_router_target != legacy_router_target:
+                    raise ProxyException(
+                        message=(
+                            "Batch guardrail filtering changed the upload route derived from the first surviving "
+                            "record; pass an explicit `model` or `target_model_names` parameter for this upload."
+                        ),
+                        type="invalid_request_error",
+                        param="model",
+                        code=400,
+                    )
         file_data: Final = (file.filename, upload_source, file.content_type)
 
         # Apply team-level file expiry enforcement
