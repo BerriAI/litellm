@@ -3227,7 +3227,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         ):
             prompt_text_tokens = prompt_text_tokens - cached_tokens
         if cached_video_tokens is not None and prompt_video_tokens is not None:
-            prompt_video_tokens = prompt_video_tokens - cached_video_tokens
+            prompt_video_tokens = max(prompt_video_tokens - cached_video_tokens, 0)
 
         if "thoughtsTokenCount" in usage_metadata:
             reasoning_tokens = usage_metadata["thoughtsTokenCount"]
