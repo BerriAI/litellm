@@ -2549,6 +2549,7 @@ async def test_background_response_sweep_groups_the_prune_and_lookup(
         unused,
         "https://api.example.com",
         unused,
+        lambda creator: True,
     ) == ()
     await asyncio.sleep(0)
 

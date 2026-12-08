@@ -188,6 +188,7 @@ async def _swept(
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=poll_headers,
+        resumes=lambda creator: True,
     )
     await asyncio.gather(*polls)
     return len(polls)
