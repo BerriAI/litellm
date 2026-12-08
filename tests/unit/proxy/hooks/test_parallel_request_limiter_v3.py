@@ -2992,3 +2992,59 @@ async def test_success_tpm_accounting_ignores_a_client_supplied_model_group_with
 
     assert _tokens(handler, "model_per_key", f"{auth.api_key}:primary") - admitted == 150 - stash.reserved_tokens
     assert _tokens(handler, "model_per_key", f"{auth.api_key}:uncapped") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stream_refused_after_its_success_was_logged_keeps_its_usage_on_key_tpm_and_project_itpm_otpm_v3():
+    api_key: Final = hash_token("sk-refused-after-success")
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(internal_usage_cache=InternalUsageCache(cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key=api_key,
+        tpm_limit=10_000,
+        project_id="proj-refused-after-success",
+        project_metadata={
+            "model_itpm_limit": {"gpt-4o-mini": 10_000},
+            "model_otpm_limit": {"gpt-4o-mini": 10_000},
+        },
+    )
+    await handler.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=cache,
+        data={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 50,
+            "litellm_call_id": "refused-after-success",
+        },
+        call_type="completion",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.reserved_tokens > 0 and stash.itpm_reserved_tokens > 0
+    callback_kwargs: Final = {
+        "litellm_call_id": "refused-after-success",
+        "model": "gpt-4o-mini",
+        "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}},
+    }
+    refusal: Final = HTTPException(status_code=400, detail="Blocked by the output guardrail")
+
+    await _log_success(
+        handler,
+        dict(callback_kwargs),
+        ModelResponse(usage=Usage(prompt_tokens=400, completion_tokens=600, total_tokens=1000)),
+    )
+    await handler.async_post_call_failure_hook(
+        request_data={"model": "gpt-4o-mini", "litellm_call_id": "refused-after-success"},
+        original_exception=refusal,
+        user_api_key_dict=user_api_key_dict,
+    )
+    await handler.async_log_failure_event(
+        kwargs={**callback_kwargs, "exception": refusal},
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert _tokens(handler, "api_key", api_key) == 1000
+    assert _tokens(handler, "model_per_project_itpm", "proj-refused-after-success:gpt-4o-mini") == 400
+    assert _tokens(handler, "model_per_project_otpm", "proj-refused-after-success:gpt-4o-mini") == 600
