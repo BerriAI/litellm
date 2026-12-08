@@ -113,11 +113,49 @@ function TeamField({
   );
 }
 
+function TargetField({
+  id,
+  value,
+  onChange,
+  needsTeam,
+}: {
+  id: string;
+  value: Target;
+  onChange: (value: Target) => void;
+  needsTeam: boolean;
+}) {
+  const { t } = useTranslation();
+  const targets = TARGETS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
+  return (
+    <Field>
+      <FieldLabel htmlFor={`${id}-target`}>{t("budgets.assignModal.target")}</FieldLabel>
+      <Select
+        items={targets}
+        value={value}
+        onValueChange={(value) => {
+          if (value) onChange(value);
+        }}
+      >
+        <SelectTrigger id={`${id}-target`} className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {targets.map((option) => (
+            <SelectItem key={option.value} value={option.value} disabled={needsTeam && option.value !== "team"}>
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {needsTeam && <FieldDescription>{t("budgets.assignModal.windowedBudget")}</FieldDescription>}
+    </Field>
+  );
+}
+
 export default function AssignBudgetModal({ budget, accessToken, onClose }: AssignBudgetModalProps) {
   const { t } = useTranslation();
   const id = useId();
   const formId = `${id}-form`;
-  const targets = TARGETS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
   const needsTeam = Boolean(budget.budget_limits?.length);
   const [target, setTarget] = useState<Target>(needsTeam ? "team" : "customer");
   const [customer, setCustomer] = useState("");
@@ -208,28 +246,7 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
         <p className="text-sm text-muted-foreground">{t("budgets.assignModal.budget", { id: budget.budget_id })}</p>
         <form id={formId} onSubmit={submit}>
           <FieldGroup className="gap-4">
-            <Field>
-              <FieldLabel htmlFor={`${id}-target`}>{t("budgets.assignModal.target")}</FieldLabel>
-              <Select
-                items={targets}
-                value={target}
-                onValueChange={(value) => {
-                  if (value) setTarget(value);
-                }}
-              >
-                <SelectTrigger id={`${id}-target`} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {targets.map((option) => (
-                    <SelectItem key={option.value} value={option.value} disabled={needsTeam && option.value !== "team"}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {needsTeam && <FieldDescription>{t("budgets.assignModal.windowedBudget")}</FieldDescription>}
-            </Field>
+            <TargetField id={id} value={target} onChange={setTarget} needsTeam={needsTeam} />
             {target === "customer" && (
               <CustomerField
                 id={id}
