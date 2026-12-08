@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.projection import Contribution
 from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend, commit_window_spend_updates
+from litellm.proxy.db.daily_scope_spend import SCOPE_SPEND_TABLE, build_scope_upsert, scope_rows
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
@@ -53,6 +54,13 @@ async def apply_deliveries(
             sql, params = build_bulk_upsert(table, merged[offset : offset + 100])
             async with db_span("upsert_daily_spend", table.name):
                 await transaction.execute_raw(sql, *params)
+    scoped: Final = scope_rows(
+        tuple({**dict(item.key), **dict(item.increments)} for item in contributions if item.table == SCOPE_SPEND_TABLE)
+    )
+    for offset in range(0, len(scoped), 100):
+        scope_sql, scope_params = build_scope_upsert(scoped[offset : offset + 100])
+        async with db_span("upsert_daily_spend", SCOPE_SPEND_TABLE):
+            await transaction.execute_raw(scope_sql, *scope_params)
     async with transaction.batch_() as batcher:
         for item in contributions:
             if item.table == "LiteLLM_DailyModelUsage":

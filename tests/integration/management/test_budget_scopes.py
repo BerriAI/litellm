@@ -223,7 +223,7 @@ def test_a_scope_counter_lost_from_redis_is_rebuilt_from_daily_spend(gateway: Ga
     cost: Final = _spend_once(gateway, model, key, "codex_cli_rs/1.0")
     durable: Final = eventually(
         lambda: read_rows(
-            'SELECT SUM(spend) AS spend FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s AND ai_tool = %s',
+            'SELECT SUM(spend) AS spend FROM "LiteLLM_DailyScopeSpend" WHERE team_id = %s AND ai_tool = %s',
             (team, "codex"),
         ),
         lambda rows: rows[0]["spend"] is not None and float(str(rows[0]["spend"])) == pytest.approx(cost),

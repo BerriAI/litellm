@@ -245,7 +245,7 @@ async def test_rollup_writes_sentinel_row_with_hourly_cost():
     assert created["model"] == "m1"
     assert created["model_group"] == "gpt-4o-mini-ptu"
     keyed = table.upsert.await_args.kwargs["where"][
-        "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint_user_id_ai_tool"
+        "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint"
     ]
     assert keyed["model"] == "m1"
 
@@ -751,7 +751,7 @@ class _FakeSentinelTable:
     async def upsert(self, where, data):
         if self._upsert_gate is not None:
             await self._upsert_gate.wait()
-        key = where["team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint_user_id_ai_tool"]
+        key = where["team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint"]
         if key["team_id"] == self.failing_team:
             raise RuntimeError(f"write rejected for {self.failing_team}")
         row_key = (key["team_id"], key["date"], key["api_key"], key["model"])

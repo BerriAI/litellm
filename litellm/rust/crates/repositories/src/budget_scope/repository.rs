@@ -22,7 +22,7 @@ const CREATE_SCOPE: Call = call("create_budget_scope", SCOPES, "create");
 const REPLACE_SCOPE: Call = call("replace_budget_scope", SCOPES, "update");
 const DELETE_SCOPES: Call = call("delete_budget_scopes", SCOPES, "delete_many");
 const TEAM_ORGANIZATION: Call = call("find_team_organization", "LiteLLM_TeamTable", "find_unique");
-const SCOPE_SPEND: Call = call("budget_scope_spend", "LiteLLM_DailyTeamSpend", "group_by");
+const SCOPE_SPEND: Call = call("budget_scope_spend", "LiteLLM_DailyScopeSpend", "group_by");
 
 /// A budget's limit and the window it resets on.
 #[derive(Clone, Debug, PartialEq)]

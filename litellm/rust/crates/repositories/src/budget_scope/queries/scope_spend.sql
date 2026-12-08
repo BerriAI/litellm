@@ -5,7 +5,7 @@ SELECT d.ai_tool,
        COALESCE(SUM(d.successful_requests), 0)::bigint AS "successful_requests!",
        COALESCE(SUM(d.failed_requests), 0)::bigint AS "failed_requests!",
        COALESCE(SUM(d.prompt_tokens + d.completion_tokens), 0)::bigint AS "total_tokens!"
-FROM "LiteLLM_DailyTeamSpend" AS d
+FROM "LiteLLM_DailyScopeSpend" AS d
 WHERE d.date >= $1
   AND d.date < $2
   AND ($8::boolean OR d.ai_tool <> '')

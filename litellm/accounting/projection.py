@@ -15,6 +15,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.guardrail_cost import GuardrailCostByUnitEntry
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.proxy.db.daily_scope_spend import SCOPE_COUNTERS, SCOPE_DIMENSIONS, SCOPE_SPEND_TABLE
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.model_usage_rollup import date_from_start_time, utc_date_from_start_time
@@ -255,10 +256,27 @@ def _daily_contributions(row: Mapping[str, object], metadata: Mapping[str, objec
     cache_cost, priced_cache_tokens = recorded_customer_cache_cost(
         metadata.get("cache_cost_breakdown"), extract_cache_read_tokens(usage), extract_cache_creation_tokens(usage)
     )
-    return tuple(
-        _daily_rows(
+    return (
+        *_daily_rows(
             daily_row, shared_key, counters, (("cache_cost", cache_cost), ("priced_cache_tokens", priced_cache_tokens))
-        )
+        ),
+        *_scope_rows(row, date, counters),
+    )
+
+
+def _scope_rows(
+    row: Mapping[str, object], date: str, counters: tuple[tuple[str, int | float], ...]
+) -> tuple[Contribution, ...]:
+    team_id: Final = row.get("team_id")
+    if not isinstance(team_id, str) or not team_id:
+        return ()
+    values: Final = {"date": date, "team_id": team_id, "user_id": row.get("user"), "ai_tool": row.get("ai_tool")}
+    return (
+        Contribution(
+            SCOPE_SPEND_TABLE,
+            tuple((column, _text(values[column])) for column in SCOPE_DIMENSIONS),
+            tuple((name, value) for name, value in counters if name == "spend" or name in SCOPE_COUNTERS),
+        ),
     )
 
 
@@ -283,7 +301,7 @@ def _daily_rows(
                 (
                     (table.entity_id_column, _text(identity)),
                     *(
-                        (column, _text(row.get("user" if entity == "team" and column == "user_id" else column)))
+                        (column, _text(row.get(column)))
                         for column in table.parent_id_columns
                         if column not in ("app_id", "app_group_id") or row.get(column)
                     ),

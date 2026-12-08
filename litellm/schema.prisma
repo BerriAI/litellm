@@ -1350,8 +1350,6 @@ model LiteLLM_DailyAgentSpend {
 model LiteLLM_DailyTeamSpend {
   id                  String   @id @default(uuid())
   team_id             String?
-  user_id             String   @default("")
-  ai_tool             String   @default("")
   date                String
   api_key             String   
   model               String?
@@ -1380,13 +1378,34 @@ model LiteLLM_DailyTeamSpend {
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
-  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, user_id, ai_tool], map: "LiteLLM_DailyTeamSpend_dimensions_key")
+  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
   @@index([team_id, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
   @@index([endpoint])
+}
+
+// Daily spend rolled up by the dimensions budget scopes match on. A row's id is a hash of its
+// populated dimensions, so a new dimension is a new column and never a new unique index.
+model LiteLLM_DailyScopeSpend {
+  id                  String   @id
+  date                String
+  team_id             String   @default("")
+  user_id             String   @default("")
+  ai_tool             String   @default("")
+  spend               Float    @default(0.0)
+  prompt_tokens       BigInt   @default(0)
+  completion_tokens   BigInt   @default(0)
+  api_requests        BigInt   @default(0)
+  successful_requests BigInt   @default(0)
+  failed_requests     BigInt   @default(0)
+  created_at          DateTime @default(now())
+  updated_at          DateTime @updatedAt
+
+  @@index([team_id, date])
+  @@index([user_id, date])
 }
 
 // Track daily team spend metrics per model and key

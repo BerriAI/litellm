@@ -60,6 +60,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.daily_scope_spend import build_scope_upsert, scope_rows
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -3316,9 +3317,18 @@ class DBSpendUpdateWriter:
                             merged_batch = merge_by_conflict_key(
                                 table=table, transactions=tuple(transactions_to_process.values())
                             )
-                            sql, params = build_bulk_upsert(table=table, batch=merged_batch)
+                            statements = (
+                                build_bulk_upsert(table=table, batch=merged_batch),
+                                *(
+                                    (build_scope_upsert(scoped),)
+                                    if entity_type == "team"
+                                    and (scoped := scope_rows(tuple(transactions_to_process.values())))
+                                    else ()
+                                ),
+                            )
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
-                                await transaction.execute_raw(sql, *params)
+                                for sql, params in statements:
+                                    await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
