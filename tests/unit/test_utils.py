@@ -5458,6 +5458,15 @@ class TestVertexEmbeddingEncodingFormat:
         )
         assert "encoding_format" not in optional_params
 
+    def test_dimensions_still_mapped(self):
+        optional_params = litellm.utils.get_optional_params_embeddings(
+            model="gemini-embedding-001",
+            encoding_format="float",
+            dimensions=256,
+            custom_llm_provider="vertex_ai",
+        )
+        assert optional_params.get("outputDimensionality") == 256
+
 
 @pytest.mark.parametrize("provider", ["triton", "databricks"])
 def test_float_only_embedding_provider_accepts_default_encoding_format(provider):
@@ -5477,15 +5486,6 @@ def test_float_only_embedding_provider_rejects_base64_encoding_format(provider):
             encoding_format="base64",
             custom_llm_provider=provider,
         )
-
-    def test_dimensions_still_mapped(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="float",
-            dimensions=256,
-            custom_llm_provider="vertex_ai",
-        )
-        assert optional_params.get("outputDimensionality") == 256
 
 
 class TestBedrockCohereEmbeddingDispatch:
