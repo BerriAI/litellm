@@ -70861,6 +70861,15 @@
                 }
             },
             {
+                "name": "gemini-request-wide-media-resolution",
+                "pattern": "^gemini/gemini-2(?:[.-]|$)",
+                "fill_missing_for_providers": ["gemini", "vertex_ai", "vertex_ai_beta", "vertex_ai-language-models"],
+                "description": "Gemini 2.x uses request-wide media resolution in generationConfig when per-part resolution is unavailable.",
+                "model_info": {
+                    "supports_global_media_resolution": true
+                }
+            },
+            {
                 "name": "gemini-multimodal-tool-media",
                 "pattern": "^gemini/gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))(?:[3-9]|[1-9][0-9]+)(?:\\.\\d+)?-(?:pro|flash|argon)(?:-|$)",
                 "fill_missing_for_providers": ["gemini", "vertex_ai", "vertex_ai_beta", "vertex_ai-language-models"],

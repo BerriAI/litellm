@@ -108,10 +108,16 @@ def gemini_media_capability(
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
 
 
+def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "supports_global_media_resolution", custom_llm_provider)
+    # Older cost maps have no flag for request-wide resolution.
+    return "gemini-2" in model if flag is None else flag
+
+
 def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
     return (
-        "gemini-2" not in model
-        and _gemini_catalog_flag(model, "supports_part_media_resolution", custom_llm_provider) is False
+        _gemini_catalog_flag(model, "supports_part_media_resolution", custom_llm_provider) is False
+        and not gemini_supports_global_media_resolution(model, custom_llm_provider)
     )
 
 

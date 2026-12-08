@@ -30,7 +30,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolMessage,
     ChatCompletionVideoObject,
 )
-from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType
+from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType, RequestBody
 from litellm.types.utils import Message
 
 
@@ -613,6 +613,43 @@ def _assistant_image_request(detail: str | None) -> list[AllMessageValues]:
     ]
 
 
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-4-argon"])
+@pytest.mark.parametrize("supports_global_resolution", [True, False])
+def test_cost_map_controls_request_wide_media_resolution(
+    monkeypatch: pytest.MonkeyPatch, model: str, supports_global_resolution: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{model}",
+        {
+            "supports_part_media_resolution": False,
+            "supports_global_media_resolution": supports_global_resolution,
+        },
+    )
+
+    def request() -> RequestBody:
+        return transform_request_body(
+            messages=_image_request("high"),
+            model=model,
+            optional_params={},
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+
+    if not supports_global_resolution:
+        with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+            request()
+        return
+
+    body: Final = request()
+    assert body["generationConfig"] == {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}
+    assert body["contents"][-1]["parts"] == [
+        {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}},
+        {"text": " "},
+    ]
+
+
 @pytest.mark.parametrize("request_messages", [_image_request, _assistant_image_request], ids=["content", "images"])
 @pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
 def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
@@ -677,6 +714,8 @@ def test_detail_a_model_can_take_needs_no_drop_params(
     )
 
     assert result["contents"][-1]["parts"][0]["inline_data"] == {"data": "aW1hZ2U=", "mime_type": "image/png"}
+    if model == "gemini-2.9-flash":
+        assert result["generationConfig"] == {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])

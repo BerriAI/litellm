@@ -92,6 +92,7 @@ from ..common_utils import (
     gemini_fetches_url_itself,
     gemini_media_capability,
     gemini_rejects_part_media_resolution,
+    gemini_supports_global_media_resolution,
     gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -1857,10 +1858,8 @@ def transform_request_body(
 
         generation_config: Final[GenerationConfig | None] = GenerationConfig(**filtered_params)
 
-        # For Gemini 2.x models, also add media_resolution to generation_config (global)
-        # as a fallback, since some 2.x versions may not support per-part media_resolution.
-        # Gemini 1.x does not support mediaResolution at all.
-        if "gemini-2" in model and not gemini_media_capability(
+        # Fall back to request-wide resolution on models that support it.
+        if gemini_supports_global_media_resolution(model, custom_llm_provider) and not gemini_media_capability(
             model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
         ):
             max_media_resolution: Final = _extract_max_media_resolution_from_messages(messages)
