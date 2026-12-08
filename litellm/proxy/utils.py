@@ -154,7 +154,7 @@ from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
@@ -1316,14 +1316,16 @@ def count_request_input_tokens(
     sent_text: Final = _text_only_input(request_input)
     if sent_text is not None and sent_tools is None:
         return system_tokens + litellm.token_counter(model=model, text=sent_text)
-    sent_messages: Final = [{"role": "user", "content": sent_text}] if sent_text is not None else request_input
-    if not isinstance(sent_messages, list) or not sent_messages:
+    sent_messages: Final = (
+        ({"role": "user", "content": sent_text},) if sent_text is not None else _message_entries(request_input)
+    )
+    if not sent_messages and sent_tools is None:
         return system_tokens
     return system_tokens + litellm.token_counter(
         model=model,
         messages=sent_messages,
         tools=sent_tools,
-        tool_choice=tool_choice if isinstance(tool_choice, (str, Mapping)) else None,
+        tool_choice=tool_choice if isinstance(tool_choice, str) else object_mapping(tool_choice),
         use_default_image_token_count=True,
     )
 
@@ -1331,10 +1333,13 @@ def count_request_input_tokens(
 def _text_only_input(request_input: object) -> str | None:
     if isinstance(request_input, str):
         return request_input
-    if not isinstance(request_input, list) or not request_input:
-        return None
-    text_entries: Final = tuple(entry for entry in request_input if isinstance(entry, str))
-    return "".join(text_entries) if len(text_entries) == len(request_input) else None
+    entries: Final = object_items(request_input)
+    text_entries: Final = tuple(entry for entry in entries if isinstance(entry, str))
+    return "".join(text_entries) if entries and len(text_entries) == len(entries) else None
+
+
+def _message_entries(request_input: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(message for entry in object_items(request_input) if (message := object_mapping(entry)) is not None)
 
 
 def _estimate_dispatched_failure_usage(
@@ -1462,7 +1467,7 @@ def _estimated_prompt_usage(
         return None
     dispatched_input: Final = model_call_details.get("messages")
     optional_params: Final = model_call_details.get("optional_params")
-    dispatched_params: Final[Mapping[str, object]] = optional_params if isinstance(optional_params, dict) else {}
+    dispatched_params: Final = object_mapping(optional_params) or {}
     dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
     system_input: Final = next(
         (
@@ -1478,8 +1483,8 @@ def _estimated_prompt_usage(
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
-        tools=dispatched_params.get("tools") or request_body.get("tools"),
-        tool_choice=dispatched_params.get("tool_choice") or request_body.get("tool_choice"),
+        tools=dispatched_params.get("tools"),
+        tool_choice=dispatched_params.get("tool_choice"),
     )
 
 

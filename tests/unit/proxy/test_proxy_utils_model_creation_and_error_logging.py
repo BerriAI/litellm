@@ -3306,34 +3306,60 @@ TOOL_DESCRIPTION: Final = "Looks up a record in the inventory system and returns
         ),
     ],
 )
-@pytest.mark.parametrize("tools_location", ["dispatched_params", "request_body"])
 def test_a_failed_request_counts_the_tool_definitions_it_sent(
-    call_type: str, dispatched_input: object, tools: list[dict[str, object]], tools_location: str
+    call_type: str, dispatched_input: object, tools: list[dict[str, object]]
 ):
-    from litellm.proxy.utils import _failure_usage_to_lift
-
     def estimated_prompt_tokens(sent_tools: list[dict[str, object]]) -> int:
-        lifted: Final = _failure_usage_to_lift(
-            model_call_details={
-                "call_type": call_type,
-                "model": FAILURE_USAGE_MODEL,
-                "messages": dispatched_input,
-                "optional_params": {"tools": sent_tools} if tools_location == "dispatched_params" else {},
-            },
-            request_body={"tools": sent_tools} if tools_location == "request_body" else {},
-            dispatched=True,
-            dispatched_call_type=call_type,
-        )
-        assert lifted is not None
-        usage: Final = lifted[0]
-        assert isinstance(usage, Usage)
-        return usage.prompt_tokens
+        return _failure_prompt_tokens(call_type, dispatched_input, dispatched_tools=sent_tools, requested_tools=[])
 
     one_tool_tokens: Final = estimated_prompt_tokens(tools)
     tool_text_tokens: Final = litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
 
     assert one_tool_tokens - estimated_prompt_tokens([]) >= tool_text_tokens
     assert estimated_prompt_tokens(tools * 40) - one_tool_tokens >= 39 * tool_text_tokens
+
+
+def _failure_prompt_tokens(
+    call_type: str,
+    dispatched_input: object,
+    dispatched_tools: list[dict[str, object]],
+    requested_tools: list[dict[str, object]],
+) -> int:
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    lifted: Final = _failure_usage_to_lift(
+        model_call_details={
+            "call_type": call_type,
+            "model": FAILURE_USAGE_MODEL,
+            "messages": dispatched_input,
+            "optional_params": {"tools": dispatched_tools} if dispatched_tools else {},
+        },
+        request_body={"tools": requested_tools} if requested_tools else {},
+        dispatched=True,
+        dispatched_call_type=call_type,
+    )
+    assert lifted is not None
+    usage: Final = lifted[0]
+    assert isinstance(usage, Usage)
+    return usage.prompt_tokens
+
+
+CHAT_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS},
+}
+
+
+def test_a_failed_request_does_not_count_tools_dropped_before_dispatch():
+    assert _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[CHAT_TOOL] * 40
+    ) == _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[])
+
+
+def test_a_failed_request_with_no_messages_still_counts_its_tool_definitions():
+    assert _failure_prompt_tokens(
+        "acompletion", [], dispatched_tools=[CHAT_TOOL], requested_tools=[]
+    ) >= litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
 
 
 def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():

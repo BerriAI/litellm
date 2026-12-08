@@ -2327,6 +2327,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
