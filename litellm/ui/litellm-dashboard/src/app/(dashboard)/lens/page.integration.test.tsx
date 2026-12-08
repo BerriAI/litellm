@@ -57,7 +57,10 @@ function expectLensCredentials(iframe: HTMLIFrameElement, accessToken: string, h
       }),
     );
   });
-  expect(postMessage.mock.calls.filter(([message]) => !JSON.stringify(message).includes('"type":"theme"'))).toEqual([
+  const themeCalls = ["light", "dark"].map((theme) =>
+    JSON.stringify([{ channel: "litellm-lens:v1", command: { type: "theme", theme } }, window.location.origin]),
+  );
+  expect(postMessage.mock.calls.filter((call) => !themeCalls.includes(JSON.stringify(call)))).toEqual([
     [{ channel: "litellm-lens:v1", command: { type: "auth", accessToken, headerName } }, window.location.origin],
   ]);
   const request = serviceRequests().at(-1);

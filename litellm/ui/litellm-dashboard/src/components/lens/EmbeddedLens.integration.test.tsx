@@ -19,8 +19,12 @@ const connection = (configured = true, connected = true, browserUrl = "https://l
   Response.json({ configured, connected, browser_url: browserUrl });
 const ui = () => new Response("<html></html>", { headers: { "X-Lens-UI-Auth": "bearer-v1" } });
 const ready = () => network.mockResolvedValueOnce(ui()).mockResolvedValueOnce(connection());
+const themeCalls = () =>
+  ["light", "dark"].map((theme) =>
+    JSON.stringify([{ channel: "litellm-lens:v1", command: { type: "theme", theme } }, window.location.origin]),
+  );
 const messagesOtherThanTheme = (postMessage: { mock: { calls: unknown[][] } }) =>
-  postMessage.mock.calls.filter(([message]) => !JSON.stringify(message).includes('"type":"theme"'));
+  postMessage.mock.calls.filter((call) => !themeCalls().includes(JSON.stringify(call)));
 
 beforeEach(() => {
   network.mockReset();
