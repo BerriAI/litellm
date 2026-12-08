@@ -18,6 +18,7 @@ from litellm.integrations.lens.policy import (
     lens_policy_for_call,
 )
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes
@@ -64,6 +65,23 @@ class LensLogger(OpenTelemetry):
 
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None
+
+    def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
+        super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]
+        params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        for field in ("litellm_metadata", "metadata"):
+            metadata = as_str_mapping(params.get(field)) or {}
+            config_id = metadata.get("lens.config.id")
+            version = metadata.get("lens.config.version")
+            if (
+                isinstance(config_id, str)
+                and 0 < len(config_id) <= 1024
+                and type(version) is int
+                and 0 < version < 2**32
+            ):
+                span.set_attribute("lens.config.id", config_id)
+                span.set_attribute("lens.config.version", version)
+                break
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app

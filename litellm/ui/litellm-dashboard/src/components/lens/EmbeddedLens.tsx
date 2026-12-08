@@ -37,6 +37,7 @@ const workspaceParameters = [
   "trace_ref",
   "span",
   "agent",
+  "agent_view",
   "signal",
   "view",
   "span_tab",

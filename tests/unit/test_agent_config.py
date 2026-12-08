@@ -1,0 +1,141 @@
+import types
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+import httpx
+import pytest
+import respx
+from click.testing import CliRunner
+
+import litellm
+from litellm.agent_config import AgentConfig, AgentPrompt
+from litellm.cli.agent_prompts import prompts
+
+_URL: Final = "https://gateway.example/lens/agents/config"
+_REVISION: Final = {
+    "id": "agent-config/team/agent",
+    "agent": "support/eu",
+    "version": 3,
+    "author": "editor",
+    "created_at": "2026-01-01T00:00:00Z",
+    "message": "Tune support",
+    "config": {
+        "model": "chat",
+        "params": {"temperature": 0.2, "max_tokens": 128},
+        "prompts": {
+            "system": {
+                "template": "{{name}} {{ count }} {{ratio}} {{enabled}} {{locale}}",
+                "variables": {
+                    "name": {"type": "str"},
+                    "count": {"type": "int"},
+                    "ratio": {"type": "float"},
+                    "enabled": {"type": "bool"},
+                    "locale": {"type": "enum", "values": ["es", "en"]},
+                },
+            },
+        },
+    },
+}
+_VALUES: Final = {"name": "Banco {{count}}", "count": 2, "ratio": 0.5, "enabled": False, "locale": "es"}
+
+
+@pytest.fixture
+def configure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://gateway.example/v1/")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "<API_KEY>")
+
+
+@pytest.fixture
+def transport():
+    with respx.mock(base_url="https://gateway.example") as mock:
+        yield mock
+
+
+def test_fetch_and_render_typed_gateway_revision(configure: None, transport: respx.MockRouter) -> None:
+    route = transport.get("/lens/agents/config", params={"agent": "support/eu", "label": "production"}).respond(
+        json=_REVISION
+    )
+
+    config = litellm.get_agent_config("support/eu")
+
+    assert isinstance(config, AgentConfig)
+    assert (config.model, config.params.max_tokens, config.version) == ("chat", 128, 3)
+    assert config.metadata == {"lens.config.id": "agent-config/team/agent", "lens.config.version": 3}
+    assert config.prompt("system").render(**_VALUES) == "Banco {{count}} 2 0.5 false es"
+    assert route.calls.last.request.headers["authorization"] == "Bearer <API_KEY>"
+
+
+@pytest.mark.asyncio
+async def test_explicit_version_selects_version_not_label(configure: None, transport: respx.MockRouter) -> None:
+    transport.get("/lens/agents/config", params={"agent": "support/eu", "version": "3"}).respond(json=_REVISION)
+
+    config = await litellm.aget_agent_config("support/eu", version=3)
+
+    assert config.version == 3
+
+
+@dataclass
+class Clock:
+    now: float = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def test_cache_copies_configs_expires_and_is_scoped_to_key(
+    configure: None, transport: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr("litellm.agent_config.time", clock)
+    route = transport.get("/lens/agents/config").mock(
+        side_effect=[
+            httpx.Response(200, json=_REVISION),
+            httpx.Response(403),
+            httpx.Response(200, json=_REVISION | {"version": 4}),
+        ]
+    )
+    config = litellm.get_agent_config("support/eu", api_key="first")
+    config.params.max_tokens = 256
+
+    assert litellm.get_agent_config("support/eu", api_key="first").params.max_tokens == 128
+    with pytest.raises(httpx.HTTPStatusError, match="403"):
+        litellm.get_agent_config("support/eu", api_key="second")
+    clock.now += 5
+    assert litellm.get_agent_config("support/eu", api_key="first").version == 4
+    assert route.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("values", "error"),
+    [
+        ({}, "Missing variables:"),
+        (_VALUES | {"unexpected": "oops"}, "Unknown variables: unexpected"),
+        (_VALUES | {"count": True}, "'count' must be int"),
+        (_VALUES | {"ratio": float("inf")}, "'ratio' must be float"),
+        (_VALUES | {"enabled": 1}, "'enabled' must be bool"),
+        (_VALUES | {"locale": "fr"}, "'locale' must be one of"),
+        (_VALUES | {"name": 1}, "'name' must be str"),
+    ],
+)
+def test_render_rejects_wrong_variables(values: dict, error: str) -> None:
+    prompt = AgentPrompt.model_validate(_REVISION["config"]["prompts"]["system"])
+
+    with pytest.raises(ValueError, match=error):
+        prompt.render(**values)
+
+
+def test_pull_writes_importable_typed_render_functions(
+    configure: None, transport: respx.MockRouter, tmp_path: Path
+) -> None:
+    transport.get("/lens/agents/config", params={"agent": "support/eu", "label": "staging"}).respond(json=_REVISION)
+    output = tmp_path / "agent_prompts.py"
+
+    result = CliRunner().invoke(prompts, ["pull", "support/eu", "--label", "staging", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    module = types.ModuleType("generated_prompts")
+    exec(compile(output.read_text(), str(output), "exec"), module.__dict__)
+    config = litellm.get_agent_config("support/eu", label="staging")
+    assert module.render_system(config, **_VALUES) == "Banco {{count}} 2 0.5 false es"
+    assert module._Variables_system.__required_keys__ == {"name", "count", "ratio", "enabled", "locale"}

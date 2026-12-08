@@ -527,6 +527,10 @@ public_model_groups_links: dict[str, str | dict[str, object]] = {}
 #### REQUEST PRIORITIZATION #######
 priority_reservation: Optional[Dict[str, Union[float, "PriorityReservationDict"]]] = None
 if TYPE_CHECKING:
+    from .agent_config import (
+        aget_agent_config as aget_agent_config,
+        get_agent_config as get_agent_config,
+    )
     from .harness.evaluation import (
         AgentInput as AgentInput,
         AgentOutput as AgentOutput,

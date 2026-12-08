@@ -128,6 +128,29 @@ def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.
     assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
 
 
+@pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata"))
+def test_lens_exports_config_revision_attributes(metadata_field: str, requests_mock: requests_mock.Mocker) -> None:
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "<API_KEY>")
+    metadata: Final = {"lens.config.id": "agent-config/team/support", "lens.config.version": 2}
+    with callback.tracer.start_as_current_span("configured completion") as span:
+        callback.set_attributes(
+            span,
+            {
+                "litellm_params": {metadata_field: metadata},
+                "standard_logging_object": {"metadata": {}, "call_type": "completion"},
+            },
+            None,
+        )
+
+    assert callback._tracer_provider.force_flush()
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    (exported,) = _spans_in_batch(batch)
+    attributes: Final = {attribute.key: attribute.value for attribute in exported.attributes}
+    assert attributes["lens.config.id"].string_value == "agent-config/team/support"
+    assert attributes["lens.config.version"].int_value == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_hook", (False, True))
 @pytest.mark.parametrize("failed", (False, True))
