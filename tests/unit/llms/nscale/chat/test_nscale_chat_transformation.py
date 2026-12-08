@@ -1,4 +1,5 @@
 import os
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -54,7 +55,7 @@ class TestNscaleConfig:
 
 
 def test_nscale_forwards_documented_tool_and_sampling_params():
-    tools = [
+    tools: Final = [
         {
             "type": "function",
             "function": {
@@ -63,7 +64,7 @@ def test_nscale_forwards_documented_tool_and_sampling_params():
             },
         }
     ]
-    requested = {
+    requested: Final = {
         "tools": tools,
         "tool_choice": "auto",
         "parallel_tool_calls": False,
@@ -74,11 +75,11 @@ def test_nscale_forwards_documented_tool_and_sampling_params():
         "user": "end-user-1",
     }
 
-    optional_params = litellm.get_optional_params(
+    optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", drop_params=True, **requested
     )
 
-    forwarded = {name: value for name, value in optional_params.items() if name in requested}
+    forwarded: Final = {name: value for name, value in optional_params.items() if name in requested}
     assert forwarded == requested, f"nscale dropped or rewrote documented params: {optional_params}"
 
 
