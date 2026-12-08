@@ -108,6 +108,13 @@ def gemini_media_capability(
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
 
 
+def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return (
+        "gemini-2" not in model
+        and _gemini_catalog_flag(model, "supports_part_media_resolution", custom_llm_provider) is False
+    )
+
+
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
     flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
     return is_gemini_tts_model(model) and not drop_params if flag is None else flag

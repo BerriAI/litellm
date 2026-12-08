@@ -477,6 +477,70 @@ def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatc
     assert {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}} in result[-1]["parts"]
 
 
+def _image_request(detail: str | None) -> list[AllMessageValues]:
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U="} | ({} if detail is None else {"detail": detail})
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}]
+
+
+@pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
+def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
+    monkeypatch: pytest.MonkeyPatch, detail: str
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+
+    with pytest.raises(litellm.BadRequestError, match=f"detail='{detail}'"):
+        transform_request_body(
+            messages=_image_request(detail),
+            model=model,
+            optional_params={},
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+    dropped: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={"drop_params": True},
+        cached_content=None,
+    )
+
+    assert dropped["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+
+
+@pytest.mark.parametrize(
+    ("model", "part_resolution", "detail"),
+    [
+        ("gemini-4-argon-image", False, "original"),
+        ("gemini-4-argon-image", False, "auto"),
+        ("gemini-4-argon-image", False, None),
+        ("gemini-2.9-flash", False, "high"),
+        ("gemini-4-argon", True, "high"),
+        ("gemini-1.9-pro", None, "high"),
+    ],
+)
+def test_detail_a_model_can_take_needs_no_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, part_resolution: bool | None, detail: str | None
+) -> None:
+    if part_resolution is not None:
+        monkeypatch.setitem(
+            litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": part_resolution}
+        )
+
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0]["inline_data"] == {"data": "aW1hZ2U=", "mime_type": "image/png"}
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
 @pytest.mark.parametrize(
     "video",
