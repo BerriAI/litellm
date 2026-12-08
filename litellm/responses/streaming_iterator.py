@@ -610,7 +610,9 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        cost: Final = 0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
+        cost: Final = (
+            0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
+        )
         spend: Final = BilledRoundsSpend(
             ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
             cost or 0.0,
