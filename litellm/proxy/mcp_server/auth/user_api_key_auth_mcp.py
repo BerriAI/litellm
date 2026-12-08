@@ -903,7 +903,10 @@ class MCPRequestHandler:
                 request=request,
                 path=request_route,
                 mcp_servers=mcp_servers,
-                trust_team_header=general_settings.get("mcp_passthrough_trust_team_header") is True,
+                trust_team_header=(
+                    "mcp_passthrough_trust_team_header" in general_settings
+                    and general_settings["mcp_passthrough_trust_team_header"] is True
+                ),
             )
             custom_key_header_name: Final = OPTIONAL_STRING_ADAPTER.validate_python(
                 general_settings.get("litellm_key_header_name")
