@@ -213,7 +213,9 @@ mod tests {
         assert_eq!(
             (
                 unread,
-                written.starts_with(r#"{"allowed_ai_tools": null, "key_id": null, "token": "hashed", "#),
+                written.starts_with(
+                    r#"{"allowed_ai_tools": null, "key_id": null, "token": "hashed", "#
+                ),
                 written.ends_with(
                     r#""jwt_claims": null, "future_limit": {"rpm": 7}, "also_new": null}"#
                 ),
