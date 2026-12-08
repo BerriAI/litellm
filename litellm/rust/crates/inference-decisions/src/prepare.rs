@@ -59,13 +59,22 @@ impl PreparedCall {
 /// The provider a request goes to and the model it is asked for there. A provider this crate
 /// has not ported is declined, so the host can hand the request to Python
 pub(crate) fn provider(request: &DecisionsRequest) -> Result<(DecisionsProvider, String), Error> {
-    let named = get_custom_llm_provider(&request.model, request.custom_llm_provider.as_deref())
-        .ok_or(Error::Declined(Decline::new(
-            "decisions provider not resolved",
-        )))?;
+    let (provider, model) =
+        ported(&request.model, request.custom_llm_provider.as_deref()).map_err(Error::Declined)?;
+    Ok((provider, model.to_owned()))
+}
+
+/// The ported provider `model` goes to and the model it is asked for there, or why it is
+/// declined
+pub(crate) fn ported<'a>(
+    model: &'a str,
+    custom_llm_provider: Option<&'a str>,
+) -> Result<(DecisionsProvider, &'a str), Decline> {
+    let named = get_custom_llm_provider(model, custom_llm_provider)
+        .ok_or(Decline::new("decisions provider not resolved"))?;
     let provider = DecisionsProvider::from_str(named.custom_llm_provider)
-        .map_err(|_| Error::Declined(Decline::new("decisions provider not ported")))?;
-    Ok((provider, named.model.to_owned()))
+        .map_err(|_| Decline::new("decisions provider not ported"))?;
+    Ok((provider, named.model))
 }
 
 pub(crate) fn prepare(

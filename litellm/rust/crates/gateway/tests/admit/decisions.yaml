@@ -1,0 +1,150 @@
+# The Decisions routes, `/v1/decisions` and `/v1/systemone` with their bare spellings, are served
+# in Rust for a deployment whose provider the Rust Decisions route ports, under the same caller,
+# config, body and model checks as Messages. A provider the route declines sends its group to
+# Python before the call, and so does a group that can fall back to one. A body key the route
+# does not read, a multipart System One body and any query go to Python too.
+config:
+  model_list:
+    - model_name: judge
+      litellm_params:
+        model: hosted_vllm/judge-1
+        api_base: http://vllm:8000
+      model_info:
+        mode: decisions
+        supports_box_questions: true
+    - model_name: luna
+      litellm_params:
+        model: openai/luna
+        api_key: provider-key
+        prompt_cache_key: tenant-1
+    - model_name: typesafe-judge
+      litellm_params:
+        model: typesafe/judge-ts
+        api_key: provider-key
+    - model_name: judge-backed
+      litellm_params:
+        model: hosted_vllm/judge-1
+        api_base: http://vllm:8000
+  router_settings:
+    fallbacks:
+      - judge-backed: [typesafe-judge]
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: an openai format call
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: rust
+
+  - name: an openai format call on the bare path
+    path: /decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, input: s, questions: [{type: predicate, instructions: "?"}], drop_params: true}
+    expect: rust
+
+  - name: a system one call
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key, content-type: application/json}
+    body: {model: judge, state: s, questions: {q: {type: noul, instructions: "?"}}, images: []}
+    expect: rust
+
+  - name: a system one call on the bare path
+    path: /systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: rust
+
+  - name: a safety identifier names an end user with no row
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], safety_identifier: end-user}
+    expect: rust
+
+  - name: a provider the rust route declines
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: typesafe-judge, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider typesafe
+
+  - name: a group that can fall back to a declined provider
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge-backed, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: "router_settings fallback to typesafe-judge: model_list.litellm_params.model of provider typesafe"
+
+  - name: a multipart system one body
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key, content-type: multipart/form-data; boundary=b}
+    raw: "--b\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{}\r\n--b--\r\n"
+    expect: python
+    reason: headers
+    over: content_type
+
+  - name: a key the proxy reads
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], user: end-user}
+    expect: python
+    reason: body
+    over: unread_key
+
+  - name: a stream flag
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], stream: true}
+    expect: python
+    reason: body
+    over: unread_key
+
+  - name: a system one field in an openai format body
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], images: []}
+    expect: python
+    reason: body
+    over: unread_key
+
+  - name: a header value that is no text
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, state: s, questions: {q: {type: noul, instructions: "?"}}, extra_headers: {x-a: 123}}
+    expect: python
+    reason: body
+    over: extra_headers
+
+  - name: a query
+    path: /v1/decisions?beta=true
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: headers
+    over: query
+
+  - name: a model the config does not name
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: other, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: model
+    over: unknown_model
+
+  - name: an unknown key
+    path: /v1/decisions
+    headers: {authorization: Bearer someone-else}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: credential
+
+  - name: extraction
+    path: /v1/extraction
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, state: s, fields: {}}
+    expect: python
+    reason: route
+    over: unserved_route

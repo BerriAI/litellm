@@ -62,6 +62,7 @@ litellm-redis-resolve.workspace = true
 litellm-redis-types.workspace = true
 rustls.workspace = true
 litellm-http.workspace = true
+litellm-inference-decisions.workspace = true
 litellm-inference-messages.workspace = true
 litellm-license.workspace = true
 litellm-llms-types.workspace = true

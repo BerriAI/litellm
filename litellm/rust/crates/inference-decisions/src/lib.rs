@@ -2,6 +2,7 @@
 
 pub mod types;
 pub use litellm_inference::Error;
+pub use pricing::has_price;
 pub use provider::DecisionsProvider;
 
 mod handler;
@@ -100,6 +101,19 @@ impl DecisionsRoute {
         });
         litellm_inference::diagnostic::unary(run).await
     }
+}
+
+/// Whether the route serves a call to `model` itself, the decision it declines an unported
+/// provider by, so a host can hand such a call to Python before it is made
+pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
+    prepare::ported(model, custom_llm_provider).is_ok()
+}
+
+/// Whether Python may sign a call to `model` with no `api_key` of its own by a credential it
+/// mints and the route does not, as it does OpenAI's through workload identity federation
+pub fn mints_credential(model: &str, custom_llm_provider: Option<&str>) -> bool {
+    prepare::ported(model, custom_llm_provider)
+        .is_ok_and(|(provider, _)| provider == DecisionsProvider::OpenAi)
 }
 
 /// A request refused before anything is sent

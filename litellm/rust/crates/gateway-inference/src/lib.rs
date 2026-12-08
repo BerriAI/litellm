@@ -7,7 +7,7 @@
 mod caching;
 mod checked;
 pub mod client_headers;
-mod decisions;
+pub mod decisions;
 mod error;
 mod group_usage;
 mod headers;
@@ -190,6 +190,22 @@ impl<H: Host> Gateway<H> {
             deployment,
             self.cost_map().catalog(),
             request,
+        )
+    }
+
+    /// Whether the Decisions route prices a call to `deployment` over the installed cost map, so a
+    /// call it does not is left `Deferred` unless its provider reports what it cost.
+    pub fn prices_decisions(&self, deployment: &litellm_router_core::Deployment) -> bool {
+        let params = &deployment.params;
+        pricing::identity(deployment, self.cost_map().catalog(), &|_| None).is_some_and(
+            |identity| {
+                litellm_inference_decisions::has_price(
+                    self.pricing.as_ref(),
+                    &params.model,
+                    params.custom_llm_provider.as_deref(),
+                    &identity,
+                )
+            },
         )
     }
 
