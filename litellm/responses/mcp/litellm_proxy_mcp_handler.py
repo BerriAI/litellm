@@ -1112,6 +1112,11 @@ class LiteLLM_Proxy_MCP_Handler:
                 )
 
                 if proxy_logging_obj:
+                    parent_model = (
+                        guardrail_context.get("model_group") or guardrail_context.get("model")
+                        if guardrail_context is not None
+                        else None
+                    )
                     result = await _run_post_mcp_call_guardrails(
                         result=result,  # pyright: ignore[reportArgumentType]  # preserve the existing Responses post hook input
                         litellm_logging_obj=None,
@@ -1125,6 +1130,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             ),
                             "metadata": logging_metadata,
                         },
+                        policy_model=parent_model if isinstance(parent_model, str) else None,
                     )
 
                 if litellm_logging_obj:

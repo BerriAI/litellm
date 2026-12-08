@@ -34,6 +34,8 @@ pytestmark: Final = pytest.mark.shares_worker_state
 TOKEN_PATH: Final = "/token"
 DENIED_TOKEN_PATH: Final = "/denied-token"
 STRICT: Final = "model-armor-mcp-strict"
+MODEL_POLICY: Final = "model-armor-mcp-model-policy"
+POLICY_MODEL_PREFIX: Final = "model-armor-policy-"
 FAIL_OPEN: Final = "model-armor-mcp-fail-open"
 FAIL_OPEN_SLOW: Final = "model-armor-mcp-fail-open-slow"
 FAIL_OPEN_NO_TOKEN: Final = "model-armor-mcp-fail-open-no-token"
@@ -137,6 +139,9 @@ def _config(armor_url: str, root: Path) -> Path:
     )
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config.setdefault("litellm_settings", {})["personal_key_model_access_from_teams"] = True
+    config["policies"] = {
+        MODEL_POLICY: {"condition": {"model": f"{POLICY_MODEL_PREFIX}.*"}, "guardrails": {"add": [STRICT]}},
+    }
     config["guardrails"] = [
         _guardrail(STRICT, armor_url, private_key, fail_on_error=True),
         _guardrail(FAIL_OPEN, armor_url, private_key, fail_on_error=False),
@@ -264,10 +269,13 @@ class Rig:
         requested: tuple[str, ...] = (),
         *,
         key: str | None = None,
+        model_name: str | None = None,
     ) -> tuple[str, str]:
         seen: Final[list[str]] = []
         with wire_server(_model_calling_lookup(self.alias, record, marker, seen)) as model_wire:
-            model: Final = self.scenario.model(model="openai/responses/gpt-4o-mini", api_base=model_wire.url + "/v1")
+            model: Final = self.scenario.model(
+                name=model_name, model="openai/responses/gpt-4o-mini", api_base=model_wire.url + "/v1"
+            )
             caller_key: Final = (
                 key
                 if key is not None
@@ -454,6 +462,21 @@ def test_responses_auto_mcp_runs_the_inherited_teams_post_guardrail(rig: Rig) ->
 
     assert rig.scans(marker) == [(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")], tool_output
     assert tool_output == f"account {REDACTED} {marker}"
+
+
+@pytest.mark.parametrize("matches_model", (True, False))
+def test_responses_auto_mcp_resolves_inherited_team_policy_for_the_parent_model(rig: Rig, matches_model: bool) -> None:
+    team: Final = rig.scenario.team(
+        object_permission={"mcp_servers": [rig.server_id]},
+        metadata={"policies": [MODEL_POLICY]},
+    )
+    key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
+    marker: Final = "mark-" + uuid.uuid4().hex
+    model_name: Final = POLICY_MODEL_PREFIX + uuid.uuid4().hex if matches_model else None
+    _, tool_output = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key, model_name=model_name)
+
+    assert rig.scans(marker) == ([(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")] if matches_model else [])
+    assert tool_output == f"account {REDACTED if matches_model else SENSITIVE} {marker}"
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

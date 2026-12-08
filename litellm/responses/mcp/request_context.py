@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.reasoning_effort_capability import model_group_from_metadata
 
 if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -171,9 +172,11 @@ class MCPRequestContext:
                 ),
             }
         )
+        model_group: Final = model_group_from_metadata(kwargs.get("litellm_metadata"), kwargs.get("metadata"))
         return MappingProxyType(
             {
                 **MappingProxyType({key: kwargs[key] for key in ("model",) if key in kwargs}),
+                **({"model_group": model_group} if model_group is not None else {}),
                 "metadata": metadata,
             }
         )
