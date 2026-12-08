@@ -28,7 +28,7 @@ from litellm.proxy._types import (
     OrgMember,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_checks import invalidate_team_member_spend_state
+from litellm.proxy.auth.auth_checks import forget_missing_user, invalidate_team_member_spend_state
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
@@ -847,6 +847,8 @@ async def bulk_create_users(
     created, insert_failures = await _insert_users(
         prisma_client, tuple(o for o in prepared_outcomes if isinstance(o, _PreparedUser))
     )
+    for user in created:
+        forget_missing_user(user.row.user_id)
 
     team_writes: Final = MappingProxyType(
         {

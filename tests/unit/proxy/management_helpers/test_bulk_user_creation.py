@@ -1,6 +1,6 @@
 import json
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import pytest
@@ -10,13 +10,18 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import forget_missing_user, get_user_object
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.list_api.common import ManagementProblem
 from litellm.proxy.management_helpers.bulk_user_creation import bulk_create_users
+from litellm.proxy.utils import PrismaClient
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     BulkNewUserItem,
     BulkNewUserRequest,
 )
 from litellm.types.utils import CredentialItem
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 INTERNAL: Final = UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)
@@ -501,6 +506,30 @@ async def test_bulk_user_ai_tool_policy_is_saved_only_for_proxy_admins():
     allowed = await _run(allowed_prisma, requests)
     assert [row.success for row in allowed.data] == [True, True]
     assert allowed_prisma.db.litellm_usertable.rows["restricted"].model_dump()["allowed_ai_tools"] == ("claude-code",)
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_makes_a_recently_missing_user_visible_to_auth(rust_auth_stores: RustAuthStores) -> None:
+    user_id: Final = "bulk-created-after-auth-miss"
+    prisma: Final = _FakePrisma()
+    client: Final = cast(PrismaClient, prisma)
+    cache: Final = UserApiKeyCache()
+    try:
+        with pytest.raises(UserNotFoundError):
+            await get_user_object(user_id, client, cache, user_id_upsert=False)
+
+        response: Final = await _run(prisma, [{"user_id": user_id, "allowed_ai_tools": ["claude-code"]}])
+        assert response.meta.created == 1
+        inserted: Final = prisma.db.litellm_usertable.rows[user_id]
+        rust_auth_stores.user.rows[user_id] = inserted.model_dump(
+            mode="json", include={"user_id", "allowed_ai_tools"}
+        )
+
+        user: Final = await get_user_object(user_id, client, cache, user_id_upsert=False)
+        assert user is not None
+        assert user.allowed_ai_tools == ["claude-code"]
+    finally:
+        forget_missing_user(user_id)
 
 
 @pytest.mark.asyncio
