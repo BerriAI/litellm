@@ -1,13 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Bot, ArrowDown, Check, Copy, Pencil, Plug, RotateCcw } from "lucide-react";
 import { isToolUIPart, type UIMessage } from "ai";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { Logo } from "./Composer";
 import { titleForTool } from "./catalog";
 
 export type SalesMessage = UIMessage<{ requestedModel?: string; resolvedModel?: string; status?: string; agentName?: string }>;
 export const textOf = (message: SalesMessage) => message.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("");
 const bottomThreshold = 70;
+const markdownPlugins = [remarkGfm];
+
+const AssistantMarkdown = memo(function AssistantMarkdown({ text }: { text: string }) {
+  return <div className="message-text message-markdown">
+    <Markdown skipHtml remarkPlugins={markdownPlugins} disallowedElements={["img"]}
+      components={{ table: ({ node: _node, ...props }) => <div className="message-table"><table {...props} /></div> }}>
+      {text}
+    </Markdown>
+  </div>;
+});
 
 function MessageRow({ message, busy, agent, edit, regenerate }: {
   message: SalesMessage; busy: boolean; agent?: string;
@@ -36,7 +48,7 @@ function MessageRow({ message, busy, agent, edit, regenerate }: {
     {draft !== undefined ? <form className="edit" onSubmit={event => {
       event.preventDefault(); if (draft.trim()) { edit(message, draft.trim()); setDraft(undefined); }
     }}><textarea aria-label="Edit message" autoFocus value={draft} onChange={event => setDraft(event.target.value)} /><div><button type="button" onClick={() => setDraft(undefined)}>Cancel</button><button disabled={!draft.trim()}>Send edit</button></div></form>
-      : !!text && <div className="message-text">{text.replaceAll(/^[ \t]*```.*$/gm, "")}</div>}
+      : !!text && (assistant ? <AssistantMarkdown text={text} /> : <div className="message-text">{text}</div>)}
     {!!sources.length && <div className="sources"><span>Sources consulted</span>{sources.map(source => <span className="source-pill" key={source}><Plug size={13} /> {source}</span>)}</div>}
     {message.metadata?.status === "aborted" && <small>Response stopped</small>}
     {message.metadata?.status === "failed" && <small>Response failed</small>}
