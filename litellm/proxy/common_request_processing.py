@@ -79,7 +79,10 @@ from litellm.cost.shared.guardrail_cost import (
     object_items,
     object_mapping,
 )
-from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
+from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
+    BaseGoogleGenAIGenerateContentStreamingIterator,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -663,7 +666,9 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             sanitize_for_log(logging_obj.litellm_call_id),
         )
         return await _dispatch_disconnect_billing_event(logging_obj, partial_responses_event)
-    if isinstance(response, BaseGoogleGenAIGenerateContentStreamingIterator):
+    if isinstance(
+        response, (BaseGoogleGenAIGenerateContentStreamingIterator, AsyncCustomGenerateContentStreamingIterator)
+    ):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
     chunks: Final[object] = getattr(response, "chunks", None)
     chunk_source: Final[object] = chunks
@@ -895,7 +900,8 @@ async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]
 
 
 async def _log_google_genai_stream_on_disconnect(
-    logging_obj: LiteLLMLoggingObj, stream: BaseGoogleGenAIGenerateContentStreamingIterator
+    logging_obj: LiteLLMLoggingObj,
+    stream: BaseGoogleGenAIGenerateContentStreamingIterator | AsyncCustomGenerateContentStreamingIterator,
 ) -> bool:
     try:
         return await stream.log_collected_stream()

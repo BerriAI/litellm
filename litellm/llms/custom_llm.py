@@ -75,6 +75,36 @@ class CustomLLM(BaseLLM):
     ) -> "GenerateContentResponse | Mapping[str, object]":
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
+    def generate_content_stream(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "Iterator[GenerateContentResponse | Mapping[str, object]]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
+    async def agenerate_content_stream(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "AsyncIterator[GenerateContentResponse | Mapping[str, object]]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
     def completion(
         self,
         model: str,

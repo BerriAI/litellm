@@ -900,14 +900,8 @@ class VertexPassthroughLoggingHandler:
         url_route: str,
     ) -> ModelResponse | TextCompletionResponse | None:
         if "generateContent" in url_route or "streamGenerateContent" in url_route:
-            vertex_iterator: Final = GeminiSseChunkParser(
-                streaming_response=None,
-                sync_stream=False,
-                logging_obj=litellm_logging_obj,
-                returns_provider_audio=True,
-            )
-            parsed_chunks = [vertex_iterator.parse_sse_chunk(chunk) for chunk in all_chunks]
-        elif "rawPredict" in url_route or "streamRawPredict" in url_route:
+            return VertexPassthroughLoggingHandler.build_gemini_stream_response(all_chunks, litellm_logging_obj)
+        if "rawPredict" in url_route or "streamRawPredict" in url_route:
             from litellm.llms.anthropic.chat.handler import ModelResponseIterator
             from litellm.llms.base_llm.base_model_iterator import (
                 BaseModelResponseIterator,
@@ -920,11 +914,29 @@ class VertexPassthroughLoggingHandler:
                 )
             )
             dict_chunks: Final = (BaseModelResponseIterator.string_to_dict_parser(chunk) for chunk in all_chunks)
-            parsed_chunks = [
-                anthropic_iterator.chunk_parser(dict_chunk) for dict_chunk in dict_chunks if dict_chunk is not None
-            ]
-        else:
-            return None
+            return VertexPassthroughLoggingHandler._assembled_stream_response(
+                [anthropic_iterator.chunk_parser(dict_chunk) for dict_chunk in dict_chunks if dict_chunk is not None]
+            )
+        return None
+
+    @staticmethod
+    def build_gemini_stream_response(
+        all_chunks: Sequence[str], litellm_logging_obj: LiteLLMLoggingObj
+    ) -> ModelResponse | TextCompletionResponse | None:
+        vertex_iterator: Final = GeminiSseChunkParser(
+            streaming_response=None,
+            sync_stream=False,
+            logging_obj=litellm_logging_obj,
+            returns_provider_audio=True,
+        )
+        return VertexPassthroughLoggingHandler._assembled_stream_response(
+            [vertex_iterator.parse_sse_chunk(chunk) for chunk in all_chunks]
+        )
+
+    @staticmethod
+    def _assembled_stream_response(
+        parsed_chunks: Sequence[ModelResponseStream | None],
+    ) -> ModelResponse | TextCompletionResponse | None:
         if len(parsed_chunks) == 0:
             return None
         all_openai_chunks: Final = [parsed_chunk for parsed_chunk in parsed_chunks if parsed_chunk is not None]

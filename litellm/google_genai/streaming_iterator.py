@@ -1,18 +1,27 @@
 import asyncio
-from collections.abc import AsyncIterator, Iterator, Mapping
+import contextvars
+import json
+import traceback
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 import httpx
+from pydantic import JsonValue
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
+    VertexPassthroughLoggingHandler,
+)
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.utils import ModelResponse, TextCompletionResponse
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.google_genai.transformation import (
@@ -219,3 +228,170 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()
             raise StopAsyncIteration
+
+
+@runtime_checkable
+class AsyncClosable(Protocol):
+    def aclose(self) -> Awaitable[object]: ...
+
+
+def _mapped_custom_stream_error(error: Exception, model: str, custom_llm_provider: str) -> Exception:
+    try:
+        return litellm.exception_type(model=model, original_exception=error, custom_llm_provider=custom_llm_provider)
+    except Exception as raised:  # noqa: BLE001  # exception_type raises the mapped error for most providers
+        return raised
+
+
+class _CustomStreamFrames:
+    def __init__(self, logging_obj: LiteLLMLoggingObj, model: str, custom_llm_provider: str) -> None:
+        self.logging_obj: Final = logging_obj
+        self.model: Final = model
+        self.custom_llm_provider: Final = custom_llm_provider
+        self.bodies: Final[list[str]] = []  # mutable-ok: one entry per streamed chunk, read once at stream end
+
+    def frame(self, chunk: Mapping[str, JsonValue]) -> bytes:
+        if self.logging_obj.completion_start_time is None:
+            self.logging_obj.update_completion_start_time(
+                completion_start_time=datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline start_time
+            )
+        body: Final = json.dumps(chunk)
+        self.bodies.append(body)
+        return f"data: {body}\n\n".encode()
+
+    def claim_success(self) -> bool:
+        return bool(self.bodies) and self.logging_obj.claim_stream_success()
+
+    def assembled_response(self) -> ModelResponse | TextCompletionResponse | None:
+        return VertexPassthroughLoggingHandler.build_gemini_stream_response(tuple(self.bodies), self.logging_obj)
+
+    def failure(self, error: Exception) -> tuple[Exception, str]:
+        return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider), traceback.format_exc()
+
+
+class AsyncCustomGenerateContentStreamingIterator:
+    """Gemini SSE frames for the chunks a custom provider's native agenerate_content_stream hook yields."""
+
+    def __init__(
+        self,
+        chunks: AsyncGenerator[Mapping[str, JsonValue], None],
+        source: AsyncClosable | None,
+        logging_obj: LiteLLMLoggingObj,
+        model: str,
+        custom_llm_provider: str,
+    ) -> None:
+        self._chunks: Final = chunks
+        self._source: Final = source
+        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider)
+        self.litellm_logging_obj: Final = logging_obj
+        self._hidden_params: Final[dict[str, object]] = {}  # mutable-ok: the router and proxy tag the deployment here
+        self._stream_logging_task: asyncio.Task[object] | None = None
+
+    def __aiter__(self) -> "AsyncCustomGenerateContentStreamingIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        try:
+            chunk: Final = await anext(self._chunks)
+        except StopAsyncIteration:
+            _ = self._start_stream_logging()
+            raise
+        except Exception as error:
+            mapped, traceback_exception = self._frames.failure(error)
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.litellm_logging_obj.dispatch_failure_handlers(
+                    mapped, traceback_exception, prefer_async_handlers=True
+                ),
+                task_name="Custom generateContent stream failure log",
+            )
+            raise mapped from error
+        return self._frames.frame(chunk)
+
+    async def aclose(self) -> None:
+        await self._chunks.aclose()
+        if self._source is not None:
+            _ = await self._source.aclose()
+
+    def _start_stream_logging(self) -> asyncio.Task[object]:
+        if self._stream_logging_task is None:
+            self._stream_logging_task = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self._log_success(datetime.now()),  # noqa: DTZ005  # naive to match the logging pipeline start_time
+                task_name="Custom generateContent stream success log",
+            )
+        return self._stream_logging_task
+
+    async def _log_success(self, end_time: datetime) -> None:
+        if not self._frames.claim_success():
+            return
+        response: Final = await asyncio.to_thread(self._frames.assembled_response)
+        if response is None:
+            return
+        await self.litellm_logging_obj.dispatch_success_handlers(  # pyright: ignore[reportUnknownMemberType]  # start_time, end_time and cache_hit are untyped there
+            response,
+            start_time=self.litellm_logging_obj.start_time,
+            end_time=end_time,
+            cache_hit=False,
+            prefer_async_handlers=True,
+        )
+
+    async def log_collected_stream(self) -> bool:
+        """Finish success logging for the chunks streamed so far, at most once per stream.
+        Returns whether a success event was dispatched for this stream."""
+        if self._stream_logging_task is None and not self._frames.bodies:
+            return False
+        _ = await asyncio.shield(self._start_stream_logging())
+        return self.litellm_logging_obj.model_call_details.get("has_dispatched_final_stream_success") is True
+
+
+class CustomGenerateContentStreamingIterator:
+    """Gemini SSE frames for the chunks a custom provider's native generate_content_stream hook yields."""
+
+    def __init__(
+        self,
+        chunks: Iterator[Mapping[str, JsonValue]],
+        logging_obj: LiteLLMLoggingObj,
+        model: str,
+        custom_llm_provider: str,
+    ) -> None:
+        self._chunks: Final = chunks
+        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider)
+        self.litellm_logging_obj: Final = logging_obj
+        self._hidden_params: Final[dict[str, object]] = {}  # mutable-ok: the router tags the deployment here
+        self._success_logged: bool = False
+
+    def __iter__(self) -> "CustomGenerateContentStreamingIterator":
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            chunk: Final = next(self._chunks)
+        except StopIteration:
+            self._log_success()
+            raise
+        except Exception as error:
+            mapped, traceback_exception = self._frames.failure(error)
+            _ = executor.submit(
+                contextvars.copy_context().run, self.litellm_logging_obj.failure_handler, mapped, traceback_exception
+            )
+            raise mapped from error
+        return self._frames.frame(chunk)
+
+    def _log_success(self) -> None:
+        if self._success_logged:
+            return
+        self._success_logged = True
+        end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline start_time
+        if not self._frames.claim_success():
+            return
+        response: Final = self._frames.assembled_response()
+        if response is None:
+            return
+        _ = executor.submit(
+            contextvars.copy_context().run,
+            self.litellm_logging_obj.success_handler,
+            response,
+            self.litellm_logging_obj.start_time,
+            end_time,
+            False,
+        )

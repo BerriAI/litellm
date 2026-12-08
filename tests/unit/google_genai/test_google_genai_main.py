@@ -4,8 +4,9 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 
 import asyncio
+import base64
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime
 from threading import Event
 from types import MappingProxyType
@@ -26,6 +27,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_llm import CustomLLM, CustomLLMError
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.google_genai.main import GenerateContentResponse
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.router import GenericLiteLLMParams
@@ -1474,6 +1477,280 @@ async def test_custom_content_adapter_holds_success_logs_while_the_caller_defers
     await GLOBAL_LOGGING_WORKER.flush()
     assert recorder.async_calls == ("agenerate_content",)
     assert set(recorder.call_ids) == {"deferred-adapter"}
+
+
+_STREAM_SIGNATURE: Final = b"stream-signature"
+_SIGNED_BOOKING_CALL: Final = {
+    "functionCall": {"name": "book", "args": {"city": "Paris"}},
+    "thoughtSignature": base64.b64encode(_STREAM_SIGNATURE).decode(),
+}
+_THOUGHT_CHUNK: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Booking", "thought": True}]}, "index": 0}],
+    "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+}
+_NATIVE_STREAM_CHUNKS: Final = (
+    _THOUGHT_CHUNK,
+    GenerateContentResponse(
+        candidates=[
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {"name": "book", "args": {"city": "Paris"}},
+                            "thought_signature": _STREAM_SIGNATURE,
+                        }
+                    ],
+                },
+                "finish_reason": "STOP",
+                "index": 0,
+            }
+        ],
+        usage_metadata={"prompt_token_count": 3, "candidates_token_count": 5, "total_token_count": 8},
+    ),
+)
+_NATIVE_STREAM_WIRE_BODIES: Final = (
+    _THOUGHT_CHUNK,
+    {
+        "candidates": [
+            {"content": {"role": "model", "parts": [_SIGNED_BOOKING_CALL]}, "finishReason": "STOP", "index": 0}
+        ],
+        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8},
+    },
+)
+
+
+class NativeStreamContentLLM(CustomLLM):
+    def __init__(self, failing_chunk: int | None = None) -> None:
+        super().__init__()
+        self.failing_chunk: Final = failing_chunk
+        self.requests: tuple[dict[str, object], ...] = ()
+        self.closed = False
+
+    def _replay(self) -> Iterator[object]:
+        for index, chunk in enumerate(_NATIVE_STREAM_CHUNKS):
+            if index == self.failing_chunk:
+                raise CustomLLMError(status_code=429, message="native stream quota exhausted")
+            yield chunk
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        self.requests = (*self.requests, kwargs)
+        yield from self._replay()
+
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        self.requests = (*self.requests, kwargs)
+        try:
+            for chunk in self._replay():
+                yield chunk
+        finally:
+            self.closed = True
+
+
+class CoroutineStreamContentLLM(NativeStreamContentLLM):
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        return NativeStreamContentLLM.agenerate_content_stream(self, **kwargs)
+
+
+class StreamLogRecorder:
+    def __init__(self) -> None:
+        self.entries: tuple[tuple[object, ...], ...] = ()
+        self.logged: Final = Event()
+
+    def log(self, kwargs: dict[str, object], *_: object) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.entries = (
+            *self.entries,
+            (
+                payload["custom_llm_provider"],
+                payload["call_type"],
+                payload["model_group"],
+                payload["prompt_tokens"],
+                payload["completion_tokens"],
+                payload["response_cost"],
+            ),
+        )
+        self.logged.set()
+
+    async def alog(self, kwargs: dict[str, object], *rest: object) -> None:
+        self.log(kwargs, *rest)
+
+
+def _use_custom_handler(monkeypatch: pytest.MonkeyPatch, handler: CustomLLM) -> None:
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": handler}])
+
+
+async def _open_custom_stream(is_async: bool, request: Mapping[str, object]) -> object:
+    return await agenerate_content_stream(**request) if is_async else generate_content_stream(**request)
+
+
+async def _read_frames(stream: object, frames_read: int | None = None) -> tuple[bytes, ...]:
+    if isinstance(stream, Iterator):
+        return tuple(stream) if frames_read is None else tuple(next(stream) for _ in range(frames_read))
+    assert isinstance(stream, AsyncIterator)
+    if frames_read is None:
+        return tuple([frame async for frame in stream])
+    return tuple([await anext(stream) for _ in range(frames_read)])
+
+
+def _sse_bodies(frames: Sequence[bytes]) -> tuple[object, ...]:
+    assert all(frame.startswith(b"data: ") and frame.endswith(b"\n\n") for frame in frames)
+    return tuple(json.loads(frame.removeprefix(b"data: ")) for frame in frames)
+
+
+async def _logs_flushed() -> None:
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+
+@pytest.mark.parametrize("hook", ["generator", "async-generator", "async-def-returning-an-iterator"])
+@pytest.mark.asyncio
+async def test_custom_native_stream_hook_gets_the_gemini_request_and_streams_its_chunks_as_gemini_sse(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    handler: Final = (
+        CoroutineStreamContentLLM() if hook == "async-def-returning-an-iterator" else NativeStreamContentLLM()
+    )
+    _use_custom_handler(monkeypatch, handler)
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "book Paris"}]},
+        {"role": "model", "parts": [_SIGNED_BOOKING_CALL]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "book", "response": {"booked": True}}}]},
+    ]
+    config: Final = {"thinkingConfig": {"thinkingBudget": 128, "includeThoughts": True}}
+    tools: Final = [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "book",
+                    "parametersJsonSchema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                }
+            ]
+        }
+    ]
+    request: Final = dict(
+        model="native_image_test/stream-model", contents=contents, config=config, tools=tools, safetySettings=[]
+    )
+    stream: Final = await _open_custom_stream(hook != "generator", request)
+    assert _sse_bodies(await _read_frames(stream)) == _NATIVE_STREAM_WIRE_BODIES
+    (received,) = handler.requests
+    assert received["model"] == "stream-model"
+    assert received["contents"] is contents
+    assert received["config"] == config
+    assert received["tools"] is tools
+    assert received["optional_params"]["safetySettings"] == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_logs_one_success_with_its_provider_usage_and_per_request_price(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM())
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"parts": [{"text": "book"}]}],
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            success_callback=[recorder.alog if is_async else recorder.log],
+        ),
+    )
+    assert len(await _read_frames(stream)) == len(_NATIVE_STREAM_CHUNKS)
+    assert await _read_frames(stream) == ()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    call_type: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+    assert recorder.entries == (("native_image_test", call_type, "", 3, 5, pytest.approx(3 * 0.5 + 5 * 2.0)),)
+
+
+@pytest.mark.parametrize("failing_chunk", [0, 1], ids=["before-the-first-chunk", "mid-stream"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_errors_map_like_the_unary_hook_and_log_one_failure(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool, failing_chunk: int
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=failing_chunk))
+    recorder: Final = ContentFailureRecorder()
+    request: Final = dict(
+        model="native_image_test/stream-model", contents=[], failure_callback=[recorder.log_failure_event]
+    )
+
+    async def read_past_the_failure() -> tuple[bytes, ...]:
+        stream: Final = await _open_custom_stream(is_async, request)
+        return await _read_frames(stream, frames_read=failing_chunk) + await _read_frames(stream)
+
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await read_past_the_failure()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert recorder.calls == ("agenerate_content_stream" if is_async else "generate_content_stream",)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_failure_before_the_first_chunk_raises_from_the_call(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=0))
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await agenerate_content_stream(model="native_image_test/stream-model", contents=[])
+
+
+@pytest.mark.asyncio
+async def test_router_tags_a_custom_native_stream_with_its_deployment_and_logs_its_model_group(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM())
+    recorder: Final = StreamLogRecorder()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "stream-group",
+                "litellm_params": {"model": "native_image_test/stream-model"},
+                "model_info": {"id": "stream-leg"},
+            }
+        ]
+    )
+    stream: Final = await router.agenerate_content_stream(
+        model="stream-group", contents=[{"parts": [{"text": "book"}]}], success_callback=[recorder.alog]
+    )
+    hidden_params: Final = stream._hidden_params
+    assert hidden_params["model_id"] == "stream-leg"
+    assert hidden_params["additional_headers"]["x-litellm-model-group"] == "stream-group"
+    assert _sse_bodies(await _read_frames(stream)) == _NATIVE_STREAM_WIRE_BODIES
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert [entry[:3] for entry in recorder.entries] == [
+        ("native_image_test", "agenerate_content_stream", "stream-group")
+    ]
+
+
+@pytest.mark.parametrize("frames_read, expected_usage", [(0, []), (1, [(3, 1)])], ids=["no-frame", "one-frame"])
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_a_custom_native_stream_bills_the_frames_it_was_sent(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    frames_read: int,
+    expected_usage: list[tuple[int, int]],
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await agenerate_content_stream(
+        model="native_image_test/stream-model", contents=[], success_callback=[recorder.alog]
+    )
+    _ = await _read_frames(stream, frames_read=frames_read)
+    await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+        request=None,
+        request_data={"litellm_logging_obj": stream.litellm_logging_obj},
+        response=stream,
+        client_disconnected=True,
+    )
+    await _logs_flushed()
+    assert [entry[3:5] for entry in recorder.entries] == expected_usage
+    assert handler.closed
 
 
 _LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")
