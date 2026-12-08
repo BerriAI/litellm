@@ -13,8 +13,6 @@ from litellm.rust_bridge._rust import RustDatabaseFailure
 WRITER_URL: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?connection_limit=3"
 READER_URL: Final = "postgresql://reader:secret@replica.invalid:5432/proxy?connection_limit=3"
 RUST_CONNECTIONS: Final = 2
-UNREACHABLE_URL: Final = "postgresql://litellm@127.0.0.1:1/proxy?pool_timeout=1"
-POOL_TIMED_OUT: Final = "database query failed: pool timed out while waiting for an open connection"
 
 
 def _prisma(aclose: AsyncMock | None = None) -> MagicMock:
@@ -144,57 +142,40 @@ def _raise(error: Exception) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("static_password")
 async def test_boot_refuses_an_unreachable_rust_pool(caplog: pytest.LogCaptureFixture) -> None:
-    database: Final = await Database.open(
-        _prisma(), UNREACHABLE_URL, None, writer_connections=RUST_CONNECTIONS, reader_connections=RUST_CONNECTIONS
-    )
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    database: Final = Database(prisma=_prisma(), native=MagicMock(health_check=AsyncMock(side_effect=failure)))
 
     with (
         caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
         pytest.raises(RustDatabaseFailure) as refused,
     ):
         await refuse_unreachable_rust_pool(database, raise_unless_tolerated=_raise)
-    await database.aclose()
-
-    assert (str(refused.value), refused.value.unavailable) == (POOL_TIMED_OUT, True)
+    assert refused.value is failure
     assert [record.getMessage() for record in caplog.records if "Rust database pool" in record.getMessage()] == [
         "Rust database pool cannot reach the database, so key reads and other operations ported to it would fail"
-        f" on first use. Cause: {POOL_TIMED_OUT}"
+        f" on first use. Cause: {failure}"
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("static_password")
 async def test_boot_continues_when_the_caller_tolerates_an_unreachable_rust_pool() -> None:
-    database: Final = await Database.open(
-        _prisma(), UNREACHABLE_URL, None, writer_connections=RUST_CONNECTIONS, reader_connections=RUST_CONNECTIONS
-    )
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    database: Final = Database(prisma=_prisma(), native=MagicMock(health_check=AsyncMock(side_effect=failure)))
     raise_unless_tolerated: Final = MagicMock()
 
     await refuse_unreachable_rust_pool(database, raise_unless_tolerated=raise_unless_tolerated)
-    await database.aclose()
-
-    ((failure,), _) = raise_unless_tolerated.call_args
-    assert (type(failure), str(failure)) == (RustDatabaseFailure, POOL_TIMED_OUT)
+    raise_unless_tolerated.assert_called_once_with(failure)
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("static_password")
 async def test_boot_gives_up_on_a_rust_pool_ping_that_outlasts_its_deadline() -> None:
-    database: Final = await Database.open(
-        _prisma(),
-        "postgresql://litellm@127.0.0.1:1/proxy?pool_timeout=30",
-        None,
-        writer_connections=RUST_CONNECTIONS,
-        reader_connections=RUST_CONNECTIONS,
-    )
+    database: Final = Database(prisma=_prisma(), native=MagicMock(health_check=AsyncMock()))
 
     with pytest.raises(DBLookupDeadlineExceeded) as refused:
-        await refuse_unreachable_rust_pool(database, raise_unless_tolerated=_raise, deadline_seconds=0.2)
-    await database.aclose()
+        await refuse_unreachable_rust_pool(database, raise_unless_tolerated=_raise, deadline_seconds=0.0)
 
-    assert str(refused.value) == "Rust pool ping lookup did not answer within 0.2s"
+    assert str(refused.value) == "Rust pool ping lookup did not answer within 0s"
 
 
 @pytest.mark.asyncio

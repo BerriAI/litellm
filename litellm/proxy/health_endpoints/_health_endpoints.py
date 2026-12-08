@@ -1994,6 +1994,9 @@ class DBHealthCache(TypedDict):
 
 
 db_health_cache: DBHealthCache = {"status": "unknown", "last_updated": datetime.now()}
+_db_health_probe: asyncio.Task[DBHealthCache] | None = None
+_DB_READY_TTL: Final = timedelta(seconds=15)
+_DB_NOT_READY_TTL: Final = timedelta(seconds=2)
 
 # Bounds each DB round-trip on the probe path so a hung connection during a
 # failover cannot make the probe fail by timeout (k8s default timeoutSeconds: 5).
@@ -2004,13 +2007,32 @@ DB_READINESS_PROBE_DEADLINE_SECONDS: Final = 4.0
 
 
 async def _db_health_readiness_check() -> DBHealthCache:
+    global _db_health_probe
+
+    cached: Final = db_health_cache
+    age: Final = datetime.now() - cached["last_updated"]
+    if cached["status"] == "connected" and timedelta(0) <= age < _DB_READY_TTL:
+        return cached
+    if cached["status"] == "disconnected" and timedelta(0) <= age < _DB_NOT_READY_TTL:
+        return cached
+
+    if _db_health_probe is None or _db_health_probe.done():
+        _db_health_probe = asyncio.create_task(_refresh_db_health_cache())
+    return await asyncio.shield(_db_health_probe)
+
+
+async def _refresh_db_health_cache() -> DBHealthCache:
+    global db_health_cache
+
     try:
-        return await asyncio.wait_for(
+        db_status = await asyncio.wait_for(
             _db_health_readiness_check_unbounded(),
             timeout=DB_READINESS_PROBE_DEADLINE_SECONDS,
         )
     except asyncio.TimeoutError:
-        return {"status": "disconnected", "last_updated": db_health_cache["last_updated"]}
+        db_status = "disconnected"
+    db_health_cache = {"status": db_status, "last_updated": datetime.now()}
+    return db_health_cache
 
 
 async def _rust_pool_status() -> Literal["connected", "disconnected"]:
@@ -2021,25 +2043,16 @@ async def _rust_pool_status() -> Literal["connected", "disconnected"]:
     return "disconnected"
 
 
-async def _db_health_readiness_check_unbounded() -> DBHealthCache:
+async def _db_health_readiness_check_unbounded() -> Literal["connected", "disconnected"]:
     from litellm.proxy.proxy_server import prisma_client
 
-    global db_health_cache
+    if prisma_client is None:
+        return "disconnected"
 
     try:
-        time_diff: Final = datetime.now() - db_health_cache["last_updated"]
-        if db_health_cache["status"] == "connected" and time_diff < timedelta(seconds=15):
-            return db_health_cache
-
-        if prisma_client is None:
-            db_health_cache = {"status": "disconnected", "last_updated": datetime.now()}
-            return db_health_cache
-
         await asyncio.wait_for(prisma_client.health_check(), timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS)
-        db_health_cache = {"status": await _rust_pool_status(), "last_updated": datetime.now()}
-        return db_health_cache
+        return await _rust_pool_status()
     except Exception as e:
-        db_health_cache = {"status": "disconnected", "last_updated": datetime.now()}
         if PrismaDBExceptionHandler.is_database_transport_error(e):
             try:
                 verbose_proxy_logger.warning("_db_health_readiness_check: health_check failed, attempting reconnect")
@@ -2053,11 +2066,10 @@ async def _db_health_readiness_check_unbounded() -> DBHealthCache:
                     timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS,
                 )
                 verbose_proxy_logger.info("_db_health_readiness_check: reconnect succeeded")
-                db_health_cache = {"status": await _rust_pool_status(), "last_updated": datetime.now()}
-                return db_health_cache
+                return await _rust_pool_status()
             except Exception:
                 verbose_proxy_logger.error("_db_health_readiness_check: reconnect failed")
-        return db_health_cache
+        return "disconnected"
 
 
 @router.get(

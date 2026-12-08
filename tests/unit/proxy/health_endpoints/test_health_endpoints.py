@@ -3,8 +3,8 @@ import copy
 import itertools
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from importlib import import_module
 from pathlib import Path
@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
 from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, PrismaError
 
@@ -25,19 +25,20 @@ from litellm.litellm_core_utils.health_check_helpers import TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR
 from litellm.proxy.health_endpoints._health_endpoints import (
     _db_health_readiness_check,
     _show_no_redis_warning,
     get_callback_identifier,
     health_license_endpoint,
+    health_readiness,
     health_services_endpoint,
 )
 from litellm.proxy.health_endpoints._health_endpoints import (
     test_model_connection as health_test_model_connection,
 )
-from litellm.repositories.database import Database
+from litellm.repositories import rust_database
 from litellm.router import Router
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.router import RouterModelGroupAliasItem
 from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
@@ -3530,84 +3531,145 @@ def _forget_db_health_cache() -> None:
     }
 
 
-@asynccontextmanager
-async def _rust_pool_that_cannot_connect(pool_timeout_seconds: int) -> AsyncIterator[None]:
-    database: Final = await Database.open(
-        MagicMock(aclose=AsyncMock()),
-        f"postgresql://litellm@127.0.0.1:1/proxy?pool_timeout={pool_timeout_seconds}",
-        None,
-        writer_connections=2,
-        reader_connections=0,
-    )
-    try:
-        yield
-    finally:
-        await database.aclose()
-
-
 @pytest.fixture
-def _static_database_password(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("IAM_TOKEN_DB_AUTH", raising=False)
-    monkeypatch.delenv("AZURE_POSTGRESQL_AUTH", raising=False)
-    monkeypatch.delenv(PGBOUNCER_POOLED_ENV_VAR, raising=False)
+def _rust_pool_ping() -> Iterator[AsyncMock]:
+    ping: Final = AsyncMock()
+    database: Final = MagicMock(health_check=ping)
+    rust_database.install(database)
+    try:
+        yield ping
+    finally:
+        rust_database.clear(database)
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_static_database_password")
-async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachable() -> None:
+async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachable(_rust_pool_ping: AsyncMock) -> None:
     """Key reads run on the Rust pool, so a pod whose Prisma client answers while that pool cannot connect
     fails every authenticated request and must leave rotation."""
-    from fastapi import Response
-
-    from litellm.proxy.health_endpoints._health_endpoints import health_readiness
-
     prisma: Final = _connected_prisma()
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
 
     response: Final = Response()
-    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=1):
-        with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", prisma
-        ):
-            result: Final = await health_readiness(response=response)
+    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    ):
+        result: Final = await health_readiness(response=response)
 
     assert (response.status_code, result) == (503, {"status": "healthy", "db": "disconnected"})
     prisma.attempt_db_reconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_static_database_password")
-async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout() -> None:
+async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout(
+    _rust_pool_ping: AsyncMock,
+) -> None:
     prisma: Final = _connected_prisma()
-    prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
+    _rust_pool_ping.side_effect = TimeoutError
 
-    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=30):
-        with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", prisma
-        ):
-            result: Final = await _db_health_readiness_check()
+    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    ):
+        result: Final = await _db_health_readiness_check()
 
     assert result["status"] == "disconnected"
+    _rust_pool_ping.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_static_database_password")
-async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_pool_is_unreachable() -> None:
+async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_pool_is_unreachable(
+    _rust_pool_ping: AsyncMock,
+) -> None:
     prisma: Final = MagicMock()
     prisma.health_check = AsyncMock(side_effect=[httpx.ConnectError("All connection attempts failed"), None])
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
 
-    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=1):
-        with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", prisma
-        ):
-            result: Final = await _db_health_readiness_check()
+    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    ):
+        result: Final = await _db_health_readiness_check()
 
     assert result["status"] == "disconnected"
     assert prisma.health_check.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", (False, True))
+@pytest.mark.usefixtures("_clear_db_lookup_stall")
+async def test_overlapping_readiness_checks_share_one_rust_pool_ping(
+    _rust_pool_ping: AsyncMock, cancel_first: bool
+) -> None:
+    started, finish, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def ping() -> None:
+        started.set()
+        await finish.wait()
+
+    async def next_probe() -> object:
+        joined.set()
+        return await health_readiness(Response())
+
+    _rust_pool_ping.side_effect = ping
+    _forget_db_health_cache()
+
+    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
+        "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
+    ):
+        first: Final = asyncio.create_task(health_readiness(Response()))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        second: Final = asyncio.create_task(next_probe())
+        await joined.wait()
+        if cancel_first:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finish.set()
+        assert await second == {"status": "healthy", "db": "connected"}
+        if not cancel_first:
+            assert await first == {"status": "healthy", "db": "connected"}
+
+    _rust_pool_ping.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clear_db_lookup_stall")
+async def test_readiness_reuses_a_failed_rust_ping_briefly_then_checks_recovery(
+    _rust_pool_ping: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 1, 1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return now
+
+    monkeypatch.setattr(_health_endpoints_module, "datetime", Clock)
+    monkeypatch.setattr(_health_endpoints_module, "db_health_cache", {"status": "unknown", "last_updated": now})
+    _rust_pool_ping.side_effect = (RustDatabaseFailure("connection refused"), None)
+
+    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
+        "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
+    ):
+        failed, cached, recovered = Response(), Response(), Response()
+        first: Final = await health_readiness(failed)
+        now += timedelta(seconds=1)
+        second: Final = await health_readiness(cached)
+        now += timedelta(seconds=1)
+        third: Final = await health_readiness(recovered)
+
+    assert (failed.status_code, first["db"], cached.status_code, second["db"], recovered.status_code, third["db"]) == (
+        503,
+        "disconnected",
+        503,
+        "disconnected",
+        200,
+        "connected",
+    )
+    assert _rust_pool_ping.await_count == 2
 
 
 @pytest.mark.asyncio

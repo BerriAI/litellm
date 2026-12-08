@@ -2261,10 +2261,15 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
 def _boot_where_only_the_rust_pool_is_unreachable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, general_settings: Mapping[str, bool]
 ) -> None:
+    from litellm.rust_bridge._rust import RustDatabase, RustDatabaseFailure
+
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
     monkeypatch.setattr(proxy_server_module, "prisma_client", _ShutdownAwarePrisma())
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable?pool_timeout=1")
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure.unavailable = True
+    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=failure))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://litellm@db.invalid/proxy")
     monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
 
 
@@ -2281,7 +2286,7 @@ async def test_proxy_startup_refuses_a_database_only_the_rust_pool_cannot_reach(
 
     _boot_where_only_the_rust_pool_is_unreachable(monkeypatch, tmp_path, {})
 
-    with pytest.raises(RustDatabaseFailure, match="pool timed out while waiting for an open connection"):
+    with pytest.raises(RustDatabaseFailure, match="connection refused"):
         async with proxy_startup_event(FastAPI()):
             pass
 

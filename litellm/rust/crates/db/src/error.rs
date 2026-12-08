@@ -66,7 +66,10 @@ impl Error {
     pub fn certificate_names_host_with_trailing_dot(&self) -> bool {
         match self {
             Self::Query(sqlx::Error::Io(error)) => names_host_with_trailing_dot(error),
-            Self::Query(_) | Self::InvalidDuration(_) | Self::TransactionTimedOut => false,
+            Self::Query(_)
+            | Self::ConnectProbe(_)
+            | Self::InvalidDuration(_)
+            | Self::TransactionTimedOut => false,
         }
     }
 
