@@ -802,7 +802,11 @@ if MCP_AVAILABLE:
         if apply_tool_filters and proxy_logging_obj is not None:
             await proxy_logging_obj.enforce_mcp_server_rate_limits(user_api_key_auth, server)
         with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
-            if server.uses_auth_profile:
+            if (
+                server.uses_auth_profile
+                and server.auth_type == MCPAuth.oauth2
+                and isinstance(server.auth_profile_id, str)
+            ):
                 global_mcp_server_manager.catalog.assert_current(server)
             await verify_profile_token(server, user_api_key_auth)
         listed_generation: Final = global_mcp_server_manager.listed_tools_generation(server.server_id)
