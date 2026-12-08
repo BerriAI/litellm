@@ -778,6 +778,46 @@ async def test_a_retry_after_a_live_message_start_drops_its_own_behind_a_keepali
 
 
 @pytest.mark.parametrize(
+    "retry_preamble",
+    [b'event: metadata\ndata: {"type": "metadata"}\n\n', b'data: {"type": "metadata"}\n\n'],
+    ids=["named-event", "data-only-event"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
+)
+async def test_a_retry_after_a_live_message_start_drops_its_own_behind_an_event_that_is_not_output(
+    make_core: MakeCore, host: ScriptedHost, retry_preamble: bytes, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_preamble, retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert b"".join(frames) == MESSAGE_START + retry_preamble + text_delta("A") + MESSAGE_STOP
+    assert host.deployments_called() == ["a", "a"]
+
+
+async def test_a_message_start_frame_whose_last_event_line_names_another_event_is_held_for_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    start_relabeled_as_ping: Final = b"event: message_start\nevent: ping\n" + MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    host.answer(
+        "openai/a",
+        anthropic_stream(start_relabeled_as_ping, error_frame()),
+        anthropic_stream(RETRY_MESSAGE_START, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert b"".join(frames) == RETRY_MESSAGE_START + text_delta("A") + MESSAGE_STOP
+    assert host.deployments_called() == ["a", "a"]
+
+
+@pytest.mark.parametrize(
     "retry_event_lines", [b"event: message_start\n", b""], ids=["retry-with-event-line", "retry-data-only"]
 )
 async def test_a_data_only_first_message_start_is_held_so_the_client_gets_the_retrys_own(
