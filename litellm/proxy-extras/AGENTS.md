@@ -1,0 +1,1 @@
+When you add a migration under `litellm_proxy_extras/migrations/`, append one line with the next number to `litellm_proxy_extras/migration_numbers.txt`. See "Migration Numbers" in `migration_runbook.md`. When that file conflicts on a rebase or merge, keep the other branch's line and give your migration the next number

@@ -20,7 +20,6 @@ from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm._version import version as LITELLM_VERSION
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
@@ -28,31 +27,43 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS: Final = 60
+
+
+def _shipped_migration_number() -> int | None:
+    try:
+        from litellm_proxy_extras.migration_numbers import newest_migration_number
+    except ImportError:
+        return None
+    return newest_migration_number()
+
+
+SHIPPED_MIGRATION_NUMBER: Final = _shipped_migration_number()
+
 PROXY_WORKER_LIVENESS_WINDOW_SECONDS: Final = 3 * PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS
 STALE_ROW_RETENTION_SECONDS: Final = 3600
 
 BEAT_SQL: Final = """
 INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" AS mine
-    (worker_id, hostname, last_heartbeat_at, litellm_version, version_stable_since)
+    (worker_id, hostname, last_heartbeat_at, migration_number, migration_number_stable_since)
 VALUES (
-    $1, $2, NOW(), $3,
+    $1, $2, NOW(), $3::int,
     CASE WHEN EXISTS (
         SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
         WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
-            AND other.litellm_version IS DISTINCT FROM $3
+            AND other.migration_number IS DISTINCT FROM $3::int
     ) THEN NOW() ELSE COALESCE((
-        SELECT MAX(peer.version_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
+        SELECT MAX(peer.migration_number_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
         WHERE peer.last_heartbeat_at > NOW() - make_interval(secs => $4::int) AND peer.worker_id <> $1
     ), NOW()) END
 )
 ON CONFLICT (worker_id) DO UPDATE SET
     last_heartbeat_at = NOW(),
-    litellm_version = EXCLUDED.litellm_version,
-    version_stable_since = CASE WHEN EXISTS (
+    migration_number = EXCLUDED.migration_number,
+    migration_number_stable_since = CASE WHEN EXISTS (
         SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
         WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
-            AND other.litellm_version IS DISTINCT FROM $3
-    ) THEN NOW() ELSE COALESCE(mine.version_stable_since, NOW()) END
+            AND other.migration_number IS DISTINCT FROM $3::int
+    ) THEN NOW() ELSE COALESCE(mine.migration_number_stable_since, NOW()) END
 """
 
 PRUNE_SQL: Final = """
@@ -96,7 +107,11 @@ class ProxyWorkerHeartbeat:
         try:
             async with db_span("proxy_worker_heartbeat", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(
-                    BEAT_SQL, self.worker_id, self.hostname, LITELLM_VERSION, PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+                    BEAT_SQL,
+                    self.worker_id,
+                    self.hostname,
+                    SHIPPED_MIGRATION_NUMBER,
+                    PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
                 )
             async with db_span("prune_proxy_worker_heartbeats", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)

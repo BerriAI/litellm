@@ -112,6 +112,14 @@ export PATH="/opt/homebrew/opt/postgresql@14/bin:$PATH"
 rm -rf litellm/proxy-extras/litellm_proxy_extras/migrations/[empty_dir]
 ```
 
+## Migration Numbers
+
+Every migration has one line in `litellm_proxy_extras/migration_numbers.txt`, written as `<number> <migration directory name>`. When you add a migration, append one line at the end of that file with the next number. Never insert a line in the middle, and never renumber an existing line.
+
+Each proxy worker reports the highest number its build ships, and a deferred contract step runs only after every live worker has reported the same number for a day. Two branches that each add a migration both append at the end of the file, so the second one to merge gets a git conflict. Resolve it by keeping the other branch's line and giving yours the next number. A backport to a release branch keeps the number the migration has on the default branch.
+
+A build that ships a migration with no line in the file reports no number, so no deferred contract step runs while it is live.
+
 ## Rules
 
 - Sync all `schema.prisma` files first (Step 0)

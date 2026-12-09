@@ -1,11 +1,12 @@
-"""Applies contract steps once every live worker has been on this build's version for the
+"""Applies contract steps once every live worker has shipped the same newest migration for the
 quiet window, and tells this worker which ones are still pending.
 
-Every worker writes its version into its heartbeat row, together with the last time it saw
-a live worker on any other version. A worker that predates the column reports no version,
-which counts as another version. A step is applied only when every live row carries this
-version and none of them saw another version within the quiet window. The heartbeat table
-is locked for the check and the DDL, so another worker cannot register in between.
+Every worker writes the number of the newest migration its build ships into its heartbeat row,
+together with the last time it saw a live worker reporting any other number. A worker that
+predates the column reports no number, which counts as another number. A step is applied only
+when every live row carries this build's number and none of them saw another number within the
+quiet window. The heartbeat table is locked for the check and the DDL, so another worker cannot
+register in between.
 
 Request handling never queries for this. Writers read ``contract_pending`` from memory,
 which the heartbeat job refreshes, and a writer whose statement fails refreshes it once
@@ -23,7 +24,6 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm._version import version as LITELLM_VERSION
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.deferred_contract_steps import (
     CONTRACT_STEPS,
@@ -31,7 +31,7 @@ from litellm.proxy.db.deferred_contract_steps import (
     WIDE_TEAM_SPEND_KEY_COLUMNS,
     ContractStep,
 )
-from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS, SHIPPED_MIGRATION_NUMBER
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
@@ -45,12 +45,12 @@ CONTRACT_TRANSACTION_TIMEOUT: Final = timedelta(minutes=10)
 
 CENSUS_SQL: Final = """
 SELECT
-    COUNT(*) FILTER (WHERE litellm_version IS DISTINCT FROM $1)::int AS other_workers,
+    COUNT(*) FILTER (WHERE migration_number IS DISTINCT FROM $1::int)::int AS other_workers,
     COUNT(*) FILTER (
-        WHERE litellm_version = $1
-            AND COALESCE(version_stable_since, NOW()) > NOW() - make_interval(secs => $2::int)
+        WHERE migration_number = $1::int
+            AND COALESCE(migration_number_stable_since, NOW()) > NOW() - make_interval(secs => $2::int)
     )::int AS unsettled_workers,
-    COUNT(*) FILTER (WHERE litellm_version = $1)::int AS same_workers
+    COUNT(*) FILTER (WHERE migration_number = $1::int)::int AS same_workers
 FROM "LiteLLM_ProxyWorkerHeartbeat"
 WHERE last_heartbeat_at > NOW() - make_interval(secs => $3::int)
 """
@@ -154,17 +154,17 @@ class DeferredContracts:
 async def _apply_if_settled(transaction: Prisma, step: ContractStep) -> bool:
     quiet: Final = quiet_seconds()
     census: Final = _CENSUS_ROWS.validate_python(
-        await transaction.query_raw(CENSUS_SQL, LITELLM_VERSION, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+        await transaction.query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
     )[0]
     if census["other_workers"] > 0 or census["unsettled_workers"] > 0 or census["same_workers"] == 0:
         verbose_proxy_logger.warning(
-            "Contract step %s is waiting: %d live workers on another version, %d of %d workers on %s "
-            "saw another version in the last %ds",
+            "Contract step %s is waiting: %d live workers report another migration number, %d of %d workers "
+            "on migration number %s saw another number in the last %ds",
             step.name,
             census["other_workers"],
             census["unsettled_workers"],
             census["same_workers"],
-            LITELLM_VERSION,
+            SHIPPED_MIGRATION_NUMBER,
             quiet,
         )
         return False
