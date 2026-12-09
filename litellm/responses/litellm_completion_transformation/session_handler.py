@@ -641,8 +641,11 @@ class _ReadSpendLogs(Protocol):
     def __call__(self, query: str, *args: object) -> Awaitable[Sequence[Mapping[str, object]]]: ...
 
 
+_SESSION_ID_INDEX_LOOKUP: Final = "logs.session_id IN (SELECT session_id FROM matching_session) AND"
+
 _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
@@ -650,7 +653,8 @@ _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(
         same_conversation='matching_session.session_id = logs.session_id AND logs."endTime" < matching_session."endTime"'
     )
 )
