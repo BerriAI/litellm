@@ -1806,6 +1806,20 @@ class TestUpdateModel:
         }
 
     @pytest.mark.asyncio
+    async def test_update_model_resets_a_declared_flag_sent_as_null_and_keeps_one_left_out(self):
+        stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "use_xai_oauth": True, "use_in_pass_through": True}
+
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1"),
+            litellm_params=stored,
+            incoming_params={"use_xai_oauth": None},
+        )
+
+        persisted: Final = db.row.litellm_params
+        assert (persisted.get("use_xai_oauth"), persisted.get("use_in_pass_through")) == (False, True)
+
+    @pytest.mark.asyncio
     async def test_update_model_replaces_stored_litellm_params_the_request_sends(self):
         stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "guardrails": ["pii-mask"], "request_timeout": 600}
 

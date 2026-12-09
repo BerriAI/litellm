@@ -1729,6 +1729,16 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
+def _defaults_for_declared_nulls(params: BaseModel) -> Mapping[str, object]:
+    sent_as_null: Final = (
+        name for name in params.model_fields_set & type(params).model_fields.keys() if getattr(params, name) is None
+    )
+    defaults: Final = (
+        (name, type(params).model_fields[name].get_default(call_default_factory=True)) for name in sent_as_null
+    )
+    return {name: value for name, value in defaults if value is not None}
+
+
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
@@ -3639,7 +3649,7 @@ async def update_model(
 ):
     """
     Old endpoint for model update. A litellm_params key the request leaves out keeps its stored value.
-    Sending a key that is not a declared field as null removes it.
+    Sending a key that is not a declared field as null removes it. A declared field sent as null resets to its default.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
@@ -3753,7 +3763,10 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
+            _new_litellm_params_dict: Final = {
+                **_defaults_for_declared_nulls(model_params.litellm_params),
+                **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
+            }
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
