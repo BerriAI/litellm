@@ -4,6 +4,7 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
+import httpx
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -45,7 +46,7 @@ from litellm.types.generation_3d import (
     Generation3DId,
     OutputFormat3D,
 )
-from litellm.types.router import Deployment, RouterRateLimitError
+from litellm.types.router import Deployment, LiteLLM_Params, RouterRateLimitError
 from litellm.utils import dispatch_success_logging
 
 if TYPE_CHECKING:
@@ -260,6 +261,11 @@ def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> f
     return resolved_rate
 
 
+def _timeout(settings: LiteLLM_Params) -> float | httpx.Timeout:
+    configured: Final = settings.timeout
+    return configured if isinstance(configured, (int, float, httpx.Timeout)) else 60
+
+
 async def _run_3d(
     route: Route3D,
     data: Mapping[str, object],
@@ -298,7 +304,7 @@ async def _run_3d(
                 detail=params.detail,
                 api_key=_secret(settings.api_key),
                 api_base=_secret(settings.api_base),
-                timeout=60,
+                timeout=_timeout(settings),
                 client=None,
                 **(params.extra_body or {}),
             )
@@ -327,6 +333,7 @@ async def _run_3d(
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
+    timeout: Final = _timeout(active.litellm_params)
     match route:
         case "aget_3d_generation_content":
             return _ModelDownload(
@@ -334,18 +341,19 @@ async def _run_3d(
                     job.id,
                     api_key=api_key,
                     api_base=api_base,
+                    timeout=timeout,
                     on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
                 ),
                 upstream.output_format,
                 owner,
             )
         case "aget_3d_generation":
-            status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
+            status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base, timeout=timeout)
             response_status: Final = status.model_copy(update={"id": generation_id})
             log_result(response_status, job)
             return response_status
         case "adelete_3d_generation":
-            cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base)
+            cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base, timeout=timeout)
             return cancelled.model_copy(update={"id": generation_id})
 
 
@@ -383,10 +391,14 @@ async def dispatch_3d(
             logging,
             result,
             logging.start_time,
-            datetime.now(timezone.utc).replace(tzinfo=logging.start_time.tzinfo),
+            datetime.now(logging.start_time.tzinfo),
             False,
             False,
         )
+        settle: Final = logging.enqueue_deferred_logging
+        if route == "aget_3d_generation_content" and settle is not None:
+            logging.enqueue_deferred_logging = None
+            settle()
 
     result: Final = await _run_3d(route, data, llm_router, auth, log_result)
     if isinstance(result, Generation3D) and route != "aget_3d_generation":

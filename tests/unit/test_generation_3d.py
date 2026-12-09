@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from asyncio import FIRST_COMPLETED, Event, Semaphore, create_task, gather, wait
 from base64 import urlsafe_b64decode
 from datetime import datetime, timezone
@@ -782,7 +783,7 @@ async def test_jobs_stay_pollable_after_rpm_rejections_cool_their_deployments(mo
     )
     auth: Final = UserAPIKeyAuth(token="owner")
     _ = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
-    _ = respx.get(f"{_TASKS_URL}/task-1").respond(json={"id": "task-1", "status": "running", "created_at": 100})
+    _ = respx.get(f"{_TASKS_URL}/task-1").respond(json={"id": "task-1", "status": "queued", "created_at": 100})
     request: Final = {"model": "seed3d", "image": _IMAGE}
     attempts: Final = [
         await asyncio.gather(dispatch_3d("acreate_3d_generation", request, router, auth), return_exceptions=True)
@@ -835,7 +836,7 @@ async def test_deployment_closed_to_the_caller_while_cooling_down_does_not_serve
     auth: Final = UserAPIKeyAuth(token="owner")
     _ = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
     status: Final = respx.get(f"{_TASKS_URL}/task-1").respond(
-        json={"id": "task-1", "status": "running", "created_at": 100}
+        json={"id": "task-1", "status": "queued", "created_at": 100}
     )
     request: Final = {"model": "seed3d", "image": _IMAGE}
     attempts: Final = [
@@ -1097,3 +1098,100 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
     assert rejected.value.code == "400"
     monkeypatch.setattr(litellm, "callbacks", [])
     assert (await download()).body == b"model bytes"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_completed_job_is_charged_when_its_download_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    rate: Final = 0.003
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {})
+    router: Final = _deployment_router(output_cost_per_token=rate)
+    auth: Final = UserAPIKeyAuth(token="owner")
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+            "content": {"file_url": "https://assets.volces.com/model.zip"},
+        }
+    )
+    respx.get("https://assets.volces.com/model.zip").respond(status_code=500)
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+
+    download: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(download, "aget_3d_generation_content")
+    logging.defer_async_logging = True
+    settled: Final[list[object]] = []
+    monkeypatch.setattr(logging, "mark_async_success_log_enqueued", lambda: settled.append(logging.prepared_cost))
+    with pytest.raises(APIError):
+        await dispatch_3d("aget_3d_generation_content", {**download, "litellm_logging_obj": logging}, router, auth)
+
+    assert len(settled) == 1
+    assert logging.enqueue_deferred_logging is None
+    cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
+    assert cost is not None
+    assert cost.amount == 10 * rate
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_deployment_timeout_bounds_every_upstream_3d_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "timeout": 7},
+                "model_info": {"id": "deployment", "output_cost_per_token": 0.001},
+            }
+        ]
+    )
+    auth: Final = UserAPIKeyAuth(token="owner")
+    create: Final = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    poll: Final = respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={"id": "task-1", "status": "queued", "created_at": 100}
+    )
+    cancel: Final = respx.delete(f"{_TASKS_URL}/task-1").respond(json={})
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+    existing: Final = {"model": "seed3d", "generation_id": created.id}
+    await dispatch_3d("aget_3d_generation", existing, router, auth)
+    await dispatch_3d("adelete_3d_generation", existing, router, auth)
+
+    for route in (create, poll, cancel):
+        assert {call.request.extensions["timeout"]["read"] for call in route.calls} == {7}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_logged_duration_is_not_skewed_by_the_host_utc_offset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+        respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+        request: Final = {"model": "seed3d", "image": _IMAGE}
+        logging: Final = request_logging_obj(request, "acreate_3d_generation")
+        logging.defer_async_logging = True
+        await dispatch_3d(
+            "acreate_3d_generation",
+            {**request, "litellm_logging_obj": logging},
+            _deployment_router(output_cost_per_token=0.001),
+            UserAPIKeyAuth(token="owner"),
+        )
+        parked: Final = logging.deferred_success_result
+        assert parked is not None
+        assert 0 <= (parked[2] - parked[1]).total_seconds() < 600
+    finally:
+        monkeypatch.undo()
+        time.tzset()
