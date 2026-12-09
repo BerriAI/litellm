@@ -301,7 +301,11 @@ def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionS
         index for index, span in enumerate(ordered) if index == 0 or span.start >= reach[index - 1]
     )
     last_indices: Final = (*(index - 1 for index in first_indices[1:]), len(ordered) - 1)
-    return tuple(replace(ordered[first], end=reach[last]) for first, last in zip(first_indices, last_indices))
+    return tuple(_extended(ordered[first], reach[last]) for first, last in zip(first_indices, last_indices))
+
+
+def _extended(span: _RedactionSpan, end: int) -> _RedactionSpan:
+    return span if span.end == end else replace(span, end=end)
 
 
 @dataclass(frozen=True, slots=True)
