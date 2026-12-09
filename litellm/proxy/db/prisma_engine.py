@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import json
 import os
 import signal
 import subprocess
@@ -13,6 +12,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, BinaryIO, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from litellm.proxy.db.prisma_url import prisma_engine_urls
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -122,6 +123,7 @@ def initialize_query_engine(
             datasources: Sequence["DatasourceOverride"] | None = None,
         ) -> None:
             playground: Final = _env_bool("__PRISMA_PY_PLAYGROUND")
+            database_urls: Final = await asyncio.to_thread(prisma_engine_urls, os.environ.copy(), datasources)
             environment: Final = {
                 **os.environ,
                 "PRISMA_DML_PATH": str(self.dml_path.absolute()),
@@ -129,11 +131,7 @@ def initialize_query_engine(
                 "RUST_LOG_FORMAT": "json",
                 "PRISMA_CLIENT_ENGINE_TYPE": "binary",
                 "PRISMA_ENGINE_PROTOCOL": "graphql",
-                **(
-                    {"OVERWRITE_DATASOURCES": json.dumps(datasources, ensure_ascii=False)}
-                    if datasources is not None
-                    else {}
-                ),
+                **database_urls,
                 **({"LOG_QUERIES": "y"} if self._log_queries else {}),
             }
             self.process = launch(

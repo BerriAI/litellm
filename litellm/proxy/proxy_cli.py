@@ -1822,9 +1822,9 @@ def run_server(
                 postgres_connection_budget_message,
                 prisma_default_params,
                 reader_shareable_params,
-                translate_libpq_ssl_params,
                 unsupported_db_scheme,
                 unsupported_db_scheme_message,
+                with_pool_settings,
             )
             from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
 
@@ -1902,7 +1902,7 @@ def run_server(
             if os.getenv("DATABASE_URL", None) is not None:
                 database_url = get_secret("DATABASE_URL", default_value=None)
                 os.environ["DATABASE_URL"] = (
-                    translate_libpq_ssl_params(
+                    with_pool_settings(
                         str(database_url),
                         "DATABASE_URL",
                         over=prisma_url_params,
@@ -1914,11 +1914,11 @@ def run_server(
                 )
             direct_url: Final = os.getenv("DIRECT_URL")
             if direct_url is not None:
-                os.environ["DIRECT_URL"] = translate_libpq_ssl_params(
+                os.environ["DIRECT_URL"] = with_pool_settings(
                     direct_url, "DIRECT_URL", over=connection_url_params, under=lifetime_params
                 )
             if read_replica_url and reader_budget is not None:
-                os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
+                os.environ["DATABASE_URL_READ_REPLICA"] = with_pool_settings(
                     read_replica_url,
                     "DATABASE_URL_READ_REPLICA",
                     over=MappingProxyType({"connection_limit": reader_budget.python}),

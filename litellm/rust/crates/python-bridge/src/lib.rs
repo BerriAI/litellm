@@ -83,7 +83,7 @@ mod _rust {
     #[pymodule_export]
     use crate::db::{
         DatabaseEndpoint, PgBouncerConfig, RustDatabase, RustDatabaseFailure, libpq_url,
-        pgbouncer_config, pgbouncer_userlist, quaint_url,
+        pgbouncer_config, pgbouncer_userlist, quaint_url, with_pool_settings,
     };
     #[pymodule_export]
     use crate::db_repository::{
@@ -295,6 +295,7 @@ mod tests {
                 "pgbouncer_config",
                 "pgbouncer_userlist",
                 "quaint_url",
+                "with_pool_settings",
                 "RustKeyRepository",
                 "RustKeyOwnersRepository",
                 "RustJwtKeyMappingRepository",

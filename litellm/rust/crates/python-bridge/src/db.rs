@@ -72,14 +72,37 @@ impl Observer for PythonEvents {
 
 /// The url quaint, and so Prisma, connects with for `url`, read from the variable `setting` names: libpq's TLS
 /// settings moved into the keys quaint reads, with each CA `sslrootcert` names handed to
-/// `resolve_root_cert(path, host, port)` first. `over` replaces what the url pins and `under` only fills what
-/// it leaves out, and each timeout, in seconds, reaches the server through `options` unless the url sets it.
-/// Text the pool cannot read is returned as written, so the client that reads it reports what is wrong.
+/// `resolve_root_cert(path, host, port)` first. Text the pool cannot read is returned as written, so the
+/// client that reads it reports what is wrong.
+#[pyfunction]
+pub(crate) fn quaint_url(
+    url: &str,
+    setting: &str,
+    resolve_root_cert: &Bound<'_, PyAny>,
+) -> PyResult<String> {
+    let Ok(parsed) = litellm_db_resolve::DatabaseUrl::parse(setting_named(setting)?, url) else {
+        return Ok(url.to_owned());
+    };
+    let unpinned = quaint::connect_options(&parsed);
+    let sslcerts = unpinned
+        .root_certs
+        .iter()
+        .map(|root| {
+            resolve_root_cert
+                .call1((&root.path, &root.host, root.port))?
+                .extract::<String>()
+        })
+        .collect::<PyResult<Vec<String>>>()?;
+    Ok(unpinned.pin(sslcerts).to_string())
+}
+
+/// `url` with Prisma's pool settings on it, in the spelling the operator wrote it: `over` replaces what the url
+/// pins and `under` only fills what it leaves out, and each timeout, in seconds, reaches the server through
+/// `options` unless the url sets it. Text the pool cannot read is returned as written.
 #[pyfunction]
 #[pyo3(signature = (
     url,
     setting,
-    resolve_root_cert,
     *,
     over = Vec::new(),
     under = Vec::new(),
@@ -87,21 +110,16 @@ impl Observer for PythonEvents {
     lock_timeout = None,
     idle_in_transaction_session_timeout = None,
 ))]
-#[expect(clippy::too_many_arguments, reason = "keyword arguments of one Python call")]
-pub(crate) fn quaint_url(
+pub(crate) fn with_pool_settings(
     url: &str,
     setting: &str,
-    resolve_root_cert: &Bound<'_, PyAny>,
     over: Vec<(String, String)>,
     under: Vec<(String, String)>,
     statement_timeout: Option<f64>,
     lock_timeout: Option<f64>,
     idle_in_transaction_session_timeout: Option<f64>,
 ) -> PyResult<String> {
-    let setting = setting
-        .parse::<Setting>()
-        .map_err(|_| PyValueError::new_err(format!("{setting} is not a database url setting")))?;
-    let Ok(parsed) = litellm_db_resolve::DatabaseUrl::parse(setting, url) else {
+    let Ok(parsed) = litellm_db_resolve::DatabaseUrl::parse(setting_named(setting)?, url) else {
         return Ok(url.to_owned());
     };
     let overlay = quaint::Overlay {
@@ -126,17 +144,13 @@ pub(crate) fn quaint_url(
         .filter_map(|(name, seconds)| seconds.map(|seconds| (name, (seconds * 1000.0) as i64)))
         .collect(),
     };
-    let unpinned = quaint::connect_options(&parsed, &overlay);
-    let sslcerts = unpinned
-        .root_certs
-        .iter()
-        .map(|root| {
-            resolve_root_cert
-                .call1((&root.path, &root.host, root.port))?
-                .extract::<String>()
-        })
-        .collect::<PyResult<Vec<String>>>()?;
-    Ok(unpinned.pin(sslcerts).to_string())
+    Ok(overlay.apply(&parsed).as_written().to_string())
+}
+
+fn setting_named(setting: &str) -> PyResult<Setting> {
+    setting
+        .parse::<Setting>()
+        .map_err(|_| PyValueError::new_err(format!("{setting} is not a database url setting")))
 }
 
 /// The url libpq, and so psycopg, connects with, verifying what quaint and the Rust pool verify. A url that

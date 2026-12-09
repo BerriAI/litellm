@@ -65,16 +65,14 @@ def create_skill_zip(skill_name: str):
 @pytest.fixture
 def prisma_client():
     """Set up prisma client for tests."""
-    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+    from litellm.proxy.db.db_url_settings import with_pool_settings
 
     params = {"connection_limit": 100, "pool_timeout": 60}
     database_url = os.getenv("DATABASE_URL")
-    modified_url = translate_libpq_ssl_params(database_url or "", "DATABASE_URL", over=params)
+    modified_url = with_pool_settings(database_url or "", "DATABASE_URL", over=params)
     os.environ["DATABASE_URL"] = modified_url
 
-    prisma_client = PrismaClient(
-        database_url=os.environ["DATABASE_URL"], proxy_logging_obj=proxy_logging_obj
-    )
+    prisma_client = PrismaClient(database_url=os.environ["DATABASE_URL"], proxy_logging_obj=proxy_logging_obj)
 
     return prisma_client
 

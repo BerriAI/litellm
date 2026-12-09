@@ -61,7 +61,7 @@ def test_load_config_with_custom_role_names():
 
 @pytest.fixture
 def prisma_client():
-    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+    from litellm.proxy.db.db_url_settings import with_pool_settings
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
     proxy_logging_obj = ProxyLogging(user_api_key_cache=UserApiKeyCache())
@@ -69,7 +69,7 @@ def prisma_client():
     ### add connection pool + pool timeout args
     params = {"connection_limit": 100, "pool_timeout": 60}
     database_url = os.getenv("DATABASE_URL")
-    modified_url = translate_libpq_ssl_params(database_url or "", "DATABASE_URL", over=params)
+    modified_url = with_pool_settings(database_url or "", "DATABASE_URL", over=params)
     os.environ["DATABASE_URL"] = modified_url
 
     # Assuming PrismaClient is a class that needs to be instantiated
