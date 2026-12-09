@@ -86,6 +86,7 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
+from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -350,6 +351,18 @@ def _is_azure_deployment(litellm_params: LiteLLMParamsTypedDict) -> bool:
         return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1] in _AZURE_PASSTHROUGH_PROVIDERS
     except litellm.BadRequestError:
         return False
+
+
+def _azure_model_group_routed_endpoints(llm_router: litellm.Router, model_group: str, endpoint: str) -> frozenset[str]:
+    return frozenset(
+        (
+            endpoint,
+            *(
+                replace_path_segment(endpoint, model_group, deployment_model)
+                for deployment_model in _models_served_by_group(llm_router, model_group)
+            ),
+        )
+    )
 
 
 def is_azure_router_model_group(llm_router: litellm.Router | None, model_group: str) -> bool:
@@ -3137,7 +3150,8 @@ async def azure_proxy_route(
             is_vector_store_index = is_managed_search_index and part == search_index_name
 
             if is_router_model:
-                await _enforce_batch_input_file_ownership(request, f"/{endpoint}", user_api_key_dict)
+                for routed_endpoint in _azure_model_group_routed_endpoints(llm_router, part, endpoint):
+                    await _enforce_batch_input_file_ownership(request, f"/{routed_endpoint}", user_api_key_dict)
                 request_body = await get_request_body(request)
                 is_streaming_request = is_passthrough_request_streaming(request_body)
                 return await open_sse_before_first_byte(

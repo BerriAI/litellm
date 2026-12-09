@@ -1544,8 +1544,15 @@ async def test_pass_through_batch_create_forwards_an_input_file_the_caller_may_u
 
 
 class _RecordingAzureRouter:
-    def __init__(self) -> None:
+    def __init__(self, deployment_model: str) -> None:
         self.relayed: tuple[Mapping[str, object], ...] = ()
+        self._deployment_model: Final = deployment_model
+
+    def registry(self) -> "_RecordingAzureRouter":
+        return self
+
+    def deployments(self, model_group: str) -> tuple[Mapping[str, object], ...]:
+        return ({"litellm_params": {"model": self._deployment_model}},)
 
     async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
         self.relayed = (*self.relayed, kwargs)
@@ -1558,6 +1565,7 @@ async def _create_batch_through_azure_model_group(
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
     model_group: str = "azgroup",
+    deployment_model: str = "azure/my-azure-deploy",
 ) -> tuple[object, _RecordingAzureRouter]:
     """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
     from fastapi import Request, Response
@@ -1576,7 +1584,7 @@ async def _create_batch_through_azure_model_group(
         team_id="team-a",
     )
     hook: Final = _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_ManagedFilesPrismaClient([team_a_file]))
-    router: Final = _RecordingAzureRouter()
+    router: Final = _RecordingAzureRouter(deployment_model)
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
@@ -1649,6 +1657,48 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
 
     assert refused.value.status_code == 403
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "deployment_model"),
+    [
+        ("openai/azgroup", "azure/batches"),
+        ("openai/azgroup", "azure/Batches"),
+        ("openai/v1/azgroup", "azure/batches"),
+        ("azgroup/openai/azgroup", "azure/batches"),
+        ("openai/azgroup", "azure/v1/batches"),
+    ],
+)
+async def test_azure_model_group_refuses_another_teams_input_file_when_the_deployment_name_makes_it_a_batch_create(
+    endpoint: str, deployment_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as refused:
+        await _create_batch_through_azure_model_group(
+            endpoint,
+            UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+            monkeypatch,
+            deployment_model=deployment_model,
+        )
+
+    assert refused.value.status_code == 403
+    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+async def test_azure_model_group_relays_a_body_with_another_teams_file_id_when_no_deployment_makes_it_a_batch_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        "openai/azgroup", UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+    )
+
+    assert response.status_code == 200
+    assert len(router.relayed) == 1
 
 
 _SEGMENT_ENCODED_TOO_MANY_TIMES: Final = f"%{'25' * 9}41"
