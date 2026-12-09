@@ -898,6 +898,42 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
     assert peak < 5 * limit
 
 
+@pytest.mark.parametrize(
+    ("encoding", "compression", "refusal"),
+    (
+        ("gzip", "gzip", "remaining request budget"),
+        ("deflate", "zlib", "remaining request budget"),
+        ("br", "brotli", "after 3 attempts"),
+    ),
+)
+async def test_an_async_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
+    monkeypatch, encoding, compression, refusal
+):
+    limit: Final = 200_000
+    body: Final = pytest.importorskip(compression).compress(bytes(20 * limit))
+
+    async def streamed():
+        yield body
+
+    transport: Final = MockTransport(
+        lambda request: Response(
+            200, headers={"content-type": "image/png", "content-encoding": encoding}, content=streamed()
+        )
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ImageFetchError, match=refusal):
+            await async_convert_url_to_base64(f"http://img.example/{uuid.uuid4()}.png", max_bytes=limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 5 * limit
+
+
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
     dripping: Final = Response(200, content=_drip(PNG_BODY, 0.05), headers={"content-type": "image/png"})
     links, _ = _serve_png_links(monkeypatch, dripping, f"http://img.example/{uuid.uuid4()}.png")

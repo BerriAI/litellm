@@ -6,6 +6,7 @@ import asyncio
 import base64
 import math
 import time
+import zlib
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -147,10 +148,7 @@ async def async_convert_url_to_base64(
                 await async_safe_get(client, url, timeout=attempt_timeout)
                 if max_bytes is None
                 else await async_safe_get(
-                    _AsyncBodyPrefixReader(client.client),
-                    url,
-                    timeout=attempt_timeout,
-                    max_response_bytes=max_bytes + 1,
+                    _AsyncBodyPrefixReader(client.client, max_bytes + 1), url, timeout=attempt_timeout
                 )
             )
             return _process_image_response(response, url, max_bytes)
@@ -254,6 +252,9 @@ def inline_remote_image_urls(media: RemoteMedia) -> bool:
 
 
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+_BOUNDED_ACCEPT_ENCODING: Final = "gzip"
+_ZLIB_ENCODINGS: Final = frozenset({"gzip", "x-gzip", "deflate"})
+_GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -315,9 +316,41 @@ class _ImageBodyReader:
             return _with_body_prefix(response, _body_within(response.iter_bytes(), self.max_bytes, self.deadline))
 
 
+def _identity_prefix(chunk: bytes, limit: int) -> bytes:
+    return chunk[:limit]
+
+
+def _inflate(decompress: Callable[[bytes, int], bytes], chunk: bytes, limit: int) -> bytes:
+    try:
+        return decompress(chunk, limit)
+    except zlib.error as e:
+        raise httpx.DecodingError(f"Error: The compressed media body is invalid: {e}") from e
+
+
+def _bounded_decoder(response: Response) -> Callable[[bytes, int], bytes]:
+    encoding: Final = (response.headers.get("content-encoding") or "identity").strip().lower()
+    if encoding == "identity":
+        return _identity_prefix
+    if encoding not in _ZLIB_ENCODINGS:
+        raise httpx.DecodingError(f"Error: A download with a size limit cannot decode a {encoding} response")
+    return partial(_inflate, zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS).decompress)
+
+
+async def _async_decoded_prefix(
+    chunks: AsyncIterator[bytes], decode: Callable[[bytes, int], bytes], max_bytes: int
+) -> bytes:
+    body: Final = bytearray()
+    async for chunk in chunks:
+        body.extend(decode(chunk, max(max_bytes - len(body), 1)))
+        if len(body) >= max_bytes:
+            break
+    return bytes(body)
+
+
 @dataclass(frozen=True, slots=True)
 class _AsyncBodyPrefixReader:
     client: httpx.AsyncClient
+    max_bytes: int
 
     async def get(
         self,
@@ -331,11 +364,16 @@ class _AsyncBodyPrefixReader:
         async with self.client.stream(
             "GET",
             url,
-            headers=headers,
+            headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
+            prefix: Final = (
+                response.content[: self.max_bytes]
+                if response.is_stream_consumed
+                else await _async_decoded_prefix(response.aiter_raw(), _bounded_decoder(response), self.max_bytes)
+            )
+            return _with_body_prefix(response, prefix)
 
 
 def _parse_remote_image(fields: Mapping[str, object]) -> _RemoteImage | None:
