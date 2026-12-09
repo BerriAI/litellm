@@ -368,6 +368,9 @@ pub async fn model_group_info(
                 {
                     group.set("supported_openai_params", params.clone());
                 }
+                if model_info.get("supports_sampling_params") == Some(&Value::Bool(false)) {
+                    group.set("supports_sampling_params", Value::Bool(false));
+                }
                 for (slot, metric) in deployment.iter_mut().zip(["tpm", "rpm"]) {
                     if slot.is_none()
                         && let Some(value) = model_info.get(metric).filter(|v| !v.is_null())

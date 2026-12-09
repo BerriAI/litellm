@@ -37,6 +37,7 @@ const workspaceParameters = [
   "trace_ref",
   "span",
   "agent",
+  "agent_view",
   "signal",
   "view",
   "span_tab",
@@ -54,13 +55,14 @@ const workspaceParsers = Object.fromEntries(workspaceParameters.map((key) => [ke
 function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | null; onRetry: () => void }) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
-  const [, setWorkspaceLocation] = useQueryStates(workspaceParsers);
+  const [{ tab }, setWorkspaceLocation] = useQueryStates(workspaceParsers);
   const [source] = useState(() => {
     const url = new URL(gatewayUrl("/lens/ui/"), window.location.href);
     url.search = window.location.search;
     return url.href;
   });
   const iframe = useRef<HTMLIFrameElement>(null);
+  const synchronizedTab = useRef(tab);
   const setNavigation = useSetLensNavigation();
   const [startup, setStartup] = useState<"opening" | "ready" | "stalled">("opening");
   const expectsHandshake = credentials !== null;
@@ -85,6 +87,7 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
     if (!parsed.success) return;
     if (parsed.data.type === "location") {
       const search = new URLSearchParams(parsed.data.search);
+      synchronizedTab.current = search.get("tab");
       void setWorkspaceLocation(Object.fromEntries(workspaceParameters.map((key) => [key, search.get(key)])));
       return;
     }
@@ -114,6 +117,14 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
   useEffect(() => {
     sendTheme();
   }, [sendTheme]);
+  useEffect(() => {
+    if (!tab || tab === synchronizedTab.current || origin !== window.location.origin) return;
+    synchronizedTab.current = tab;
+    iframe.current?.contentWindow?.postMessage(
+      { channel: LENS_FRAME_CHANNEL, command: { type: "tab", value: tab } },
+      origin,
+    );
+  }, [origin, tab]);
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col">

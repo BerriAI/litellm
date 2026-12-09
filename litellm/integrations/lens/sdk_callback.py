@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
@@ -15,10 +16,12 @@ from litellm._logging import verbose_logger
 from litellm.integrations.lens.collection import message_capture, saved_collection, without_quoted_content
 from litellm.integrations.lens.policy import (
     LensLoggingPolicy,
+    lens_auth_for_call,
     lens_export_allowed,
     lens_policy_for_auth,
     lens_policy_for_call,
 )
+from litellm.integrations.lens.remote import LensConnection
 from litellm.integrations.opentelemetry import (
     CAPTURE_MODE_NO_CONTENT,
     CAPTURE_MODE_SPAN_AND_EVENT,
@@ -28,7 +31,7 @@ from litellm.integrations.opentelemetry import (
 from litellm.integrations.otel.model.metadata import caller_session_id, caller_trace_controls
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 from litellm.types.utils import LLMResponseTypes, StandardLoggingPayloadErrorInformation
 
 if TYPE_CHECKING:
@@ -51,6 +54,12 @@ _IDENTITY: Final = MappingProxyType(
 
 
 def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
+    try:
+        service = LensConnection.from_env()
+    except ValueError:
+        service = None
+    if service is not None:
+        return LensLogger(service.url, service.token, settings, sends_as_gateway=True)
     url: Final = os.getenv("LENS_URL", "").rstrip("/")
     key: Final = os.getenv("LENS_TRACING_KEY")
     if not url or not key:
@@ -155,14 +164,60 @@ class LensLogger(OpenTelemetry):
             else kwargs
         )
         super().set_attributes(span, shown, response_obj)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
-        if not self.sends_as_gateway or litellm.redact_user_api_key_info:
-            return
-        for attribute, field in _IDENTITY.items():
-            if isinstance(value := metadata.get(field), str) and value:
-                span.set_attribute(attribute, value)
-        session: Final = caller_session_id(kwargs, caller_trace_controls(kwargs))
-        if session:
-            span.set_attribute("session.id", session)
+        if self.sends_as_gateway and not litellm.redact_user_api_key_info:
+            for attribute, field in _IDENTITY.items():
+                if isinstance(value := metadata.get(field), str) and value:
+                    span.set_attribute(attribute, value)
+            session: Final = caller_session_id(kwargs, caller_trace_controls(kwargs))
+            if session:
+                span.set_attribute("session.id", session)
+        self._set_prompt_attributes(span, kwargs)
+
+    def _set_prompt_attributes(self, span: Span, kwargs: Mapping[str, object]) -> None:
+        params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
+        headers: Final = as_str_mapping(request.get("headers")) or {}
+        header_version: Final = headers.get("x-litellm-lens-config-version")
+        version_from_header: Final = (
+            int(header_version)
+            if isinstance(header_version, str)
+            and 0 < len(header_version) <= 10
+            and header_version.isascii()
+            and header_version.isdecimal()
+            else None
+        )
+        for field in ("litellm_metadata", "metadata"):
+            metadata = as_str_mapping(params.get(field)) or {}
+            config_id = metadata.get("lens.config.id")
+            version = metadata.get("lens.config.version")
+            if (
+                isinstance(config_id, str)
+                and 0 < len(config_id) <= 1024
+                and type(version) is int
+                and 0 < version < 2**32
+            ):
+                span.set_attribute("lens.config.id", config_id)
+                span.set_attribute("lens.config.version", version)
+                if self.sends_as_gateway and litellm.redact_user_api_key_info is not True:
+                    auth = lens_auth_for_call(kwargs)
+                    if auth is not None and auth.api_key and auth.team_id:
+                        key_hash = (
+                            auth.api_key
+                            if re.fullmatch(r"(?:hashed-jwt-)?[0-9a-f]{64}", auth.api_key)
+                            else hash_token(auth.api_key)
+                        )
+                        span.set_attribute("litellm.api_key.hash", key_hash)
+                        span.set_attribute("litellm.team.id", auth.team_id)
+                return
+        header_id: Final = headers.get("x-litellm-lens-config-id")
+        if (
+            isinstance(header_id, str)
+            and 0 < len(header_id) <= 1024
+            and version_from_header is not None
+            and 0 < version_from_header < 2**32
+        ):
+            span.set_attribute("lens.config.id", header_id)
+            span.set_attribute("lens.config.version", version_from_header)
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app

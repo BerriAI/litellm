@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from secrets import token_hex
 from types import SimpleNamespace
 from typing import Final
 
@@ -82,6 +83,42 @@ def test_lens_callback_without_credentials_is_not_registered(
     assert "Set LENS_URL and LENS_TRACING_KEY to use the Lens callback" in caplog.text
 
 
+def test_gateway_lens_export_preserves_authenticated_prompt_team(
+    monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
+) -> None:
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", token_hex(32))
+    monkeypatch.setenv("LENS_URL", "https://gateway.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", False)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    endpoint = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+    assert isinstance(callback, LensLogger)
+    key_hash = "a" * 64
+    with callback.tracer.start_as_current_span("managed completion") as span:
+        callback.set_attributes(
+            span,
+            {
+                "standard_logging_object": {"metadata": {"user_api_key_team_id": "other-team"}},
+                "litellm_params": {
+                    "metadata": {
+                        "user_api_key_auth": UserAPIKeyAuth(api_key=key_hash, team_id="payments-team"),
+                        "lens.config.id": "agent-config/cGF5bWVudHMtdGVhbQ/Y2FyZC1kZWxpdmVyeQ",
+                        "lens.config.version": 2,
+                    }
+                },
+            },
+            None,
+        )
+    assert callback._tracer_provider.force_flush()
+    (exported,) = _spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body))
+    attributes = {attribute.key: attribute.value for attribute in exported.attributes}
+    assert attributes["litellm.team.id"].string_value == "payments-team"
+    assert attributes["litellm.api_key.hash"].string_value == key_hash
+    assert attributes["lens.config.version"].int_value == 2
+
+
 @pytest.mark.parametrize(("setting", "value"), (("message_logging", False), ("turn_off_message_logging", True)))
 def test_lens_callback_does_not_export_content_when_disabled(
     setting: str, value: bool, monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
@@ -132,6 +169,82 @@ def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.
     )
 
     assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_gateway_debug_content_does_not_depend_on_prompt_linkage(
+    linked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = Logging(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp(),
+        litellm_call_id="test-debug",
+        function_id="test-function",
+    )
+    metadata = {"lens.config.id": "config", "lens.config.version": 1} if linked else {}
+    logger.update_environment_variables(
+        litellm_params={"metadata": metadata, "litellm_request_debug": True}, optional_params={}
+    )
+    marker = "synthetic diagnostic content"
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        logger.pre_call(input=marker, api_key=None, additional_args={"complete_input_dict": {"prompt": marker}})
+        logger.post_call(original_response={"text": marker})
+    assert marker in caplog.text
+
+
+@pytest.mark.parametrize("metadata_field", (None, "metadata", "litellm_metadata", "proxy_server_request"))
+@pytest.mark.parametrize("turn_off_message_logging", (False, True))
+def test_lens_message_capture_does_not_depend_on_prompt_linkage(
+    metadata_field: str | None,
+    turn_off_message_logging: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "<API_KEY>")
+    metadata: Final = {"lens.config.id": "agent-config/team/support", "lens.config.version": 2}
+    params: Final = (
+        {
+            metadata_field: {
+                "headers": {
+                    "x-litellm-lens-config-id": metadata["lens.config.id"],
+                    "x-litellm-lens-config-version": "2",
+                }
+            }
+        }
+        if metadata_field == "proxy_server_request"
+        else {metadata_field: metadata}
+        if metadata_field
+        else {}
+    )
+    marker = "synthetic prompt content"
+    with callback.tracer.start_as_current_span("configured completion") as span:
+        callback.set_attributes(
+            span,
+            {
+                "litellm_params": params,
+                "messages": [{"role": "system", "content": marker}],
+                "standard_logging_object": {"metadata": {}, "call_type": "completion"},
+            },
+            None,
+        )
+
+    assert callback._tracer_provider.force_flush()
+    batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
+    (exported,) = _spans_in_batch(batch)
+    attributes: Final = {attribute.key: attribute.value for attribute in exported.attributes}
+    if metadata_field:
+        assert attributes["lens.config.id"].string_value == "agent-config/team/support"
+        assert attributes["lens.config.version"].int_value == 2
+    else:
+        assert "lens.config.id" not in attributes
+        assert "lens.config.version" not in attributes
+    assert (marker.encode() in endpoint.last_request.body) is not turn_off_message_logging
 
 
 @pytest.mark.asyncio

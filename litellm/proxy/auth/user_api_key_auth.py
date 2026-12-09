@@ -3510,10 +3510,42 @@ async def _authorize_authenticated_request(
         from litellm.proxy.proxy_server import mcp_state_cache
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
+    from litellm.integrations.lens.proxy.prompt_runtime import apply_lens_prompt
+
+    managed_request: Final = await apply_lens_prompt(route, request_data, user_api_key_auth_obj)
+    if managed_request is not None:
+        request_data.update(managed_request)
+        safe_set_request_parsed_body(request=request, parsed_body=request_data)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy global is validated below
+    )
     from litellm.proxy.proxy_server import llm_router as billing_router
+
+    if managed_request is not None:
+        managed_model: Final = request_data.get("model")
+        try:
+            is_request_body_safe(
+                request_body=request_fields_for_body_check(request, request_data),
+                general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+                llm_router=billing_router,
+                model=managed_model if isinstance(managed_model, str) else "",
+                route=route,
+                team_id=user_api_key_auth_obj.team_id,
+                defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            )
+        except ValueError as error:
+            return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+                e=error,
+                request=request,
+                request_data=request_data,
+                route=route,
+                parent_otel_span=user_api_key_auth_obj.parent_otel_span,
+                api_key=api_key,
+                resolved_identity=user_api_key_auth_obj,
+            )
 
     billing_model: Final = get_model_from_request_context(
         request_data, route, request, llm_router=billing_router, team_id=user_api_key_auth_obj.team_id
@@ -3528,7 +3560,12 @@ async def _authorize_authenticated_request(
         else user_api_key_auth_obj
     )
     recovered: Final = await _authorize_authenticated_request_checks(
-        billing_auth, request, request_data, route, api_key, force_virtual_key_checks=force_virtual_key_checks
+        billing_auth,
+        request,
+        request_data,
+        route,
+        api_key,
+        force_virtual_key_checks=force_virtual_key_checks or managed_request is not None,
     )
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
 

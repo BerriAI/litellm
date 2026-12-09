@@ -8486,6 +8486,7 @@ def _look_up_model_info(
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
+                supports_sampling_params=_model_info.get("supports_sampling_params", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),
                 supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),

@@ -100,11 +100,16 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     )
 
 
-def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
+def lens_auth_for_call(kwargs: Mapping[str, object]) -> UserAPIKeyAuth | None:
     params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
-    auth: Final = _authenticated_key(params.get("metadata")) or _authenticated_key(params.get("litellm_metadata"))
+    return _authenticated_key(params.get("metadata")) or _authenticated_key(params.get("litellm_metadata"))
+
+
+def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
+    auth: Final = lens_auth_for_call(kwargs)
     if auth is not None:
         return lens_policy_for_auth(auth)
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
     policy: Final = params.get(LENS_LOGGING_POLICY_PARAM)
     if isinstance(policy, LensLoggingPolicy):
         return policy

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import type { ParseKeys } from "i18next";
+import Link from "next/link";
 import { useTranslation } from "react-i18next";
 
 import { FileText, Plus, Upload } from "lucide-react";
@@ -191,7 +192,10 @@ const PromptsPanel: React.FC<PromptsProps> = ({ accessToken, userRole }) => {
               <FileText />
               {t("shell.nav.items.prompts")}
             </PageHeaderTitle>
-            <PageHeaderDescription>{t("shell.pageDescriptions.prompts")}</PageHeaderDescription>
+            <PageHeaderDescription>
+              {t("shell.pageDescriptions.prompts")}{" "}
+              <Link href="/lens?tab=prompts" className="underline">Lens Prompt Management</Link>
+            </PageHeaderDescription>
             {canModify && (
               <PageHeaderControls>
                 <Button onClick={handleAddPrompt} disabled={!accessToken}>

@@ -577,3 +577,23 @@ def test_lens_admin_pages_stop_at_the_gateway_for_everyone_but_admins(path: str,
 )
 def test_admins_reach_lens_admin_pages_and_everyone_reaches_the_rest(path: str, role: LitellmUserRoles) -> None:
     assert allow_page(path, UserAPIKeyAuth(user_id="alice", user_role=role)) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "team", "allowed"),
+    [
+        ("admin/agents/config", "support", True),
+        ("admin/agents/config/list", "support", True),
+        ("admin/agents/config/labels", "support", False),
+        ("admin/agents/config", "litellm-dashboard", False),
+        ("admin/signals", "support", False),
+    ],
+)
+def test_team_key_only_reaches_prompt_management(path: str, team: str, allowed: bool) -> None:
+    auth = UserAPIKeyAuth(user_id="alice", team_id=team, user_role=LitellmUserRoles.TEAM)
+    if allowed:
+        assert allow_page(path, auth) is None
+    else:
+        with pytest.raises(HTTPException) as refused:
+            allow_page(path, auth)
+        assert refused.value.status_code == 403

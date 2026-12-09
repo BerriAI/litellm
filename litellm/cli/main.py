@@ -235,6 +235,13 @@ def litellm_proxy_cli() -> None:
 
 
 def proxy_server() -> None:
+    if sys.argv[1:2] == ["prompts"]:
+        _trust_system_certificates()
+        from litellm.cli.agent_prompts import prompts
+
+        prompts.main(args=sys.argv[2:], prog_name="litellm prompts")
+        return
+
     from litellm.proxy.proxy_cli import run_server
 
     run_server()

@@ -5,7 +5,7 @@ export const LENS_UI_AUTH = "bearer-v1";
 export type LensCredentials = { accessToken: string; headerName: string };
 export type LensWorkspaceAvailability =
   | { state: "served"; auth: "bearer" | "cookie" }
-  | { state: "unconfigured" | "unavailable" | "signedOut" | "forbidden" }
+  | { state: "unconfigured" | "unavailable" | "signedOut" | "forbidden" | "originMismatch" }
   | { state: "unsupported"; browserUrl: string };
 
 function unavailable(error: unknown): LensWorkspaceAvailability {
@@ -26,13 +26,14 @@ export const lensWorkspaceAvailability = async (
   const abortProbe = () => probe.abort();
   signal.addEventListener("abort", abortProbe, { once: true });
   let timeout = setTimeout(abortProbe, 5000);
+  const lensUrl = new URL(url, window.location.href);
+  const splitOrigin = lensUrl.origin !== window.location.origin;
   try {
-    const lensUrl = new URL(url, window.location.href);
     const response = await fetch(lensUrl, {
       signal: probe.signal,
       headers: { Accept: "application/json" },
     });
-    if (signal.aborted || (!response.ok && response.status !== 404)) return { state: "unavailable" };
+    if (signal.aborted || (!response.ok && response.status !== 404)) return { state: splitOrigin ? "originMismatch" : "unavailable" };
     const sameOrigin =
       lensUrl.origin === window.location.origin &&
       new URL(response.url || lensUrl.href).origin === window.location.origin;
@@ -46,13 +47,14 @@ export const lensWorkspaceAvailability = async (
       headers: { [headerName]: `Bearer ${accessToken}` },
     });
     if (connection?.configured === false) return { state: "unconfigured" };
-    if (connection?.connected !== true) return { state: "unavailable" };
+    if (connection?.connected !== true) return { state: splitOrigin ? "originMismatch" : "unavailable" };
     if (response.ok && sameOrigin && supportedAuth) {
       return { state: "served", auth: capability === LENS_UI_AUTH ? "bearer" : "cookie" };
     }
     return { state: "unsupported", browserUrl: connection.browser_url ?? "" };
   } catch (error) {
-    return unavailable(error);
+    const result = unavailable(error);
+    return splitOrigin && result.state === "unavailable" ? { state: "originMismatch" } : result;
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", abortProbe);

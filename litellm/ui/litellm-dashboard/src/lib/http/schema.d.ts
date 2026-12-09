@@ -43557,6 +43557,8 @@ export interface components {
              * @default false
              */
             supports_reasoning: boolean;
+            /** Supports Sampling Params */
+            supports_sampling_params?: boolean | null;
             /**
              * Supports Url Context
              * @default false

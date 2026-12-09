@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { labelText, routeOf, sectionText, type MenuGroup } from "@/components/LeftNav";
 import { keepTerminology, type Term } from "@/lib/terminology";
 import i18n from "@/i18n/i18n";
+import { productNames } from "@/i18n/untranslated/productNames";
 
 export type PaletteScope = "keys" | "global";
 
@@ -11,6 +12,7 @@ export interface PaletteNavItem {
   section: string;
   route: string;
   icon?: ReactNode;
+  keywords?: readonly string[];
 }
 
 export const paletteScopeForRoute = (routeSegment: string): PaletteScope =>
@@ -21,6 +23,7 @@ const matchRank = (item: PaletteNavItem, query: string): number => {
   if (label.startsWith(query)) return 0;
   if (label.includes(query)) return 1;
   if (item.section.toLowerCase().includes(query)) return 2;
+  if (item.keywords?.some((keyword) => keyword.includes(query))) return 3;
   return -1;
 };
 
@@ -48,7 +51,15 @@ export const matchNavItems = (items: readonly PaletteNavItem[], query: string): 
   const normalizedQuery = query.trim().toLowerCase();
   if (!normalizedQuery) return [...items];
 
-  return items
+  const lens = items.find(({ key }) => key === "lens");
+  const candidates = lens ? [...items, {
+    ...lens,
+    key: "lens-config",
+    label: productNames.lensPromptManagement,
+    route: `${lens.route}?tab=prompts`,
+    keywords: ["agent config", "agent prompts"],
+  }] : items;
+  return candidates
     .map((item, index) => {
       return { item, index, rank: matchRank(item, normalizedQuery) };
     })
