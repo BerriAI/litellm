@@ -487,7 +487,7 @@ pub fn drop_non_string_system_texts(
                 .into_iter()
                 .filter(|block| !is_non_string_raw_text(block))
                 .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+            (!kept.is_empty()).then(|| reparsed(Value::Array(kept)))
         }
         system => Some(system),
     }
@@ -1062,7 +1062,7 @@ pub fn map_messages(
     map_known_runs(messages, known)
         .into_iter()
         .filter_map(|message| match message {
-            Recognized::Unrecognized(message) => raw(message).map(parse_message),
+            Recognized::Unrecognized(message) => raw(message).map(reparsed),
             known => Some(known),
         })
         .collect()
@@ -1083,10 +1083,11 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn parse_message(message: Value) -> Recognized<Message> {
-    match Message::deserialize(&message) {
+/// A value a raw rewrite cleaned, typed again when it now parses.
+fn reparsed<T: serde::de::DeserializeOwned>(value: Value) -> Recognized<T> {
+    match T::deserialize(&value) {
         Ok(parsed) => Recognized::Known(parsed),
-        Err(_) => Recognized::Unrecognized(message),
+        Err(_) => Recognized::Unrecognized(value),
     }
 }
 

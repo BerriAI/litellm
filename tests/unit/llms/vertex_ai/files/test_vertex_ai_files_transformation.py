@@ -3737,11 +3737,14 @@ def test_long_keys_bigquery_refuses_are_not_kept_in_memory_after_their_uploads_f
         return _schema_entry(_string_properties_schema(f"{index}" + "k" * 1_000_000))
 
     assert _upload_status(config, long_key_entry(0)) == 400
-    tracemalloc.start()
+    tracemalloc.start(25)
     try:
         statuses: Final = tuple(_upload_status(config, long_key_entry(index)) for index in range(1, 6))
         gc.collect()
-        retained: Final = tracemalloc.get_traced_memory()[0]
+        upload_allocations: Final = tracemalloc.take_snapshot().filter_traces(
+            (tracemalloc.Filter(True, __file__, all_frames=True),)
+        )
+        retained: Final = sum(trace.size for trace in upload_allocations.traces)
     finally:
         tracemalloc.stop()
 

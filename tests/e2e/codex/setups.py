@@ -182,17 +182,40 @@ def with_fallbacks() -> tuple[ParameterSet, ...]:
 
 
 def _with_fallback(setup: ParameterSet, fallback: ParameterSet) -> ParameterSet:
+    added: Final = next((found for mark in fallback.marks if (found := _subject(mark)) is not None), None)
     return pytest.param(
         *setup.values,
         *fallback.values,
         id=setup.id,
-        marks=tuple(_widened(mark, fallback) for mark in setup.marks),
+        marks=tuple(_widened(mark, added) for mark in setup.marks),
     )
 
 
-def _widened(mark: pytest.MarkDecorator | pytest.Mark, fallback: ParameterSet) -> pytest.MarkDecorator | pytest.Mark:
+@dataclass(frozen=True, slots=True)
+class SecondModel:
+    litellm_params: LiteLLMParamsBody
+    rate_bucket: RateBucket
+    provider: Provider
+
+
+def switching_to(targets: Mapping[SetupId, SecondModel]) -> tuple[ParameterSet, ...]:
+    return tuple(_switching(setup, targets) for setup in SETUPS)
+
+
+def _switching(setup: ParameterSet, targets: Mapping[SetupId, SecondModel]) -> ParameterSet:
+    second: Final = next(target for setup_id, target in targets.items() if setup_id == setup.id)
+    added: Final = Subject(
+        domain=Domain.LLM_TRANSLATION,
+        route=Route.RESPONSES,
+        providers=(second.provider,),
+        models=(second.litellm_params.model,),
+        mode=Mode.STREAM,
+    )
+    return pytest.param(*setup.values, second, id=setup.id, marks=tuple(_widened(mark, added) for mark in setup.marks))
+
+
+def _widened(mark: pytest.MarkDecorator | pytest.Mark, added: Subject | None) -> pytest.MarkDecorator | pytest.Mark:
     subject: Final = _subject(mark)
-    added: Final = next((found for other in fallback.marks if (found := _subject(other)) is not None), None)
     if subject is None or added is None:
         return mark
     return meta(

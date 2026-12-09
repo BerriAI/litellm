@@ -397,6 +397,13 @@ const menuGroups: MenuGroup[] = [
         icon: <Aperture {...ICON} />,
       },
       {
+        key: "lens-settings-personal",
+        page: "lens-settings",
+        label: "shell.nav.items.lensSettings",
+        icon: <SettingsIcon {...ICON} />,
+        roles: internalUserRoles,
+      },
+      {
         key: "guardrails-monitor",
         page: "guardrails-monitor",
         label: "shell.nav.items.guardrailsMonitor",
@@ -527,6 +534,13 @@ const menuGroups: MenuGroup[] = [
             roles: all_admin_roles,
           },
           {
+            key: "lens-settings",
+            page: "lens-settings",
+            label: "shell.nav.items.lensSettings",
+            icon: <Aperture {...ICON} />,
+            roles: all_admin_roles,
+          },
+          {
             key: "cost-tracking",
             page: "cost-tracking",
             label: "shell.nav.items.costTracking",
@@ -567,15 +581,12 @@ const routeForPathname = (pathname: string): string =>
 const findParentKey = (route: string): string | null =>
   menuGroups.flatMap((g) => g.items).find((item) => item.children?.some((c) => routeOf(c) === route))?.key ?? null;
 
-const findMenuItemKey = (route: string): string => {
-  for (const group of [...menuGroups, ...customerPortalGroups]) {
-    for (const item of group.items) {
-      if (routeOf(item) === route) return item.key;
-      const child = item.children?.find((c) => routeOf(c) === route);
-      if (child) return child.key;
-    }
-  }
-  return HOME_ROUTE;
+const findMenuItemKeys = (route: string): readonly string[] => {
+  const keys = [...menuGroups, ...customerPortalGroups]
+    .flatMap((group) => group.items.flatMap((item) => [item, ...(item.children ?? [])]))
+    .filter((item) => routeOf(item) === route)
+    .map((item) => item.key);
+  return keys.length > 0 ? keys : [HOME_ROUTE];
 };
 
 const GROUP_LABELS: Record<string, ParseKeys> = {
@@ -654,7 +665,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   };
 
   const currentRoute = routeForPathname(usePathname());
-  const selectedKey = currentRoute === "aria" ? null : findMenuItemKey(currentRoute);
+  const selectedKeys = currentRoute === "aria" ? [] : findMenuItemKeys(currentRoute);
   const inLensWorkspace = currentRoute === LENS_ROUTE;
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
@@ -734,7 +745,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   );
 
   const renderItem = (item: MenuItem) => {
-    const active = selectedKey === item.key;
+    const active = selectedKeys.includes(item.key);
     const title = collapsed ? term(labelText(item)) : undefined;
     if (!item.children?.length) {
       return (
@@ -771,7 +782,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
             {item.children.map((child) => (
               <SidebarMenuSubItem key={child.key}>
                 <SidebarMenuSubButton
-                  isActive={selectedKey === child.key}
+                  isActive={selectedKeys.includes(child.key)}
                   className={navMenuSubButtonClassName}
                   render={leafLink(child)}
                 >
