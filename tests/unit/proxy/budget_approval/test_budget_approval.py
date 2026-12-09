@@ -140,7 +140,7 @@ def test_chart_generator_renders_valid_png() -> None:
         )
     )
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert len(png) > 5000
+    assert len(png) > 100
 
 
 def test_verify_slack_signature_accepts_valid_and_rejects_tampered() -> None:

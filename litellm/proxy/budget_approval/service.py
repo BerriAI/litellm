@@ -12,6 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import LitellmTableNames, UserAPIKeyAuth
 from litellm.proxy.budget_approval.lens_insights import BudgetApprovalLensInsightsService
 from litellm.proxy.budget_approval.models import (
@@ -27,6 +28,7 @@ from litellm.proxy.budget_approval.models import (
 from litellm.proxy.budget_approval.slack_blocks import SlackBudgetApprovalBlocks
 from litellm.proxy.budget_approval.usage_chart import BudgetUsageChartGenerator
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.types.llms.custom_http import httpxSpecialProvider
 
 OSS_MAX_ALL_TIME_BUDGET_APPROVAL_REQUESTS: Final = 10
 
@@ -192,11 +194,7 @@ class KeyBudgetApprovalService:
             if isinstance(enabled_flag, bool)
             else bool(liteadmin_ready or webhook_url or (bot_token and approver_target))
         )
-        public_base_url: Final = (
-            _safe_str(os.getenv("LITELLM_PUBLIC_BASE_URL"))
-            or _safe_str(os.getenv("PROXY_BASE_URL"))
-            or "http://localhost:4000"
-        ).rstrip("/")
+        public_base_url: Final = (_safe_str(os.getenv("PROXY_BASE_URL")) or "http://localhost:4000").rstrip("/")
         return KeyBudgetApprovalConfig(
             enabled=is_enabled,
             threshold_pct=max(1, min(100, _safe_int(threshold_raw, 90))),
@@ -329,11 +327,7 @@ class KeyBudgetApprovalService:
         return created
 
     async def _attach_lens_insights(self, req: KeyBudgetApprovalRequest) -> KeyBudgetApprovalRequest:
-        public_base_url: Final = (
-            _safe_str(os.getenv("LITELLM_PUBLIC_BASE_URL"))
-            or _safe_str(os.getenv("PROXY_BASE_URL"))
-            or "http://localhost:4000"
-        ).rstrip("/")
+        public_base_url: Final = (_safe_str(os.getenv("PROXY_BASE_URL")) or "http://localhost:4000").rstrip("/")
         insights: Final = await self._lens_insights.get_insights_for_key(
             token=req.token,
             current_spend=req.current_spend,
@@ -460,11 +454,7 @@ class KeyBudgetApprovalService:
         action_value: Final = _ActionValue.model_validate_json(action.value)
         reviewer_name: Final = payload.user.name or payload.user.username or payload.user.id
         reviewed_by: Final = f"{reviewer_name} (slack:{payload.user.id})"
-        public_base_url: Final = (
-            _safe_str(os.getenv("LITELLM_PUBLIC_BASE_URL"))
-            or _safe_str(os.getenv("PROXY_BASE_URL"))
-            or "http://localhost:4000"
-        ).rstrip("/")
+        public_base_url: Final = (_safe_str(os.getenv("PROXY_BASE_URL")) or "http://localhost:4000").rstrip("/")
         chart_url: Final = f"{public_base_url}/budget_approval/requests/{action_value.request_id}/chart.png"
 
         if action.action_id == self._slack_blocks.REJECT_ACTION_ID:
@@ -664,8 +654,8 @@ class KeyBudgetApprovalService:
     ) -> httpx.Response:
         if self._http_client is not None:
             return await self._http_client.post(url, json=dict(payload), headers=headers)
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            return await client.post(url, json=dict(payload), headers=headers)
+        client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
+        return await client.post(url=url, json=dict(payload), headers=dict(headers) if headers else None)
 
     async def _post_json(
         self,

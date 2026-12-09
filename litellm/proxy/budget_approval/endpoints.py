@@ -4,6 +4,7 @@ from typing import Annotated, Final
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -18,8 +19,41 @@ from litellm.proxy.budget_approval.service import (
     SlackInteractionPayload,
     verify_slack_signature,
 )
+from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 
 router: Final = APIRouter(prefix="/budget_approval", tags=["budget approval"])
+
+
+class ApproveBudgetApprovalResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    request: KeyBudgetApprovalRequest
+    audit_log_id: str | None = None
+
+
+class SlackInteractionResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    replace_original: bool = True
+    text: str
+    blocks: tuple[Mapping[str, object], ...] = ()
+
+
+_SLACK_INTERACTION_REQUEST_BODY: Final = {
+    "requestBody": inline_request_body(
+        SlackInteractionPayload,
+        {
+            "type": "block_actions",
+            "user": {"id": "U0123456", "name": "team-lead"},
+            "actions": [
+                {
+                    "action_id": "budget_approval_approve_50pct",
+                    "value": '{"request_id": "req-123", "new_max_budget": 150.0}',
+                }
+            ],
+        },
+    )
+}
 
 
 def _get_service() -> KeyBudgetApprovalService:
@@ -71,12 +105,13 @@ async def get_budget_approval_chart(request_id: str) -> Response:
     return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
-@router.post("/requests/{request_id}/approve")
+@router.post("/requests/{request_id}/approve", response_model=ApproveBudgetApprovalResponse)
 async def approve_budget_approval_request(
     request_id: str,
     auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     body: ApprovalDecisionInput | None = None,
-) -> Mapping[str, object]:
+) -> ApproveBudgetApprovalResponse:
+    """Approve a pending virtual-key budget increase request, raise max_budget, evict cache, and write an audit log."""
     service: Final = _get_service()
     decision: Final = body or ApprovalDecisionInput()
     reviewer: Final = decision.reviewed_by or auth.user_id or auth.key_alias or "proxy_admin"
@@ -92,7 +127,7 @@ async def approve_budget_approval_request(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"request": updated.model_dump(mode="json"), "audit_log_id": audit_id}
+    return ApproveBudgetApprovalResponse(request=updated, audit_log_id=audit_id)
 
 
 @router.post("/requests/{request_id}/reject", response_model=KeyBudgetApprovalRequest)
@@ -101,6 +136,7 @@ async def reject_budget_approval_request(
     auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     body: ApprovalDecisionInput | None = None,
 ) -> KeyBudgetApprovalRequest:
+    """Reject a pending virtual-key budget increase request without changing the key's max_budget."""
     service: Final = _get_service()
     decision: Final = body or ApprovalDecisionInput()
     reviewer: Final = decision.reviewed_by or auth.user_id or auth.key_alias or "proxy_admin"
@@ -117,8 +153,13 @@ async def reject_budget_approval_request(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post("/slack/interactions")
+@router.post(
+    "/slack/interactions",
+    response_model=SlackInteractionResponse,
+    openapi_extra=_SLACK_INTERACTION_REQUEST_BODY,
+)
 async def slack_budget_approval_interaction(request: Request) -> Mapping[str, object]:
+    """Handle HMAC-verified Slack interactive Approve/Deny callbacks for virtual-key budget increase requests."""
     raw_body: Final = await request.body()
     signing_secret: Final = os.getenv("SLACK_SIGNING_SECRET", "").strip()
     if signing_secret:
