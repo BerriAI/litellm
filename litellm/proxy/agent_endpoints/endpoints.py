@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required, assert_never
 
 import litellm
@@ -66,7 +66,7 @@ from litellm.proxy.agent_endpoints.kill_switch import (
     fire_kill_switch,
     redact_kill_switch,
 )
-from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
+from litellm.proxy.agent_endpoints.managed_identity import is_unchanged_active_identity, raise_identity_failure
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
@@ -579,30 +579,44 @@ def _okta_agent_issuers() -> tuple[str, ...]:
     return tuple(sorted(issuer for issuer in okta_issuers(litellm_jwtauth) if issuer in trusted))
 
 
+_AGENT_CONFIG_ADAPTER: Final = TypeAdapter(AgentConfig)
+_PATCH_AGENT_ADAPTER: Final = TypeAdapter(PatchAgentRequest)
+
+
 def _validate_managed_identity_request(
     request: AgentConfig | PatchAgentRequest, existing: AgentResponse | None = None
-) -> None:
+) -> bool:
     raw: Final = request.get("identity") if "identity" in request else existing.identity if existing else None
     if raw is None:
-        return
+        return False
     try:
         identity: Final = raw if isinstance(raw, AgentIdentityBinding) else AGENT_IDENTITY_CONFIG.validate_python(raw)
     except ValidationError as exc:
         name: Final = "Okta" if identity_config_model(raw) is OktaIdentityConfig else "Entra"
         raise HTTPException(400, f"Invalid {name} identity configuration") from exc
+    echoed_unchanged: Final = (
+        "identity" in request
+        and not isinstance(identity, AgentIdentityBinding)
+        and is_unchanged_active_identity(identity, existing)
+    )
+    preserving_existing: Final = "identity" not in request or echoed_unchanged
     if identity.provider == "okta":
-        if identity.issuer not in _okta_agent_issuers():
+        okta_removed: Final = identity.issuer not in _okta_agent_issuers()
+        if okta_removed and not preserving_existing:
             raise HTTPException(
                 400,
                 "Add this issuer to litellm_jwtauth.issuers with an audience and agent_identity_provider: okta first",
             )
-        return
-    if identity.issuer not in _trusted_agent_issuers():
+        return echoed_unchanged and okta_removed
+    entra_removed: Final = identity.issuer not in _trusted_agent_issuers()
+    if entra_removed and not preserving_existing:
         raise HTTPException(400, "Configure trusted JWT issuer and audience validation for this Entra tenant first")
     mode: Final = request.get("execution_mode", existing.execution_mode if existing else "autonomous")
+    preserving_mode: Final = existing is not None and mode == existing.execution_mode
     missing_sso: Final = os.getenv("MICROSOFT_TENANT") != identity.tenant_id or not os.getenv("MICROSOFT_CLIENT_ID")
-    if mode != "autonomous" and missing_sso:
+    if mode != "autonomous" and missing_sso and not (entra_removed and preserving_existing and preserving_mode):
         raise HTTPException(400, "Delegated agents require Microsoft SSO for the same trusted tenant")
+    return echoed_unchanged and entra_removed
 
 
 @router.get("/v1/agents/identity/providers", response_model=tuple[str, ...], tags=("[beta] A2A Agents",))
@@ -915,7 +929,9 @@ async def update_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
 
-        _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
+        strip_identity: Final = _validate_managed_identity_request(
+            request, AgentResponse.model_validate(existing_agent)
+        )
         reject_legacy_identity(request.get("litellm_params"))
 
         # Get the user ID from the API key auth
@@ -926,16 +942,21 @@ async def update_agent(
         # transformation as initial create. Plain agents without an
         # ``agent_card_params`` skip the merge so we don't synthesise an A2A
         # card for them.
-        upstream_card: Final = request.get("agent_card_params")
-        agent_to_update: AgentConfig = request
+        base_request: Final = (
+            _AGENT_CONFIG_ADAPTER.validate_python({key: value for key, value in request.items() if key != "identity"})
+            if strip_identity
+            else request
+        )
+        upstream_card: Final = base_request.get("agent_card_params")
+        agent_to_update: AgentConfig = base_request
         if upstream_card is not None:
             merged_card: Final = _build_merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
                 http_request=http_request,
-                agent_name=request.get("agent_name"),
+                agent_name=base_request.get("agent_name"),
             )
-            agent_to_update = {**request, "agent_card_params": merged_card}
+            agent_to_update = {**base_request, "agent_card_params": merged_card}
 
         result: Final = await AGENT_REGISTRY.update_agent_in_db(
             agent_id=agent_id,
@@ -1026,7 +1047,9 @@ async def patch_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
 
-        _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
+        strip_identity: Final = _validate_managed_identity_request(
+            request, AgentResponse.model_validate(existing_agent)
+        )
         reject_legacy_identity(request.get("litellm_params"))
 
         # Get the user ID from the API key auth
@@ -1038,16 +1061,21 @@ async def patch_agent(
         # ``agent_card_params`` — even an empty dict — still goes through the
         # merge so LiteLLM applies its security schemes and supported
         # interfaces instead of storing a bare card.
-        patch_payload: PatchAgentRequest = request
-        upstream_card: Final = request.get("agent_card_params")
+        base_patch: Final = (
+            _PATCH_AGENT_ADAPTER.validate_python({key: value for key, value in request.items() if key != "identity"})
+            if strip_identity
+            else request
+        )
+        patch_payload: PatchAgentRequest = base_patch
+        upstream_card: Final = base_patch.get("agent_card_params")
         if upstream_card is not None:
             merged_card: Final = _build_merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
                 http_request=http_request,
-                agent_name=request.get("agent_name"),
+                agent_name=base_patch.get("agent_name"),
             )
-            patch_payload = {**request, "agent_card_params": merged_card}
+            patch_payload = {**base_patch, "agent_card_params": merged_card}
 
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
