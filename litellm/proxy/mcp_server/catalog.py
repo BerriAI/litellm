@@ -887,7 +887,7 @@ def challenge_rejected_credential(
     if scope_response is None or len(listed) != 1:
         return
     if outcome.tag == "auth_required" and server.reauthorizes_in_client:
-        scope_response.deny_reauth()
+        scope_response.deny_reauth(error if isinstance(error, MCPUpstreamAuthError) else None)
     elif isinstance(error, MCPUpstreamAuthError) and outcome.tag == "forbidden":
         scope_response.deny(error)
 

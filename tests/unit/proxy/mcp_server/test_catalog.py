@@ -1375,6 +1375,153 @@ async def test_the_challenge_names_the_url_the_client_addressed(request_path: st
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "request_path", "addressed", "resource"),
+    [
+        pytest.param(MCPAuth.true_passthrough, "/mcp/docs", "docs", "mcp/docs", id="true-passthrough-standard"),
+        pytest.param(MCPAuth.oauth_delegate, "/mcp/docs", "docs", "mcp/docs", id="oauth-delegate-standard"),
+        pytest.param(MCPAuth.true_passthrough, "/docs/mcp", "docs", "docs/mcp", id="true-passthrough-legacy"),
+        pytest.param(MCPAuth.oauth_delegate, "/mcp/Docs", "Docs", "mcp/Docs", id="aliased-other-case"),
+    ],
+)
+async def test_local_forwarded_token_401_preserves_invalid_token_on_single_server_listing(
+    auth_type: MCPAuth, request_path: str, addressed: str, resource: str
+) -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, request_path, reauthorize_as=addressed)
+    server: Final = _server(auth_type, name="docs_internal", alias="docs").model_copy(
+        update={"accepted_audiences": ("api://docs",)}
+    )
+    refusal: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer error="invalid_token"',
+        server.name,
+        server_id=server.server_id,
+        local_challenge=True,
+    )
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        started: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        await asyncio.sleep(0)
+        catalog.challenge_rejected_credential(server, _UNAUTHORIZED, [server], refusal)
+        await asyncio.wait_for(started, 1)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        f'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/{resource}", '
+        'error="invalid_token"'
+    )
+
+
+@pytest.mark.parametrize(
+    ("listed_peers", "reauthorize_as"),
+    [
+        pytest.param((_PEER,), "docs", id="multi-server-listing"),
+        pytest.param((), None, id="not-single-server-listing"),
+    ],
+)
+def test_local_forwarded_token_401_does_not_challenge_non_single_server_listing(
+    listed_peers: Sequence[MCPServer], reauthorize_as: str | None
+) -> None:
+    server: Final = _server(MCPAuth.true_passthrough).model_copy(update={"accepted_audiences": ("api://docs",)})
+    refusal: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer error="invalid_token"',
+        server.name,
+        server_id=server.server_id,
+        local_challenge=True,
+    )
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/mcp/docs", reauthorize_as=reauthorize_as)
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        catalog.challenge_rejected_credential(server, _UNAUTHORIZED, [server, *listed_peers], refusal)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    assert gate.pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_name", "method"),
+    [
+        pytest.param("ListPromptsRequest", "prompts/list", id="prompts-list"),
+        pytest.param("ListResourcesRequest", "resources/list", id="resources-list"),
+        pytest.param("ListResourceTemplatesRequest", "resources/templates/list", id="resource-templates-list"),
+    ],
+)
+async def test_optional_catalog_listing_preserves_invalid_token_for_local_refusal(
+    monkeypatch: pytest.MonkeyPatch, request_name: str, method: str
+) -> None:
+    from mcp import types
+
+    from litellm.proxy import proxy_server
+
+    server: Final = _server(MCPAuth.true_passthrough).model_copy(update={"accepted_audiences": ("api://docs",)})
+    refusal: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer error="invalid_token"',
+        server.name,
+        server_id=server.server_id,
+        local_challenge=True,
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(mcp_operations.global_mcp_server_manager, "registry", {server.server_id: server})
+    monkeypatch.setattr(mcp_operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server]))
+    monkeypatch.setattr(catalog, "fetch_optional_catalog_page", AsyncMock(side_effect=refusal))
+
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, "/mcp/docs", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, method))
+    request_cls: Final = getattr(types, request_name)
+    try:
+        started: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        await asyncio.sleep(0)
+        await catalog.list_gateway_catalog(mcp_operations.prepare_context(), request_cls())
+        await asyncio.wait_for(started, 1)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs", '
+        'error="invalid_token"'
+    )
+
+
+@pytest.mark.asyncio
+async def test_upstream_non_local_401_keeps_managed_reauth_challenge_on_single_server_listing() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, "/mcp/docs", reauthorize_as="docs")
+    server: Final = _server(MCPAuth.true_passthrough)
+    upstream_error: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer realm="upstream", error="invalid_token"',
+        server.name,
+        server_id=server.server_id,
+        local_challenge=False,
+    )
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        started: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        await asyncio.sleep(0)
+        catalog.challenge_rejected_credential(server, _UNAUTHORIZED, [server], upstream_error)
+        await asyncio.wait_for(started, 1)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs"'
+    )
+
+
 def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
     parsed: Final = parse_auth_profiles("tickets", profiles)
     assert isinstance(parsed, tuple)
