@@ -56,12 +56,6 @@ def _catalog_name(model: str) -> str:
     return name if name.startswith("accounts/") else f"accounts/fireworks/models/{name}"
 
 
-def _has_rerank_price(model_info: ModelInfo | None) -> bool:
-    return model_info is not None and (
-        model_info.get("input_cost_per_token") is not None or model_info.get("input_cost_per_query") is not None
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _Prices:
     per_token: float | None = None
@@ -111,11 +105,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        prices: Final = (
-            _prices(model_info)
-            if model_info is not None and _has_rerank_price(model_info)
-            else _catalog_prices(model) or _Prices()
-        )
+        row_prices: Final = _prices(model_info) if model_info is not None else _Prices()
+        # A per-token price in a row found under a reranker's name may be another deployment's, so the catalog wins.
+        prices: Final = row_prices if row_prices.per_query is not None else _catalog_prices(model) or row_prices
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
         if billed_tokens is None or billed_tokens < 0:
             return 0.0, 0.0

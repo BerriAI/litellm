@@ -629,6 +629,7 @@ def test_negative_token_count_from_the_upstream_returns_the_results_and_costs_no
     "other_deployment_id",
     [
         "fireworks_ai/qwen3-reranker-8b",
+        "fireworks_ai/fireworks/qwen3-reranker-8b",
         "fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b",
     ],
 )
@@ -655,14 +656,14 @@ def test_deployment_without_a_price_ignores_another_deployment_whose_id_is_the_r
     assert cost == pytest.approx(162 * token_price)
 
 
-def test_deployment_whose_own_id_is_the_reranker_name_is_billed_at_its_own_price():
+def test_deployment_whose_own_id_is_the_reranker_name_is_billed_at_its_own_query_price():
     model: Final = "fireworks_ai/qwen3-reranker-8b"
     litellm.Router(
         model_list=[
             {
                 "model_name": "reranker",
                 "litellm_params": {"model": model},
-                "model_info": {"id": model, "mode": "rerank", "input_cost_per_token": 0.00009},
+                "model_info": {"id": model, "mode": "rerank", "input_cost_per_query": 0.0001},
             }
         ]
     )
@@ -671,4 +672,4 @@ def test_deployment_whose_own_id_is_the_reranker_name_is_billed_at_its_own_price
         completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
     )
 
-    assert cost == pytest.approx(162 * 0.00009)
+    assert cost == pytest.approx(162 * 0.0001)
