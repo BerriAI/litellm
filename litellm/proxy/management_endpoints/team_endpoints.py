@@ -3042,7 +3042,7 @@ async def update_team(
             )
             if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
                 kept_metadata: Final = keeping_lens_switch(as_str_mapping(updated_kv.get("metadata")), stored_metadata)
-                updated_kv["metadata"] = None if kept_metadata is None else dict(kept_metadata)
+                updated_kv.update(metadata=None if kept_metadata is None else dict(kept_metadata))
             await validate_team_metadata_if_configured(
                 operation="update",
                 metadata=updated_kv.get("metadata"),
