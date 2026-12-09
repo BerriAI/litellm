@@ -141,6 +141,32 @@ enum Tried {
     Failover(String, Vec<String>),
 }
 
+impl Tried {
+    fn named(snapshot: &RouterStateSnapshot, request: &RouterRequest, name: &str) -> Self {
+        let registry = &snapshot.registry;
+        let resolved = registry
+            .alias_of(name)
+            .filter(|_| {
+                !request.unrouted
+                    && !request.specific_deployment
+                    && (registry.has_name(name) || registry.deployment(name).is_none())
+            })
+            .unwrap_or(name);
+        Self::Target(FallbackTarget::Name(resolved.to_owned()))
+    }
+
+    fn fallback(
+        snapshot: &RouterStateSnapshot,
+        request: &RouterRequest,
+        target: &FallbackTarget,
+    ) -> Self {
+        match target.identity() {
+            FallbackTarget::Name(name) => Self::named(snapshot, request, &name),
+            params => Self::Target(params),
+        }
+    }
+}
+
 /// The fallback lists a call reads: the request's own where it passed them, else the router's.
 struct Lists<'a> {
     fallbacks: Option<&'a Fallbacks>,
@@ -198,9 +224,10 @@ fn unattempted_chain(
     list.lookup_groups(&lookup, lists.keys)
         .is_some_and(|targets| {
             at.level == 0
-                || targets.iter().any(|next| match next.identity() {
-                    FallbackTarget::Params(_) => true,
-                    identity => !attempted.contains(&Tried::Target(identity)),
+                || targets.iter().any(|next| {
+                    let tried = Tried::fallback(snapshot, request, next);
+                    matches!(tried, Tried::Target(FallbackTarget::Params(_)))
+                        || !attempted.contains(&tried)
                 })
         })
 }
@@ -227,20 +254,21 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
         return false;
     }
     let lists = Lists::of(snapshot, request);
-    let failed = target.routed.as_deref().unwrap_or(&target.group);
+    let failed = Tried::named(
+        snapshot,
+        request,
+        target.routed.as_deref().unwrap_or(&target.group),
+    );
     let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys))
         .is_some_and(|targets| {
-            targets
-                .iter()
-                .map(FallbackTarget::identity)
-                .any(|identity| match identity {
-                    FallbackTarget::Name(ref name) if name == failed => false,
-                    FallbackTarget::Params(_) => true,
-                    identity => !chain.attempted.contains(&Tried::Target(identity)),
-                })
+            targets.iter().any(|next| {
+                let tried = Tried::fallback(snapshot, request, next);
+                matches!(tried, Tried::Target(FallbackTarget::Params(_)))
+                    || (tried != failed && !chain.attempted.contains(&tried))
+            })
         })
 }
 
@@ -637,12 +665,11 @@ impl<H: RouterHost> Call<'_, H> {
             if at.depth >= max_fallbacks {
                 return Err(None);
             }
-            let failed = Tried::Target(FallbackTarget::Name(
-                target
-                    .routed
-                    .clone()
-                    .unwrap_or_else(|| target.group.clone()),
-            ));
+            let failed = Tried::named(
+                snapshot,
+                request,
+                target.routed.as_deref().unwrap_or(&target.group),
+            );
             if !chain.attempted.contains(&failed) {
                 chain.attempted.push(failed);
             }
@@ -688,13 +715,6 @@ impl<H: RouterHost> Call<'_, H> {
                         key.sort();
                         (Tried::Failover(group.clone(), key), group.clone(), None)
                     }
-                    // The group that just failed: the pre-routing selection when there was one, so
-                    // a subagent bound to another tier can fall back to the model it asked for.
-                    Next::Fallback(FallbackTarget::Name(name))
-                        if *name == target.routed.as_deref().unwrap_or(&target.group) =>
-                    {
-                        continue;
-                    }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
                     Next::Fallback(fallback)
@@ -704,23 +724,22 @@ impl<H: RouterHost> Call<'_, H> {
                         continue;
                     }
                     Next::Fallback(fallback) => {
-                        if let Some(model) = fallback.model()
-                            && model != target.group
-                        {
-                            // A check that raises ends the loop outside its `try`, as the
-                            // chain's own failure.
-                            match self.host.allow_fallback(model).await {
-                                Ok(true) => {}
-                                Ok(false) => continue,
-                                Err(raised) => return Err(Some(raised.into())),
-                            }
-                        }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::Target(fallback.identity()), group, None)
+                        (Tried::fallback(snapshot, request, fallback), group, None)
                     }
                 };
                 if chain.attempted.contains(&tried) {
                     continue;
+                }
+                if let Next::Fallback(fallback) = &next
+                    && let Some(model) = fallback.model()
+                    && model != target.group
+                {
+                    match self.host.allow_fallback(model).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(raised) => return Err(Some(raised.into())),
+                    }
                 }
                 chain.attempted.push(tried);
                 if let Next::Fallback(fallback) = &next
