@@ -416,6 +416,10 @@ def _is_thinking_part(part: object) -> bool:
     return fields is not None and fields.get("type") in _THINKING_PART_TYPES
 
 
+def _is_replayed_as_reasoning(part: object, role: str) -> bool:
+    return role == "assistant" and _is_thinking_part(part)
+
+
 def _thinking_parts_in_content(content: object) -> tuple[object, ...]:
     return tuple(part for part in content if _is_thinking_part(part)) if isinstance(content, list) else ()
 
@@ -2182,10 +2186,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item):
-                    verbose_logger.debug("Chat provider:   unrendered block has no text; skipped")
-                elif role == "assistant" and _is_thinking_part(item):
-                    verbose_logger.debug("Chat provider:   thinking part is replayed as a reasoning item; skipped")
+                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                    verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
                     original_type = item.get("type")
