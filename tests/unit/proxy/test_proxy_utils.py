@@ -4572,6 +4572,56 @@ async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_suc
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_a_callback_crashes_after_its_last_chunk_answers_the_error_without_waiting_for_its_success_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log_started: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+    failure_hook_ran: Final = asyncio.Event()
+
+    class CrashingAfterTheLastChunk(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise ValueError("callback crashed after the last chunk")
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failure_hook_ran.set()
+
+    class SlowSuccessLog(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            success_log_started.set()
+            await success_log_released.wait()
+
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch,
+        _PricedChatProvider(),
+        [CrashingAfterTheLastChunk(), SlowSuccessLog()],
+        drained_on_disconnect=False,
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    try:
+        await asyncio.wait_for(success_log_started.wait(), timeout=10)
+        frames: Final = await asyncio.wait_for(client, timeout=5)
+    finally:
+        success_log_released.set()
+
+    data_frames: Final = [frame for frame in frames if frame != "data: [DONE]\n\n"]
+    assert "error" in json.loads(data_frames[-1].removeprefix("data: "))
+    assert failure_hook_ran.is_set()
+
+
+@pytest.mark.asyncio
 async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4783,6 +4833,139 @@ async def test_refused_rust_bridged_messages_stream_still_bills_its_failure_when
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+_BRIDGED_PROMPT: Final = "Repeat my phone number back to me digit by digit so I can check that you heard it right"
+
+
+def _responses_sse(event: Mapping[str, object]) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+async def _openai_responses_stream_that_holds_after_its_text() -> AsyncIterator[bytes]:
+    yield _responses_sse(
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "resp_bridged",
+                "object": "response",
+                "created_at": 1700000000.0,
+                "model": "gpt-4o-mini",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+    )
+    yield _responses_sse(
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {"id": "msg_bridged", "type": "message", "role": "assistant", "status": "in_progress", "content": []},
+        }
+    )
+    yield _responses_sse(
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 2,
+            "item_id": "msg_bridged",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        }
+    )
+    for sequence_number, text in enumerate(("Call ", "212-", "555-", "0187"), start=3):
+        yield _responses_sse(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": sequence_number,
+                "item_id": "msg_bridged",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            }
+        )
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_prompt_on_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.caching.caching import DualCache
+    from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    class RefusingAfterTheText(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for frame in response:
+                yield frame
+                if isinstance(frame, bytes) and b"0187" in frame:
+                    raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingAfterTheText()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="refused-bridged-stream",
+        function_id="refused-bridged-stream",
+        dynamic_async_success_callbacks=[spend_rows],
+        dynamic_async_failure_callbacks=[spend_rows],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"api_base": "", "custom_llm_provider": "openai"},
+        custom_llm_provider="openai",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_openai_responses_stream_that_holds_after_its_text()),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    served: Final = AnthropicResponsesStreamWrapper(
+        responses_stream=responses_stream, model="gpt-4o-mini", litellm_logging_obj=logging_obj
+    ).async_anthropic_sse_wrapper()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    request_data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+        response=served, user_api_key_dict=user_api_key_dict, request_data=request_data
+    )
+
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        _ = await asyncio.wait_for(_read_all(relayed), timeout=10)
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+    )
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    _, prompt_tokens, completion_tokens, response_cost = spend_rows.rows[0]
+    assert prompt_tokens == litellm.token_counter(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": _BRIDGED_PROMPT}]
+    )
+    assert completion_tokens >= 1
+    assert response_cost == pytest.approx(
+        sum(litellm.cost_per_token(model="gpt-4o-mini", prompt_tokens=prompt_tokens, completion_tokens=completion_tokens))
+    )
 
 
 @pytest.mark.asyncio
