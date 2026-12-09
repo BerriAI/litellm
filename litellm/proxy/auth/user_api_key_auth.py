@@ -3471,9 +3471,8 @@ async def _reserve_budget_after_common_checks(
         if deferred and request is not None:
             request.state.reserve_chat_budget = reserve  # rebind-ok: the turn supplies its server-owned payload
         else:
-            user_api_key_auth_obj.budget_reservation = await reserve(
-                request_body=request_data
-            )  # rebind-ok: stamp the native hold on auth
+            native_hold: Final = await reserve(request_body=request_data)
+            user_api_key_auth_obj.budget_reservation = native_hold  # rebind-ok: stamp the native hold on auth
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation
         request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
