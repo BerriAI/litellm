@@ -119,6 +119,7 @@ class NativeVertexBatchRowStats:
 
 def reports_negative_tokens(reported_usage: object) -> bool:
     """Whether the usage a provider reported for a batch row holds a negative count at any depth."""
+    # A local work stack that is drained in place, since recursive_detector.py rejects a recursive walk.
     pending: Final = [reported_usage]
     while pending:
         value = pending.pop()
