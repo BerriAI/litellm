@@ -67835,6 +67835,7 @@
     "volcengine/hitem3d-2-0-251223": {
         "litellm_provider": "volcengine",
         "mode": "3d_generation",
+        "provider_specific_entry": {"ark_3d_hitem3d_commands": 1},
         "source": "https://ark.volcengine.com/region:cn-beijing/docs/model-pricing.md",
         "supported_modalities": ["image"],
         "input_cost_per_token": 0,
@@ -67844,6 +67845,7 @@
     "byteplus/hitem3d-2-0-251223": {
         "litellm_provider": "byteplus",
         "mode": "3d_generation",
+        "provider_specific_entry": {"ark_3d_hitem3d_commands": 1},
         "source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
         "supported_modalities": ["image"],
         "input_cost_per_token": 0,

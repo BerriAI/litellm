@@ -206,6 +206,36 @@ async def test_hitem3d_rejects_options_it_cannot_send_before_credentials(
         await litellm.acreate_3d_generation(f"volcengine/{_HITEM3D}", **{"image": _IMAGE, **options})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "row", "hitem3d_commands"),
+    [
+        ("future-3d-model", {"provider_specific_entry": {"ark_3d_hitem3d_commands": 1}}, True),
+        ("hitem3d-renamed", {"mode": "3d_generation"}, False),
+        ("hitem3d-unmapped", None, True),
+        ("seed3d-unmapped", None, False),
+    ],
+    ids=["flagged_row", "unflagged_row_ignores_name", "unmapped_hitem3d_name", "unmapped_other_name"],
+)
+async def test_cost_map_flag_selects_the_hitem3d_request_before_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, row: dict[str, object] | None, hitem3d_commands: bool
+) -> None:
+    if row is not None:
+        monkeypatch.setitem(litellm.model_cost, f"volcengine/{model}", row)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        text: Final = "".join(part.get("text", "") for part in json.loads(request.content)["content"])
+        assert ("--request_type" in text) is hitem3d_commands
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"volcengine/{model}", image=_IMAGE, client=client, api_key="<API_KEY>"
+        )
+
+    assert result.status == "queued"
+
+
 def test_hitem3d_tiers_are_priced_from_the_tokens_ark_reports() -> None:
     def cost(provider: str, tokens: int) -> float | None:
         return generation_3d_cost(

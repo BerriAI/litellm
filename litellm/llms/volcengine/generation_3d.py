@@ -33,6 +33,7 @@ _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
 _TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
+_HITEM3D_COMMANDS_FLAG: Final = "ark_3d_hitem3d_commands"
 _FLAGS: Final = TypeAdapter(Mapping[str, object])
 _SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
 _HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
@@ -106,12 +107,12 @@ def _status(task: _Task) -> Status3D:
             return "failed"
 
 
-def _takes_text_commands(provider: str, model: str) -> bool:
+def _flagged(provider: str, model: str, flag: str, name_prefix: str) -> bool:
     row: Final = raw_cost_map_entry(f"{provider}/{model}")
     if row is None:
-        return model.startswith("hyper3d-")
+        return model.startswith(name_prefix)
     try:
-        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(_TEXT_COMMANDS_FLAG) == 1
+        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(flag) == 1
     except ValidationError:
         return False
 
@@ -227,9 +228,9 @@ def _hitem3d_payload(
 def _payload_builder(
     provider: str, model: str
 ) -> Callable[[str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object]]:
-    if model.startswith("hitem3d-"):
+    if _flagged(provider, model, _HITEM3D_COMMANDS_FLAG, "hitem3d-"):
         return _hitem3d_payload
-    return _hyper3d_payload if _takes_text_commands(provider, model) else _seed3d_payload
+    return _hyper3d_payload if _flagged(provider, model, _TEXT_COMMANDS_FLAG, "hyper3d-") else _seed3d_payload
 
 
 @dataclass(frozen=True, slots=True)
