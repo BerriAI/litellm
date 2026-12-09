@@ -8835,6 +8835,34 @@ def test_responses_bridge_offsets_file_citations_in_joined_text(stream: bool) ->
     assert annotations == {"annotations": [{**file, "index": 8}, {**container, "start_index": 4, "end_index": 8}]}
 
 
+def test_structured_chat_stream_preserves_citations_from_every_part_of_first_message() -> None:
+    first: Final = {"type": "file_citation", "file_id": "file-first", "filename": "first.txt", "index": 1}
+    second: Final = {"type": "file_citation", "file_id": "file-second", "filename": "second.txt", "index": 1}
+    hidden: Final = {"type": "file_citation", "file_id": "file-hidden", "filename": "hidden.txt", "index": 1}
+    message: Final = {
+        "type": "message",
+        "content": [
+            {"type": "output_text", "text": "{", "annotations": [first]},
+            {"type": "output_text", "text": "}", "annotations": [second]},
+        ],
+    }
+    later: Final = {"type": "message", "content": [{"type": "output_text", "text": "[]", "annotations": [hidden]}]}
+    events: Final = (
+        {"type": "response.output_text.delta", "delta": "{", "output_index": 0},
+        {"type": "response.output_text.delta", "delta": "}", "output_index": 0},
+        {"type": "response.output_item.done", "item": message, "output_index": 0},
+        {"type": "response.output_text.delta", "delta": "[]", "output_index": 1},
+        {"type": "response.completed", "response": {"output": [message, later]}},
+    )
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True, structured_output=True)
+    result: Final = litellm.stream_chunk_builder(
+        [iterator.chunk_parser(event) for event in events], messages=[{"role": "user", "content": "Return JSON"}]
+    )
+    assert isinstance(result, ModelResponse)
+    assert result.choices[0].message.content == "{}"
+    assert result.choices[0].message.provider_specific_fields == {"annotations": [first, {**second, "index": 2}]}
+
+
 @pytest.mark.parametrize("mixed_tools", [False, True])
 def test_responses_bridge_streams_completed_apply_patch_operation(mixed_tools: bool) -> None:
     iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True)

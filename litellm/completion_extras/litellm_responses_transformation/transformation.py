@@ -844,10 +844,10 @@ def _shifted_provider_annotations(groups: Iterable[Sequence[object]], offsets: I
 def _terminal_chat_annotations(
     output: object, *, structured_output: bool
 ) -> tuple[tuple[ChatCompletionAnnotation, ...], tuple[object, ...]]:
-    messages: Final = (item for item in _json_list(output) or () if _json_field(item, "type") == "message")
-    parts: Final = chain.from_iterable(_json_list(_json_field(item, "content")) or () for item in messages)
-    text_parts: Final = tuple(part for part in parts if _json_field(part, "type") == "output_text")
-    visible_parts: Final = text_parts[:1] if structured_output else text_parts
+    messages: Final = tuple(item for item in _json_list(output) or () if _json_field(item, "type") == "message")
+    visible_messages: Final = messages[:1] if structured_output else messages
+    parts: Final = chain.from_iterable(_json_list(_json_field(item, "content")) or () for item in visible_messages)
+    visible_parts: Final = tuple(part for part in parts if _json_field(part, "type") == "output_text")
     texts: Final = tuple(_json_field(part, "text") for part in visible_parts)
     offsets: Final = tuple(accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0))
     citations: Final = tuple(
