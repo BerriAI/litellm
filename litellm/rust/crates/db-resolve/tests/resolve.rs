@@ -323,6 +323,11 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     SslMode::VerifyFull,
     Some("/ca.pem")
 )]
+#[case::libpq_require_with_a_root_cert_checks_the_host_where_libpq_checks_only_the_chain(
+    "?sslmode=require&sslrootcert=/ca.pem",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
 #[case::prisma_strict(
     "?sslmode=require&sslaccept=strict&sslcert=/ca.pem",
     SslMode::VerifyFull,
