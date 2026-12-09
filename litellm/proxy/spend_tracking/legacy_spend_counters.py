@@ -153,9 +153,30 @@ async def increment_spend_counters_batched(
         )
 
     async def _customer_windows() -> tuple[PendingSpendIncrement | BaseException, ...]:
+        from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, read_scope_counter
+
+        async def scope_increment(counter: BudgetCounter) -> PendingSpendIncrement | None:
+            if counter.window_start is None or counter.window_duration is None or counter.reset_at is None:
+                return None
+            if counter.counter_key in reserved_counter_keys:
+                return None
+            await read_scope_counter(
+                ScopeCounter(
+                    counter_key=counter.counter_key,
+                    entity_id=counter.entity_id,
+                    max_budget=counter.max_budget,
+                    window_duration=counter.window_duration,
+                    window_start=counter.window_start,
+                    reset_at=counter.reset_at,
+                )
+            )
+            return PendingSpendIncrement(counter_key=counter.counter_key, increment=cost)
+
         pending: Final = await asyncio.gather(
             *(
-                _resolved_window_increment(
+                scope_increment(counter)
+                if counter.entity_type == "scope"
+                else _resolved_window_increment(
                     Litellm_EntityType(counter.entity_type),
                     counter.entity_id,
                     counter.counter_key,

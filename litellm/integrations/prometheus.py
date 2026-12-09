@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
@@ -661,6 +661,51 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
     ):
         return requested_model
     return UNRECOGNIZED_REQUESTED_MODEL_LABEL
+
+
+_PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction", "avideo_content")
+)
+_INTERACTION_CREATE_CALL_TYPES: Final[frozenset[str]] = frozenset(("acreate_interaction", "acreate"))
+
+
+def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj: object) -> bool:
+    """Reads, deletes, cancels, and downloads never carry a logging payload. An interaction create
+    carries none only when it has no usage and its status did not produce output."""
+    from litellm.interactions.background_cost_polling import missing_usage_is_expected
+    from litellm.types.interactions import InteractionsAPIResponse
+
+    call_type: Final = str(kwargs.get("call_type"))
+    if call_type in _PAYLOADLESS_SUCCESS_CALL_TYPES:
+        return True
+    return (
+        call_type in _INTERACTION_CREATE_CALL_TYPES
+        and isinstance(response_obj, InteractionsAPIResponse)
+        and response_obj.usage is None
+        and missing_usage_is_expected(response_obj)
+    )
+
+
+def _latency_per_output_token(
+    *,
+    is_stream: bool,
+    start_time: datetime,
+    end_time: datetime,
+    completion_start_time: datetime | None,
+    output_tokens: float | None,
+) -> float | None:
+    """Average seconds per output token, or None when the request has no measurable one.
+
+    A stream is measured from its first chunk to its end over the tokens that followed the first. A first
+    chunk stamped at the end is skipped, because success logging also stamps it there when none was recorded.
+    """
+    if output_tokens is None or output_tokens <= 0:
+        return None
+    if not is_stream:
+        return (end_time - start_time).total_seconds() / output_tokens
+    if output_tokens <= 1 or completion_start_time is None or not start_time <= completion_start_time < end_time:
+        return None
+    return (end_time - completion_start_time).total_seconds() / (output_tokens - 1)
 
 
 class PrometheusLogger(CustomLogger):
@@ -1882,7 +1927,13 @@ class PrometheusLogger(CustomLogger):
         # unpack kwargs
         standard_logging_object: Final = kwargs.get("standard_logging_object")
 
-        if standard_logging_object is None or not _is_dict(standard_logging_object):
+        if standard_logging_object is None and _success_has_no_payload_by_design(kwargs, response_obj):
+            verbose_logger.debug(
+                "prometheus Logging - skipping a success event with no standard logging payload, call_type=%s",
+                kwargs.get("call_type"),
+            )
+            return
+        if not _is_dict(standard_logging_object):
             raise ValueError(f"standard_logging_object is required, got={standard_logging_object}")
         standard_logging_payload: Final = require_attributes(standard_logging_object, StandardLoggingPayload, "get")
 
@@ -4002,24 +4053,14 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-            # Track deployment Latency
-            response_ms: Final[timedelta] = end_time - start_time
-            time_to_first_token_response_time: timedelta | None = None
-
-            if request_kwargs.get("stream", None) is not None and request_kwargs["stream"] is True:
-                # only log ttft for streaming request
-                time_to_first_token_response_time = request_kwargs.get("completion_start_time", end_time) - start_time
-
-            # use the metric that is not None
-            # if streaming - use time_to_first_token_response
-            # if not streaming - use response_ms
-            _latency: Final[timedelta] = time_to_first_token_response_time or response_ms
-            _latency_seconds: Final = _latency.total_seconds()
-
-            # latency per output token
-            latency_per_token = None
-            if output_tokens is not None and output_tokens > 0:
-                latency_per_token = _latency_seconds / output_tokens
+            latency_per_token: Final = _latency_per_output_token(
+                is_stream=request_kwargs.get("stream") is True,
+                start_time=start_time,
+                end_time=end_time,
+                completion_start_time=request_kwargs.get("completion_start_time"),
+                output_tokens=output_tokens,
+            )
+            if latency_per_token is not None:
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(
                         metric_name="litellm_deployment_latency_per_output_token"

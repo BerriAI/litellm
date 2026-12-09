@@ -1,6 +1,6 @@
-from importlib import import_module
 import base64
 import json
+from importlib import import_module
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -8,15 +8,14 @@ import httpx
 import pytest
 import respx
 
-
 import litellm
+from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils, held_by_a_provider
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.utils import ModelInfo, Usage
-from litellm.litellm_core_utils.model_cost_table import publish
 
 
 class TestResponsesAPIRequestUtils:

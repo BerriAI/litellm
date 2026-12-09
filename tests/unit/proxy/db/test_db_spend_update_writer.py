@@ -1350,11 +1350,7 @@ async def test_commit_spend_updates_to_db_increments_every_customer_hierarchy_ta
     ):
         update_many = getattr(mock_batcher, table).update_many
         update_many.assert_called_once_with(where={column: entity_id}, data={"spend": {"increment": 0.5}})
-    assert committed[-3:] == [
-        "customer_org_list_transactions",
-        "customer_team_list_transactions",
-        "customer_member_list_transactions",
-    ]
+    assert tuple(committed) == _SPEND_TABLE_COMMIT_ORDER
 
 
 @pytest.mark.parametrize("scope", ("org", "team", "member"))

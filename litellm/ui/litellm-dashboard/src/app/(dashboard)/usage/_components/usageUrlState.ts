@@ -1,7 +1,15 @@
 import moment from "moment";
-import { parseAsNativeArrayOf, parseAsString, parseAsStringEnum, type inferParserType } from "nuqs";
+import {
+  createParser,
+  createSerializer,
+  parseAsNativeArrayOf,
+  parseAsString,
+  parseAsStringEnum,
+  type inferParserType,
+} from "nuqs";
 
 import type { EntityType } from "@/components/EntityUsageExport/types";
+import { isAIToolBudgetId, type AIToolBudgetId } from "@/components/shared/aiTools";
 import { getUsageTimeRangeOption, relativeTimeOptions } from "@/components/shared/date_range_presets";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
 import { uiHref } from "@/utils/uiHref";
@@ -25,6 +33,12 @@ export const DEFAULT_USAGE_TAB: UsageTab = "cost";
 const ADMIN_ONLY_TABS: readonly string[] = ["errors", "reconciliation"];
 
 const entityIds = parseAsNativeArrayOf(parseAsString);
+export const ALL_AI_TOOLS = "all";
+export type BudgetUsageTool = AIToolBudgetId | typeof ALL_AI_TOOLS;
+const budgetToolParser = createParser<BudgetUsageTool>({
+  parse: (value) => (value === ALL_AI_TOOLS || isAIToolBudgetId(value) ? value : null),
+  serialize: (value) => value,
+});
 
 export const usageUrlParsers = {
   view: parseAsString,
@@ -39,6 +53,7 @@ export const usageUrlParsers = {
   client_from: parseAsString,
   client_to: parseAsString,
   client: parseAsStringEnum<UsageClient>(Object.values(UsageClient)),
+  budget_tool: budgetToolParser,
   team: entityIds,
   org: entityIds,
   customer: entityIds,
@@ -81,6 +96,7 @@ const RESET_TO_DEFAULT_VIEW: UsageUrlPatch = {
   tab: null,
   user: null,
   client: null,
+  budget_tool: null,
   client_user: null,
   client_team: null,
   client_range: null,
@@ -186,6 +202,7 @@ export const clientDateRangePatch = (value: DateRangePickerValue, presetShortLab
 
 export const clientPanelPatch = (client: UsageUrlParams["client"]): UsageUrlPatch => ({
   client,
+  budget_tool: null,
   client_user: null,
   client_team: null,
   client_range: null,
@@ -234,7 +251,8 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
     (!TABBED_VIEWS.includes(view) ||
       !isUsageTab(params.tab) ||
       (!access.isAdmin && ADMIN_ONLY_TABS.includes(params.tab)));
-  const panelOpen = CLIENT_USAGE_VIEWS.includes(view) && params.client !== null;
+  const budgetPanelOpen = view === "team" && params.budget_tool !== null && Boolean(params.client_team);
+  const panelOpen = budgetPanelOpen || (CLIENT_USAGE_VIEWS.includes(view) && params.client !== null);
   const canFilterClientUser = access.isAdmin || Boolean(access.canViewTeamClients && params.client_team);
   const panelDates = clientDateParams(params);
   const panelDateCleanup = panelOpen
@@ -250,9 +268,8 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
     ...(invalidTab ? { tab: null } : {}),
     ...(!CLIENT_USAGE_VIEWS.includes(view) && params.client !== null ? { client: null } : {}),
     ...((!panelOpen || !canFilterClientUser) && params.client_user !== null ? { client_user: null } : {}),
-    ...((!CLIENT_USAGE_VIEWS.includes(view) || params.client === null) && params.client_team !== null
-      ? { client_team: null }
-      : {}),
+    ...(!panelOpen && params.client_team !== null ? { client_team: null } : {}),
+    ...(!budgetPanelOpen && params.budget_tool !== null ? { budget_tool: null } : {}),
     ...Object.fromEntries(strayEntityKeys.map((key) => [key, null])),
     ...invalidDatePatch(params),
   };
@@ -260,5 +277,22 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
 };
 
 export const usageHrefForUser = (userId: string): string => uiHref(`usage?${new URLSearchParams({ user: userId })}`);
+
+const serializeUsage = createSerializer(usageUrlParsers);
+
+export const usageHrefForToolBudget = (
+  teamId: string,
+  userId?: string,
+  tool: BudgetUsageTool = ALL_AI_TOOLS,
+): string => {
+  const params: Partial<UsageUrlParams> = {
+    view: "team",
+    team: [teamId],
+    budget_tool: tool,
+    client_team: teamId,
+    client_user: userId ?? null,
+  };
+  return serializeUsage(uiHref("usage"), params);
+};
 
 export const userRecordHref = (userId: string): string => uiHref(`users?${new URLSearchParams({ user: userId })}`);

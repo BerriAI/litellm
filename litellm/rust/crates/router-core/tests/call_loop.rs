@@ -10,7 +10,7 @@ use std::{
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error, FailureKind,
     FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter, LimitKind, Op,
-    Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
+    OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
     RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
     SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
     call::{NoResponse, StreamOrigin},
@@ -526,6 +526,26 @@ fn follow_up_to_an_unknown_response() -> AttemptError {
     failed
 }
 
+fn a_chat_message_without_a_role() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = [
+        "MissingMessageRoleError".into(),
+        "MalformedRequestFieldError".into(),
+        "BadRequestError".into(),
+    ]
+    .into();
+    failed.names_provider = true;
+    failed
+}
+
+fn a_responses_message_without_a_role() -> AttemptError {
+    let mut failed = a_chat_message_without_a_role();
+    failed.classes = std::iter::once("MissingResponsesMessageRoleError".into())
+        .chain(failed.classes.iter().cloned())
+        .collect();
+    failed
+}
+
 fn create_may_exist() -> AttemptError {
     let mut failed = failure(FailureKind::Timeout, 408);
     failed.create_may_exist = true;
@@ -537,6 +557,27 @@ fn over_every_tpm_limit() -> AttemptError {
     failed.classes = [
         "RequestOverDeploymentTpmError".into(),
         "RateLimitError".into(),
+    ]
+    .into();
+    failed
+}
+
+fn image_refusal() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = [
+        "ImageRefusalError".into(),
+        "ContentPolicyViolationError".into(),
+        "BadRequestError".into(),
+    ]
+    .into();
+    failed
+}
+
+fn unserved_image() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 422);
+    failed.classes = [
+        "UnservedImageError".into(),
+        "UnprocessableEntityError".into(),
     ]
     .into();
     failed
@@ -2607,6 +2648,8 @@ async fn a_num_retries_that_raises_leaves_a_context_window_error_standing(config
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
 #[case::follow_up_to_a_provider_held_response(follow_up_to_a_provider_held_response())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_is_not_retried_but_still_falls_back(
     config: RouterConfig,
@@ -2669,6 +2712,47 @@ async fn a_follow_up_to_an_unknown_response_on_a_fallback_ends_the_call_before_t
 }
 
 #[rstest]
+#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
+#[tokio::test]
+async fn a_responses_message_without_a_role_is_neither_retried_nor_falls_back(
+    config: RouterConfig,
+    #[case] dynamic: Value,
+) {
+    let mut config = config;
+    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![a_responses_message_without_a_role()],
+    ));
+    let router = router(config, dynamic, host.clone());
+    let refused = router.call(Op::from("aresponses"), request()).await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("MissingResponsesMessageRoleError"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_chat_message_without_a_role_still_falls_back(config: RouterConfig) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![a_chat_message_without_a_role()],
+    ));
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, "b1");
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_fallback_that_cannot_rebuild_a_provider_held_response_hands_it_to_the_next_target() {
     let host = Arc::new(ScriptedHost::scripted(vec![
@@ -2713,6 +2797,8 @@ async fn a_provider_held_follow_up_falls_back_without_fallback_on_unsupported_pa
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
     config: RouterConfig,
@@ -5733,6 +5819,70 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
     );
     assert_eq!(host.cache.get_outcomes("p1").await.unwrap().successes, 1);
     assert_eq!(host.retries(), 0);
+}
+
+/// An attempt that failed on an answer the provider billed counts those tokens against the token
+/// windows, as `ModelRateLimitingCheck` counts `billed_deployment_tokens` on failure, so the next
+/// request is refused for them.
+#[rstest]
+#[tokio::test]
+async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
+    let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
+    billed.billed_response_tokens = 1110;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
+    let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
+
+    router
+        .call(Op::from("aimage_generation"), request())
+        .await
+        .unwrap_err();
+    let refused = refusal(router.call(Op::from("aimage_generation"), request()).await);
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpd, "2026-01-01"), 5000.0)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (refused.3.as_str(), day),
+        (
+            "Model rate limit exceeded. TPM limit=1000, current usage=1110",
+            Some(1110.0)
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_billed_failure_counts_its_tokens_when_failure_callback_is_disabled() {
+    let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
+    billed.billed_response_tokens = 1110;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
+    let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
+    let mut failed_request = request();
+    failed_request.outcome_callbacks = OutcomeCallbacks {
+        failure: false,
+        ..OutcomeCallbacks::default()
+    };
+
+    router
+        .call(Op::from("aimage_generation"), failed_request)
+        .await
+        .unwrap_err();
+    let refused = refusal(router.call(Op::from("aimage_generation"), request()).await);
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpd, "2026-01-01"), 5000.0)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (refused.3.as_str(), day),
+        (
+            "Model rate limit exceeded. TPM limit=1000, current usage=1110",
+            Some(1110.0)
+        )
+    );
 }
 
 #[tokio::test]

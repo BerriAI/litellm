@@ -1,7 +1,7 @@
 import pytest
 
 import litellm
-from litellm.llms.fal_ai.cost_calculator import cost_calculator
+from litellm.cost.image.providers.fal_ai import cost_calculator
 from litellm.llms.fal_ai.image_generation import (
     FalAIGPTImage2Config,
     FalAINanoBananaConfig,

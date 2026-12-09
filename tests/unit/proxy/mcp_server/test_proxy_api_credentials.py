@@ -1,9 +1,11 @@
 """Tests for minting the ``lite login`` credential from a consented native-client grant."""
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
@@ -13,7 +15,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
-from litellm.proxy.mcp_server.gateway_dcr_flow import ConsentTeam, MintedProxyCredential
+from litellm.proxy.mcp_server.gateway_dcr_flow import HOSTED_CLIENT_ROUTES, ConsentTeam, MintedProxyCredential
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
     lookup_consent_teams_from_database,
@@ -92,6 +94,7 @@ async def test_mint_carries_the_role_the_proxy_enforces_for_the_user(load_user, 
     minted = await mint_proxy_credential("u1", "team-a")
     assert isinstance(minted, MintedProxyCredential)
     assert _decoded(minted).user_role == minted_role
+    assert minted.user_role == minted_role.value
 
 
 @pytest.mark.asyncio
@@ -149,7 +152,9 @@ async def test_mint_reads_the_users_teams_from_the_database_not_a_stale_cached_r
         AuthObject.user("stale-cache-user"), _user(user_id="stale-cache-user", teams=[]), model_type=LiteLLM_UserTable
     )
     prisma = MagicMock()
-    rust_auth_stores.user.writer = {"stale-cache-user": _user(user_id="stale-cache-user", teams=["team-a"]).model_dump(mode="json")}
+    rust_auth_stores.user.writer = {
+        "stale-cache-user": _user(user_id="stale-cache-user", teams=["team-a"]).model_dump(mode="json")
+    }
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 
@@ -176,7 +181,11 @@ async def test_mint_refuses_a_user_scim_deactivated_after_the_cache_last_saw_the
         model_type=LiteLLM_UserTable,
     )
     prisma = MagicMock()
-    rust_auth_stores.user.writer = {"deactivated-user": _user(user_id="deactivated-user", teams=["team-a"], metadata={"scim_active": False}).model_dump(mode="json")}
+    rust_auth_stores.user.writer = {
+        "deactivated-user": _user(
+            user_id="deactivated-user", teams=["team-a"], metadata={"scim_active": False}
+        ).model_dump(mode="json")
+    }
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 
@@ -281,6 +290,65 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
     assert _route_status(minted, "/v1/chat/completions") == chat_status
     assert _route_status(minted, "/mcp") == mcp_status
     assert _route_status(minted, "/mcp/tools/call") == mcp_status
+
+
+@pytest.mark.parametrize(
+    "method, route, status",
+    [
+        ("POST", "/v1/chat/completions", 200),
+        ("GET", "/mcp-rest/tools/list", 200),
+        ("POST", "/mcp-rest/tools/call", 200),
+        ("GET", "/v1/agents", 200),
+        ("POST", "/a2a/agent-1/message/send", 200),
+        ("GET", "/skill-hub/skills", 200),
+        ("GET", "/skill-hub/skills/release-notes", 200),
+        ("GET", "/skill-hub/skills/release-notes/archive", 200),
+        ("POST", "/skill-hub/skills/upload", 200),
+        ("PUT", "/skill-hub/skills/release-notes", 403),
+        ("DELETE", "/skill-hub/skills/release-notes", 403),
+        ("POST", "/skill-hub/skills/import", 403),
+        ("PUT", "/skill-hub/skills/upload", 403),
+        ("DELETE", "/skill-hub/skills/upload", 403),
+        ("PUT", "/skill-hub/skills/release-notes/upload", 403),
+        ("POST", "/skill-hub/skills/release-notes/publish", 403),
+        ("POST", "/skill-hub/skills/release-notes/unpublish", 403),
+        ("POST", "/skill-hub/skills/release-notes/versions/v1/restore", 403),
+        ("GET", "/skill-hub/skills/release-notes/downloads/export", 403),
+        ("POST", "/skill-hub/submissions/s1/approve", 403),
+        ("POST", "/key/generate", 403),
+        ("POST", "/team/new", 403),
+        ("POST", "/user/new", 403),
+    ],
+)
+@pytest.mark.parametrize("role", ["internal_user", "proxy_admin"])
+@pytest.mark.asyncio
+async def test_a_hosted_sign_in_reaches_what_a_user_works_with_and_no_management_route(
+    load_user, fetch_teams, method, route, status, role
+):
+    """Someone who signs in to a hosted app through the gateway uses their models, MCP tools and A2A agents
+    from it and lists, downloads and uploads Skills Hub skills, while the credential that app's server holds
+    cannot manage keys, teams or users, nor edit, delete, import, publish, restore, export or review skills,
+    including the writes that share a path with a read it may make. A proxy admin's sign-in is held to
+    the same routes."""
+    load_user.return_value = _user(user_role=role)
+    minted = await mint_proxy_credential("u1", "team-a", allowed_routes=HOSTED_CLIENT_ROUTES)
+    assert isinstance(minted, MintedProxyCredential)
+    assert _route_status(minted, route, method) == status
+
+
+@pytest.mark.asyncio
+async def test_mint_for_a_server_held_grant_is_short_lived_and_bound_to_the_client_key(load_user, fetch_teams):
+    """A credential that will live on a hosted app's server expires in the lifetime it was minted with
+    and names the key each request must prove; one minted without either is unchanged."""
+    minted = await mint_proxy_credential("u1", "team-a", expires_in=600, dpop_jkt="key-thumbprint")
+    assert isinstance(minted, MintedProxyCredential)
+    assert minted.expires_in == 600
+    assert _decoded(minted).metadata == {"dpop_jkt": "key-thumbprint"}
+    remaining = TypeAdapter(datetime).validate_python(_decoded(minted).expires) - datetime.now(timezone.utc)
+    assert timedelta(seconds=590) < remaining <= timedelta(seconds=600)
+    unbound = await mint_proxy_credential("u1", "team-a")
+    assert isinstance(unbound, MintedProxyCredential)
+    assert (unbound.expires_in, _decoded(unbound).metadata) == (CLI_JWT_EXPIRATION_HOURS * 3600, {})
 
 
 @pytest.mark.asyncio
