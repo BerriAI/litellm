@@ -116,8 +116,10 @@ class LensLogger(OpenTelemetry):
             super()._maybe_log_raw_request(kwargs, response_obj, start_time, end_time, parent_span)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
 
     def _create_guardrail_span(
-        self, kwargs: dict[str, object] | None, context: Context | None
-    ) -> None:  # mutable-ok: matches the OTel base
+        self,
+        kwargs: dict[str, object] | None,  # mutable-ok: the OTel base declares a dict
+        context: Context | None,
+    ) -> None:
         if not self.sends_as_gateway:
             super()._create_guardrail_span(kwargs, context)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
 

@@ -1,7 +1,7 @@
 import asyncio
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
@@ -71,7 +71,9 @@ def decide(settings: CollectionSettings, subject: Subject) -> CollectionDecision
         ("team", subject.team, subject.team_off),
         ("organization", subject.organization, False),
     )
-    rules: Final = ((scope, _rule(settings, scope, entity_id, off)) for scope, entity_id, off in scopes)
+    rules: Final[Iterator[tuple[Scope, bool | None]]] = (
+        (scope, _rule(settings, scope, entity_id, off)) for scope, entity_id, off in scopes
+    )
     return next(
         (CollectionDecision(enabled=rule, source=scope) for scope, rule in rules if rule is not None),
         CollectionDecision(enabled=settings.mode == "everyone", source="gateway"),
