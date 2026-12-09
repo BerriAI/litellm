@@ -219,7 +219,7 @@ class BitBucketPromptManager(CustomPromptManagement):
 
     def __init__(
         self,
-        bitbucket_config: Mapping[str, object],
+        bitbucket_config: object,
         prompt_id: str | None = None,
     ):
         self.bitbucket_config = bitbucket_config
@@ -236,7 +236,7 @@ class BitBucketPromptManager(CustomPromptManagement):
         """Get or create the prompt manager instance."""
         if self._prompt_manager is None:
             self._prompt_manager = BitBucketTemplateManager(
-                bitbucket_config=self.bitbucket_config,
+                bitbucket_config=require_attributes(self.bitbucket_config, Mapping[str, object], "get"),
                 prompt_id=self.prompt_id,
             )
         return self._prompt_manager

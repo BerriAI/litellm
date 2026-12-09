@@ -181,7 +181,7 @@ MOCK_CONFIG_GUARDRAIL = {
     "guardrail_id": "test-config-guardrail",
     "guardrail_name": "Test Config Guardrail",
     "litellm_params": {
-        "guardrail": "custom_guardrail.myCustomGuardrail",
+        "guardrail": "hide-secrets",
         "mode": "during_call",
     },
     "guardrail_info": {"description": "Test guardrail from config"},
@@ -197,7 +197,7 @@ MOCK_CREATE_REQUEST = CreateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_UPDATE_REQUEST = UpdateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_PATCH_REQUEST = PatchGuardrailRequest(
     guardrail_name="Updated Test Guardrail",
-    litellm_params={"guardrail": "updated.guardrail", "mode": "post_call"},
+    litellm_params={"guardrail": "presidio", "mode": "post_call"},
     guardrail_info={"description": "Updated test guardrail"},
 )
 
@@ -211,6 +211,11 @@ class _PatchScopeSupportedGuardrail(CustomGuardrail):
         logging_obj: object | None = None,
     ) -> GenericGuardrailAPIInputs:
         return inputs
+
+
+class _PatchDescriptionScanGuardrail(_PatchScopeSupportedGuardrail):
+    def supports_scan_tool_descriptions_as_text(self) -> bool:
+        return True
 
 
 class _PatchScopeUnsupportedGuardrail(_PatchScopeSupportedGuardrail):
@@ -1338,7 +1343,7 @@ async def test_create_guardrail_endpoint(
         assert result["guardrail_name"] == "Test DB Guardrail"
 
         mock_guardrail_registry.add_guardrail_to_db.assert_called_once_with(
-            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY
+            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY, activated_mounted_class=None
         )
 
         mock_in_memory_handler.initialize_guardrail.assert_called_once()
@@ -1473,6 +1478,8 @@ async def test_update_guardrail_endpoint(
             guardrail_id="test-guardrail-id",
             guardrail=MOCK_UPDATE_REQUEST.guardrail,
             prisma_client=mocker.ANY,
+            activated_mounted_class=None,
+            preserve_activation=False,
         )
 
         mock_in_memory_handler.sync_guardrail_from_db.assert_called_once_with(
@@ -1693,6 +1700,67 @@ async def test_patch_guardrail_clears_scope_when_logging_only_mode_is_removed(
         callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
         assert callback.logging_only_scope is None
         assert callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call) is True
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_params", "patch_params"),
+    [
+        (
+            {"mode": "pre_call", "scan_tool_descriptions_as_text": True},
+            BaseLitellmParams(mode="post_call"),
+        ),
+        ({"mode": "post_call"}, BaseLitellmParams(scan_tool_descriptions_as_text=True)),
+    ],
+    ids=["mode_drops_pre_call", "description_scan_added_to_post_call"],
+)
+async def test_patch_guardrail_rejects_description_scan_that_never_runs_with_422(
+    mocker, monkeypatch, mock_guardrail_registry, stored_params: dict[str, object], patch_params: BaseLitellmParams
+):
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchDescriptionScanGuardrail,
+        "patch_description_scan_test",
+        stored_params,
+    )
+    request = PatchGuardrailRequest(litellm_params=patch_params)
+
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await patch_guardrail(stored_guardrail["guardrail_id"], request, user_api_key_dict=MOCK_ADMIN_USER)
+
+        assert exc_info.value.status_code == 422
+        assert "tool descriptions would never be scanned" in str(exc_info.value.detail)
+        assert mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"] == stored_guardrail
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+@pytest.mark.asyncio
+async def test_patch_guardrail_keeps_accepting_unrelated_edits_on_a_stored_unscanned_description_setting(
+    mocker, monkeypatch, mock_guardrail_registry
+):
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchDescriptionScanGuardrail,
+        "patch_description_scan_test",
+        {"mode": "post_call", "scan_tool_descriptions_as_text": True},
+    )
+    request = PatchGuardrailRequest(litellm_params=BaseLitellmParams(default_on=True))
+
+    try:
+        result = await patch_guardrail(stored_guardrail["guardrail_id"], request, user_api_key_dict=MOCK_ADMIN_USER)
+
+        assert result["guardrail_id"] == stored_guardrail["guardrail_id"]
+        callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
+        assert callback.default_on is True
+        assert callback.scan_tool_descriptions_as_text is None
     finally:
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 
@@ -2524,6 +2592,27 @@ class _InputDirectionGuardrail(_NativeFindingGuardrail):
         return {"texts": [input_type]}
 
 
+class _BusyGuardrail(_NativeFindingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise HTTPException(
+            status_code=429,
+            detail="busy, retry later",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Access-Control-Allow-Origin": "*",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Busy-Reason": "queue full \u2192 retry",
+            },
+        )
+
+
 async def _apply_finding_guardrail_over_http(
     mocker: MockerFixture,
     findings: tuple[object, ...],
@@ -2563,6 +2652,19 @@ async def test_apply_guardrail_native_response_preserves_structured_findings(
     )
     assert result.status_code == 200
     assert result.json() == findings
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_answers_with_the_retry_after_a_busy_guardrail_raised(mocker: MockerFixture) -> None:
+    result: Final = await _apply_finding_guardrail_over_http(
+        mocker, (), {"guardrail_name": "grounding", "text": "hi"}, guardrail=_BusyGuardrail(())
+    )
+
+    assert result.status_code == 429, result.text
+    assert result.headers.get("retry-after") == "3", result.headers
+    assert result.headers.get("content-length") == str(len(result.content)), result.headers
+    assert "access-control-allow-origin" not in result.headers, result.headers
+    assert "authorization" not in result.headers, result.headers
 
 
 @pytest.mark.asyncio

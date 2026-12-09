@@ -2,16 +2,17 @@ import asyncio
 import functools
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendTransaction
@@ -27,7 +28,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 )
 from litellm.router import Router
 from litellm.types.caching import RedisPipelineIncrementOperation
-from litellm.types.utils import LiteLLMBatch, LiteLLMRealtimeStreamLoggingObject, Usage
+from litellm.types.utils import LiteLLMBatch, LiteLLMRealtimeStreamLoggingObject, ModelResponse, Usage
 from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
@@ -150,6 +151,167 @@ async def test_team_member_budget_is_charged_and_enforced_after_success():
             team_member_model_max_budget=budget,
             model=MODEL_GROUP,
         )
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "metadata_key", "refusal"),
+    [
+        (
+            Litellm_EntityType.ORGANIZATION,
+            "user_api_key_organization_model_max_budgets",
+            "LiteLLM Organization: scope-1",
+        ),
+        (Litellm_EntityType.PROJECT, "user_api_key_project_model_max_budgets", "LiteLLM Project: scope-1"),
+        (Litellm_EntityType.TAG, "user_api_key_tag_model_max_budgets", "LiteLLM Tag: scope-1"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_organization_project_and_tag_model_budgets_are_charged_and_enforced_after_success(
+    entity_type: Litellm_EntityType, metadata_key: str, refusal: str
+):
+    budget: Final = {MODEL_GROUP: {"max_budget": 0.0005, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    checks: Final = {
+        Litellm_EntityType.ORGANIZATION: lambda entity_id: limiter.is_organization_within_model_budget(
+            organization_id=entity_id, organization_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.PROJECT: lambda entity_id: limiter.is_project_within_model_budget(
+            project_id=entity_id, project_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.TAG: lambda entity_id: limiter.is_tag_within_model_budget(
+            tag=entity_id, tag_model_max_budget=budget, model=MODEL_GROUP
+        ),
+    }
+    assert await checks[entity_type]("scope-1") is True
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "litellm_params": {
+                "metadata": {
+                    **cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"],
+                    metadata_key: {"scope-1": budget},
+                }
+            },
+        },
+    )
+
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=entity_type, entity_id="scope-1", budget_model=MODEL_GROUP, budget_duration="1d"
+    )
+    assert await _spend(limiter, spend_key) == CHAT_COST
+    with pytest.raises(litellm.BudgetExceededError, match=refusal):
+        await checks[entity_type]("scope-1")
+    assert await checks[entity_type]("scope-2") is True
+
+
+@pytest.mark.parametrize("scope", ("organization", "project", "tag"))
+@pytest.mark.asyncio
+async def test_a_cap_on_a_team_model_access_group_blocks_the_organization_project_or_tag(scope: str):
+    budget: Final = {"team-group": {"max_budget": 0, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=lambda _model, team_id: frozenset({"team-group"}) if team_id == TEAM_ID else frozenset(),
+    )
+
+    def check(team_id: str | None) -> Awaitable[bool]:
+        return {
+            "organization": lambda: limiter.is_organization_within_model_budget(
+                organization_id="scope-1", organization_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "project": lambda: limiter.is_project_within_model_budget(
+                project_id="scope-1", project_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "tag": lambda: limiter.is_tag_within_model_budget(
+                tag="scope-1", tag_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+        }[scope]()
+
+    with pytest.raises(litellm.BudgetExceededError, match="scope-1, exceeded budget"):
+        await check(TEAM_ID)
+    assert await check("different-team") is True
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_provider_billed_uses_up_the_key_model_budget():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await limiter.async_log_failure_event(
+        _event("anthropic_messages", CHAT_COST), response_obj=None, start_time=None, end_time=None
+    )
+
+    with pytest.raises(litellm.BudgetExceededError, match=f"exceeded budget for model={MODEL_GROUP}"):
+        await limiter.is_key_within_model_budget(
+            _key({MODEL_GROUP: {"max_budget": 0.0001, "budget_duration": "1d"}}), MODEL_GROUP
+        )
+
+
+@pytest.mark.asyncio
+async def test_key_model_budget_is_charged_when_metadata_is_excluded_from_the_logging_payload():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    payload: Final = cast(Mapping[str, object], event["standard_logging_object"])
+    request_metadata: Final = cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"]
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "standard_logging_object": {key: value for key, value in payload.items() if key != "metadata"},
+            "litellm_params": {"metadata": {**request_metadata, **cast(Mapping[str, object], payload["metadata"])}},
+        },
+    )
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == CHAT_COST
+    assert await _spend(limiter, USER_SPEND_KEY) == CHAT_COST
+
+
+@pytest.mark.asyncio
+async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once_toward_the_key_model_budget():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="key-model-retry",
+        function_id="key-model-retry",
+        dynamic_async_success_callbacks=[limiter],
+        dynamic_async_failure_callbacks=[limiter],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={
+            "metadata": {
+                "model_group": MODEL_GROUP,
+                "user_api_key_hash": KEY_HASH,
+                "user_api_key_model_max_budget": {MODEL_GROUP: {"budget_limit": 10.0, "time_period": "1d"}},
+            }
+        },
+        custom_llm_provider="openai",
+    )
+    earlier_attempt: Final = (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.5)
+    served: Final = ModelResponse(
+        model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    )
+    now: Final = datetime.now()
+
+    logging_obj.record_served_rounds_for_failure((earlier_attempt,))
+    await logging_obj.async_failure_handler(Exception("the agentic follow-up failed"), "", now, now)
+    logging_obj.carry_failed_attempt_usage()
+    await logging_obj.async_success_handler(served, now, now)
+
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=Litellm_EntityType.KEY, entity_id=KEY_HASH, budget_model=MODEL_GROUP, budget_duration="1d"
+    )
+    assert await _spend(limiter, spend_key) == pytest.approx(
+        earlier_attempt[1] + litellm.completion_cost(served, model="gpt-4o-mini")
+    )
 
 
 def test_team_member_budget_entity_id_is_unambiguous():

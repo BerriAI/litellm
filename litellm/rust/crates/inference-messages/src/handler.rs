@@ -25,8 +25,9 @@ use litellm_tracing::ByteChunk;
 use serde_json::{Map, Value};
 
 use super::{
-    Delivered, Error, HostAnswer, MessagesBody, MessagesCall, MessagesCallResponse, MessagesRoute,
-    Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
+    Delivered, Error, HostResponder, MessagesBody, MessagesCall, MessagesCallResponse,
+    MessagesRoute, Transport, TransportRequest, TransportResponse, UnencodableHeader,
+    UnsendableUrl,
     common_utils::MessagesProvider,
     constants::{
         MESSAGES_CONNECT_TIMEOUT_SECS, MESSAGES_HTTP_ERROR_ATTEMPTS,
@@ -39,10 +40,10 @@ use super::{
 use litellm_inference::{
     caching::{CacheRequest, CallCache},
     context::CallContext,
-    outbound::{raw_leaf_body, serialized_outbound_request},
+    outbound::{ExchangeObserver, TimedExchange, raw_leaf_body, serialized_outbound_request},
 };
 
-pub(super) async fn cached(
+pub(super) async fn lookup_cached_response(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: &str,
@@ -71,7 +72,7 @@ pub(super) async fn cached(
     Ok(Some(output))
 }
 
-pub(super) async fn mocked(
+pub(super) async fn respond_with_mock(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: String,
@@ -96,19 +97,19 @@ pub(super) async fn mocked(
     .await
 }
 
-pub(super) async fn answered(
+pub(super) async fn respond_through_host(
     route: &MessagesRoute,
-    host_answer: &dyn HostAnswer,
+    host_responder: &dyn HostResponder,
     provider: MessagesProvider,
     model: String,
     stream: bool,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
-    host_answer.answer(stream).await?;
-    deliver_answer(route, provider, model, stream, context).await
+    host_responder.respond(stream).await?;
+    deliver_response(route, provider, model, stream, context).await
 }
 
-pub(super) async fn deliver_answer(
+pub(super) async fn deliver_response(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: String,
@@ -173,14 +174,15 @@ pub(super) async fn execute(
     )
     .boxed()
     .await?;
-    let cache = CallCache::<Messages>::from_wire(
-        route
-            .cache
-            .as_ref()
-            .filter(|_| caller_keyed || request.cacheable()),
+    let cache = CallCache::<Messages>::new(
+        route.cache.as_ref(),
         context.cache,
-        &request.identity,
-        &request.wire,
+        CacheRequest::from_wire(request.identity.clone(), Some(&request.wire)).signed_as(
+            request
+                .signer
+                .as_ref()
+                .map(litellm_auth_aws::SigV4Signer::access_key_id),
+        ),
     );
     let identity = request.identity.clone();
     let pricing = route
@@ -206,7 +208,14 @@ pub(super) async fn execute(
     let (output, source) = match hit {
         Some(hit) => hit,
         None => (
-            call_provider(&route.http, route.transport.as_deref(), request, context).await?,
+            call_provider(
+                &route.http,
+                route.transport.as_deref(),
+                route.exchanges.as_deref(),
+                request,
+                context,
+            )
+            .await?,
             ResultSource::Provider,
         ),
     };
@@ -218,7 +227,7 @@ pub(super) async fn execute(
     context.result_ready(facts).await?;
     let output = match source {
         ResultSource::Provider => {
-            super::safeguards::stamped(route.safeguards.as_ref(), output).await?
+            super::safeguards::apply_safeguards(route.safeguards.as_ref(), output).await?
         }
         ResultSource::Cache { .. } | ResultSource::Host => output,
     };
@@ -281,14 +290,18 @@ enum Upstream {
 async fn call_provider(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&dyn ExchangeObserver>,
     request: ProviderCall,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
     let timeout = request
         .timeout
         .unwrap_or(Duration::from_secs(MESSAGES_TIMEOUT_SECS));
-    let (upstream, sent_body) =
-        send_recovering(http, transport, &request, timeout, context).await?;
+    let Sent {
+        upstream,
+        body: sent_body,
+        exchange,
+    } = send_recovering(http, transport, exchanges, &request, timeout, context).await?;
     let response = match upstream {
         Upstream::Native(response) => response,
         Upstream::Hosted(response) => {
@@ -313,6 +326,7 @@ async fn call_provider(
         streamed: stream,
     };
     if stream {
+        drop(exchange);
         context
             .raw_response_received(RawResponse::new(String::new()).with_head(head))
             .await?;
@@ -325,13 +339,14 @@ async fn call_provider(
         );
         let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
         return Ok(if whole_sse_frames {
-            framed(streamed)
+            with_whole_sse_frames(streamed)
         } else {
             streamed
         });
     }
     let status = head.status;
     let text = read_body(response, timeout).await?;
+    drop(exchange);
     log_response_body(&text);
     context
         .raw_response_received(RawResponse::new(text.clone()).with_head(head))
@@ -379,7 +394,7 @@ async fn hosted_response(
                 hosted_streaming_response(headers, chunks, config.stream_decoder(), provider_name);
             let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
             return Ok(if whole_sse_frames {
-                framed(streamed)
+                with_whole_sse_frames(streamed)
             } else {
                 streamed
             });
@@ -448,13 +463,22 @@ fn unsendable_url(provider: MessagesProvider, url: &str) -> Option<UnsendableUrl
         .flatten()
 }
 
-async fn send_recovering(
+/// The provider's answer to the exchange the call keeps, the body sent for it, and that exchange's
+/// timing while its answer is still being read.
+struct Sent<'a> {
+    upstream: Upstream,
+    body: Bytes,
+    exchange: Option<TimedExchange<'a>>,
+}
+
+async fn send_recovering<'a>(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&'a dyn ExchangeObserver>,
     request: &ProviderCall,
     timeout: Duration,
     context: &CallContext<'_, impl Interceptors<Error>>,
-) -> Result<(Upstream, Bytes), Error> {
+) -> Result<Sent<'a>, Error> {
     let config = request.provider.config();
     let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
     let mut attempt = 1;
@@ -485,6 +509,9 @@ async fn send_recovering(
             signer: request.signer.clone(),
         };
         let sent_body = raw_leaf_body(&body)?;
+        let exchange = exchanges
+            .filter(|_| transport.is_none())
+            .map(TimedExchange::start);
         let response = match transport {
             None => Upstream::Native(
                 send(
@@ -515,13 +542,17 @@ async fn send_recovering(
         };
         if let Upstream::Native(response) = &response
             && request.ascii_response_headers
-            && let Some(unencodable) = UnencodableHeader::received(response.headers())
+            && let Some(unencodable) = UnencodableHeader::from_headers(response.headers())
         {
             return Err(Error::transport(unencodable));
         }
         let failure = match response {
             Upstream::Native(response) if response.status().is_success() => {
-                return Ok((Upstream::Native(response), sent_body));
+                return Ok(Sent {
+                    upstream: Upstream::Native(response),
+                    body: sent_body,
+                    exchange,
+                });
             }
             Upstream::Native(response) => {
                 provider_failure(response, timeout, request.stream).await?
@@ -539,8 +570,15 @@ async fn send_recovering(
                     raised: Some(error),
                 }
             }
-            hosted @ Upstream::Hosted(_) => return Ok((hosted, sent_body)),
+            hosted @ Upstream::Hosted(_) => {
+                return Ok(Sent {
+                    upstream: hosted,
+                    body: sent_body,
+                    exchange,
+                });
+            }
         };
+        drop(exchange);
         if let Some(fallback) = request.native_output_fallback.as_ref().filter(|_| {
             config.retries_without_native_output(
                 failure.status,
@@ -619,7 +657,7 @@ async fn send(
     let request = serialized_outbound_request(authenticated, url, body, None)?;
     litellm_inference::outbound::send_in_phases(request, http, phases, connect_retry)
         .await
-        .map(super::encoding::decoded)
+        .map(super::encoding::decode_response)
         .map_err(Error::from)
 }
 
@@ -842,7 +880,7 @@ fn draining_after_detach(
     }
 }
 
-fn framed(response: MessagesCallResponse) -> MessagesCallResponse {
+fn with_whole_sse_frames(response: MessagesCallResponse) -> MessagesCallResponse {
     let MessagesCallResponse::Stream { head, chunks } = response else {
         return response;
     };
@@ -896,7 +934,7 @@ fn decoded_chunks(
     tail: UnobservedTail,
 ) -> BoxStream<'static, Result<Bytes, Error>> {
     let frames = decode(bytes, headers).map_err(Error::from).boxed();
-    super::relay::relayed(frames, tail)
+    super::relay::relay_frames(frames, tail)
         .inspect_ok(move |chunk| log_chunk(provider, "client_response", chunk))
         .boxed()
 }
@@ -1073,7 +1111,7 @@ mod tests {
         let mut delivered = Vec::new();
         let mut on_tail = Vec::new();
         while let Some(chunk) = chunks.try_next().await.unwrap() {
-            match tail.as_ref().is_some_and(UnobservedTail::begun) {
+            match tail.as_ref().is_some_and(UnobservedTail::has_begun) {
                 true => on_tail.push(chunk),
                 false => delivered.push(chunk),
             }

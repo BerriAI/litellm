@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 from urllib.parse import urlparse
 
 import litellm
@@ -104,6 +104,7 @@ class _VertexCredentialsObject(Protocol):
 
 
 _VertexCredentialCacheKey = tuple[str | None, str | None]
+_HeaderValue = TypeVar("_HeaderValue")
 _KEY_FILE_VERSION_SEPARATOR: Final = "\0"
 
 
@@ -167,9 +168,11 @@ class VertexBase:
         self._unkeyable_credentials_refresh_lock: Final = threading.RLock()
 
     @staticmethod
-    def get_vertex_region(vertex_region: str | None, model: str) -> str:
+    def get_vertex_region(vertex_region: str | None, model: str | None) -> str:
         import litellm
 
+        if model is None:
+            return vertex_region or "us-central1"
         # Try to get supported_regions directly from model_cost
         # Check both with and without vertex_ai/ prefix
         model_key: Final = f"vertex_ai/{model}" if not model.startswith("vertex_ai/") else model
@@ -1322,8 +1325,10 @@ class VertexBase:
     ) -> tuple[str, str]:
         return await self._ensure_access_token_async(credentials, project_id, custom_llm_provider)
 
-    def set_headers(self, auth_header: str | None, extra_headers: Mapping[str, str] | None) -> dict[str, str]:
-        headers: Final = {
+    def set_headers(
+        self, auth_header: str | None, extra_headers: Mapping[str, _HeaderValue] | None
+    ) -> dict[str, _HeaderValue | str]:
+        headers: Final[dict[str, _HeaderValue | str]] = {
             "Content-Type": "application/json",
         }
         if auth_header is not None:

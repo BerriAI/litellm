@@ -296,7 +296,7 @@ async fn azure_credentials_resolve_in_pythons_order(
 }
 
 /// Without a Python host, as in the Rust gateway, a deployment without a key fails before sending
-/// as on main, whatever Entra ID settings it holds.
+/// as in Python, whatever Entra ID settings it holds.
 #[rstest]
 #[case::nothing(json!({}), &[])]
 #[case::a_static_token(json!({"azure_ad_token": "entra-token"}), &[])]
@@ -360,7 +360,7 @@ static PROCESS_ENVIRONMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 async fn azure_username_and_password_come_from_the_process_environment(
     call: MessagesCall,
     #[case] process_env: &[(&'static str, &'static str)],
-    #[case] asks_the_host: bool,
+    #[case] calls_the_host: bool,
 ) {
     let _serialized = PROCESS_ENVIRONMENT.lock().await;
     for (name, value) in process_env {
@@ -390,8 +390,8 @@ async fn azure_username_and_password_come_from_the_process_environment(
         unsafe { std::env::remove_var(name) };
     }
 
-    assert_eq!(outcome.is_err(), asks_the_host, "{outcome:?}");
-    assert_eq!(received(&upstream).await.is_empty(), asks_the_host);
+    assert_eq!(outcome.is_err(), calls_the_host, "{outcome:?}");
+    assert_eq!(received(&upstream).await.is_empty(), calls_the_host);
 }
 
 #[rstest]
@@ -579,6 +579,143 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     let sent = only_request(&upstream).await.json();
     assert_eq!(sent.get("temperature"), None);
     assert_eq!(sent["top_k"], 3);
+}
+
+#[rstest]
+#[case::thinking_dropped(
+    MessagesModelCapabilities::default(),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    json!([{"type": "clear_tool_uses_20250919"}])
+)]
+#[case::model_thinks_by_default(
+    MessagesModelCapabilities {
+        thinking_on_by_default: true,
+        ..MessagesModelCapabilities::default()
+    },
+    json!({"type": "adaptive"}),
+    json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
+)]
+#[case::no_thinking_sent(
+    MessagesModelCapabilities::default(),
+    Value::Null,
+    json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
+)]
+#[tokio::test]
+async fn additional_drop_params_thinking_drops_the_clear_thinking_edit(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] thinking: Value,
+    #[case] expected_edits: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            capabilities,
+            settings: MessagesSettings {
+                additional_drop_params: vec!["thinking".into()],
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(
+            call,
+            json!({
+                "thinking": thinking,
+                "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+            }),
+        )
+    })
+    .await;
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(sent.get("thinking"), None);
+    assert_eq!(sent["context_management"]["edits"], expected_edits);
+}
+
+#[rstest]
+#[case::reasoning_effort_turns_thinking_back_on(
+    MessagesModelCapabilities {
+        supports_reasoning: true,
+        ..MessagesModelCapabilities::default()
+    },
+    json!({"reasoning_effort": "high"}),
+    json!({"type": "enabled", "budget_tokens": 2999}),
+    json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
+)]
+#[case::legacy_effort_turns_thinking_back_on(
+    MessagesModelCapabilities {
+        supports_reasoning: true,
+        ..MessagesModelCapabilities::default()
+    },
+    json!({"output_config": {"effort": "high"}}),
+    json!({"type": "enabled", "budget_tokens": 2999}),
+    json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
+)]
+#[case::native_effort_leaves_thinking_off(
+    MessagesModelCapabilities {
+        supports_reasoning: true,
+        supports_output_config: true,
+        effort_tiers: SupportedEffortTiers { high: true, ..SupportedEffortTiers::default() },
+        ..MessagesModelCapabilities::default()
+    },
+    json!({"output_config": {"effort": "high"}}),
+    Value::Null,
+    json!([{"type": "clear_tool_uses_20250919"}])
+)]
+#[case::adaptive_model_effort_leaves_thinking_off(
+    MessagesModelCapabilities {
+        supports_reasoning: true,
+        supports_adaptive_thinking: true,
+        ..MessagesModelCapabilities::default()
+    },
+    json!({"output_config": {"effort": "high"}}),
+    Value::Null,
+    json!([{"type": "clear_tool_uses_20250919"}])
+)]
+#[tokio::test]
+async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translation(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] effort: Value,
+    #[case] expected_thinking: Value,
+    #[case] expected_edits: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            capabilities,
+            settings: MessagesSettings {
+                additional_drop_params: vec!["thinking".into()],
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(
+            call,
+            object(json!({
+                "max_tokens": 3000,
+                "thinking": {"type": "adaptive"},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+            }))
+            .into_iter()
+            .chain(object(effort))
+            .collect(),
+        )
+    })
+    .await;
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(
+        sent.get("thinking").cloned().unwrap_or(Value::Null),
+        expected_thinking
+    );
+    assert_eq!(sent["context_management"]["edits"], expected_edits);
 }
 
 #[rstest]
@@ -955,7 +1092,7 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
 struct Warnings(Arc<Mutex<Vec<String>>>);
 
 impl litellm_tracing::Sink for Warnings {
-    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
         *metadata.level() == litellm_tracing::Level::WARN
     }
 
@@ -1001,6 +1138,113 @@ async fn a_speed_dropped_under_drop_params_logs_python_s_warning(
         .cloned()
         .collect();
     assert_eq!(speed_warnings.len(), 1, "{speed_warnings:?}");
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), json!([{"type": "clear_tool_uses_20250919"}]))]
+#[case::model_still_thinks_by_default(json!({}), json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]))]
+#[tokio::test]
+async fn a_deployment_dropping_thinking_keeps_the_clear_thinking_edit_only_while_the_model_still_thinks(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] sent_edits: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            capabilities: MessagesModelCapabilities {
+                supports_reasoning: true,
+                supports_adaptive_thinking: true,
+                thinking_on_by_default: true,
+                ..MessagesModelCapabilities::default()
+            },
+            settings: MessagesSettings {
+                additional_drop_params: vec!["thinking".into()],
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(
+            call,
+            object(json!({
+                "thinking": {"type": "adaptive"},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+            }))
+            .into_iter()
+            .chain(object(effort))
+            .collect(),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        sent_edits
+    );
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), vec![], false)]
+#[case::litellm_drops_thinking(json!({}), vec!["thinking".into()], true)]
+#[tokio::test]
+async fn the_clear_thinking_removal_warning_suggests_thinking_on_by_default_only_without_an_effort(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] additional_drop_params: Vec<String>,
+    #[case] suggests_the_flag: bool,
+) {
+    let upstream = upstream([message_response()]).await;
+    let warnings = Warnings::default();
+
+    litellm_tracing::Logger::new(warnings.clone())
+        .instrument(run_message(MessagesCall {
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                capabilities: MessagesModelCapabilities {
+                    supports_reasoning: true,
+                    ..MessagesModelCapabilities::default()
+                },
+                settings: MessagesSettings {
+                    additional_drop_params,
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..with_fields(
+                call,
+                object(json!({
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+                }))
+                .into_iter()
+                .chain(object(effort))
+                .collect(),
+            )
+        }))
+        .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        json!([{"type": "clear_tool_uses_20250919"}])
+    );
+    let removals: Vec<String> = warnings
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|message| message.starts_with("litellm removed the clear_thinking"))
+        .cloned()
+        .collect();
+    assert_eq!(removals.len(), 1, "{removals:?}");
+    assert_eq!(
+        removals[0].contains("thinking_on_by_default"),
+        suggests_the_flag,
+        "{removals:?}"
+    );
 }
 
 #[rstest]
@@ -1175,6 +1419,119 @@ async fn replayed_history_is_cleaned_before_sending(
     assert_eq!(only_request(&upstream).await.json()["messages"], expected);
 }
 
+fn replayed_tool_round() -> Value {
+    json!([
+        {"role": "user", "content": "run it"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Note.", "id": 5},
+            {"type": "tool_result", "tool_use_id": "functions.Bash:0", "content": "ok"}
+        ]}
+    ])
+}
+
+fn sent_tool_round(id: &str) -> Value {
+    json!([
+        {"role": "user", "content": "run it"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Note.", "id": 5},
+            {"type": "tool_result", "tool_use_id": id, "content": "ok"}
+        ]}
+    ])
+}
+
+#[rstest]
+#[case::other_model("kimi-k2", false, sent_tool_round("functions.Bash:0"))]
+#[case::other_model_python_prepared("kimi-k2", true, replayed_tool_round())]
+#[case::claude_name(MODEL, false, sent_tool_round("functions.Bash:0"))]
+#[tokio::test]
+async fn a_custom_anthropic_base_gets_the_callers_tool_use_ids_whatever_the_model_name(
+    call: MessagesCall,
+    #[case] model: &str,
+    #[case] presanitized: bool,
+    #[case] sent: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    presanitized,
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..call
+        },
+        json!({"model": model, "messages": replayed_tool_round()}),
+    ))
+    .await;
+
+    assert_eq!(only_request(&upstream).await.json()["messages"], sent);
+}
+
+#[rstest]
+#[case::azure("azure_ai", "claude-deployment")]
+#[case::deepseek("deepseek", "my-deployment")]
+#[tokio::test]
+async fn providers_sharing_the_anthropic_shaping_still_rewrite_tool_use_ids(
+    call: MessagesCall,
+    #[case] provider: &str,
+    #[case] model: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            ..call
+        },
+        json!({"model": model, "messages": replayed_tool_round()}),
+    ))
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        sent_tool_round("functions_Bash_0")
+    );
+}
+
+#[rstest]
+#[case::api_base("ANTHROPIC_API_BASE")]
+#[case::base_url("ANTHROPIC_BASE_URL")]
+#[tokio::test]
+async fn an_env_anthropic_base_gets_the_callers_tool_use_ids_for_a_model_that_is_not_claude(
+    call: MessagesCall,
+    #[case] base_env: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+    let uri = upstream.uri();
+
+    run_with(
+        Arc::new(RecordingSecrets::new([
+            ("ANTHROPIC_API_KEY", "sk-env"),
+            (base_env, uri.as_str()),
+        ])),
+        with_fields(
+            call,
+            json!({"model": "kimi-k2", "messages": replayed_tool_round()}),
+        ),
+    )
+    .await
+    .expect("messages call reaches the env base");
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        sent_tool_round("functions.Bash:0")
+    );
+}
+
 #[rstest]
 #[case::deepseek("deepseek")]
 #[case::minimax("minimax")]
@@ -1281,11 +1638,8 @@ async fn run_with_google_token(call: MessagesCall) -> Result<MessagesOutput, Err
         },
     );
     let host = LocalMessagesHost::new(call);
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 #[rstest]

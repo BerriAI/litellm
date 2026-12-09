@@ -46,13 +46,16 @@ class PerplexitySearchConfig(BaseSearchConfig):
     def ui_friendly_name() -> str:
         return "Perplexity"
 
+    def max_search_domain_filter_entries(self) -> int | None:
+        return 20
+
     def validate_environment(
         self,
         headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         """
