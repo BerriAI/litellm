@@ -7960,8 +7960,9 @@ async def test_stamped_messages_keep_private_fields_out_of_proxy_request_snapsho
         ("/v1/chat/completions", True, "extra-body-caller"),
     ),
 )
+@pytest.mark.parametrize("opaque_profile", (False, True))
 async def test_converse_claude_stamps_only_authenticated_messages(
-    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, expected_user: str
+    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, expected_user: str, opaque_profile: bool
 ) -> None:
     from litellm.llms.anthropic.messages.utils import messages_key_hash_stamp
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -7973,9 +7974,13 @@ async def test_converse_claude_stamps_only_authenticated_messages(
     chat: Final = path == "/v1/chat/completions"
     proxy_request: Final = _make_request_mock(path, {"Content-Type": "application/json"})
     proxy_request.state.litellm_messages_key_hash_stamp = None
+    base_model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    model: Final = (
+        "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/example" if opaque_profile else base_model
+    )
     data: Final = await add_litellm_data_to_request(
         data={
-            "model": "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "model": f"bedrock/converse/{model}",
             "messages": [{"role": "user", "content": "Hello"}],
             "max_tokens": 128,
             "drop_params": True,
@@ -7984,6 +7989,7 @@ async def test_converse_claude_stamps_only_authenticated_messages(
             "aws_region_name": "us-west-2",
             "metadata": {"user_id": "messages-caller"},
             "extra_body": {"metadata": {"user_id": "extra-body-caller"}, "top_k": 3},
+            **({"model_info": {"base_model": f"bedrock/{base_model}"}} if opaque_profile else {}),
         },
         request=proxy_request,
         user_api_key_dict=auth,

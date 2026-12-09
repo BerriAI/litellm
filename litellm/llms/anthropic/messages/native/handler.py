@@ -93,6 +93,7 @@ from ..safeguards import (
 )
 from ..utils import (
     RESPONSES_API_PROVIDERS,
+    current_messages_key_hash_stamp,
     messages_with_valid_roles,
 )
 from .interceptors import get_messages_interceptors
@@ -120,7 +121,12 @@ def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
         configured: Final = _DROP_PATHS.validate_python(kwargs.get("additional_drop_params"))
     except ValidationError:
         return ()
-    return tuple(path for path in configured if isinstance(path, str))
+    paths: Final = tuple(path for path in configured if isinstance(path, str))
+    if current_messages_key_hash_stamp() is None:
+        return paths
+    return tuple(
+        path for path in paths if tuple(filter(None, path.split("."))) not in {("metadata",), ("metadata", "user_id")}
+    )
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:

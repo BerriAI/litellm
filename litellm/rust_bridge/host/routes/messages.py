@@ -112,7 +112,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
@@ -234,9 +234,18 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             request,
         )
     )
+    stamp: Final = current_messages_key_hash_stamp()
+    stamped_params: Final = (
+        {
+            **params,
+            "metadata": {**(as_str_mapping(params.get("metadata")) or {}), "user_id": stamp.key_hash},
+        }
+        if stamp is not None
+        else params
+    )
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
-        return params
-    return _with_deployment_effort(params, request)
+        return stamped_params
+    return _with_deployment_effort(stamped_params, request)
 
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
