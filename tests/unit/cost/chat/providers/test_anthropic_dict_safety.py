@@ -7,7 +7,7 @@ See https://github.com/BerriAI/litellm/issues/26153.
 
 import pytest
 
-from litellm.cost.shared.utils import get_web_search_requests
+from litellm.cost.shared.web_search_requests import get_web_search_requests
 from litellm.cost.chat.providers.anthropic import get_cost_for_anthropic_web_search
 from litellm.types.utils import ModelInfo, ServerToolUse
 

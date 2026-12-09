@@ -8,7 +8,8 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing
+from litellm.cost.shared.image_token_cost import ImageTokenCostReporter
+from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)

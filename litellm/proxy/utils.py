@@ -157,7 +157,7 @@ from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,

@@ -21,7 +21,7 @@ import respx
 import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.exceptions import BadRequestError
 from litellm.llms.vertex_ai.common_utils import gemini_video_metadata_from_openai
 from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation import (

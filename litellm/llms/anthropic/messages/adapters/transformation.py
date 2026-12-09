@@ -1902,9 +1902,7 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
-        from litellm.cost.shared.utils import (
-            get_web_search_requests_from_usage,
-        )
+        from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
         from_server_tool_use: Final = cls._positive_int(get_web_search_requests_from_usage(usage))
         if from_server_tool_use > 0:

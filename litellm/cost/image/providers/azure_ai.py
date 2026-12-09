@@ -2,12 +2,12 @@ from collections.abc import Mapping
 from typing import Final
 
 import litellm
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.image_token_cost import (
     ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
-    get_cost_per_unit,
     resolve_image_model_info,
 )
+from litellm.cost.shared.rate_keys import get_cost_per_unit
 from litellm.types.utils import ImageResponse, ModelInfo
 
 

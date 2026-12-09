@@ -32,7 +32,8 @@ from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -2457,7 +2458,13 @@ def test_gemini_tts_chat_audio_is_raw_pcm16_whatever_container_gemini_answers(
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     "audio_format",
-    [{"mimeType": "AUDIO_WAV"}, {"mimeType": "AUDIO_L16"}, {"mime_type": "AUDIO_WAV"}, {"mimeType": 4}, {"mimeType": 4.0}],
+    [
+        {"mimeType": "AUDIO_WAV"},
+        {"mimeType": "AUDIO_L16"},
+        {"mime_type": "AUDIO_WAV"},
+        {"mimeType": 4},
+        {"mimeType": 4.0},
+    ],
     ids=["wav", "l16", "snake-case-key", "enum-number", "enum-number-as-float"],
 )
 @pytest.mark.parametrize(
@@ -2504,7 +2511,13 @@ def test_gemini_tts_chat_audio_keeps_the_container_the_caller_asked_gemini_for(
 @pytest.mark.parametrize(
     "audio_format",
     [{}, {"mimeType": None}, {"mime_type": None}, {"mimeType": 0}, {"mimeType": 0.0}],
-    ids=["no-mime-type", "null-mime-type", "null-snake-case-mime-type", "unspecified-enum-number", "unspecified-as-float"],
+    ids=[
+        "no-mime-type",
+        "null-mime-type",
+        "null-snake-case-mime-type",
+        "unspecified-enum-number",
+        "unspecified-as-float",
+    ],
 )
 def test_gemini_tts_chat_audio_is_raw_pcm16_when_the_caller_names_no_audio_mime_type(
     respx_mock: respx.MockRouter, audio_format: Mapping[str, int | float | None]
@@ -2668,10 +2681,19 @@ def _wav_shape_and_frames(audio_base64: str) -> tuple[int, int, int, bytes]:
 @pytest.mark.parametrize(
     ("part", "expected_shape"),
     [
-        ({"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (2, 2, 16000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
+        (
+            {"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (2, 2, 16000),
+        ),
         ({"inlineData": {"mimeType": "audio/pcm", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
         ({"text": f"data:audio/L16;rate=24000;base64,{_b64(GEMINI_TTS_PCM16_FRAMES)}"}, (1, 2, 24000)),
     ],
     ids=["l16", "l16-with-its-own-rate-and-channels", "pcm", "l16-with-unusable-rate-and-channels", "data-uri"],
@@ -2726,7 +2748,9 @@ def test_gemini_tts_chat_audio_keeps_the_provider_bytes_that_are_not_raw_pcm_whe
 def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_params() -> None:
     params: Final = {"modalities": ["audio"], "audio": {"voice": "Kore", "format": "wav"}, "stream": True}
 
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params=params, optional_params={}, model="gemini-3.8-flash-tts", drop_params=False
         )
@@ -2741,7 +2765,9 @@ def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_
 
 
 def test_gemini_tts_chat_audio_names_both_formats_when_it_rejects_another_one() -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params={"modalities": ["audio"], "audio": {"voice": "Kore", "format": "mp3"}},
             optional_params={},
@@ -7825,7 +7851,9 @@ def _mapped_request_body(
     )
 
 
-def _completion_request_body(route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]) -> RequestBody:
+def _completion_request_body(
+    route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]
+) -> RequestBody:
     from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
     from litellm.utils import get_optional_params
 
@@ -7896,9 +7924,7 @@ def test_gemini_3_drops_search_next_to_functions_when_tool_choice_pins_the_funct
     params: Mapping[str, object],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    function_only: Final = build(
-        route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice}
-    )
+    function_only: Final = build(route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice})
     with caplog.at_level(logging.WARNING):
         mixed: Final = build(route, "gemini-3-flash-preview", {**params, "tool_choice": tool_choice})
 
@@ -13438,7 +13464,10 @@ def test_litellm_api_base(monkeypatch, provider, route):
             "candidates": [
                 {
                     "content": {
-                        "parts": [{"text": "test response"}, {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}}],
+                        "parts": [
+                            {"text": "test response"},
+                            {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}},
+                        ],
                         "role": "model",
                     },
                     "finishReason": "STOP",

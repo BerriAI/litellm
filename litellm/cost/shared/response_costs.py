@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
-from litellm.cost.shared.utils import get_token_type_cost_breakdown
+from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage

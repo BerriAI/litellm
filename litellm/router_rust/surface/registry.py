@@ -68,7 +68,7 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn

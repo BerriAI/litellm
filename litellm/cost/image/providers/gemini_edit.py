@@ -5,7 +5,7 @@ Gemini Image Edit Cost Calculator
 from litellm.cost.image.providers.gemini import (
     cost_calculator as image_generation_cost_calculator,
 )
-from litellm.cost.shared.utils import ImageTokenCostReporter
+from litellm.cost.shared.image_token_cost import ImageTokenCostReporter
 from litellm.types.utils import ModelInfo
 
 

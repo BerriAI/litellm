@@ -12,8 +12,8 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.utils import (
-    generic_cost_per_token,
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
     get_web_search_requests_from_usage,
     google_maps_grounding_requests,
