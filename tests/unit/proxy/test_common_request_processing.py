@@ -6395,8 +6395,8 @@ class TestDisconnectGatherCleanup:
         monkeypatch,
         *,
         upstream: Coroutine[object, object, object],
-        data: dict,
-        general_settings: dict,
+        data: dict[str, object],
+        general_settings: dict[str, object],
     ) -> HTTPException:
         """base_process_llm_request for a client that hangs up at once, returning the HTTPException it raised."""
         import litellm.proxy.common_request_processing as cpr
