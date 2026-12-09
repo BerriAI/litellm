@@ -95,6 +95,10 @@ async def test_tool_runs_before_result_then_history_replays_on_model_switch(monk
         {"role": "user", "content": "Draft it"},
     ]
     assert [call.kwargs["model"] for call in completion.call_args_list] == ["default", "default", "override"]
+    assert [call.kwargs["fallbacks"] for call in completion.await_args_list] == [[], [], []]
+    assert [call.kwargs["cache"] for call in completion.await_args_list] == [
+        {"no-cache": True, "no-store": True},
+    ] * 3
 
 
 @pytest.mark.asyncio

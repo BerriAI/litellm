@@ -242,6 +242,8 @@ class Chat:
             messages=deepcopy(list(messages)),
             stream=True,
             tools=deepcopy(list(self._definitions)) or None,
+            fallbacks=[],
+            cache={"no-cache": True, "no-store": True},
         )
         if isinstance(response, ModelResponse):
             raise TypeError("Expected a completion stream")
