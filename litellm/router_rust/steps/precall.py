@@ -483,12 +483,14 @@ class PreCallFacts:
             or _caps_below_catalog(self._registry, self._model, record, self._windows[id])
         )
 
-    def _overflows_an_exact_window(self, id: str, count: _DeploymentCount) -> bool:
-        return count.estimated and _overflows(self._windows[id], count.tokens) and self._window_is_exact(id)
+    def _uncertainly_overflows_an_exact_window(self, id: str, count: _DeploymentCount) -> bool:
+        return _fit(self._windows[id], count) is _Fit.UNCERTAIN and self._window_is_exact(id)
 
     def _with_exact_windows(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, _DeploymentCount]:
         return {
-            id: _DeploymentCount(count.tokens, estimated=False) if self._overflows_an_exact_window(id, count) else count
+            id: _DeploymentCount(count.tokens, estimated=False)
+            if self._uncertainly_overflows_an_exact_window(id, count)
+            else count
             for id, count in counts.items()
         }
 
