@@ -24,7 +24,7 @@ from typing import Final, Literal, TypeAlias
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -74,6 +74,20 @@ def signed_tool_call_id(item: Mapping[str, object]) -> tuple[str, str] | None:
         ),
         None,
     )
+
+
+def tool_call_item_id(item: object) -> str | None:
+    fields: Final = as_str_mapping(item)
+    item_id: Final = fields.get("id") if fields is not None else attribute_or_none(item, "id")
+    return item_id if isinstance(item_id, str) else None
+
+
+def signed_item_id_field(item: Mapping[str, object]) -> Mapping[str, str]:
+    """The item's id, for a rebuilt call to carry, when that id kept the thought signature its call_id dropped."""
+    item_id: Final = item.get("id")
+    if not isinstance(item_id, str) or signed_tool_call_id(item) is None:
+        return MappingProxyType({})
+    return MappingProxyType({"id": item_id})
 
 
 class _ToolNameFields(LiteLLMBaseModel):

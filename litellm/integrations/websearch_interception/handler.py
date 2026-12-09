@@ -69,6 +69,7 @@ from litellm.responses.bridge_check import (
     chat_completion_ends_in_responses_api,
     str_keyed_mapping,
 )
+from litellm.responses.litellm_completion_transformation.custom_tools import signed_item_id_field
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
@@ -1625,6 +1626,9 @@ class WebSearchInterceptionLogger(CustomLogger):
                     "call_id": tool_call.get("call_id"),
                     "name": LITELLM_WEB_SEARCH_TOOL_NAME,
                     "arguments": tool_call.get("arguments", ""),
+                    **signed_item_id_field(
+                        {"type": "function_call", "id": tool_call.get("item_id"), "call_id": tool_call.get("call_id")}
+                    ),
                 },
                 {
                     "type": "function_call_output",

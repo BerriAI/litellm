@@ -63,7 +63,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -97,7 +97,10 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     output_compaction_summary,
     with_compaction_summary,
 )
-from litellm.responses.litellm_completion_transformation.custom_tools import without_malformed_tool_flags
+from litellm.responses.litellm_completion_transformation.custom_tools import (
+    signed_item_id_field,
+    without_malformed_tool_flags,
+)
 from litellm.responses.litellm_completion_transformation.reasoning_items import (
     thinking_block_texts,
     with_thinking_text,
@@ -1253,8 +1256,42 @@ def _patch_or_convert_request_fields(
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(structured_messages)
     )
     return _RequestFields(
-        input=_with_tool_searches_restored(input_items, raw_input), instructions=converted_instructions
+        input=_with_signed_item_ids_restored(_with_tool_searches_restored(input_items, raw_input), raw_input),
+        instructions=converted_instructions,
     )
+
+
+def _signed_item_id_entry(item: object) -> tuple[tuple[object, str], str] | None:
+    fields: Final = as_str_mapping(item)
+    if fields is None:
+        return None
+    signed_id: Final = signed_item_id_field(fields).get("id")
+    call_id: Final = fields.get("call_id")
+    if signed_id is None or not isinstance(call_id, str):
+        return None
+    return (fields.get("type"), call_id), signed_id
+
+
+def _with_signed_item_id(item: object, signed_item_ids: Mapping[tuple[object, str], str]) -> object:
+    fields: Final = as_str_mapping(item)
+    call_id: Final = fields.get("call_id") if fields is not None else None
+    signed_id: Final = (
+        signed_item_ids.get((fields.get("type"), call_id)) if fields is not None and isinstance(call_id, str) else None
+    )
+    if fields is None or signed_id is None or fields.get("id") is not None:
+        return item
+    return {**fields, "id": signed_id}
+
+
+def _with_signed_item_ids_restored(input_items: Sequence[object], raw_input: object) -> tuple[object, ...]:
+    """Gives each rebuilt tool call back the item id its original carried, so a Gemini thought signature survives."""
+    raw_items: Final = _RAW_ITEMS_ADAPTER.validate_python(raw_input) if isinstance(raw_input, list) else ()
+    signed_item_ids: Final = MappingProxyType(
+        dict(entry for entry in map(_signed_item_id_entry, raw_items) if entry is not None)
+    )
+    if not signed_item_ids:
+        return tuple(input_items)
+    return tuple(_with_signed_item_id(item, signed_item_ids) for item in input_items)
 
 
 def _tool_search_items_by_call_id(raw_input: Sequence[object], item_type: str) -> Mapping[str, object]:
