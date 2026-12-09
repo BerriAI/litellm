@@ -5469,6 +5469,26 @@ class TestVertexEmbeddingEncodingFormat:
         assert optional_params.get("outputDimensionality") == 256
 
 
+@pytest.mark.parametrize("provider", ["triton", "databricks"])
+def test_float_only_embedding_provider_accepts_default_encoding_format(provider: str) -> None:
+    optional_params: Final = litellm.utils.get_optional_params_embeddings(
+        model="my-embedding-model",
+        encoding_format="float",
+        custom_llm_provider=provider,
+    )
+    assert optional_params == {}
+
+
+@pytest.mark.parametrize("provider", ["triton", "databricks"])
+def test_float_only_embedding_provider_rejects_base64_encoding_format(provider: str) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="encoding_format"):
+        litellm.utils.get_optional_params_embeddings(
+            model="my-embedding-model",
+            encoding_format="base64",
+            custom_llm_provider=provider,
+        )
+
+
 class TestBedrockCohereEmbeddingDispatch:
     """All bedrock cohere.embed models must route to BedrockCohereEmbeddingConfig,
     not just multilingual-v3/v4: english-v3 was falling into the unmapped
