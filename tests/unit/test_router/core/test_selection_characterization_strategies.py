@@ -424,6 +424,8 @@ def test_sync_completion_uses_the_custom_strategys_sync_pick(make_core: MakeCore
 class FirstNotSkipped(FixedStrategy):
     def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
         skipped: Final = as_retry_skipped_deployment_ids((request_kwargs or {}).get("_retry_skipped_deployment_ids"))
+        if request_kwargs is not None:
+            request_kwargs["user"] = f"picked-after-{len(skipped)}-refusals"
         return next(_fixed(name) for name in ("refuses", "serves") if name not in skipped)
 
     async def async_get_available_deployment(
@@ -444,6 +446,10 @@ def _retrying_bad_requests(make_core: MakeCore, host: ScriptedHost) -> RouterCor
     return core
 
 
+def _users_sent(host: ScriptedHost, op: str) -> list[object]:  # mutable-ok: a fresh list
+    return [call.kwargs.get("user") for call in host.calls_to(op)]
+
+
 @pytest.mark.asyncio
 async def test_a_custom_strategy_is_told_which_deployment_refused_before_the_retry(
     make_core: MakeCore, host: ScriptedHost
@@ -451,6 +457,7 @@ async def test_a_custom_strategy_is_told_which_deployment_refused_before_the_ret
     core: Final = _retrying_bad_requests(make_core, host)
     await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("acompletion") == ["refuses", "serves"]
+    assert _users_sent(host, "acompletion") == ["picked-after-0-refusals", "picked-after-1-refusals"]
 
 
 def test_a_sync_custom_strategy_is_told_which_deployment_refused_before_the_retry(
@@ -459,6 +466,7 @@ def test_a_sync_custom_strategy_is_told_which_deployment_refused_before_the_retr
     core: Final = _retrying_bad_requests(make_core, host)
     core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("completion") == ["refuses", "serves"]
+    assert _users_sent(host, "completion") == ["picked-after-0-refusals", "picked-after-1-refusals"]
 
 
 @pytest.mark.asyncio

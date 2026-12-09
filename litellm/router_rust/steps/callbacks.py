@@ -17,7 +17,8 @@ which outcome callbacks the Python router would still have running for a request
 router core.
 """
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+import contextlib
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -655,6 +656,30 @@ def request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, ob
         **({"_retry_skipped_deployment_ids": skipped} if skipped else {}),
         **({"_target_order": target_order} if target_order is not None else {}),
     }
+
+
+@contextlib.contextmanager
+def narrowed_for_custom_pick(
+    request: Mapping[str, object], step: Mapping[str, object]
+) -> Generator[Mapping[str, object]]:
+    """The request a custom strategy picks from. The narrowing keys sit on the caller's own dict for the
+    length of the pick, so what the strategy writes into ``request_kwargs`` still reaches the call."""
+    narrowed: Final = request_with_failed_ids(request, step)
+    if narrowed is request or not isinstance(request, dict):
+        yield narrowed
+        return
+    added: Final = {key: narrowed[key] for key in _NARROWING_KEYS if narrowed.get(key) is not request.get(key)}
+    before: Final = {key: request[key] for key in added if key in request}
+    request.update(added)
+    try:
+        yield request
+    finally:
+        request.update(before)
+        for key in added.keys() - before.keys():
+            request.pop(key, None)
+
+
+_NARROWING_KEYS: Final = ("_excluded_deployment_ids", "_retry_skipped_deployment_ids", "_target_order")
 
 
 def _ids_of(value: object) -> Sequence[object]:
