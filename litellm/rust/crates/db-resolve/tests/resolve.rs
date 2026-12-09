@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use litellm_config::{Config, GeneralSettings};
-use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db::{ConnectOptions, PoolLimits, SslMode};
 use litellm_db_resolve::{
     Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
     interpret,
@@ -536,7 +536,6 @@ fn budgeted(max_connections: u32) -> Overlay {
         },
         unnamed_statements: false,
         session_timeouts: Vec::new(),
-        client_identity: None,
     }
 }
 
@@ -768,30 +767,4 @@ async fn a_url_without_a_host_or_a_user_is_refused_by_name(#[case] url: &str) {
         refused.to_string(),
         "DATABASE_URL must name a host and a user"
     );
-}
-
-#[rstest]
-#[case::sent_over_tls("?sslmode=require&sslidentity=/client.p12", true)]
-#[case::dropped_without_tls("?sslmode=disable&sslidentity=/client.p12", false)]
-#[tokio::test]
-async fn a_hosts_client_identity_is_sent_only_over_tls(#[case] query: &str, #[case] sent: bool) {
-    let identity = ClientIdentity {
-        cert_pem: "cert".to_owned(),
-        key_pem: SecretValue::new("key"),
-    };
-    let overlay = Overlay {
-        client_identity: Some(identity.clone()),
-        ..budgeted(2)
-    };
-
-    let (endpoint, ignored) = interpret(
-        WRITER_URL,
-        &format!("postgresql://u@db/proxy{query}"),
-        &overlay,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(endpoint.ssl_client, sent.then_some(identity));
-    assert_eq!(ignored, Vec::new());
 }

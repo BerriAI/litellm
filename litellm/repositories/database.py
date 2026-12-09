@@ -12,7 +12,6 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.native_database import (
     ServiceLoggingEvents,
     TokenRotation,
-    client_identity,
     keep_token_fresh,
     reader_token_rotation,
     writer_token_rotation,
@@ -61,15 +60,11 @@ class Database:
         if writer_connections == 0:
             return cls(prisma=prisma, native=None)
         try:
-            writer: Final = await DatabaseEndpoint.resolve(
-                writer_url, writer_connections, client_identity=client_identity(writer_url)
-            )
+            writer: Final = await DatabaseEndpoint.resolve(writer_url, writer_connections)
             reader: Final = (
                 None
                 if reader_url is None or reader_connections == 0
-                else await DatabaseEndpoint.resolve(
-                    reader_url, reader_connections, replica=True, client_identity=client_identity(reader_url)
-                )
+                else await DatabaseEndpoint.resolve(reader_url, reader_connections, replica=True)
             )
             native: Final = await RustDatabase.connect(
                 ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=proxy_service_logging),

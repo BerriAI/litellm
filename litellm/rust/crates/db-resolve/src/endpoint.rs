@@ -44,12 +44,12 @@ pub struct Overlay {
     pub limits: Limits,
     pub unnamed_statements: bool,
     pub session_timeouts: Vec<(&'static str, i64)>,
-    pub client_identity: Option<ClientIdentity>,
 }
 
 pub(crate) fn endpoint(
     location: &Location,
     overlay: &Overlay,
+    client_identity: Option<ClientIdentity>,
     tls: SettledTls,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let query = &location.query;
@@ -77,7 +77,7 @@ pub(crate) fn endpoint(
         (false, None) => DEFAULT_STATEMENT_CACHE_SIZE,
     };
     let uses_tls = ssl_mode != SslMode::Disable;
-    let ssl_client = overlay.client_identity.clone().filter(|_| uses_tls);
+    let ssl_client = client_identity.filter(|_| uses_tls);
     let pins_identity = query.get(Key::Sslidentity).is_some();
     let unsent_identity = (pins_identity && uses_tls && ssl_client.is_none()).then(|| Ignored {
         setting: format!("{} ?{}", location.source, Key::Sslidentity),

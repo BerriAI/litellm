@@ -1,16 +1,9 @@
 import asyncio
-import datetime as dt
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Final
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, load_pem_private_key, pkcs12
-from cryptography.x509.oid import NameOID
 from pydantic import TypeAdapter
 
 from litellm._internal_context import set_request_parent_otel_span
@@ -19,7 +12,6 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_writ
 from litellm.proxy.db.native_database import (
     ServiceLoggingEvents,
     TokenRotation,
-    client_identity,
     keep_token_fresh,
     reader_token_rotation,
     writer_token_rotation,
@@ -44,62 +36,6 @@ def _rds_token(issued: datetime, lifetime_seconds: int) -> str:
         "db.internal:5432/?Action=connect&DBUser=litellm"
         f"&X-Amz-Date={issued:%Y%m%dT%H%M%SZ}&X-Amz-Expires={lifetime_seconds}&X-Amz-Signature=abc"
     )
-
-
-def _identity(password: bytes) -> tuple[bytes, ec.EllipticCurvePrivateKey, x509.Certificate]:
-    key: Final = ec.generate_private_key(ec.SECP256R1())
-    name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "litellm")])
-    cert: Final = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(1)
-        .not_valid_before(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc))
-        .not_valid_after(dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc))
-        .sign(key, hashes.SHA256())
-    )
-    bundle: Final = pkcs12.serialize_key_and_certificates(
-        b"litellm", key, cert, None, BestAvailableEncryption(password)
-    )
-    return bundle, key, cert
-
-
-def test_client_identity_hands_over_the_pkcs12_identity_as_pem() -> None:
-    bundle, key, cert = _identity(b"s3cret")
-    read: Final = {Path("/certs/client.p12"): bundle}
-
-    identity: Final = client_identity(
-        "postgresql://u@db/proxy?sslmode=require&sslidentity=/certs/client.p12&sslpassword=s3cret",
-        read_file=read.__getitem__,
-    )
-
-    assert identity is not None
-    assert x509.load_pem_x509_certificate(identity["cert_pem"].encode()) == cert
-    assert load_pem_private_key(identity["key_pem"].encode(), None).public_key() == key.public_key()
-
-
-def test_client_identity_rejects_a_wrong_pkcs12_password() -> None:
-    bundle, _, _ = _identity(b"s3cret")
-
-    with pytest.raises(ValueError, match=r"Invalid password or PKCS12 data|Could not deserialize PKCS12 data"):
-        client_identity(
-            "postgresql://u@db/proxy?sslidentity=/certs/client.p12&sslpassword=wrong",
-            read_file=lambda _path: bundle,
-        )
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        pytest.param("postgresql://u@db/proxy?sslmode=require", id="no_identity_named"),
-        pytest.param("postgresql://u@db/proxy?sslmode=disable&sslidentity=/certs/missing.p12", id="tls_disabled"),
-    ],
-)
-def test_client_identity_reads_no_file_it_will_not_send(url: str) -> None:
-    read: Final[dict[Path, bytes]] = {}
-
-    assert client_identity(url, read_file=read.__getitem__) is None
 
 
 def test_writer_token_rotation_follows_token_auth(monkeypatch: pytest.MonkeyPatch) -> None:

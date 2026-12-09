@@ -30,7 +30,6 @@ fn host_overlay() -> Overlay {
         },
         unnamed_statements: false,
         session_timeouts: Vec::new(),
-        client_identity: None,
     }
 }
 

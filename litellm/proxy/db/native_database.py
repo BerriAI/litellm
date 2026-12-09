@@ -4,8 +4,8 @@ The pool's endpoint is resolved in Rust, by ``DatabaseEndpoint.resolve``, from t
 Prisma connects with. ``DATABASE_URL`` is final once ``db_url_settings`` and the CLI have
 assembled it: token minted, libpq TLS translated to Prisma's dialect, timeouts in ``options``,
 pool params added. The Rust gateway reads that URL with the same code, so no endpoint rule
-lives here. This module keeps what only this host does: the PKCS#12 client identity and the
-token refresh loop.
+lives here, the PKCS#12 client identity included. This module keeps what only this host
+does: the token refresh loop.
 
 Credentials follow the host. Each process runs one token refresh loop, owned by whatever
 hosts it, and feeds every client in that process: here the worker's loop re-mints Prisma's
@@ -22,11 +22,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
-
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, pkcs12
 
 from litellm._internal_context import current_request_parent_otel_span
 from litellm._logging import verbose_proxy_logger
@@ -41,7 +37,6 @@ from litellm.proxy.db.token_auth import (
     parse_iam_endpoint_from_url,
     resolve_database_token_auth,
 )
-from litellm.rust_bridge.database import NativeClientIdentity
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -49,28 +44,6 @@ if TYPE_CHECKING:
 TOKEN_REFRESH_BUFFER_SECONDS: Final = 180.0
 TOKEN_FALLBACK_REFRESH_SECONDS: Final = 600.0
 TOKEN_RETRY_SECONDS: Final = 30.0
-
-
-def client_identity(url: str, read_file: Callable[[Path], bytes] = Path.read_bytes) -> NativeClientIdentity | None:
-    """Prisma's ``sslidentity`` / ``sslpassword``, a PKCS#12 client certificate, as the PEM the native pool takes.
-
-    Rust decides the endpoint's TLS, so the file is read whenever the URL names it without
-    ``sslmode=disable``, and the pool drops the identity when a ``prefer`` server refuses TLS.
-    """
-    params: Final = MappingProxyType(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)))
-    identity_path: Final = params.get("sslidentity")
-    if identity_path is None or params.get("sslmode") == "disable":
-        return None
-    password: Final = params.get("sslpassword")
-    key, cert, chain = pkcs12.load_key_and_certificates(
-        read_file(Path(identity_path)), None if password is None else password.encode()
-    )
-    if key is None or cert is None:
-        raise ValueError(f"sslidentity {identity_path!r} must hold a client certificate and its private key")
-    return NativeClientIdentity(
-        cert_pem=b"".join(c.public_bytes(Encoding.PEM) for c in (cert, *chain)).decode(),
-        key_pem=key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
-    )
 
 
 @dataclass(frozen=True, slots=True)

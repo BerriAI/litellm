@@ -26,6 +26,7 @@ pub(crate) enum Key {
     Sslcert,
     Sslrootcert,
     Sslidentity,
+    Sslpassword,
     ConnectionLimit,
     PoolTimeout,
     ConnectTimeout,
