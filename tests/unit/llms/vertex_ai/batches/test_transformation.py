@@ -21,11 +21,11 @@ import pytest
 
 from litellm.llms.vertex_ai.batches.transformation import (  # noqa: E402
     VertexAIBatchTransformation,
+    is_vertex_anthropic_batch_model,
+    native_vertex_batch_row_stats,
 )
-from litellm.llms.vertex_ai.common_utils import (  # noqa: E402
-    VertexAIError,
-    _convert_vertex_datetime_to_openai_datetime,
-)
+from litellm.llms.vertex_ai.common_utils import VertexAIError  # noqa: E402
+from litellm.types.llms.vertex_ai import VertexBatchPredictionResponse  # noqa: E402
 from litellm.types.utils import LiteLLMBatch  # noqa: E402
 
 T = VertexAIBatchTransformation
@@ -142,10 +142,7 @@ def test_transform_vertex_response_full_mapping():
     assert isinstance(batch, LiteLLMBatch)
     assert batch.id == "3814889423749775360"
     assert batch.completion_window == "24h"
-    # created_at is parsed via the shared helper (uses local tz); assert the
-    # transform forwards createTime through that helper rather than a hardcoded
-    # epoch that would be tz-dependent
-    assert batch.created_at == _convert_vertex_datetime_to_openai_datetime("2024-12-04T21:53:12.120184Z")
+    assert batch.created_at == 1733349192
     assert batch.endpoint == ""
     assert batch.object == "batch"
     assert batch.input_file_id == "gs://bucket/in.jsonl"
@@ -163,6 +160,52 @@ def test_transform_vertex_response_error_file_id_always_none():
         }
     )
     assert batch.error_file_id is None
+
+
+_CREATE_TIME: Final = "2024-12-04T21:53:12.120184Z"
+_IMPORT_FAILURE: Final = (
+    'Failed to import data. Query error: Invalid field name "unit.price". Fields must contain the allowed characters'
+)
+_MISSING_FILE: Final = "Failed to read gs://bucket/in-2.jsonl: object not found"
+
+
+@pytest.mark.parametrize(
+    "error,expected_errors",
+    [
+        pytest.param({"code": 3, "message": _IMPORT_FAILURE}, (("3", _IMPORT_FAILURE),), id="failed-job-error"),
+        pytest.param({"message": _IMPORT_FAILURE}, ((None, _IMPORT_FAILURE),), id="error-without-code"),
+    ],
+)
+def test_transform_vertex_response_surfaces_failed_job_error(
+    error: Mapping[str, object], expected_errors: tuple[tuple[str | None, str | None], ...]
+) -> None:
+    response: Final = {"name": "x/y/1", "state": "JOB_STATE_FAILED", "createTime": _CREATE_TIME, "error": error}
+
+    batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(response)
+
+    assert batch.status == "failed"
+    assert batch.errors is not None
+    assert batch.errors.object == "list"
+    assert tuple((e.code, e.message) for e in batch.errors.data or ()) == expected_errors
+
+
+@pytest.mark.parametrize(
+    "state,vertex_error",
+    [
+        pytest.param("JOB_STATE_FAILED", None, id="failed-without-error"),
+        pytest.param("JOB_STATE_FAILED", {}, id="failed-with-empty-error"),
+        pytest.param("JOB_STATE_CANCELLED", {"code": 1, "message": "CANCELED"}, id="cancelled"),
+        pytest.param("JOB_STATE_PARTIALLY_SUCCEEDED", {"code": 5, "message": _MISSING_FILE}, id="partially-succeeded"),
+        pytest.param("JOB_STATE_EXPIRED", {"code": 4, "message": "Job expired."}, id="expired"),
+    ],
+)
+def test_transform_vertex_response_errors_none_unless_failed_with_error(
+    state: str, vertex_error: Mapping[str, object] | None
+) -> None:
+    error_field: Final = {} if vertex_error is None else {"error": vertex_error}
+    response: Final = {"name": "x/y/5", "state": state, "createTime": _CREATE_TIME, **error_field}
+
+    assert T.transform_vertex_ai_batch_response_to_openai_batch_response(response).errors is None
 
 
 # =========================================================================== #
@@ -202,24 +245,24 @@ def test_status_mapping_unknown_state_raises_keyerror():
 
 
 # =========================================================================== #
-# _get_batch_id_from_vertex_ai_batch_response
+# get_batch_id_from_vertex_ai_batch_response
 # =========================================================================== #
 
 
 def test_get_batch_id_splits_path():
     assert (
-        T._get_batch_id_from_vertex_ai_batch_response({"name": "projects/p/locations/l/batchPredictionJobs/999"})
+        T.get_batch_id_from_vertex_ai_batch_response({"name": "projects/p/locations/l/batchPredictionJobs/999"})
         == "999"
     )
 
 
 def test_get_batch_id_no_slash_returns_name():
-    assert T._get_batch_id_from_vertex_ai_batch_response({"name": "abc"}) == "abc"
+    assert T.get_batch_id_from_vertex_ai_batch_response({"name": "abc"}) == "abc"
 
 
 def test_get_batch_id_empty_name_returns_empty():
-    assert T._get_batch_id_from_vertex_ai_batch_response({"name": ""}) == ""
-    assert T._get_batch_id_from_vertex_ai_batch_response({}) == ""
+    assert T.get_batch_id_from_vertex_ai_batch_response({"name": ""}) == ""
+    assert T.get_batch_id_from_vertex_ai_batch_response({}) == ""
 
 
 # =========================================================================== #
@@ -462,6 +505,18 @@ def test_list_response_multiple_jobs():
     assert out["next_page_token"] == "tok-abc"
 
 
+def test_list_response_keeps_each_failed_job_error():
+    failed_job: Final = {**_job("222"), "state": "JOB_STATE_FAILED", "error": {"code": 3, "message": _IMPORT_FAILURE}}
+    out: Final = T.transform_vertex_ai_batch_list_response_to_openai_list_response(
+        {"batchPredictionJobs": [_job("111"), failed_job]}
+    )
+
+    assert [
+        (batch.status, batch.errors.data[0].message if batch.errors and batch.errors.data else None)
+        for batch in out["data"]
+    ] == [("completed", None), ("failed", _IMPORT_FAILURE)]
+
+
 def test_list_response_no_next_page_token():
     response = {"batchPredictionJobs": [_job("111")]}
     out = T.transform_vertex_ai_batch_list_response_to_openai_list_response(response)
@@ -499,3 +554,61 @@ def test_get_gcs_uri_prefix_keeps_passthrough_segment_so_output_lands_beside_inp
         T._get_gcs_uri_prefix_from_file(PASSTHROUGH_INPUT_FILE)
         == "gs://litellm-testing-bucket/litellm-vertex-files/passthrough/publishers/google/models/gemini-2.5-flash"
     )
+
+
+CLAUDE_INPUT_FILE = (
+    "gs://litellm-testing-bucket/litellm-vertex-files/publishers/anthropic/models/claude-sonnet-4-6/uuid-1"
+)
+
+
+def test_claude_batch_job_targets_the_anthropic_publisher_model():
+    job: Final = T.transform_openai_batch_request_to_vertex_ai_batch_request(
+        {"input_file_id": CLAUDE_INPUT_FILE}, vertex_project="p", vertex_location="us-east5"
+    )
+    assert job["model"] == "publishers/anthropic/models/claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-sonnet-4-6", True),
+        ("vertex_ai/claude-opus-4-1@20250805", True),
+        ("publishers/anthropic/models/claude-haiku-4-5", True),
+        ("gemini-2.5-flash", False),
+        ("publishers/google/models/gemini-2.5-flash", False),
+    ],
+)
+def test_is_vertex_anthropic_batch_model(model: str, expected: bool):
+    assert is_vertex_anthropic_batch_model(model) is expected
+
+
+def test_claude_output_row_is_costed_from_anthropic_usage_and_its_own_model():
+    def cost_calculator(usage, model, custom_llm_provider=None, model_info=None, vertex_location=None) -> tuple[float, float]:
+        if model != "claude-sonnet-4-6":
+            return 0.0, 0.0
+        return usage.prompt_tokens * 0.001, usage.completion_tokens * 0.002
+
+    stats: Final = native_vertex_batch_row_stats(
+        {
+            "custom_id": "r1",
+            "request": {"messages": [{"role": "user", "content": "hi"}], "anthropic_version": "vertex-2023-10-16"},
+            "response": {
+                "id": "msg_vrtx_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 5},
+            },
+        },
+        None,
+        model_info=None,
+        calculate_usage=lambda _: pytest.fail("Claude rows must not go through the Gemini usage parser"),
+        cost_calculator=cost_calculator,
+    )
+
+    assert stats is not None, "a successful Claude row must be costed, not counted as failed"
+    assert (stats.usage.prompt_tokens, stats.usage.completion_tokens, stats.total_tokens) == (12, 5, 17)
+    assert (stats.prompt_cost, stats.completion_cost) == pytest.approx((0.012, 0.010))
+    assert (stats.prompt_cost, stats.completion_cost) == pytest.approx((12 * 0.001, 5 * 0.002))

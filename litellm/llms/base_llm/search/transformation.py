@@ -2,6 +2,7 @@
 Base Search transformation configuration.
 """
 
+import builtins
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
@@ -75,7 +76,15 @@ class SearchResponse(LiteLLMPydanticObjectBase):
     model_config = {"extra": "allow"}
 
     # Define private attributes using PrivateAttr
-    _hidden_params: dict = PrivateAttr(default_factory=dict)
+    _hidden_params: dict[str, builtins.object] = PrivateAttr(default_factory=dict)
+
+    @property
+    def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
+        return self._hidden_params
+
+    @hidden_params.setter
+    def hidden_params(self, hidden_params: dict[str, builtins.object]) -> None:  # mutable-ok: API requires mutation
+        self._hidden_params = hidden_params
 
 
 class BaseSearchConfig:
@@ -106,6 +115,34 @@ class BaseSearchConfig:
         keeps receiving the single query string.
         """
         return False
+
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset()
+
+    def dashboard_configurable(self) -> bool:
+        return True
+
+    def domain_filter_params(self) -> frozenset[str]:
+        """
+        Request params through which this provider restricts results by domain:
+        the unified ``search_domain_filter`` plus any provider-native keys
+        (e.g. ``include_domains``) that reach the request through pass-through.
+
+        Integrations that add their own domain filter (e.g. websearch
+        interception) leave a request alone when any of these is already set,
+        so a filter configured on the search tool is never replaced.
+        """
+        return frozenset(("search_domain_filter",))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        """
+        How many ``search_domain_filter`` entries this provider's request
+        applies, or None when it takes the whole list.
+
+        Providers whose API takes a single domain return 1, so callers with
+        more domains than that know a forwarded filter would drop the rest.
+        """
+        return None
 
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
@@ -148,7 +185,7 @@ class BaseSearchConfig:
         if _is_trusted_search_api_base(caller_api_base, default_api_base, base_env_var):
             return
         raise ValueError(
-            f"Refusing to send the server-configured {credential_name} to the "
+            f"Refusing to send {credential_name} from the environment to the "
             f"caller-supplied api_base '{caller_api_base}'. Pass an explicit api_key "
             f"when overriding api_base for this search provider."
         )
@@ -184,11 +221,11 @@ class BaseSearchConfig:
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         Override in provider-specific implementations.
@@ -221,9 +258,9 @@ class BaseSearchConfig:
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict,
-        data: dict | list[dict] | None = None,
-        **kwargs,
+        optional_params: dict[str, object],
+        data: dict[str, object] | list[dict] | None = None,
+        **kwargs: object,
     ) -> str:
         """
         Get complete URL for Search endpoint.
@@ -248,8 +285,8 @@ class BaseSearchConfig:
     def transform_search_request(
         self,
         query: str | list[str],
-        optional_params: dict,
-        **kwargs,
+        optional_params: dict[str, object],
+        **kwargs: object,
     ) -> dict | list[dict]:
         """
         Transform Search request to provider-specific format.
@@ -268,7 +305,7 @@ class BaseSearchConfig:
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        **kwargs,
+        **kwargs: object,
     ) -> SearchResponse:
         """
         Transform provider-specific Search response to standard format.

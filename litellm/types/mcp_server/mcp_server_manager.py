@@ -1,8 +1,20 @@
 import json
+import re
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, TypeAlias
+from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    TypeAdapter,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -16,19 +28,72 @@ from litellm.types.mcp import (
     normalize_upstream_header_name,
     validate_mcp_protocol_transport,
 )
+from litellm.types.mcp_server.auth_profile import MCPAuthProfiles
+
+MAX_TOOLS_LIST_CACHE_TTL_SECONDS: Final = 365 * 24 * 60 * 60
+_TOOLS_LIST_CACHE_TTL_SECONDS: Final = TypeAdapter[int](
+    Annotated[int, Field(ge=0, le=MAX_TOOLS_LIST_CACHE_TTL_SECONDS)]
+)
+
+
+MCPResourceURIMatch: TypeAlias = Literal["strict", "path_only"]
 
 
 # MCPInfo now allows arbitrary additional fields for custom metadata
 def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, object]:
     if "protocol_version" in value:
         TypeAdapter[MCPUpstreamProtocol](MCPUpstreamProtocol).validate_python(value["protocol_version"])
+    if "skip_tool_output_validation" in value:
+        TypeAdapter[bool](bool).validate_python(value["skip_tool_output_validation"], strict=True)
+    if "resource_uri_match" in value:
+        TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
+    if "tools_list_cache_ttl_seconds" in value:
+        _TOOLS_LIST_CACHE_TTL_SECONDS.validate_python(value["tools_list_cache_ttl_seconds"], strict=True)
     return value
 
 
 MCPInfo = Annotated[dict[str, Any], AfterValidator(_validate_mcp_protocol_metadata)]
 
 
+def _validate_event_callback_base(value: str) -> str:
+    url: Final = HttpUrl(value)
+    if (
+        url.scheme != "https"
+        or not urlsplit(value).netloc
+        or any(part is not None for part in (url.username, url.password, url.query, url.fragment))
+    ):
+        raise ValueError(
+            "MCP Events callback base must be an absolute HTTPS URL without credentials, query or fragment"
+        )
+    return str(url).rstrip("/")
+
+
+MCPEventCallbackBase: TypeAlias = Annotated[str, AfterValidator(_validate_event_callback_base)]
+
+
+def _blank_claim_name_to_none(value: str | None) -> str | None:
+    return (value or "").strip() or None
+
+
+JwtClaimPath: TypeAlias = Annotated[str | None, AfterValidator(_blank_claim_name_to_none)]
+
+_OAUTH_SCOPE_TOKEN: Final = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
+
+
+def validate_oauth_scope_token(value: str) -> str:
+    if not _OAUTH_SCOPE_TOKEN.fullmatch(value):
+        raise ValueError(
+            "OAuth scope names must be non-empty RFC 6749 scope-token values "
+            "(printable ASCII without spaces, quotes, or backslashes)."
+        )
+    return value
+
+
+OAuthScopeToken: TypeAlias = Annotated[str, AfterValidator(validate_oauth_scope_token)]
+
+
 class MCPOAuthMetadata(LiteLLMBaseModel):
+    authorization_server_metadata: Mapping[str, object] | None = Field(default=None, exclude=True)
     scopes: list[str] | None = None
     """Resource-driven scopes for the authorization request: the RFC 9728 protected-resource
     ``scopes_supported``, or the ``scope`` from the WWW-Authenticate 401 challenge when the resource
@@ -39,6 +104,7 @@ class MCPOAuthMetadata(LiteLLMBaseModel):
     authorization_url: str | None = None
     token_url: str | None = None
     registration_url: str | None = None
+    client_id_metadata_document_supported: bool | None = None
     authorization_response_iss_parameter_supported: bool = False
     discovered_issuer: str | None = None
     """The ``issuer`` the authorization-server metadata document self-attests (RFC 8414). Persisted
@@ -49,6 +115,25 @@ class MCPOAuthMetadata(LiteLLMBaseModel):
     """True when the metadata came from guessing the resource origin as its authorization
     server rather than from an RFC 9728/8414-advertised document. Guessed endpoints are
     usable in memory but must never be persisted as configuration."""
+
+
+def resolve_configured_oauth2_flow(
+    *,
+    auth_type: MCPAuthType | None,
+    oauth2_flow: str | None,
+    token_url: str | None,
+    authorization_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """Resolve a configured or legacy OAuth grant for write validation and request handling."""
+    if oauth2_flow in ("client_credentials", "authorization_code"):
+        return oauth2_flow
+    if oauth2_flow or auth_type != MCPAuth.oauth2 or authorization_url:
+        return None
+    if token_url and client_id and client_secret:
+        return "client_credentials"
+    return None
 
 
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
@@ -70,6 +155,24 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     caller_field: Literal["user_email", "user_id"] = "user_email"
     require_email_verified: bool = True
 
+    def flow_error(self, *, per_user: bool, delegated: bool) -> str | None:
+        if self.mode != "disabled" and (not per_user or delegated):
+            return "oauth_identity_binding requires gateway-managed per-user OAuth2 credentials"
+        return None
+
+
+class MCPServerEventsConfig(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    allowed_events: tuple[str, ...] | None = Field(
+        default=None,
+        min_length=1,
+        description="Event names or globs this server may publish. Omit for every event; set enabled false for none.",
+    )
+    min_poll_interval_ms: int = Field(default=1000, ge=0)
+    legacy_webhook_id_equals_event_id: bool = False
+
 
 class PinnedMCPTool(LiteLLMBaseModel):
     """One tool of an admin-pinned catalog: the description and input schema tools/list keeps serving."""
@@ -88,7 +191,12 @@ def parse_pinned_tools(value: object) -> dict[str, PinnedMCPTool] | None:
     return _PINNED_TOOLS.validate_python(decoded or None)
 
 
+def _is_empty(value: object) -> bool:
+    return not value
+
+
 class MCPServer(LiteLLMBaseModel):
+    auth_profile_id: str | None = Field(default=None, exclude=True)
     server_id: str
     name: str
     alias: str | None = None
@@ -109,17 +217,20 @@ class MCPServer(LiteLLMBaseModel):
     tool_name_to_display_name: dict[str, str] | None = None
     tool_name_to_description: dict[str, str] | None = None
     pinned_tools: dict[str, PinnedMCPTool] | None = None
+    guardrails: tuple[str, ...] | None = None
     allowed_params: dict[str, list[str]] | None = None  # map of tool names to allowed parameter lists
     static_headers: dict[str, str] | None = None  # static headers to forward to the MCP server
     # Admin-configured env vars. Each entry is {name, value, scope, description}.
     # scope=="global" values are interpolated into static_headers using ${NAME}.
     # scope=="user" values must be supplied per-user.
-    env_vars: list[dict[str, Any]] | None = None
+    env_vars: list[dict[str, object]] | None = None
     # OAuth-specific fields
+    authorization_server_metadata: Mapping[str, object] | None = Field(default=None, exclude=True)
     client_id: str | None = None
     client_secret: str | None = None
     issuer: str | None = None
     issuer_is_anchored: bool = False
+    client_id_metadata_document_supported: bool | None = None
     authorization_response_iss_parameter_supported: bool = False
     dcr_issuer: str | None = None
     dcr_server_url: str | None = None
@@ -177,6 +288,15 @@ class MCPServer(LiteLLMBaseModel):
     # posts the ID-JAG assertion to id_jag_resource_token_endpoint.
     id_jag_resource_token_endpoint: str | None = None
     id_jag_resource: str | None = None
+    id_jag_subject_source: str | None = None
+    id_jag_resource_client_id: str | None = Field(
+        default=None,
+        description="OAuth client identifier used at the ID-JAG resource authorization server.",
+    )
+    id_jag_resource_client_secret: str | None = Field(
+        default=None,
+        description="OAuth client secret used at the ID-JAG resource authorization server.",
+    )
     client_private_key: str | None = None
     client_private_key_id: str | None = None
     client_assertion_signing_alg: str = "RS256"
@@ -190,9 +310,11 @@ class MCPServer(LiteLLMBaseModel):
     access_groups: list[str] | None = None
     allow_all_keys: bool = False
     available_on_public_internet: bool = True
-    # Legacy opt-in to upstream-delegated authentication for ``oauth2``
-    # servers. LiteLLM admission still applies; use ``oauth_delegate`` for the
-    # supported client-forwarded OAuth flow.
+    # Deprecated opt-in to upstream-delegated authentication for ``oauth2``
+    # servers. A bare ``Authorization`` that is not a LiteLLM credential is the
+    # upstream token and is forwarded; see
+    # ``MCPRequestHandler._admit_legacy_delegate_bearer``. New servers should use
+    # ``true_passthrough`` or ``oauth_delegate``.
     #
     # Honored only for ``auth_type == oauth2``; ignored for any other
     # ``auth_type``. OAuth pass-through for non-oauth2 servers
@@ -211,7 +333,15 @@ class MCPServer(LiteLLMBaseModel):
     # ``Authorization`` for non-OAuth reasons (e.g. static bearer tokens). Must
     # be set explicitly to avoid regressing servers that did not opt in.
     oauth_passthrough: bool = False
+    # Opt-in: copy the client's custom ``params._meta`` keys onto the upstream
+    # ``tools/call`` (#51171). Keys the protocol or the gateway own are never
+    # forwarded; see ``client_meta_for_upstream``.
+    forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])
@@ -226,7 +356,7 @@ class MCPServer(LiteLLMBaseModel):
     # token_validation: key-value pairs that must match fields in the OAuth token
     # response (supports dot-notation for nested fields, e.g. "team.enterprise_id").
     # Tokens that fail validation are rejected before storage.
-    token_validation: dict[str, Any] | None = None
+    token_validation: dict[str, object] | None = None
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     # Optional TTL override (seconds) for the Redis per-user token cache, capped
     # at the token's expires_in minus the expiry buffer so a cached entry never
@@ -237,14 +367,18 @@ class MCPServer(LiteLLMBaseModel):
     # Max concurrent outbound tool calls to this server; excess calls queue.
     # None or a value <= 0 means unlimited.
     max_concurrent_requests: int | None = None
+    rpm: int | None = None
     # Resolved short-ID tool prefix when LITELLM_USE_SHORT_MCP_TOOL_PREFIX is
-    # enabled.  Set by ``MCPServerManager._assign_unique_short_prefix`` at
+    # enabled.  Set by ``MCPServerManager.assign_unique_short_prefix`` at
     # registration time so that natural-hash collisions between two
     # different ``server_id`` values are bumped deterministically.  Left
     # ``None`` in default-prefix mode.
     short_prefix: str | None = None
     allow_sampling: bool = False
     allow_elicitation: bool = False
+    events: MCPServerEventsConfig | None = None
+    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
+    auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def __repr__(self) -> str:
@@ -255,6 +389,10 @@ class MCPServer(LiteLLMBaseModel):
 
     def __str__(self) -> str:
         return self.__repr__()
+
+    @property
+    def uses_auth_profile(self) -> bool:
+        return self.auth_profile_id is not None
 
     @property
     def effective_authorization_url(self) -> str | None:
@@ -280,6 +418,20 @@ class MCPServer(LiteLLMBaseModel):
         """
         return self.oauth2_flow == "client_credentials"
 
+    @property
+    def skip_tool_output_validation(self) -> bool:
+        return (self.mcp_info or {}).get("skip_tool_output_validation") is True
+
+    @property
+    def resource_uri_match(self) -> MCPResourceURIMatch:
+        configured: Final[object] = (self.mcp_info or {}).get("resource_uri_match")
+        return "path_only" if configured == "path_only" else "strict"
+
+    @property
+    def tools_list_cache_ttl_seconds(self) -> int | None:
+        configured: Final[object] = (self.mcp_info or {}).get("tools_list_cache_ttl_seconds")
+        return configured if isinstance(configured, int) else None
+
     @model_validator(mode="after")
     def resolve_protocol_version(self) -> Self:
         if "protocol_version" not in self.model_fields_set and self.mcp_info is not None:
@@ -289,12 +441,20 @@ class MCPServer(LiteLLMBaseModel):
         validate_mcp_protocol_transport(self.protocol_version, self.transport)
         return self
 
+    @field_validator("auth_profiles_unreadable")
+    @classmethod
+    def reject_unreadable_marker_beside_profiles(cls, unreadable: bool, info: ValidationInfo) -> bool:
+        if unreadable and info.data.get("additional_auth"):
+            raise ValueError("a server cannot carry readable auth profiles and report its stored ones as unreadable")
+        return unreadable
+
     @model_validator(mode="after")
     def validate_identity_binding_mode(self) -> Self:
         binding: Final = self.oauth_identity_binding
-        if binding is not None and binding.mode != "disabled":
-            if not self.needs_user_oauth_token or self.delegate_auth_to_upstream:
-                raise ValueError("oauth_identity_binding requires gateway-managed per-user OAuth2 credentials")
+        if binding is not None and (
+            error := binding.flow_error(per_user=self.needs_user_oauth_token, delegated=self.delegate_auth_to_upstream)
+        ):
+            raise ValueError(error)
         return self
 
     @property
@@ -359,6 +519,12 @@ class MCPServer(LiteLLMBaseModel):
         discovered ``authorization_url`` / ``token_url`` enriches only the gateway's own OAuth front
         door and is never a precondition for opening a session."""
         return self.is_true_passthrough or self.is_oauth_delegate
+
+    @property
+    def reauthorizes_in_client(self) -> bool:
+        """True when a caller can fix an upstream 401 by authenticating again: the client-forwarded
+        token modes and gateway-vaulted per-user OAuth."""
+        return self.is_client_forwarded_token or (self.is_gateway_managed_oauth2 and self.needs_user_oauth_token)
 
     @property
     def is_dcr_bridge(self) -> bool:

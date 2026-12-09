@@ -1,12 +1,12 @@
 import ast
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlparse
 
 import pytest
 
 import litellm
-from litellm.integrations.s3_v2 import S3Logger
 from litellm.litellm_core_utils.aws_partition import (
     AwsPartition,
     contains_aws_arn,
@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.aws_partition import (
     get_aws_arn_prefix,
     get_aws_dns_suffix,
     get_aws_partition,
+    get_bedrock_host_region,
     is_bedrock_arn,
 )
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
@@ -95,16 +96,40 @@ def test_contains_aws_arn(value: str, expected: bool) -> None:
     assert contains_aws_arn(value) is expected
 
 
+@pytest.mark.parametrize("endpoint_type", ["runtime", "agent", "agentcore"])
+@pytest.mark.parametrize(
+    "region", ["us-east-1", "cn-north-1", "us-gov-west-1", "us-iso-west-1", "us-isob-east-1", "eu-isoe-west-1"]
+)
+def test_every_default_bedrock_endpoint_yields_its_region(
+    endpoint_type: Literal["runtime", "agent", "agentcore"], region: str
+) -> None:
+    endpoint: Final = BaseAWSLLM()._select_default_endpoint_url(endpoint_type, region)
+
+    assert get_bedrock_host_region(f"{endpoint}/model/m/invoke") == region
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://vpce-0abc-1xyz.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://bedrock.us-east-1.amazonaws.com/model-invocation-job", "us-east-1"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", None),
+        ("https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/e/invocations", None),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", None),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", None),
+        ("https://bedrock-runtime.us-east-1.c2s.ic.gov/model/m/invoke", None),
+        ("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages", None),
+        ("bedrock-runtime.us-east-1.amazonaws.com", None),
+        (None, None),
+    ],
+)
+def test_get_bedrock_host_region_reads_only_bedrock_service_hosts(url: str | None, expected: str | None) -> None:
+    assert get_bedrock_host_region(url) == expected
+
+
 def _agentcore_model(region: str) -> str:
     return f"agentcore/{get_aws_arn_prefix(region)}bedrock-agentcore:{region}:111122223333:runtime/my-agent"
-
-
-def _s3_object_url(region: str) -> str:
-    logger = S3Logger.__new__(S3Logger)
-    logger.s3_endpoint_url = None
-    logger.s3_bucket_name = "audit-bucket"
-    logger.s3_region_name = region
-    return logger._build_object_url("2025-01-01/key.json")
 
 
 ENDPOINT_BUILDERS: Final = {
@@ -112,11 +137,13 @@ ENDPOINT_BUILDERS: Final = {
     "bedrock_agent_default": lambda region: BaseAWSLLM()._select_default_endpoint_url("agent", region),
     "bedrock_agentcore_default": lambda region: BaseAWSLLM()._select_default_endpoint_url("agentcore", region),
     "bedrock_get_runtime_endpoint": lambda region: BaseAWSLLM().get_runtime_endpoint(None, None, region)[0],
-    "bedrock_legacy_client": lambda region: init_bedrock_client(
-        region_name=region,
-        aws_access_key_id="test-key",
-        aws_secret_access_key="test-secret",
-    ).meta.endpoint_url,
+    "bedrock_legacy_client": lambda region: (
+        init_bedrock_client(
+            region_name=region,
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        ).meta.endpoint_url
+    ),
     "bedrock_batches": lambda region: BedrockBatchesConfig().get_complete_batch_url(
         api_base=None,
         api_key=None,
@@ -157,7 +184,6 @@ ENDPOINT_BUILDERS: Final = {
         api_base=None,
         litellm_params={"aws_region_name": region},
     ),
-    "s3_object_url": _s3_object_url,
 }
 
 
@@ -187,21 +213,47 @@ def test_every_endpoint_builder_keeps_amazonaws_com_outside_cn(builder_name: str
     assert hostname.endswith(".amazonaws.com"), url
 
 
-def _fstring_literal_offenders(needle: str) -> list[str]:
-    litellm_root = Path(litellm.__file__).parent
-    return [
-        f"{path.relative_to(litellm_root)}: {part.value!r}"
-        for path in sorted(litellm_root.rglob("*.py"))
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.JoinedStr)
-        for part in node.values
-        if isinstance(part, ast.Constant) and isinstance(part.value, str) and needle in part.value
-    ]
+def _fstring_literals(root: Path) -> Iterator[tuple[str, str]]:
+    for path in sorted(root.rglob("*.py")):
+        source: Final = ast.parse(path.read_text(encoding="utf-8"))
+        relative: Final = str(path.relative_to(root))
+        for node in ast.walk(source):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    yield relative, part.value
 
 
-def test_no_fstring_hardcodes_the_commercial_dns_suffix() -> None:
-    assert _fstring_literal_offenders("amazonaws.com") == []
+@pytest.fixture
+def fstring_literals() -> tuple[tuple[str, str], ...]:
+    return tuple(_fstring_literals(Path(litellm.__file__).parent))
 
 
-def test_no_fstring_hardcodes_the_commercial_arn_prefix() -> None:
-    assert _fstring_literal_offenders("arn:aws:") == []
+def _fstring_literal_offenders(needle: str, literals: tuple[tuple[str, str], ...]) -> list[str]:
+    return [f"{path}: {value!r}" for path, value in literals if needle in value]
+
+
+def test_no_fstring_hardcodes_the_commercial_dns_suffix(fstring_literals: tuple[tuple[str, str], ...]) -> None:
+    assert _fstring_literal_offenders("amazonaws.com", fstring_literals) == []
+
+
+def test_no_fstring_hardcodes_the_commercial_arn_prefix(fstring_literals: tuple[tuple[str, str], ...]) -> None:
+    assert _fstring_literal_offenders("arn:aws:", fstring_literals) == []
+
+
+def test_fstring_audit_sees_changed_and_new_source(tmp_path: Path) -> None:
+    source: Final = tmp_path / "source.py"
+    source.write_text('value = f"{region}.amazonaws.com"\n', encoding="utf-8")
+    first: Final = tuple(_fstring_literals(tmp_path))
+    assert _fstring_literal_offenders("amazonaws.com", first)
+    assert _fstring_literal_offenders("arn:aws:", first) == []
+    source.write_text('value = f"arn:aws:{service}"\n', encoding="utf-8")
+    changed: Final = tuple(_fstring_literals(tmp_path))
+    assert _fstring_literal_offenders("amazonaws.com", changed) == []
+    assert _fstring_literal_offenders("arn:aws:", changed)
+    added_source: Final = tmp_path / "added.py"
+    added_source.write_text('value = f"{region}.amazonaws.com"\n', encoding="utf-8")
+    added: Final = tuple(_fstring_literals(tmp_path))
+    assert _fstring_literal_offenders("amazonaws.com", added)
+    assert _fstring_literal_offenders("arn:aws:", added)

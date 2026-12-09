@@ -7,29 +7,24 @@ import pytest
 import respx
 
 import litellm
+from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.base import HiddenParams
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 # Mock async invoke responses
-async_invoke_response = {
-    "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456"
-}
+async_invoke_response = {"invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456"}
 
 async_invoke_status_response = {
     "status": "InProgress",
     "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456",
-    "outputDataConfig": {
-        "s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}
-    },
+    "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
 }
 
 async_invoke_completed_response = {
     "status": "Completed",
     "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456",
-    "outputDataConfig": {
-        "s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}
-    },
+    "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
 }
 
 # Test data
@@ -47,9 +42,7 @@ class TestBedrockAsyncInvokeEmbedding:
         )
 
         config = TwelveLabsMarengoEmbeddingConfig()
-        response = config._transform_async_invoke_response(
-            async_invoke_response, "test-model"
-        )
+        response = config.transform_async_invoke_response(async_invoke_response, "test-model")
 
         # Verify response structure
         assert isinstance(response, litellm.EmbeddingResponse)
@@ -105,9 +98,7 @@ class TestBedrockAsyncInvokeEmbedding:
             ("bedrock/async_invoke/twelvelabs.marengo-embed-2-7-v1:0", "audio"),
         ],
     )
-    def test_async_invoke_twelvelabs_embedding_request_transformation(
-        self, model, input_type
-    ):
+    def test_async_invoke_twelvelabs_embedding_request_transformation(self, model, input_type):
         """Test that async invoke requests are properly transformed for TwelveLabs."""
         from litellm.llms.bedrock.embed.twelvelabs_marengo_transformation import (
             TwelveLabsMarengoEmbeddingConfig,
@@ -121,18 +112,14 @@ class TestBedrockAsyncInvokeEmbedding:
         elif input_type == "image":
             input_data = test_image_base64
         elif input_type in ["video", "audio"]:
-            input_data = (
-                "s3://test-bucket/test-file.mp4"
-                if input_type == "video"
-                else "s3://test-bucket/test-file.wav"
-            )
+            input_data = "s3://test-bucket/test-file.mp4" if input_type == "video" else "s3://test-bucket/test-file.wav"
 
         inference_params = {
             "inputType": input_type,  # This will be set by the parameter mapping
             "output_s3_uri": "s3://test-bucket/async-invoke-output/",
         }
 
-        transformed_request = config._transform_request(
+        transformed_request = config.transform_request(
             input=input_data,
             inference_params=inference_params,
             async_invoke_route=True,
@@ -274,7 +261,7 @@ class TestBedrockAsyncInvokeEmbedding:
             mock_status.return_value = async_invoke_status_response
 
             # This would be called internally, but we can test the method directly
-            status_response = await bedrock_embedding._get_async_invoke_status(
+            status_response = await bedrock_embedding.get_async_invoke_status(
                 invocation_arn="arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456",
                 aws_region_name="us-east-1",
             )
@@ -290,10 +277,8 @@ class TestBedrockAsyncInvokeEmbedding:
 
         config = TwelveLabsMarengoEmbeddingConfig()
 
-        with pytest.raises(
-            ValueError, match="output_s3_uri cannot be empty for async invoke requests"
-        ):
-            config._transform_request(
+        with pytest.raises(ValueError, match="output_s3_uri cannot be empty for async invoke requests"):
+            config.transform_request(
                 input=test_input,
                 inference_params={"inputType": "text"},
                 async_invoke_route=True,
@@ -309,10 +294,8 @@ class TestBedrockAsyncInvokeEmbedding:
 
         config = TwelveLabsMarengoEmbeddingConfig()
 
-        with pytest.raises(
-            ValueError, match="Input type 'video' requires async_invoke route"
-        ):
-            config._transform_request(
+        with pytest.raises(ValueError, match="Input type 'video' requires async_invoke route"):
+            config.transform_request(
                 input="s3://test-bucket/test-video.mp4",
                 inference_params={"inputType": "video"},
                 async_invoke_route=False,  # Should fail for video without async route
@@ -338,9 +321,7 @@ class TestBedrockAsyncInvokeEmbedding:
 
         for arn in test_cases:
             mock_response = {"invocationArn": arn}
-            response = config._transform_async_invoke_response(
-                mock_response, "test-model"
-            )
+            response = config.transform_async_invoke_response(mock_response, "test-model")
 
             assert response._hidden_params._invocation_arn == arn
 
@@ -351,9 +332,7 @@ class TestBedrockAsyncInvokeEmbedding:
         )
 
         config = TwelveLabsMarengoEmbeddingConfig()
-        response = config._transform_async_invoke_response(
-            async_invoke_response, "test-model"
-        )
+        response = config.transform_async_invoke_response(async_invoke_response, "test-model")
 
         # Test that hidden params can be accessed like a dictionary
         assert (
@@ -422,10 +401,7 @@ class TestBedrockAsyncInvokeEmbedding:
 
             # For async invoke, the endpoint should be modified
             async_endpoint = f"{endpoint_url}/async-invoke"
-            assert (
-                async_endpoint
-                == "https://bedrock-runtime.us-east-1.amazonaws.com/async-invoke"
-            )
+            assert async_endpoint == "https://bedrock-runtime.us-east-1.amazonaws.com/async-invoke"
 
 
 @pytest.mark.asyncio
@@ -449,7 +425,7 @@ async def test_async_invoke_status_signs_off_the_event_loop(monkeypatch):
             return_value=httpx.Response(200, json=async_invoke_status_response)
         )
         release = asyncio.create_task(probe.release_refresh_from_the_loop())
-        status = await embedder._get_async_invoke_status(
+        status = await embedder.get_async_invoke_status(
             invocation_arn=async_invoke_status_response["invocationArn"], aws_region_name="us-east-1"
         )
         await release
@@ -457,3 +433,39 @@ async def test_async_invoke_status_signs_off_the_event_loop(monkeypatch):
     assert status["status"] == "InProgress"
     assert "Authorization" in route.calls.last.request.headers
     assert probe.served_during_refresh is True
+
+
+@pytest.mark.parametrize(
+    ("poll_params", "status_url_pattern"),
+    [
+        ({}, r"https://bedrock-runtime\.eu-west-1\.amazonaws\.com/async-invoke/.*"),
+        (
+            {"api_base": "https://bedrock-gateway.internal.example"},
+            r"https://bedrock-gateway\.internal\.example/async-invoke/.*",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_async_invoke_status_is_polled_and_signed_where_the_job_was_submitted(
+    monkeypatch, poll_params, status_url_pattern
+):
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    job_arn = "arn:aws:bedrock:eu-west-1:123456789012:async-invoke/abc123def456"
+
+    with respx.mock:
+        route = respx.get(url__regex=status_url_pattern).mock(
+            return_value=httpx.Response(200, json={**async_invoke_completed_response, "invocationArn": job_arn})
+        )
+        status = await BedrockEmbedding().get_async_invoke_status(
+            invocation_arn=job_arn,
+            aws_region_name="us-east-1",
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+            **poll_params,
+        )
+
+    assert status["invocationArn"] == job_arn
+    assert "/eu-west-1/bedrock/aws4_request" in route.calls.last.request.headers["Authorization"]

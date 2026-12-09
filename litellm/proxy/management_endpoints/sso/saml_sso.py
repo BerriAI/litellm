@@ -27,6 +27,8 @@ import hashlib
 import os
 import secrets
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final, cast
 from urllib.parse import parse_qsl
 
@@ -40,6 +42,10 @@ from litellm.caching.dual_cache import DualCache
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.management_endpoints.sso_helper_utils import SSO_SESSIONS_TARGET
 from litellm.proxy.management_endpoints.types import CustomOpenID, get_litellm_user_role
+from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
+    SSOIdentityAssertion,
+    assertion_from_saml_login,
+)
 from litellm.proxy.utils import get_custom_url
 
 try:
@@ -56,11 +62,12 @@ SAML_LOGIN_ROUTE: Final = "sso/saml/login"
 SAML_CALLBACK_ROUTE: Final = "sso/saml/callback"
 SAML_METADATA_ROUTE: Final = "sso/saml/metadata"
 
+SAML_DEBUG_RELAY_STATE: Final = "litellm_saml_debug"
 _SAML_AUTHN_STATE_COOKIE: Final = "litellm_saml_authn"
 _SAML_IDP_SETTINGS_CACHE_PREFIX: Final = "saml_idp_settings"
 _SAML_AUTHN_REQUEST_CACHE_PREFIX: Final = "saml_authn_request"
 _SAML_CONSUMED_ASSERTION_CACHE_PREFIX: Final = "saml_consumed_assertion"
-_SAML_AUTHN_REQUEST_TTL_SECONDS: Final = 600
+SAML_AUTHN_REQUEST_TTL_SECONDS: Final = 600
 _SAML_IDP_METADATA_TTL_SECONDS: Final = 3600
 _SAML_METADATA_FETCH_TIMEOUT_SECONDS: Final = 10
 _SAML_MAX_POST_BYTES: Final = 5 * 1024 * 1024
@@ -107,6 +114,17 @@ def _saml_unavailable_error() -> HTTPException:
             "xmlsec/libxml2 libraries, so no system packages are required."
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SAMLDebugIdentity:
+    parsed: Mapping[str, object]
+    attributes: Mapping[str, Sequence[str]]
+
+
+def _authn_request_key(request_id: str, *, debug: bool) -> str:
+    prefix: Final = "saml_debug_authn_request" if debug else _SAML_AUTHN_REQUEST_CACHE_PREFIX
+    return f"{prefix}:{request_id}"
 
 
 class SAMLAuthHandler:
@@ -161,7 +179,7 @@ class SAMLAuthHandler:
             )
 
         cache_key: Final = f"{_SAML_IDP_SETTINGS_CACHE_PREFIX}:{hashlib.sha256(source.encode()).hexdigest()}"
-        cached: Final = cache.get_cache(key=cache_key)
+        cached: Final = await cache.async_get_cache(key=cache_key)
         if isinstance(cached, dict):
             return cast(dict[str, object], cached)  # cast-ok: untyped python3-saml
 
@@ -181,7 +199,7 @@ class SAMLAuthHandler:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Could not parse an IdP entityID/SSO URL/certificate from the SAML metadata.",
             )
-        cache.set_cache(key=cache_key, value=idp_settings, ttl=_SAML_IDP_METADATA_TTL_SECONDS)
+        await cache.async_set_cache(key=cache_key, value=idp_settings, ttl=_SAML_IDP_METADATA_TTL_SECONDS)
         return idp_settings
 
     @staticmethod
@@ -212,7 +230,7 @@ class SAMLAuthHandler:
         return OneLogin_Saml2_IdPMetadataParser.merge_settings(sp_settings, idp_settings)
 
     @staticmethod
-    def _prepare_request_data(request: Request, post_data: dict[str, str] | None = None) -> dict[str, object]:
+    def _prepare_request_data(request: Request, post_data: Mapping[str, str] | None = None) -> dict[str, object]:
         base: Final = SAMLAuthHandler._base_url(request)
         scheme, _, host_part = base.partition("://")
         host: Final = host_part.split("/", 1)[0]
@@ -228,7 +246,7 @@ class SAMLAuthHandler:
     async def _build_auth(
         request: Request,
         cache: DualCache,
-        post_data: dict[str, str] | None = None,
+        post_data: Mapping[str, str] | None = None,
     ) -> "OneLogin_Saml2_Auth":
         if not SAML_AVAILABLE:
             raise _saml_unavailable_error()
@@ -253,16 +271,16 @@ class SAMLAuthHandler:
         response: Final = RedirectResponse(url=redirect_url, status_code=303)
         request_id: Final = cast(str | None, auth.get_last_request_id())  # cast-ok: untyped python3-saml
         if request_id is not None:
-            cache.set_cache(
-                key=f"{_SAML_AUTHN_REQUEST_CACHE_PREFIX}:{request_id}",
+            await cache.async_set_cache(
+                key=_authn_request_key(request_id, debug=relay_state == SAML_DEBUG_RELAY_STATE),
                 value="1",
-                ttl=_SAML_AUTHN_REQUEST_TTL_SECONDS,
+                ttl=SAML_AUTHN_REQUEST_TTL_SECONDS,
             )
             secure: Final = SAMLAuthHandler._is_https(request)
             response.set_cookie(
                 key=_SAML_AUTHN_STATE_COOKIE,
                 value=request_id,
-                max_age=_SAML_AUTHN_REQUEST_TTL_SECONDS,
+                max_age=SAML_AUTHN_REQUEST_TTL_SECONDS,
                 httponly=True,
                 secure=secure,
                 samesite="none" if secure else "lax",
@@ -310,7 +328,9 @@ class SAMLAuthHandler:
         return dict(parse_qsl(body.decode("utf-8", "replace")))
 
     @staticmethod
-    async def handle_acs(request: Request, cache: DualCache, post_data: dict[str, str]) -> CustomOpenID:
+    async def handle_acs(
+        request: Request, cache: DualCache, post_data: Mapping[str, str], *, require_sp_initiated: bool = False
+    ) -> tuple[CustomOpenID, SSOIdentityAssertion | None] | SAMLDebugIdentity:
         auth: Final = await SAMLAuthHandler._build_auth(request, cache, post_data=post_data)
         browser_request_id: Final = request.cookies.get(_SAML_AUTHN_STATE_COOKIE)
         try:
@@ -329,8 +349,64 @@ class SAMLAuthHandler:
                 detail=f"SAML authentication failed: {reason or ', '.join(errors)}",
             )
 
-        await SAMLAuthHandler._enforce_response_binding(auth, cache, browser_request_id)
-        return SAMLAuthHandler._result_from_auth(auth)
+        debug: Final = post_data.get("RelayState") == SAML_DEBUG_RELAY_STATE
+        if (require_sp_initiated or debug) and SAMLAuthHandler._response_in_response_to(auth) is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Debug sign-in must start from the debugger."
+                if debug
+                else "CLI/Claude Code sign-in must start from the CLI.",
+            )
+        await SAMLAuthHandler._enforce_response_binding(auth, cache, browser_request_id, debug=debug)
+        attributes: Final = cast(dict[str, list[str]], auth.get_attributes())  # cast-ok: untyped python3-saml
+        name_id: Final = cast(str | None, auth.get_nameid())  # cast-ok: untyped python3-saml
+        user: Final = SAMLAuthHandler._map_attributes(attributes, name_id)
+        if debug:
+            return SAMLDebugIdentity(user.model_dump(mode="json", exclude_none=True), attributes)
+        return user, SAMLAuthHandler._retained_assertion(auth)
+
+    @staticmethod
+    def _retained_assertion(auth: "OneLogin_Saml2_Auth") -> SSOIdentityAssertion | None:
+        """The one signed ``<saml:Assertion>`` the validated response carried, serialized on its own
+        so its enveloped signature still verifies at the IdP's token endpoint. Retention is optional
+        egress material, so a failure here is logged and the validated login goes on without it."""
+        try:
+            return SAMLAuthHandler._parse_retained_assertion(auth)
+        except Exception as e:  # noqa: BLE001 - lxml and python3-saml expose no common base; capture must not block login
+            verbose_proxy_logger.warning(
+                "SAML login validated but its assertion could not be retained for oauth2_id_jag MCP servers: %s", e
+            )
+            return None
+
+    @staticmethod
+    def _parse_retained_assertion(auth: "OneLogin_Saml2_Auth") -> SSOIdentityAssertion | None:
+        xml: Final = cast(bytes | None, auth.get_last_response_xml())  # cast-ok: untyped python3-saml
+        if not xml:
+            verbose_proxy_logger.warning(
+                "SAML login validated but the response XML was not retained, so this user has no identity "
+                "assertion for oauth2_id_jag MCP servers."
+            )
+            return None
+        root: Final = OneLogin_Saml2_XML.to_etree(xml)
+        assertions: Final = OneLogin_Saml2_XML.query(root, "//saml:Assertion")
+        if len(assertions) != 1:
+            encrypted: Final = OneLogin_Saml2_XML.query(root, "//saml:EncryptedAssertion")
+            verbose_proxy_logger.warning(
+                "SAML login validated but the response carried %d plaintext saml:Assertion elements and %d "
+                "saml:EncryptedAssertion elements, so no identity assertion was retained for oauth2_id_jag MCP "
+                "servers. Those servers need exactly one signed, unencrypted assertion from the IdP.",
+                len(assertions),
+                len(encrypted),
+            )
+            return None
+        issuers: Final = OneLogin_Saml2_XML.query(assertions[0], "./saml:Issuer")
+        issuer: Final = cast(str | None, issuers[0].text) if issuers else None  # cast-ok: untyped python3-saml
+        not_on_or_after: Final = auth.get_last_assertion_not_on_or_after()
+        return assertion_from_saml_login(
+            assertion_xml=cast(bytes, OneLogin_Saml2_XML.to_string(assertions[0], encoding="utf-8")),  # cast-ok: saml
+            not_on_or_after=not_on_or_after if isinstance(not_on_or_after, int) else None,
+            issuer=issuer,
+        )
 
     @staticmethod
     def _replay_guard_ttl(auth: "OneLogin_Saml2_Auth") -> int:
@@ -367,12 +443,14 @@ class SAMLAuthHandler:
         auth: "OneLogin_Saml2_Auth",
         cache: DualCache,
         browser_request_id: str | None,
+        *,
+        debug: bool = False,
     ) -> None:
         in_response_to: Final = SAMLAuthHandler._response_in_response_to(auth)
 
         if in_response_to is not None:
-            authn_key: Final = f"{_SAML_AUTHN_REQUEST_CACHE_PREFIX}:{in_response_to}"
-            if cache.get_cache(key=authn_key) is None:
+            authn_key: Final = _authn_request_key(in_response_to, debug=debug)
+            if await cache.async_get_cache(key=authn_key) is None:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="SAML response references an unknown or already-used login request.",
@@ -418,10 +496,7 @@ class SAMLAuthHandler:
             )
 
     @staticmethod
-    def _result_from_auth(auth: "OneLogin_Saml2_Auth") -> CustomOpenID:
-        attributes: Final = cast(dict[str, list[str]], auth.get_attributes())  # cast-ok: untyped python3-saml
-        name_id: Final = cast(str | None, auth.get_nameid())  # cast-ok: untyped python3-saml
-
+    def _map_attributes(attributes: Mapping[str, Sequence[str]], name_id: str | None) -> CustomOpenID:
         email = SAMLAuthHandler._attribute_value(attributes, "SAML_ATTRIBUTE_EMAIL", _EMAIL_ATTRIBUTE_CANDIDATES)
         if email is None and name_id is not None and "@" in name_id:
             email = name_id
@@ -481,7 +556,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_value(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> str | None:
@@ -490,7 +565,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_values(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> list[str]:
