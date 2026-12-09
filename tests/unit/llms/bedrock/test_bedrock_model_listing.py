@@ -271,10 +271,22 @@ def test_configured_endpoint_without_the_list_routes_falls_back_to_the_regional_
         lambda request: httpx.Response(200, text="<html>batch gateway</html>"),
         lambda request: httpx.Response(200, json={"message": "ok"}),
         lambda request: httpx.Response(200, json={"modelSummaries": [], "inferenceProfileSummaries": []}),
+        lambda request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b'{"modelSummaries": []}'),
         _refuse_connection,
         _time_out,
     ],
-    ids=["401", "403", "429", "503", "not-json", "json-without-models", "empty-lists", "connection-refused", "timeout"],
+    ids=[
+        "401",
+        "403",
+        "429",
+        "503",
+        "not-json",
+        "json-without-models",
+        "empty-lists",
+        "broken-gzip",
+        "connection-refused",
+        "timeout",
+    ],
 )
 def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_host(
     endpoint_answer: Callable[[httpx.Request], httpx.Response], caplog: pytest.LogCaptureFixture
