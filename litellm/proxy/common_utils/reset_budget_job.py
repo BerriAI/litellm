@@ -40,7 +40,12 @@ from litellm.litellm_core_utils.duration_parser import (
     rolled_budget_window_start,
 )
 from litellm.models.budget import active_rollover_credit
-from litellm.models.budget_schedule import SCHEDULE_PERIOD_RETENTION, SCHEDULE_PREFIX, is_scheduled_duration
+from litellm.models.budget_schedule import (
+    SCHEDULE_PERIOD_RETENTION,
+    SCHEDULE_PREFIX,
+    BudgetSchedule,
+    is_scheduled_duration,
+)
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
     LiteLLM_BudgetTableFull,
@@ -54,6 +59,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
     compute_budget_reset_at,
     get_budget_reset_settings,
+    get_budget_window_reset_fields,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_window_spend_writer import (
@@ -706,6 +712,21 @@ class _WindowReset:
     budget_duration: str
     window_start: datetime | None
     counter: tuple[str, float] | None = None
+
+
+def _moved_schedule_bounds(window: Mapping[str, object], now: datetime) -> _WindowReset | None:
+    """A scheduled window's saved bounds only describe it, so they follow the schedule and its spend is left alone.
+
+    Each period has its own counter and spend row, which is why nothing is reset here."""
+    duration: Final = str(window["budget_duration"])
+    if BudgetSchedule.from_label(duration) is None:
+        return None
+    bounds: Final = get_budget_window_reset_fields(duration, now=_as_utc(now))
+    if all(window.get(field) == value for field, value in bounds.items()):
+        return None
+    return _WindowReset(
+        datetime.fromisoformat(bounds["reset_at"]), duration, datetime.fromisoformat(bounds["window_start"])
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2106,6 +2127,8 @@ class ResetBudgetJob:
         reset_settings: BudgetResetSettings,
         planned_counters: dict[str, float] | None = None,  # mutable-ok: ordered per-attempt keyed fold
     ) -> _WindowReset | None:
+        if is_scheduled_duration(window.get("budget_duration")):
+            return _moved_schedule_bounds(window, now)
         next_reset_at: Final = ResetBudgetJob._next_window_reset(window, now, reset_settings)
         if next_reset_at is None:
             return None
@@ -2137,8 +2160,6 @@ class ResetBudgetJob:
         reset_at_str: Final = window.get("reset_at")
         budget_duration: Final = window.get("budget_duration")
         if not isinstance(reset_at_str, str) or not reset_at_str or not isinstance(budget_duration, str):
-            return None
-        if is_scheduled_duration(budget_duration):
             return None
         saved_reset_at: Final = datetime.fromisoformat(reset_at_str.replace("Z", "+00:00"))
         if _as_utc(saved_reset_at) > _as_utc(now):
@@ -2332,7 +2353,10 @@ class ResetBudgetJob:
         spend_windows: Final = tuple(
             (reset.budget_duration, reset.window_start)
             for reset in resets
-            if source.counters is not None and reset is not None and reset.window_start is not None
+            if source.counters is not None
+            and reset is not None
+            and reset.window_start is not None
+            and not is_scheduled_duration(reset.budget_duration)
         )
         async with self.prisma_client.tx() as tx_ctx:
             transaction: Final = cast("BudgetLimitsTransaction", tx_ctx)  # cast-ok: Prisma raw transaction queries

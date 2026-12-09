@@ -204,7 +204,7 @@ def test_new_window_keeps_scheduled_start_once_reset_time_passed(duration: str) 
         ),
         (
             datetime(2026, 11, 27, 13, 0, tzinfo=timezone.utc),
-            {"reset_at": "2026-11-30T07:00:00+00:00", "window_start": "2026-11-30T07:00:00+00:00"},
+            {"reset_at": "2026-11-30T12:00:00+00:00", "window_start": "2026-11-30T07:00:00+00:00"},
         ),
     ],
     ids=["inside_the_period", "after_friday_waits_for_monday"],

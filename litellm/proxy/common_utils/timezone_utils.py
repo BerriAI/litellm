@@ -120,12 +120,14 @@ def get_budget_window_reset_fields(
 
 
 def _scheduled_window_reset_fields(schedule: BudgetSchedule, now: datetime) -> Mapping[str, str]:
-    period: Final = schedule.period_at(now)
-    if period is None:
-        opens_at: Final = schedule.next_start(now).isoformat()
-        return MappingProxyType({"reset_at": opens_at, "window_start": opens_at})
-    start, end = period
+    """The bounds of the period open at `now`, or of the next one to open."""
+    start, end = schedule.period_at(now) or _next_period(schedule, now)
     return MappingProxyType({"reset_at": end.isoformat(), "window_start": start.isoformat()})
+
+
+def _next_period(schedule: BudgetSchedule, now: datetime) -> tuple[datetime, datetime]:
+    start: Final = schedule.next_start(now)
+    return schedule.period_at(start) or (start, start)
 
 
 def keeps_budget_reset(requested_duration: str, stored_duration: str | None, stored_reset_at: datetime | None) -> bool:

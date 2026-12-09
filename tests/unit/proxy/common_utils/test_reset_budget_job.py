@@ -117,23 +117,49 @@ async def test_annual_window_reset_waits_for_the_saved_instant(reset_at: str, no
     assert window["reset_at"] == reset_at
 
 
+_AFTERNOON: Final = "sched:Europe/Berlin:mon,tue,wed,thu,fri:13:00-18:00"
+_AFTERNOON_COUNTER: Final = f"spend:team:t:window:{_AFTERNOON}@2026-11-25T12:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "now, saved, moved_to",
+    [
+        (
+            datetime(2026, 11, 25, 12, 7),
+            {"reset_at": "2026-11-25T12:00:00+00:00", "window_start": "2026-11-25T12:00:00+00:00"},
+            (datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)),
+        ),
+        (
+            datetime(2026, 11, 25, 17, 7),
+            {"reset_at": "2026-11-25T17:00:00+00:00", "window_start": "2026-11-25T12:00:00+00:00"},
+            (datetime(2026, 11, 26, 17, 0, tzinfo=timezone.utc), datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)),
+        ),
+        (
+            datetime(2026, 11, 25, 12, 7),
+            {"reset_at": "2026-11-25T17:00:00+00:00", "window_start": "2026-11-25T12:00:00+00:00"},
+            None,
+        ),
+    ],
+    ids=["period_opened", "period_closed", "bounds_already_current"],
+)
 @pytest.mark.asyncio
-async def test_sweep_never_resets_a_scheduled_window_counter() -> None:
+async def test_sweep_moves_scheduled_window_bounds_without_touching_spend(
+    now: datetime, saved: dict[str, str], moved_to: tuple[datetime, datetime] | None
+) -> None:
     """A late sweep would wipe spend the new period already accrued, so scheduled windows roll by counter name."""
-    label: Final = "sched:Europe/Berlin:mon,tue,wed,thu,fri:13:00-18:00"
-    counter: Final = f"spend:team:t:window:{label}@2026-11-25T12:00:00+00:00"
-    counters: Final = FakeSpendCounters(redis={counter: 4.0}, memory={counter: 4.0})
-    window: Final = {"budget_duration": label, "reset_at": "2026-11-25T12:00:00+00:00", "max_budget": 10.0}
+    counters: Final = FakeSpendCounters(redis={_AFTERNOON_COUNTER: 4.0}, memory={_AFTERNOON_COUNTER: 4.0})
     plan: Final = await ResetBudgetJob._prepare_window_reset(
-        window,
-        counter,
+        {"budget_duration": _AFTERNOON, "max_budget": 10.0, **saved},
+        _AFTERNOON_COUNTER,
         counters.store(),
-        datetime(2026, 11, 25, 12, 7),
+        now,
         BudgetResetSettings(timezone="Europe/Berlin"),
     )
 
-    assert plan is None
-    assert counters.redis == counters.memory == {counter: 4.0}
+    assert (None if plan is None else (plan.next_reset_at, plan.window_start, plan.counter)) == (
+        None if moved_to is None else (*moved_to, None)
+    )
+    assert counters.redis == counters.memory == {_AFTERNOON_COUNTER: 4.0}
 
 
 class _WindowSpendTable:
