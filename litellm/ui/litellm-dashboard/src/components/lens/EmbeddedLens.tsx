@@ -42,6 +42,7 @@ const workspaceParameters = [
   "span_tab",
   "experience",
   "demo",
+  "demo_view",
   "prompt",
   "prompt_version",
   "prompt_view",
