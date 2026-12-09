@@ -3196,6 +3196,12 @@ def test_forcing_web_search_forces_the_hosted_search_tool_it_is_sent_as(web_sear
     assert forced_lookup["tool_choice"] == {"type": "function", "name": "lookup"}
 
 
+def test_forcing_a_client_tool_named_web_search_keeps_its_function_tool_choice():
+    client_search: Final = {**LOOKUP_TOOL, "name": "web_search"}
+    kwargs: Final = _translate(False, tools=[client_search], tool_choice={"type": "tool", "name": "web_search"})
+    assert kwargs["tool_choice"] == {"type": "function", "name": "web_search"}
+
+
 @pytest.mark.parametrize("allowed_callers", [["code_execution_20250825"], ["direct", "code_execution_20250825"]])
 def test_allowed_callers_answers_400_unless_drop_params_drops_it(allowed_callers: List[str]):
     tools: Final = [{**LOOKUP_TOOL, "allowed_callers": allowed_callers}]

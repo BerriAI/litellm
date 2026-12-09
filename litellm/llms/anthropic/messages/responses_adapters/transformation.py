@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     requested_reasoning_effort_or,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.messages.adapters.transformation import is_anthropic_web_search_tool
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
 from litellm.llms.anthropic.messages.deferred_tools import (
     DeferredToolsMode,
@@ -140,7 +141,9 @@ def _web_search_tool(tool: Mapping[str, object]) -> dict[str, object]:  # mutabl
 
 
 def _forced_tool_choice(name: str, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
-    web_search: Final = next((tool for tool in tools if tool.get("name") == name and _is_web_search_tool(tool)), None)
+    web_search: Final = next(
+        (tool for tool in tools if tool.get("name") == name and is_anthropic_web_search_tool(tool)), None
+    )
     if web_search is None:
         return {"type": "function", "name": name}
     return {"type": _web_search_tool(web_search)["type"]}
