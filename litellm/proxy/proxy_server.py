@@ -5970,6 +5970,7 @@ class ProxyConfig:
         self._last_cleanup_schedule_attempt: tuple[object, ...] | None = None
         self._cleanup_reschedule_failed: bool = False
         self._warned_db_mcp_stdio_flag_ignored: bool = False
+        self._warned_db_google_executable_keys: frozenset[str] = frozenset()
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
@@ -8278,6 +8279,24 @@ class ProxyConfig:
 
     _encrypt_env_variables = encrypt_env_variables
 
+    _GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR: Final = "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+    _ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR: Final = "LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS"
+    _DB_GOOGLE_EXECUTABLE_BLOCKED_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            _GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR,
+            _ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR,
+        }
+    )
+
+    @classmethod
+    def _is_blocked_db_google_executable_key(cls, key: str) -> bool:
+        normalized: Final = key.upper()
+        if normalized == cls._ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR:
+            return True
+        if str_to_bool(os.getenv(cls._ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR)) is True:
+            return False
+        return normalized in cls._DB_GOOGLE_EXECUTABLE_BLOCKED_KEYS
+
     def decrypt_and_set_db_env_variables(
         self, environment_variables: dict, return_original_value: bool = False
     ) -> dict[str, object]:
@@ -8301,7 +8320,18 @@ class ProxyConfig:
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
                 if decrypted_value is not None:
-                    os.environ[k] = decrypted_value
+                    if isinstance(k, str) and self._is_blocked_db_google_executable_key(k):
+                        normalized_key = k.upper()
+                        if normalized_key not in self._warned_db_google_executable_keys:
+                            verbose_proxy_logger.warning(
+                                "Ignoring %s stored in the database. Set it in the proxy's environment instead",
+                                normalized_key,
+                            )
+                            self._warned_db_google_executable_keys = self._warned_db_google_executable_keys | {
+                                normalized_key
+                            }
+                    else:
+                        os.environ[k] = decrypted_value
                     decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
@@ -8831,10 +8861,11 @@ class ProxyConfig:
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
         row: Final = _as_settings_mapping(value)
-        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
-            self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        decrypted_raw: Final = self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        appliable: Final = _ENVIRONMENT_VALUES.validate_python(
+            {key: stored for key, stored in decrypted_raw.items() if not self._is_blocked_db_google_executable_key(key)}
         )
-        applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
+        applied: Final = {**appliable, **{key.upper(): decrypted_value for key, decrypted_value in appliable.items()}}
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:

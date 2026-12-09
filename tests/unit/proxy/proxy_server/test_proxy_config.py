@@ -6811,3 +6811,78 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+_GOOGLE_EXEC_OPT_IN: Final = "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+_GOOGLE_EXEC_SALT: Final = "proxy-config-test-salt"
+
+
+@pytest.mark.parametrize("stored_key", [_GOOGLE_EXEC_OPT_IN, _GOOGLE_EXEC_OPT_IN.lower()])
+def test_decrypt_and_set_db_env_variables_blocks_google_executable_opt_in_by_default(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _GOOGLE_EXEC_SALT)
+    monkeypatch.delenv(_GOOGLE_EXEC_OPT_IN, raising=False)
+    monkeypatch.delenv(stored_key, raising=False)
+    monkeypatch.delenv("KEY_X", raising=False)
+    returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+        {stored_key: encrypt_value_helper("1"), "KEY_X": encrypt_value_helper("x")}
+    )
+    assert returned == {stored_key: "1", "KEY_X": "x"}
+    assert os.environ.get("KEY_X") == "x"
+    assert os.environ.get(stored_key) is None
+    assert os.environ.get(_GOOGLE_EXEC_OPT_IN) is None
+
+
+def test_decrypt_and_set_db_env_variables_warns_once_for_google_executable_opt_in(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _GOOGLE_EXEC_SALT)
+    monkeypatch.delenv(_GOOGLE_EXEC_OPT_IN, raising=False)
+    pc: Final = ProxyConfig()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            pc._decrypt_and_set_db_env_variables({_GOOGLE_EXEC_OPT_IN: encrypt_value_helper("1")})
+    assert sum(f"Ignoring {_GOOGLE_EXEC_OPT_IN} stored in the database" in m for m in caplog.messages) == 1
+
+
+def test_decrypt_and_set_db_env_variables_preserves_operator_google_executable_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _GOOGLE_EXEC_SALT)
+    monkeypatch.setenv(_GOOGLE_EXEC_OPT_IN, "1")
+    ProxyConfig()._decrypt_and_set_db_env_variables({_GOOGLE_EXEC_OPT_IN: encrypt_value_helper("0")})
+    assert os.environ[_GOOGLE_EXEC_OPT_IN] == "1"
+
+
+def test_load_environment_variables_allows_google_executable_opt_in_from_config_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(_GOOGLE_EXEC_OPT_IN, raising=False)
+    ProxyConfig()._load_environment_variables({"environment_variables": {_GOOGLE_EXEC_OPT_IN: "1"}})
+    assert os.environ.get(_GOOGLE_EXEC_OPT_IN) == "1"
+
+
+def test_decrypt_and_set_db_env_variables_allows_google_executable_opt_in_when_explicitly_enabled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _GOOGLE_EXEC_SALT)
+    monkeypatch.delenv(_GOOGLE_EXEC_OPT_IN, raising=False)
+    monkeypatch.setenv("LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS", "true")
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+            {
+                _GOOGLE_EXEC_OPT_IN: encrypt_value_helper("1"),
+                "LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS": encrypt_value_helper("false"),
+            }
+        )
+    assert returned == {
+        _GOOGLE_EXEC_OPT_IN: "1",
+        "LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS": "false",
+    }
+    assert os.environ.get(_GOOGLE_EXEC_OPT_IN) == "1"
+    assert os.environ.get("LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS") == "true"
+    assert any(
+        "Ignoring LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS stored in the database" in m for m in caplog.messages
+    )
+    assert not any(f"Ignoring {_GOOGLE_EXEC_OPT_IN} stored in the database" in m for m in caplog.messages)
