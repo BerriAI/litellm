@@ -220,11 +220,15 @@ class InMemoryCache(BaseCache):
         self, cache_list: Iterable[tuple[str, object]], ttl: object = None, **kwargs: object
     ):
         replace_ttl: Final = kwargs.get("replace_ttl") is True
+        preserve_newer_response: Final = kwargs.get("preserve_newer_response") is True
         for cache_key, cache_value in cache_list:
-            if ttl is not None:
-                self.set_cache(key=cache_key, value=cache_value, ttl=ttl, replace_ttl=replace_ttl)
-            else:
-                self.set_cache(key=cache_key, value=cache_value)
+            self.set_cache(
+                key=cache_key,
+                value=cache_value,
+                ttl=ttl,
+                replace_ttl=replace_ttl,
+                preserve_newer_response=preserve_newer_response,
+            )
 
     async def async_set_cache_sadd(self, key: str, value: Sequence[object], ttl: float | None):
         """
