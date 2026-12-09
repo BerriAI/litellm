@@ -1421,7 +1421,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
         if history_tool_calls:
             extracted.inputs["tool_calls"] = history_tool_calls
-        if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
+        if (
+            not extracted.inputs.get("texts")
+            and not extracted.inputs.get("tool_calls")
+            and not extracted.inputs.get("images")
+        ):
             return data
         if scoped_structured_messages:
             extracted.inputs["structured_messages"] = scoped_structured_messages
@@ -1658,6 +1662,10 @@ class OpenAIResponsesHandler(BaseTranslation):
                             url = image_url.get("url")
                             if url:
                                 images_to_check.append(url)
+                    elif content_item.get("type") == "input_image":  # pyright: ignore[reportUnknownMemberType]  # response item is untyped dict
+                        input_image_url: object = content_item.get("image_url")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]  # response item is untyped dict
+                        if isinstance(input_image_url, str) and input_image_url:
+                            images_to_check.append(input_image_url)
 
     async def _apply_guardrail_responses_to_input(
         self,

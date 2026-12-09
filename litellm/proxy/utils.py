@@ -318,6 +318,7 @@ from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
+    inline_request_images,
     resolve_endpoint_translation,
 )
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
@@ -671,6 +672,26 @@ def _accepts_litellm_call_info(cb: CustomLogger) -> bool:
         sig: Final = inspect.signature(cb.async_post_call_response_headers_hook)
         _CALLBACK_ACCEPTS_CALL_INFO[key] = "litellm_call_info" in sig.parameters
     return _CALLBACK_ACCEPTS_CALL_INFO[key]
+
+
+def _image_inline_due(
+    callback: CustomGuardrail,
+    data: Mapping[str, object],
+    call_type: CallTypesLiteral,
+    pipeline_managed_pre_call: AbstractSet[str] = frozenset(),
+) -> bool:
+    if not routes_through_apply_guardrail(callback):
+        return False
+    is_mcp: Final = call_type in MCP_GUARDRAIL_CALL_TYPES
+    in_pre_call_pipeline: Final = bool(callback.guardrail_name and callback.guardrail_name in pipeline_managed_pre_call)
+    pre_call: Final = GuardrailEventHooks.pre_mcp_call if is_mcp else GuardrailEventHooks.pre_call
+    if not in_pre_call_pipeline and callback.should_run_guardrail(data=data, event_type=pre_call) is True:  # pyright: ignore[reportUnknownMemberType]  # the guardrail API leaves data untyped
+        return True
+    during_call: Final = GuardrailEventHooks.during_mcp_call if is_mcp else GuardrailEventHooks.during_call
+    return (
+        not callback.use_native_during_call_hook
+        and callback.should_run_guardrail(data=data, event_type=during_call) is True  # pyright: ignore[reportUnknownMemberType]  # the guardrail API leaves data untyped
+    )
 
 
 def _record_raising_guardrail(request_data: Mapping[str, object], callback: object) -> None:
@@ -3901,6 +3922,41 @@ class ProxyLogging:
             for callback in caps.resolved_callbacks
         )
 
+    async def _inline_request_images(
+        self,
+        data: dict[str, object],  # mutable-ok: request payload
+        call_type: CallTypesLiteral,
+    ) -> None:
+        pipeline_managed: Final = pipeline_managed_guardrail_names(data, "pre_call")
+        for callback in ProxyLogging.callback_capabilities().resolved_callbacks:
+            if not isinstance(callback, CustomGuardrail):
+                continue
+            if not _image_inline_due(callback, data, call_type, pipeline_managed):
+                continue
+            await self._inline_callback_images(callback, data, call_type)
+
+    async def _inline_callback_images(
+        self,
+        callback: CustomGuardrail,
+        data: dict[str, object],  # mutable-ok: request payload
+        call_type: CallTypesLiteral,
+    ) -> None:
+        started: Final = time.perf_counter()
+        try:
+            await inline_request_images(callback, data, call_type)
+        except Exception as e:
+            ProxyLogging._emit_guardrail_metrics(
+                guardrail_name=callback.guardrail_name or type(callback).__name__,
+                latency_seconds=time.perf_counter() - started,
+                status="error",
+                error_type=type(e).__name__,
+                hook_type="pre_call",
+            )
+            enrich_http_exception_with_guardrail_context(e, callback)
+            _record_raising_guardrail(data, callback)
+            self._process_guardrail_metadata(data)  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            raise
+
     # The actual implementation of the function
     @overload
     async def pre_call_hook(
@@ -3997,6 +4053,9 @@ class ProxyLogging:
                 prompt_version=parse_prompt_version(data.get("prompt_version", None)),
                 call_type=call_type,
             )
+
+        if not skip_guardrails:
+            await self._inline_request_images(data=data, call_type=call_type)  # pyright: ignore[reportUnknownArgumentType]  # data is the untyped request dict
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in
         # this hook has run, so a scan_raw_request guardrail's block/pass

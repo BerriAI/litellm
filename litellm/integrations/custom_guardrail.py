@@ -1173,6 +1173,14 @@ class CustomGuardrail(CustomLogger):
             if target is not self:
                 kwargs["guardrail_to_apply"] = self
             try:
+                if target is not self:
+                    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+                        inline_request_images,
+                    )
+
+                    await inline_request_images(
+                        self, kwargs, "completion" if call_type == CallTypes.completion else "acompletion"
+                    )
                 result: Final = await target.async_pre_call_hook(
                     user_api_key_dict=_user_api_key_auth_from_request(kwargs),
                     cache=dc,

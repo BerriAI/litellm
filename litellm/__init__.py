@@ -236,6 +236,7 @@ bedrock_session_name_fields: Optional[Sequence[str]] = None
 store_audit_logs: bool | None = None
 skip_system_message_in_guardrail: bool = False
 skip_tool_message_in_guardrail: bool = False
+content_filter_inline_remote_images: bool = True
 ### end of callbacks #############
 
 email: Optional[str] = (

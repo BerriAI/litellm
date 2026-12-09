@@ -9,7 +9,7 @@ import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -30,6 +30,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
+    inline_request_images,
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.policy_engine.pipeline_types import (
@@ -38,7 +39,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     PipelineStep,
     PipelineStepResult,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -392,6 +393,184 @@ def _name_step_that_ran(
     add_guardrail_to_applied_guardrails_header(request_data={metadata_key: bucket}, guardrail_name=guardrail_name)
 
 
+_ATTACHMENT_SCANNED_KEYS: Final = ("messages", "input")
+_PAYLOAD_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_PAYLOAD_LIST: Final = TypeAdapter(list[object])
+
+
+_CarryItem: TypeAlias = tuple[object, object, object, Callable[[object], None]]
+
+
+def _collect_inlined_replacements(
+    before: object, after: object
+) -> tuple[Mapping[str, str], Mapping[str, Mapping[str, object]]]:
+    from collections import deque
+
+    string_replacements: Final[dict[str, str]] = {}  # mutable-ok: populated by iterative walk
+    source_replacements: Final[dict[str, Mapping[str, object]]] = {}  # mutable-ok: populated by iterative walk
+    stack: Final[deque[tuple[object, object]]] = deque([(before, after)])  # mutable-ok: iterative walk stack
+    while stack:
+        cur_before, cur_after = stack.pop()
+        if cur_before == cur_after:
+            continue
+        if isinstance(cur_before, str) and isinstance(cur_after, str):
+            string_replacements[cur_before] = cur_after
+        elif isinstance(cur_before, Mapping) and isinstance(cur_after, Mapping):
+            old = _PAYLOAD_MAPPING.validate_python(cur_before)
+            new = _PAYLOAD_MAPPING.validate_python(cur_after)
+            old_url = old.get("url")
+            if old.get("type") == "url" and isinstance(old_url, str) and new.get("type") == "base64":
+                source_replacements[old_url] = new
+            else:
+                for key, new_val in new.items():
+                    if key in old and old[key] != new_val:
+                        stack.append((old[key], new_val))
+        elif isinstance(cur_before, list) and isinstance(cur_after, list):
+            olds = _PAYLOAD_LIST.validate_python(cur_before)
+            news = _PAYLOAD_LIST.validate_python(cur_after)
+            if len(olds) == len(news):
+                for old_item, new_item in zip(olds, news, strict=True):
+                    stack.append((old_item, new_item))
+    return MappingProxyType(string_replacements), MappingProxyType(source_replacements)
+
+
+def _rewrite_image_part(
+    mapping: Mapping[str, object],
+    string_replacements: Mapping[str, str],
+    source_replacements: Mapping[str, Mapping[str, object]],
+) -> Mapping[str, object] | None:
+    part_type: Final = mapping.get("type")
+    if part_type in ("image_url", "input_image"):
+        image_url: Final = mapping.get("image_url")
+        if isinstance(image_url, str) and image_url in string_replacements:
+            return {**mapping, "image_url": string_replacements[image_url]}
+        if isinstance(image_url, Mapping):
+            image_url_map: Final = _PAYLOAD_MAPPING.validate_python(image_url)
+            url: Final = image_url_map.get("url")
+            if isinstance(url, str) and url in string_replacements:
+                return {**mapping, "image_url": {**image_url_map, "url": string_replacements[url]}}
+    elif part_type == "image":
+        source: Final = mapping.get("source")
+        if isinstance(source, Mapping):
+            source_map: Final = _PAYLOAD_MAPPING.validate_python(source)
+            source_url: Final = source_map.get("url")
+            if source_map.get("type") == "url" and isinstance(source_url, str) and source_url in source_replacements:
+                return {**mapping, "source": dict(source_replacements[source_url])}
+    return None
+
+
+def _apply_inlined_replacements(
+    target: object,
+    string_replacements: Mapping[str, str],
+    source_replacements: Mapping[str, Mapping[str, object]],
+) -> object:
+    if not string_replacements and not source_replacements:
+        return target
+    from collections import deque
+    from functools import partial
+
+    root: Final[list[object]] = [target]  # mutable-ok: single-slot output cell for iterative rewrite
+    stack: Final[deque[tuple[object, Callable[[object], None]]]] = deque(  # mutable-ok: iterative worklist stack
+        [(target, partial(root.__setitem__, 0))]
+    )
+    while stack:
+        node, assign = stack.pop()
+        if isinstance(node, Mapping):
+            mapping = _PAYLOAD_MAPPING.validate_python(node)
+            rewritten = _rewrite_image_part(mapping, string_replacements, source_replacements)
+            if rewritten is not None:
+                assign(rewritten)
+            else:
+                rebuilt: dict[str, object] = dict(mapping)  # mutable-ok: populated by child worklist items
+                for key, val in mapping.items():
+                    stack.append((val, partial(rebuilt.__setitem__, key)))
+                assign(rebuilt)
+        elif isinstance(node, list):
+            items = _PAYLOAD_LIST.validate_python(node)
+            rebuilt_list: list[object] = list(items)  # mutable-ok: populated by child worklist items
+            for idx, item in enumerate(items):
+                stack.append((item, partial(rebuilt_list.__setitem__, idx)))
+            assign(rebuilt_list)
+        else:
+            assign(node)
+    return root[0]
+
+
+def _carry_scan_changes(before: object, after: object, target: object) -> object:
+    """Apply what a scan changed, from `before` to `after`, at the same place in `target`."""
+    from collections import deque
+    from functools import partial
+
+    root: Final[list[object]] = [target]  # mutable-ok: single-slot output cell for iterative merge
+    first: Final[_CarryItem] = (before, after, target, partial(root.__setitem__, 0))
+    stack: Final[deque[_CarryItem]] = deque([first])  # mutable-ok: iterative worklist stack
+    while stack:
+        cur_before, cur_after, cur_target, assign = stack.pop()
+        value: object
+        if cur_before == cur_after:
+            value = cur_target
+        elif cur_target == cur_before:
+            value = copy.deepcopy(cur_after)
+        elif isinstance(cur_before, Mapping) and isinstance(cur_after, Mapping) and isinstance(cur_target, Mapping):
+            old = _PAYLOAD_MAPPING.validate_python(cur_before)
+            new = _PAYLOAD_MAPPING.validate_python(cur_after)
+            current = _PAYLOAD_MAPPING.validate_python(cur_target)
+            merged: dict[str, object] = {  # mutable-ok: populated by child worklist items
+                key: val for key, val in current.items() if key not in old or key in new
+            }
+            for key, new_val in new.items():
+                if old.get(key) != new_val and (key in current or key not in old):
+                    if key in current:
+                        stack.append((old.get(key), new_val, current[key], partial(merged.__setitem__, key)))
+                    else:
+                        merged[key] = copy.deepcopy(new_val)
+            value = merged
+        elif isinstance(cur_before, list) and isinstance(cur_after, list) and isinstance(cur_target, list):
+            olds = _PAYLOAD_LIST.validate_python(cur_before)
+            news = _PAYLOAD_LIST.validate_python(cur_after)
+            currents = _PAYLOAD_LIST.validate_python(cur_target)
+            string_replacements, source_replacements = _collect_inlined_replacements(olds, news)
+            value = _apply_inlined_replacements(currents, string_replacements, source_replacements)
+        else:
+            value = cur_target
+        assign(value)
+    return root[0]
+
+
+def _carry_inlined_images(
+    before_scan: Mapping[str, object],
+    hook_input: Mapping[str, object],
+    data: dict[str, object],  # mutable-ok: the outgoing request the step's copy was taken from
+) -> None:
+    """A scan_raw_request step scans a copy of the request, so the images the scan downloaded
+    go into the outgoing request too, and the model reads the bytes the filter read."""
+    carried: Final = {
+        key: _carry_scan_changes(before, hook_input.get(key), data.get(key))
+        for key, before in before_scan.items()
+        if hook_input.get(key) is not before
+    }
+    data.update(carried)
+
+
+async def _inline_step_images(
+    callback: CustomGuardrail,
+    hook_input: dict[str, object],  # mutable-ok: the step's copy of the request, rewritten by the scan
+    data: dict[str, object],  # mutable-ok: the outgoing request the step's copy was taken from
+    call_type: CallTypesLiteral,
+    raw_request_snapshot: dict[str, object] | None = None,  # mutable-ok: request snapshot
+) -> None:
+    if not PipelineExecutor.supports_unified_execution(callback):
+        return
+    if not callback.should_run_guardrail(data=hook_input, event_type=GuardrailEventHooks.pre_call):  # pyright: ignore[reportUnknownMemberType]  # CustomGuardrail.should_run_guardrail has untyped data param
+        return
+    before_scan: Final = {key: hook_input.get(key) for key in _ATTACHMENT_SCANNED_KEYS}
+    await inline_request_images(callback, hook_input, call_type)
+    if hook_input is not data:
+        _carry_inlined_images(before_scan, hook_input, data)
+    if raw_request_snapshot is not None and hook_input is not raw_request_snapshot:
+        _carry_inlined_images(before_scan, hook_input, raw_request_snapshot)
+
+
 def _release_original_chunks(
     guardrail_name: str,
     reason: str,
@@ -467,6 +646,11 @@ class PipelineExecutor:
         working_data = data.copy()
         if "metadata" in working_data:
             working_data["metadata"] = working_data["metadata"].copy()
+        shared_snapshot: Final[dict[str, object] | None] = (  # mutable-ok: shared snapshot
+            dict(cast(Mapping[str, object], raw_request_snapshot))  # cast-ok: snapshot is str-keyed
+            if raw_request_snapshot is not None and raw_request_snapshot is data
+            else raw_request_snapshot
+        )
 
         for i, step in enumerate(steps):
             start_time = time.perf_counter()
@@ -483,7 +667,7 @@ class PipelineExecutor:
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
                 metadata_key=metadata_key,
-                raw_request_snapshot=raw_request_snapshot,
+                raw_request_snapshot=shared_snapshot,
                 streaming_chunks=streaming_chunks,
                 endpoint_translation=endpoint_translation,
                 stream_already_sent=stream_already_sent,
@@ -666,10 +850,13 @@ class PipelineExecutor:
         target: CustomLogger = callback
         use_unified: Final = PipelineExecutor.supports_unified_execution(callback)
         if use_unified and streaming_chunks is None:
-            hook_input["guardrail_to_apply"] = callback
             target = UnifiedLLMGuardrails()
 
         try:
+            if mode == "pre_call":
+                await _inline_step_images(callback, hook_input, data, call_type, raw_request_snapshot)  # pyright: ignore[reportArgumentType, reportUnknownArgumentType]  # request payload dicts and call_type are untyped here
+            if use_unified and streaming_chunks is None:
+                hook_input["guardrail_to_apply"] = callback
             if mode == "pre_call":
                 response = await _run_pre_call_hook(target, callback, data, hook_input, user_api_key_dict, call_type)
             elif mode == "post_call" and streaming_chunks is not None:

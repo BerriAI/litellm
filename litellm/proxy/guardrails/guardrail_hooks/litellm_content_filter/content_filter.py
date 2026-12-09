@@ -18,12 +18,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from re import Pattern
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, cast
 
 import yaml
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
+import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
@@ -33,6 +35,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_images
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
 from litellm.proxy.guardrails.content_filter_data import (
@@ -43,6 +46,7 @@ from litellm.proxy.guardrails.content_filter_data import (
 )
 from litellm.types.utils import (
     CallTypes,
+    CallTypesLiteral,
     Delta,
     Function,
     GenericGuardrailAPIInputs,
@@ -84,6 +88,15 @@ from .competitor_intent import (
 from .patterns import PATTERN_EXTRA_CONFIG, PATTERN_STREAMING_HOLDBACK_CHARS, get_compiled_pattern
 
 MAX_KEYWORD_VALUE_GAP_WORDS: Final = 1
+_INLINED_IMAGE_PART_TYPE: Final = MappingProxyType(
+    {
+        CallTypes.completion.value: "image_url",
+        CallTypes.acompletion.value: "image_url",
+        CallTypes.anthropic_messages.value: "image",
+        CallTypes.aresponses.value: frozenset({"image_url", "input_image"}),
+        CallTypes.responses.value: frozenset({"image_url", "input_image"}),
+    }
+)
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
 _StreamItemT = TypeVar("_StreamItemT")
 _JSON_ENTRIES: Final = TypeAdapter(list[object])
@@ -1651,6 +1664,26 @@ class ContentFilterGuardrail(CustomGuardrail):
         """
         redaction_tag: Final = self.pattern_redaction_format.format(pattern_name=pattern_name.upper())
         return redaction_tag
+
+    async def async_inline_request_images(
+        self,
+        data: dict[str, object],  # mutable-ok: the pre_call stage hands over the request body to be rewritten
+        call_type: CallTypesLiteral,
+    ) -> None:
+        """Give `image_model` and the target one download of each remote image, so both read the same bytes."""
+        part_type: Final = _INLINED_IMAGE_PART_TYPE.get(call_type)
+        if (
+            litellm.content_filter_inline_remote_images is False
+            or part_type is None
+            or not (self.image_model and self.llm_router)
+        ):
+            return
+        key: Final = "messages" if data.get("messages") else "input"
+        items: Final = data.get(key)
+        if not isinstance(items, list):
+            return
+        inlined: Final = await async_inline_remote_images(items, part_type)  # pyright: ignore[reportUnknownArgumentType]  # request items are untyped JSON
+        data[key] = inlined  # rebind-ok: the pre_call stage rewrites the request body
 
     async def _process_images(self, images: list[str], detections: list[ContentFilterDetection]) -> None:
         """
