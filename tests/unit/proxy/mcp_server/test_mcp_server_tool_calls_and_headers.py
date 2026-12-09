@@ -10877,6 +10877,7 @@ class TestPreemptive401ModeAware:
         return {"type": "http", "method": "POST", "path": f"/mcp/{alias}", "headers": []}
 
     async def _run(self, server, oauth2_headers, has_stored_token: bool):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
         from litellm.proxy.mcp_server import server as server_module
 
         with (
@@ -10897,7 +10898,13 @@ class TestPreemptive401ModeAware:
                 mcp_servers=[server.alias],
                 oauth2_headers=oauth2_headers,
                 mcp_server_auth_headers=None,
-                user_api_key_auth=UserAPIKeyAuth(api_key="sk-litellm-virtual-key"),
+                user_api_key_auth=UserAPIKeyAuth(
+                    api_key="sk-litellm-virtual-key",
+                    object_permission=LiteLLM_ObjectPermissionTable(
+                        object_permission_id="test-perm",
+                        mcp_servers=[server.server_id],
+                    ),
+                ),
                 client_ip=None,
             )
 

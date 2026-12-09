@@ -342,6 +342,7 @@ pub(crate) enum HostCallResponse {
     /// host reports when it ends (`deferred`), with its tokens.
     Served {
         total_tokens: u64,
+        cached_tokens: u64,
         blocked: Option<Blocked>,
         deferred: bool,
         tracks_usage: Option<bool>,
@@ -888,18 +889,26 @@ impl RouterHost for PythonRouterHost {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
         };
-        let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
-            HostCallResponse::Attempt(result) => (result, None, false, None),
+        let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
+            HostCallResponse::Attempt(result) => (result, 0, None, false, None),
             HostCallResponse::Served {
                 total_tokens,
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
-            } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+            } => (
+                Ok(total_tokens),
+                cached_tokens,
+                blocked,
+                deferred,
+                tracks_usage,
+            ),
             _ => unreachable!("{CHECKED}"),
         };
         result
             .map(|total_tokens| Served {
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
