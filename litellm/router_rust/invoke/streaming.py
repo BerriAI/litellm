@@ -1499,7 +1499,9 @@ class FallbackAwareAnthropicMessagesStream:
 
     async def __anext__(self) -> bytes:
         frame: Final = await self._async_generator.__anext__()
-        self.read_provider_frame = self.read_provider_frame or frame != STREAM_SSE_KEEPALIVE_PING_BYTES
+        self.read_provider_frame = self.read_provider_frame or not (
+            frame == STREAM_SSE_KEEPALIVE_PING_BYTES or _is_keepalive_frame(frame)
+        )
         return frame
 
     async def aclose(self) -> None:

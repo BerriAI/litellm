@@ -16532,6 +16532,8 @@ class TestDetachedStreamFailureHook:
         [
             pytest.param([b"event: message_start\n\n"], [], id="the hook holds a provider frame the stream bills"),
             pytest.param([STREAM_SSE_KEEPALIVE_PING_BYTES], [499], id="the hook holds only a keepalive ping"),
+            pytest.param([b"event: ping\ndata: {}\n\n"], [499], id="the hook holds only a provider ping"),
+            pytest.param([b": keepalive\n\n"], [499], id="the hook holds only an SSE comment"),
             pytest.param([], [499], id="the provider sent nothing"),
         ],
     )
@@ -16570,8 +16572,15 @@ class TestDetachedStreamFailureHook:
         assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider_frames", "success_logged", "reported_statuses"),
+        [
+            pytest.param([b"event: message_start\n\n"], ["billed at close"], [], id="a provider frame is held"),
+            pytest.param([], [], [499], id="the provider sent nothing"),
+        ],
+    )
     async def test_client_leaving_while_a_guardrail_holds_the_first_frame_logs_the_success_the_stream_parks_on_close(
-        self,
+        self, provider_frames: list[bytes], success_logged: list[str], reported_statuses: list[int]
     ):
         recorder: Final = _FailureHookRecorder()
         hook_is_holding: Final = asyncio.Event()
@@ -16581,7 +16590,8 @@ class TestDetachedStreamFailureHook:
             success_logs.append(parked)
 
         async def provider() -> AsyncGenerator[bytes, None]:
-            yield b"event: message_start\n\n"
+            for frame in provider_frames:
+                yield frame
             hook_is_holding.set()
             await asyncio.Event().wait()
 
@@ -16610,7 +16620,8 @@ class TestDetachedStreamFailureHook:
             await first_chunk
         await asyncio.sleep(0)
 
-        assert (success_logs, recorder.calls) == (["billed at close"], [])
+        assert success_logs == success_logged
+        assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
