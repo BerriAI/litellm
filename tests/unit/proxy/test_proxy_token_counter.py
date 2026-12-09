@@ -9870,13 +9870,28 @@ def _tool_drop_router() -> Router:
         model_list=[
             {
                 "model_name": model_name,
-                "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True},
+                "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True, **params},
             }
-            for model_name, model in (
-                ("r1-converse", "bedrock/us.deepseek.r1-v1:0"),
-                ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0"),
-                ("ollama-llama", "ollama/llama3.2"),
-                ("lemonade-model", "lemonade/some-model"),
+            for model_name, model, params in (
+                ("r1-converse", "bedrock/us.deepseek.r1-v1:0", {}),
+                ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0", {}),
+                (
+                    "r1-reasoning-off",
+                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                    {"reasoning_effort": "none"},
+                ),
+                (
+                    "r1-profile",
+                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                    {"model_id": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/r1"},
+                ),
+                (
+                    "r1-reasoning-off-dropped-top-k",
+                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                    {"reasoning_effort": "none", "top_k": 5, "additional_drop_params": ["top_k"]},
+                ),
+                ("ollama-llama", "ollama/llama3.2", {}),
+                ("lemonade-model", "lemonade/some-model", {}),
             )
         ]
     )
@@ -9988,6 +10003,19 @@ _ROUTE_COUNTS: Final = MappingProxyType({"utils": _utils_count, "anthropic": _an
             for route in ("utils", "anthropic", "responses")
         ),
         pytest.param("utils", "lemonade-model", {}, True, id="utils_provider_without_a_params_list_keeps_tools"),
+        *(
+            pytest.param(route, "r1-reasoning-off", {}, True, id=f"{route}_deployment_reasoning_off")
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param(
+            "utils", "r1-reasoning-off", {"reasoning_effort": "high"}, False, id="utils_request_reasoning_overrides"
+        ),
+        pytest.param(
+            "utils", "r1-profile", {"reasoning_effort": "none"}, False, id="utils_deployment_model_id_needs_converse"
+        ),
+        pytest.param(
+            "utils", "r1-reasoning-off-dropped-top-k", {}, True, id="utils_deployment_drops_its_converse_only_param"
+        ),
     ),
 )
 async def test_count_routes_keep_tools_exactly_when_inference_sends_them_under_drop_params(

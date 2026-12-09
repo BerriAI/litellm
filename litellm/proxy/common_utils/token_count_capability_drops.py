@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_without_anthropic_pdf_documents,
     messages_without_pdf_file_parts,
 )
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.main import pdf_input_unreadable, pdf_only_request_error
 from litellm.responses.litellm_completion_transformation.count_request import COUNTED_CHAT_PARAMS
@@ -31,7 +32,7 @@ class DroppingCompletionTarget:
     custom_llm_provider: str
     model_info: Mapping[str, object] | None
     base_model: str | None
-    allowed_openai_params: object
+    litellm_params: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +137,11 @@ def dropped_tool_params(target: DroppingCompletionTarget | None, sent_params: Ma
         TOOL_PARAMS
         - prompt_tools
         - supported_chat_params(
-            target.model, target.custom_llm_provider, target.base_model, sent_params, target.allowed_openai_params
+            target.model,
+            target.custom_llm_provider,
+            target.base_model,
+            {**target.litellm_params, **sent_params},
+            target.litellm_params.get("allowed_openai_params"),
+            tuple(drop_policy(target.litellm_params).additional_drop_params),
         )
     )

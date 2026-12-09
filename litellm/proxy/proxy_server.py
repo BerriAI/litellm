@@ -16940,9 +16940,7 @@ def _dropping_completion_target(
         custom_llm_provider=custom_llm_provider,
         model_info=deployment.get("model_info"),
         base_model=_inference_base_model(deployment, responses_request or {}),
-        allowed_openai_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python(
-            (count_deployment or {}).get("litellm_params") or {}
-        ).get("allowed_openai_params"),
+        litellm_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python((count_deployment or {}).get("litellm_params") or {}),
     )
 
 

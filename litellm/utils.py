@@ -6395,9 +6395,12 @@ def supported_chat_params(
     base_model: str | None,
     request_params: Mapping[str, object],
     allowed_openai_params: object,
+    additional_drop_params: Sequence[str] | None,
 ) -> frozenset[str]:
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, request_params, None) if custom_llm_provider == "bedrock" else None
+        _bedrock_route_for_request(model, request_params, additional_drop_params)
+        if custom_llm_provider == "bedrock"
+        else None
     )
     return frozenset(
         (
