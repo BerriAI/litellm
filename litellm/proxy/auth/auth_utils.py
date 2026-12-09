@@ -1394,8 +1394,13 @@ async def pre_db_read_auth_checks(
             detail=f"Access forbidden: IP address {passed_in_ip} not allowed.",
         )
 
-    # Check 4. Check if request route is an allowed route on the proxy
+    require_proxy_allowed_route(route)
+
+
+def require_proxy_allowed_route(route: str) -> None:
     if not RouteChecks.is_allowed_on_proxy(route):
+        from litellm.proxy.proxy_server import general_settings
+
         verbose_proxy_logger.error("Route %s not in allowed_routes=%s", route, general_settings["allowed_routes"])
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
