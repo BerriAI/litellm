@@ -18,6 +18,7 @@ from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_item
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
+    as_object_list,
     as_str_mapping,
     chunk_usage,
     finite_cost,
@@ -1988,22 +1989,30 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     ]
 
     provider_field_dicts: Final = tuple(
-        fields
+        typed_fields
         for chunk in provider_specific_chunks
         for fields in (chunk["choices"][0]["delta"]["provider_specific_fields"],)
-        if isinstance(fields, dict)
+        if isinstance(fields, dict) and (typed_fields := as_str_mapping(fields)) is not None
     )
     streamed_citations: Final = tuple(
         fields["citation"] for fields in provider_field_dicts if fields.get("citation") is not None
     )
     citation_fields: Final = {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
+    thought_signatures: Final = [
+        signature
+        for fields in provider_field_dicts
+        for signature in as_object_list(fields.get("thought_signatures")) or ()
+    ]
     combined_provider_fields: Final = {
         key: value
         for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
         for key, value in fields.items()
         if key != "citation"
     }
+
+    if thought_signatures:
+        combined_provider_fields["thought_signatures"] = thought_signatures
 
     if combined_provider_fields:
         yield "provider_specific_fields", combined_provider_fields

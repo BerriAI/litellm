@@ -73,8 +73,12 @@ from litellm.utils import ModelResponseListIterator
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
-def test_gemini_image_stream_carries_thought_signatures_with_the_images(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize("with_signed_text", [False, True])
+def test_gemini_image_stream_carries_thought_signatures_with_the_images(
+    respx_mock: respx.MockRouter, with_signed_text: bool
+) -> None:
     signature: Final = "image-thought-signature"
+    text_signature: Final = "text-thought-signature"
     encoded_image: Final = (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
     )
@@ -93,8 +97,16 @@ def test_gemini_image_stream_carries_thought_signatures_with_the_images(respx_mo
         ],
         "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 5, "totalTokenCount": 9},
     }
+    text_reply: Final = {
+        "candidates": [
+            {"content": {"role": "model", "parts": [{"text": "A blue sailboat.", "thoughtSignature": text_signature}]}}
+        ]
+    }
+    events: Final = (text_reply, reply) if with_signed_text else (reply,)
     respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").respond(
-        200, text=f"data: {json.dumps(reply)}\n\n", headers={"content-type": "text/event-stream"}
+        200,
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"content-type": "text/event-stream"},
     )
     stream: Final = litellm.completion(
         model="gemini/gemini-3.1-flash-image-preview",
@@ -103,13 +115,21 @@ def test_gemini_image_stream_carries_thought_signatures_with_the_images(respx_mo
         api_key="<API_KEY>",
         stream=True,
     )
+    chunks: Final = list(stream)
     image_deltas: Final = tuple(
         choice.delta
-        for choice in chain.from_iterable(chunk.choices for chunk in stream)
+        for choice in chain.from_iterable(chunk.choices for chunk in chunks)
         if getattr(choice.delta, "images", None)
     )
     assert len(image_deltas) == 1
     assert image_deltas[0].provider_specific_fields == {"thought_signatures": [signature]}
+    if with_signed_text:
+        assert chunks[0].choices[0].delta.provider_specific_fields == {"thought_signatures": [text_signature]}
+    assembled: Final = litellm.stream_chunk_builder(chunks)
+    assert assembled is not None
+    assert assembled.choices[0].message.provider_specific_fields == {
+        "thought_signatures": [text_signature, signature] if with_signed_text else [signature]
+    }
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
