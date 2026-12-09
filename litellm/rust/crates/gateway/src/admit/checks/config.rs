@@ -791,6 +791,14 @@ mod tests {
         "litellm_settings:\n  disable_end_user_cost_tracking: true\n",
         "litellm_settings.disable_end_user_cost_tracking"
     )]
+    #[case::error_logs_turned_off(
+        "general_settings:\n  disable_error_logs: true\n",
+        "general_settings.disable_error_logs"
+    )]
+    #[case::pre_routing_error_logs_turned_off(
+        "general_settings:\n  disable_pre_routing_error_logs: true\n",
+        "general_settings.disable_pre_routing_error_logs"
+    )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, langfuse]\n",

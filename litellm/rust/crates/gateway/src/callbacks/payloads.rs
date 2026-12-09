@@ -34,7 +34,7 @@ use super::standard_logging::{Context, failed_on, standard_logging_payload};
 /// `get_default_encoding()`, the tiktoken encoding `token_counter` falls back to.
 const DEFAULT_ENCODING: &str = "cl100k_base";
 /// `redact_string`'s shortest custom key.
-const MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
+pub(super) const MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
 
 /// The built payloads callbacks hold by handle until they release them.
 #[derive(Default)]

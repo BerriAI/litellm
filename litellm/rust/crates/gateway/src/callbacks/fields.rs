@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use super::{
     parallel_request_limiter::{MASTER_KEY_ALIAS, PROXY_ADMIN_NAME},
     payloads::Logged,
-    spend_log_input::{self, Served},
+    spend_log_input::{self, Failed, Served},
 };
 use crate::host::RustRows;
 
@@ -311,7 +311,18 @@ fn timing(entries: &CallState) -> AttemptTiming {
 
 /// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
 /// a call the route left unpriced.
+///
+/// A failed call's row costs nothing, whatever its attempt settled or its broken stream counted.
+/// Accepted differences: Python prices a failure the provider likely billed (a read timeout, a
+/// client disconnect, the total timeout running out), and charges a failure whose logging payload
+/// carries `cost_finalized`.
 fn cost(entries: &CallState) -> Option<Cost> {
+    if entries.ended() == Some(Ended::Failed) {
+        return Some(Cost {
+            failure_row_response_cost: Some(0.0),
+            ..Cost::default()
+        });
+    }
     let amount = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
@@ -324,11 +335,30 @@ fn cost(entries: &CallState) -> Option<Cost> {
     })
 }
 
-/// The spend log callback's input for a served call. A failed call has none yet.
+/// The spend log callback's input for a call that ended: served, or failed.
 fn spend_log_input(entries: &CallState) -> Option<Value> {
     let call_type = entries.call_type?;
-    let provider = provider(entries);
     let deployment_tags = entries.deployment_tags();
+    if entries.ended()? == Ended::Failed {
+        return spend_log_input::failure(&Failed {
+            call_type,
+            route: route(call_type),
+            charged: &entries.charged,
+            call_id: entries.call_id.as_deref(),
+            trace_id: &entries.trace_id,
+            start: entries.start(),
+            end: entries.end()?,
+            model: entries.model(),
+            user_agent: entries.user_agent.as_deref(),
+            deployment_tags: &deployment_tags,
+            deployment: entries
+                .failed_attempts
+                .last()
+                .map(|attempt| &*attempt.deployment),
+            failure: entries.failure.as_ref(),
+        });
+    }
+    let provider = provider(entries);
     spend_log_input::success(&Served {
         call_type,
         route: route(call_type),
@@ -591,6 +621,37 @@ mod tests {
         assert_eq!(read, None);
     }
 
+    #[rstest]
+    #[case::priced_by_the_route(Some(Settled::Priced(Box::new(priced(0.25)))))]
+    #[case::reported_by_the_provider(
+        Some(Settled::Reported { amount: serde_json::Number::from_f64(1.5).unwrap() })
+    )]
+    #[case::no_attempt_settled(None)]
+    fn a_failed_calls_row_costs_nothing_whatever_its_attempt_settled(
+        #[case] settled: Option<Settled>,
+    ) {
+        let read = on_a_call(|entries| {
+            entries
+                .failed_attempts
+                .push(litellm_gateway_inference::record::AttemptRecord {
+                    cost: settled,
+                    ..litellm_gateway_inference::record::AttemptRecord::on(
+                        litellm_gateway_inference::record::test_deployment("d1"),
+                    )
+                });
+            entries.fail(CallFailure::ClientDisconnected, None);
+            read(entries, Field::Cost)
+        });
+        let cost: Cost = serde_json::from_value(read.unwrap()).unwrap();
+        assert_eq!(
+            cost,
+            Cost {
+                failure_row_response_cost: Some(0.0),
+                ..Cost::default()
+            }
+        );
+    }
+
     fn keys() -> Map<String, Value> {
         Map::from_iter([("max_tokens".to_owned(), json!(5))])
     }
@@ -734,8 +795,8 @@ mod tests {
 
     #[rstest]
     #[case::a_served_call(Some(served(Some("msg_1"))), Some("success"))]
-    #[case::a_failed_call(None, None)]
-    fn only_a_served_call_is_handed_a_spend_log_input(
+    #[case::a_failed_call(None, Some("failure"))]
+    fn a_call_that_ended_is_handed_the_spend_log_input_of_how_it_ended(
         #[case] served: Option<ServedCall>,
         #[case] kind: Option<&str>,
     ) {
