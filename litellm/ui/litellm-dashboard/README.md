@@ -2,6 +2,8 @@ This is a [Next.js](https://nextjs.org/) project bootstrapped with [`create-next
 
 ## Getting Started
 
+Running the gateway from a source checkout does not build or serve this dashboard. For local dashboard development, install the dashboard dependencies and start the development server with `LENS_DEV_PROXY_URL` set to the local gateway URL. To use embedded Lens, open the dashboard through the same browser origin as the gateway API; keep any configured `PROXY_BASE_URL` browser-accessible and aligned with that origin.
+
 First, run the development server:
 
 ```bash

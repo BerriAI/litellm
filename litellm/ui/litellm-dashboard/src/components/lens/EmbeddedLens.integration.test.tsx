@@ -625,6 +625,16 @@ it("does not frame a capability response redirected to another origin", async ()
   expect(network).toHaveBeenCalledTimes(2);
 });
 
+it("explains the origin mismatch when the configured gateway cannot be reached from the browser", async () => {
+  switchToWorkerUrl("https://api.example.test");
+  network.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  render();
+
+  expect(await screen.findByRole("heading", { name: "Lens needs a matching gateway address" })).toBeVisible();
+  expect(screen.getByText(/PROXY_BASE_URL/)).toBeVisible();
+  expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
 it.each([404, 200])(
   "preserves the split-origin standalone fallback without handing off credentials (UI %s)",
   async (status) => {

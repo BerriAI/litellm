@@ -128,8 +128,34 @@ def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.
     assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
 
 
+@pytest.mark.parametrize("linked", [True, False])
+def test_gateway_debug_content_is_omitted_only_for_linked_requests(
+    linked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = Logging(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp(),
+        litellm_call_id="test-debug",
+        function_id="test-function",
+    )
+    metadata = {"lens.config.id": "config", "lens.config.version": 1} if linked else {}
+    logger.update_environment_variables(
+        litellm_params={"metadata": metadata, "litellm_request_debug": True}, optional_params={}
+    )
+    marker = "synthetic diagnostic content"
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        logger.pre_call(input=marker, api_key=None, additional_args={"complete_input_dict": {"prompt": marker}})
+        logger.post_call(original_response={"text": marker})
+    assert (marker in caplog.text) is not linked
+
+
 @pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata", "proxy_server_request"))
-def test_lens_exports_config_revision_attributes(metadata_field: str, requests_mock: requests_mock.Mocker) -> None:
+def test_lens_exports_config_revision_attributes_without_prompt_content(
+    metadata_field: str, requests_mock: requests_mock.Mocker
+) -> None:
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
     metadata: Final = {"lens.config.id": "agent-config/team/support", "lens.config.version": 2}
@@ -145,11 +171,13 @@ def test_lens_exports_config_revision_attributes(metadata_field: str, requests_m
         if metadata_field == "proxy_server_request"
         else {metadata_field: metadata}
     )
+    marker = "synthetic prompt content"
     with callback.tracer.start_as_current_span("configured completion") as span:
         callback.set_attributes(
             span,
             {
                 "litellm_params": params,
+                "messages": [{"role": "system", "content": marker}],
                 "standard_logging_object": {"metadata": {}, "call_type": "completion"},
             },
             None,
@@ -161,6 +189,7 @@ def test_lens_exports_config_revision_attributes(metadata_field: str, requests_m
     attributes: Final = {attribute.key: attribute.value for attribute in exported.attributes}
     assert attributes["lens.config.id"].string_value == "agent-config/team/support"
     assert attributes["lens.config.version"].int_value == 2
+    assert marker.encode() not in endpoint.last_request.body
 
 
 @pytest.mark.asyncio

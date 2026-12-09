@@ -7,6 +7,7 @@ import httpx
 import pytest
 import respx
 from click.testing import CliRunner
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.agent_config import AgentConfig, AgentPrompt
@@ -63,6 +64,13 @@ def test_fetch_and_render_typed_gateway_revision(configure: None, transport: res
     assert (config.model, config.params.max_tokens, config.version) == ("chat", 128, 3)
     assert config.metadata == {"lens.config.id": "agent-config/team/agent", "lens.config.version": 3}
     assert config.prompt("system").render(**_VALUES) == "Banco {{count}} 2 0.5 false es"
+    assert config.completion_kwargs(**_VALUES) == {
+        "model": "chat",
+        "messages": [{"role": "system", "content": "Banco {{count}} 2 0.5 false es"}],
+        "metadata": config.metadata,
+        "temperature": 0.2,
+        "max_tokens": 128,
+    }
     assert route.calls.last.request.headers["authorization"] == "Bearer <API_KEY>"
 
 
@@ -117,6 +125,26 @@ def test_cache_copies_configs_expires_and_is_scoped_to_key(
     assert route.call_count == 3
 
 
+@pytest.mark.asyncio
+async def test_refresh_bypasses_cache_and_fallback_never_masks_authorization(
+    configure: None, transport: respx.MockRouter
+) -> None:
+    route = transport.get("/lens/agents/config").mock(
+        side_effect=[
+            httpx.Response(200, json=_REVISION),
+            httpx.Response(200, json=_REVISION | {"version": 2}),
+            httpx.Response(503),
+            httpx.Response(403),
+        ]
+    )
+    assert litellm.get_agent_config(name="support").version == 3
+    assert (await litellm.aget_agent_config(name="support", refresh=True)).version == 2
+    assert litellm.get_agent_config(name="support", refresh=True, fallback=True, timeout=2).version == 2
+    assert route.calls.last.request.extensions["timeout"]["read"] == 2
+    with pytest.raises(httpx.HTTPStatusError, match="403"):
+        await litellm.aget_agent_config(name="support", refresh=True, fallback=True)
+
+
 @pytest.mark.parametrize(
     ("values", "error"),
     [
@@ -151,7 +179,7 @@ def test_optional_variable_renders_empty_when_omitted() -> None:
 def test_pull_writes_importable_typed_render_functions(
     configure: None, transport: respx.MockRouter, tmp_path: Path
 ) -> None:
-    transport.get("/lens/agents/config", params={"agent": "support/eu", "label": "staging"}).respond(json=_REVISION)
+    transport.get("/lens/agents/config", params={"name": "support/eu", "label": "staging"}).respond(json=_REVISION)
     output = tmp_path / "agent_prompts.py"
 
     result = CliRunner().invoke(prompts, ["pull", "support/eu", "--label", "staging", "--output", str(output)])
@@ -159,6 +187,14 @@ def test_pull_writes_importable_typed_render_functions(
     assert result.exit_code == 0, result.output
     module = types.ModuleType("generated_prompts")
     exec(compile(output.read_text(), str(output), "exec"), module.__dict__)
-    config = litellm.get_agent_config("support/eu", label="staging")
+    config = litellm.get_agent_config(name="support/eu", label="staging")
     assert module.render_system(config, **_VALUES) == "Banco {{count}} 2 0.5 false es"
     assert module._Variables_system.__required_keys__ == {"name", "count", "ratio", "enabled", "locale"}
+    with pytest.raises(ValidationError):
+        TypeAdapter(module._Variables_system).validate_python(_VALUES | {"count": True})
+    with pytest.raises(ValueError, match="'count' must be int"):
+        module.render_system(config, **(_VALUES | {"count": True}))
+
+    args = ["pull", "support/eu", "--label", "staging", "--output", str(output)]
+    assert CliRunner().invoke(prompts, args).exit_code != 0
+    assert CliRunner().invoke(prompts, [*args, "--force"]).exit_code == 0

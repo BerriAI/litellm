@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from langchain_core.messages import SystemMessage
@@ -94,6 +95,16 @@ class AgentParams(BaseModel):
     tools: list[dict[str, object]] | None = None
 
 
+class CompletionKwargs(TypedDict):
+    model: str
+    messages: list[dict[str, str]]
+    metadata: dict[str, str | int]
+    temperature: NotRequired[float]
+    max_tokens: NotRequired[int]
+    top_p: NotRequired[float]
+    tools: NotRequired[list[dict[str, object]]]
+
+
 class AgentConfig(BaseModel):
     id: str
     agent: str
@@ -118,6 +129,23 @@ class AgentConfig(BaseModel):
     @property
     def metadata(self) -> dict[str, str | int]:
         return {"lens.config.id": self.id, "lens.config.version": self.version}
+
+    def completion_kwargs(self, prompt_name: str = "system", /, **variables: VariableValue) -> CompletionKwargs:
+        """Render a system message and return model, parameters, and Lens linkage for completion."""
+        kwargs: CompletionKwargs = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": self.prompt(prompt_name).render(**variables)}],
+            "metadata": self.metadata,
+        }
+        if self.params.temperature is not None:
+            kwargs["temperature"] = self.params.temperature
+        if self.params.max_tokens is not None:
+            kwargs["max_tokens"] = self.params.max_tokens
+        if self.params.top_p is not None:
+            kwargs["top_p"] = self.params.top_p
+        if self.params.tools is not None:
+            kwargs["tools"] = self.params.tools
+        return kwargs
 
 
 class _RuntimeConfig(BaseModel):
@@ -153,7 +181,7 @@ class _RuntimeRevision(BaseModel):
         )
 
 
-_CacheKey = tuple[str, bytes, str, Label | int]
+_CacheKey = tuple[str, bytes, str, str, Label | int]
 _cache: Final[OrderedDict[_CacheKey, tuple[float, AgentConfig]]] = OrderedDict()
 _lock: Final = Lock()
 
@@ -190,17 +218,26 @@ def _request_args(
         params["label"] = label
     else:
         params["version"] = version
-    return (f"{base}/lens/agents/config", hashlib.sha256(key.encode()).digest(), identifier, selector), params, key
+    return (
+        (
+            f"{base}/lens/agents/config",
+            hashlib.sha256(key.encode()).digest(),
+            "name" if name is not None else "agent",
+            identifier,
+            selector,
+        ),
+        params,
+        key,
+    )
 
 
-def _cached(key: _CacheKey) -> AgentConfig | None:
+def _cached(key: _CacheKey, *, stale: bool = False) -> AgentConfig | None:
     with _lock:
         entry = _cache.get(key)
         if entry is None:
             return None
         deadline, config = entry
-        if deadline <= time.monotonic():
-            del _cache[key]
+        if not stale and deadline <= time.monotonic():
             return None
         _cache.move_to_end(key)
     return config.model_copy(deep=True)
@@ -220,6 +257,16 @@ def _remember(key: _CacheKey, response: httpx.Response, started: float) -> Agent
     return config
 
 
+def _fallback(cache_key: _CacheKey, error: httpx.HTTPError, enabled: bool) -> AgentConfig | None:
+    if enabled and (
+        isinstance(error, httpx.TransportError)
+        or isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code >= 500
+    ):
+        return _cached(cache_key, stale=True)
+    return None
+
+
 def get_agent_config(
     agent: str | None = None,
     label: Label = "production",
@@ -228,14 +275,33 @@ def get_agent_config(
     name: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    timeout: float = 10.0,
+    refresh: bool = False,
+    fallback: bool = False,
 ) -> AgentConfig:
+    """Fetch a Lens prompt by name (or legacy agent), using the gateway URL and key.
+
+    Defaults to `LITELLM_PROXY_API_BASE` and `LITELLM_PROXY_API_KEY` for connection settings.
+    The production label is cached for five seconds, as are other selectors. Set
+    `refresh=True` to bypass the cache after a promotion or rollback. HTTP operations
+    time out after 10 seconds by default. Set `fallback=True` to allow a last-known-good
+    result on transport errors or 5xx responses, regardless of its age while cached.
+
+    Example: `litellm.completion(**litellm.get_agent_config(name="support").completion_kwargs())`.
+    """
     cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
-    cached = _cached(cache_key)
+    cached = None if refresh else _cached(cache_key)
     if cached is not None:
         return cached
     started = time.monotonic()
-    response = httpx.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"}, timeout=10.0)
-    return _remember(cache_key, response, started)
+    try:
+        response = httpx.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+        return _remember(cache_key, response, started)
+    except httpx.HTTPError as error:
+        cached = _fallback(cache_key, error, fallback)
+        if cached is not None:
+            return cached
+        raise
 
 
 async def aget_agent_config(
@@ -246,12 +312,22 @@ async def aget_agent_config(
     name: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    timeout: float = 10.0,
+    refresh: bool = False,
+    fallback: bool = False,
 ) -> AgentConfig:
+    """Fetch a Lens prompt asynchronously with the same cache and options as get_agent_config."""
     cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
-    cached = _cached(cache_key)
+    cached = None if refresh else _cached(cache_key)
     if cached is not None:
         return cached
     started = time.monotonic()
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"})
-    return _remember(cache_key, response, started)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"})
+        return _remember(cache_key, response, started)
+    except httpx.HTTPError as error:
+        cached = _fallback(cache_key, error, fallback)
+        if cached is not None:
+            return cached
+        raise
