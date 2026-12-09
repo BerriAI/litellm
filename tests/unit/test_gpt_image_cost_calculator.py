@@ -418,6 +418,30 @@ def test_svg_author_price_comes_from_the_author_deployment_on_the_serving_image_
     )
 
 
+def test_svg_author_price_comes_from_the_author_that_ran_when_the_request_named_two(
+    svg_author_deployment: str,
+) -> None:
+    from litellm.constants import SVG_AUTHOR_DEPLOYMENT_METADATA_KEY
+
+    response: Final = _svg_response("gpt-5-nano-2025-08-07")
+    stamps: Final = [
+        {
+            "deployment_id": "author-that-did-not-run",
+            "provider_model": "gpt-5.5",
+            "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
+        },
+        {
+            "deployment_id": svg_author_deployment,
+            "provider_model": "gpt-5-nano",
+            "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
+        },
+    ]
+    logging_obj: Final = _svg_logging_obj("aimage_generation", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamps})
+    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+        _rendering_cost(response, "aimage_generation") + 30 * SVG_AUTHOR_INPUT_PRICE + 100 * SVG_AUTHOR_OUTPUT_PRICE
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

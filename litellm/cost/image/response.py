@@ -46,7 +46,7 @@ def image_response_cost(
             model_info=model_info,
             vertex_location=vertex_location,
             service_tier=service_tier,
-            svg_author=svg_author_deployment_of(logging_obj),
+            svg_author=svg_author_deployment_of(logging_obj, completion_response),
             include_breakdown=logging_obj is not None,
         )
     )
