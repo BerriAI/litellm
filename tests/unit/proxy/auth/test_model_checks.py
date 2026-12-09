@@ -1463,6 +1463,37 @@ def test_litellm_proxy_discovery_cache_is_scoped_to_the_upstream_key_and_gateway
     assert (first.call_count, second.call_count, other_gateway.call_count) == (1, 1, 1)
 
 
+@pytest.mark.parametrize(
+    "endpoint_fields",
+    [
+        {"base_url": "http://base-url-gateway.test/v1"},
+        {"api_base": "", "base_url": "http://base-url-gateway.test/v1"},
+    ],
+)
+@pytest.mark.parametrize("provider", ["litellm_proxy", "anthropic", "openai"])
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_wildcard_that_sets_base_url_discovers_models_from_that_gateway(
+    monkeypatch: pytest.MonkeyPatch, provider: str, endpoint_fields: Mapping[str, str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    for env_var in ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(env_var, raising=False)
+    gateway: Final = respx.get("http://base-url-gateway.test/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gateway-model-b"}], "has_more": False})
+    )
+
+    listed: Final = get_known_models_from_wildcard(
+        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="gateway-key", **endpoint_fields)
+    )
+
+    assert listed == [f"{provider}/gateway-model-b"]
+    assert gateway.call_count == 1
+
+
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @respx.mock
 def test_undeployed_litellm_proxy_wildcard_does_not_list_the_environment_gateway(
@@ -2031,10 +2062,17 @@ def test_wildcard_over_an_org_the_catalog_lacks_lists_no_catalog_id(provider: st
     assert listed_under_unknown_org == []
 
 
-@pytest.mark.parametrize("endpoint_field", ["api_base", "base_url"])
+@pytest.mark.parametrize(
+    "endpoint_fields",
+    [
+        {"api_base": "https://gateway.example.test/v1"},
+        {"base_url": "https://gateway.example.test/v1"},
+        {"api_base": "", "base_url": "https://gateway.example.test/v1"},
+    ],
+)
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "fireworks_ai", "deepseek"])
 def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(
-    provider: str, endpoint_field: str
+    provider: str, endpoint_fields: Mapping[str, str]
 ) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
@@ -2042,10 +2080,7 @@ def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildc
     with _registered_chat_models({f"{provider}/gateway-namespace-model-g": provider}):
         bare_listing: Final = get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/*"))
         behind_a_gateway: Final = get_known_models_from_wildcard(
-            f"{provider}/*",
-            LiteLLM_Params(
-                model=f"{provider}/gateway-namespace/*", **{endpoint_field: "https://gateway.example.test/v1"}
-            ),
+            f"{provider}/*", LiteLLM_Params(model=f"{provider}/gateway-namespace/*", **endpoint_fields)
         )
         straight_to_the_provider: Final = get_known_models_from_wildcard(
             f"{provider}/*", LiteLLM_Params(model=f"{provider}/gateway-namespace/*")

@@ -29,11 +29,11 @@ def _github_app_api_base(params: LiteLLM_Params) -> str | None:
 
 
 def configured_api_base(params: LiteLLM_Params) -> str | None:
-    if params.api_base is not None:
+    if params.api_base:
         return params.api_base
     extra_params: Final = params.model_extra
     base_url_alias: Final = extra_params.get("base_url") if extra_params is not None else None
-    return base_url_alias if isinstance(base_url_alias, str) and base_url_alias else None
+    return base_url_alias if isinstance(base_url_alias, str) and base_url_alias else params.api_base
 
 
 def _api_base_without_login(provider: str) -> str | None:

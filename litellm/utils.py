@@ -10051,7 +10051,13 @@ def _provider_listing_params(
 ) -> Mapping[str, object] | None:
     if litellm_params is None:
         return None
-    params: Final = litellm_params.model_dump(exclude_none=True)
+    from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
+
+    api_base: Final = configured_api_base(litellm_params)
+    params: Final = {
+        **litellm_params.model_dump(exclude_none=True),
+        **({} if api_base is None else {"api_base": api_base}),
+    }
     api_key: Final = litellm_params.api_key
     if not isinstance(api_key, AdminApiKeySecretReference):
         return params
