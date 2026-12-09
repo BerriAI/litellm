@@ -246,8 +246,9 @@ def _resolve_display_name(
     if "display_name" in override:
         return override["display_name"]
     if guardrail_class is not None:
-        get_model: Final = guardrail_class.get_config_model  # pyright: ignore[reportUnknownMemberType]  # base class
-        config_model: Final = get_model()  # pyright: ignore[reportUnknownVariableType]  # unparameterized base
+        config_model: Final = (  # pyright: ignore[reportUnknownVariableType]  # unparameterized base model
+            guardrail_class.get_config_model()  # pyright: ignore[reportUnknownMemberType]  # base method
+        )
         if config_model is not None:
             friendly_name: Final = config_model.ui_friendly_name()
             if friendly_name:

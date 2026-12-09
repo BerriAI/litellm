@@ -906,7 +906,7 @@ class CustomGuardrail(CustomLogger):
         return None
 
     @classmethod
-    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks] | None:
+    def get_supported_event_hooks(cls) -> Sequence[GuardrailEventHooks] | None:
         """
         Returns the event hooks this guardrail supports, for the UI to render.
 

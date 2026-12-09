@@ -1968,8 +1968,10 @@ def _get_field_type_from_annotation(field_annotation: object) -> str:
             field_annotation = non_none_args[0]
 
     # Handle List/Tuple types
-    if hasattr(field_annotation, "__origin__") and _dunder_origin(field_annotation) in (list, tuple):
-        return "array"
+    if hasattr(field_annotation, "__origin__"):
+        origin_type: Final = _dunder_origin(field_annotation)
+        if origin_type is list or origin_type is tuple:
+            return "array"
 
     # Handle Dict types
     if hasattr(field_annotation, "__origin__") and _dunder_origin(field_annotation) is dict:
