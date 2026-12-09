@@ -1,12 +1,14 @@
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.guardrail_endpoints import (
     get_guardrail_ui_settings,
     get_provider_specific_params,
 )
 from litellm.proxy.guardrails.guardrail_registry import (
+    InMemoryGuardrailHandler,
     guardrail_class_registry,
     guardrail_initializer_registry,
 )
@@ -14,7 +16,7 @@ from litellm.proxy.guardrails.guardrail_ui_catalog import (
     CUSTOM_UI_FORM_PROVIDERS,
     INTENTIONAL_UI_EXCLUSIONS,
 )
-from litellm.types.guardrails import SupportedGuardrailIntegrations
+from litellm.types.guardrails import Guardrail, LitellmParams, SupportedGuardrailIntegrations
 
 
 @pytest.mark.asyncio
@@ -126,3 +128,107 @@ async def test_newly_aligned_providers_are_in_ui_catalog():
     assert catalog_by_id["lakera_v2"].show_in_garden is True
     assert catalog_by_id["custom_code"].show_in_garden is False
     assert catalog_by_id["custom_code"].show_in_dropdown is False
+
+
+def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    sentinel_router: Final = object()
+    received_routers: Final[list[object]] = []
+
+    class _RouterBackedTestGuardrail(CustomGuardrail):
+        def __init__(self, guardrail_name: str, threshold: float, llm_router: object) -> None:
+            super().__init__(guardrail_name=guardrail_name, event_hook="pre_call")
+            self.threshold: Final = threshold
+            self.llm_router: Final = llm_router
+
+    def _init_router_backed(
+        litellm_params: LitellmParams,
+        guardrail: Guardrail,
+        llm_router: object = None,
+    ) -> _RouterBackedTestGuardrail:
+        if llm_router is None:
+            raise ValueError("llm_router is required")
+        raw_threshold: Final = getattr(litellm_params, "similarity_threshold", 0.75)
+        threshold: Final = 0.75 if raw_threshold is None else float(raw_threshold)
+        if threshold < 0:
+            raise ValueError("invalid threshold")
+        received_routers.append(llm_router)
+        callback: Final = _RouterBackedTestGuardrail(
+            guardrail_name=guardrail["guardrail_name"],
+            threshold=threshold,
+            llm_router=llm_router,
+        )
+        litellm.logging_callback_manager.add_litellm_callback(callback)
+        return callback
+
+    provider_key: Final = "test_router_backed_guardrail"
+    monkeypatch.setitem(guardrail_initializer_registry, provider_key, _init_router_backed)
+    monkeypatch.setattr(proxy_server, "llm_router", sentinel_router)
+
+    handler: Final = InMemoryGuardrailHandler()
+    guardrail_id: Final = "gr-router-backed-1"
+
+    try:
+        # 1. Reload from DB without passing llm_router explicitly
+        initial_row: Final = cast(
+            Guardrail,
+            {
+                "guardrail_id": guardrail_id,
+                "guardrail_name": "semantic-test",
+                "litellm_params": {
+                    "guardrail": provider_key,
+                    "mode": "pre_call",
+                    "similarity_threshold": 0.5,
+                },
+            },
+        )
+        handler.sync_guardrail_from_db(guardrail=initial_row)
+        assert received_routers == [sentinel_router]
+        initial_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
+        assert isinstance(initial_cb, _RouterBackedTestGuardrail)
+        assert initial_cb.threshold == 0.5
+
+        # 2. Edit with valid updated params without passing llm_router explicitly
+        updated_row: Final = cast(
+            Guardrail,
+            {
+                "guardrail_id": guardrail_id,
+                "guardrail_name": "semantic-test",
+                "litellm_params": {
+                    "guardrail": provider_key,
+                    "mode": "pre_call",
+                    "similarity_threshold": 0.8,
+                },
+            },
+        )
+        handler.sync_guardrail_from_db(guardrail=updated_row)
+        assert received_routers == [sentinel_router, sentinel_router]
+        updated_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
+        assert isinstance(updated_cb, _RouterBackedTestGuardrail)
+        assert updated_cb.threshold == 0.8
+
+        # 3. Failed edit restores the previous live instance using proxy_server.llm_router
+        invalid_row: Final = cast(
+            Guardrail,
+            {
+                "guardrail_id": guardrail_id,
+                "guardrail_name": "semantic-test",
+                "litellm_params": {
+                    "guardrail": provider_key,
+                    "mode": "pre_call",
+                    "similarity_threshold": -1.0,
+                },
+            },
+        )
+        with pytest.raises(ValueError, match="invalid threshold"):
+            handler.sync_guardrail_from_db(guardrail=invalid_row)
+
+        assert received_routers == [sentinel_router, sentinel_router, sentinel_router]
+        restored_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
+        assert isinstance(restored_cb, _RouterBackedTestGuardrail)
+        assert restored_cb.threshold == 0.8
+        assert restored_cb.llm_router is sentinel_router
+    finally:
+        handler.delete_in_memory_guardrail(guardrail_id)
