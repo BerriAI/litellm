@@ -5222,7 +5222,7 @@ async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_
             return self.logging_hook(kwargs, result, call_type)
 
     class ReadsBeforeMasking(CustomLogger):
-        def reads_messages_before_masking(self) -> bool:
+        def reads_messages_before_masking(self, call_type: str) -> bool:
             return True
 
         def logging_hook(
@@ -5293,7 +5293,7 @@ async def test_sync_callbacks_of_an_async_call_still_run_when_the_async_log_stop
     delivered: Final[queue.Queue[object]] = queue.Queue()
 
     class ReadsBeforeMasking(CustomLogger):
-        def reads_messages_before_masking(self) -> bool:
+        def reads_messages_before_masking(self, call_type: str) -> bool:
             return reads_before_masking
 
         async def async_log_success_event(
@@ -5335,6 +5335,54 @@ async def test_sync_callbacks_of_an_async_call_still_run_when_the_async_log_stop
     await logging_obj.async_success_handler(result=poll, start_time=start, end_time=start)
 
     assert await asyncio.to_thread(delivered.get, timeout=10) is poll
+
+
+_EXITS_RIGHT_AFTER_ACOMPLETION: Final = """
+import asyncio
+
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
+
+
+def record(line):
+    with open(LOG, "a") as out:
+        out.write(line + " ")
+
+
+class ReadsBeforeMasking(CustomLogger):
+    def reads_messages_before_masking(self, call_type):
+        return True
+
+
+class SyncRecorder(CustomLogger):
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        record("sync")
+
+
+class AsyncRecorder(CustomLogger):
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        record("async")
+
+
+litellm.success_callback = [SyncRecorder()]
+litellm.callbacks = [ReadsBeforeMasking(), AsyncRecorder()]
+asyncio.run(
+    litellm.acompletion(model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello")
+)
+"""
+
+
+def test_a_script_that_exits_right_after_an_async_call_still_logs_it_to_sync_and_async_callbacks(
+    tmp_path: Path,
+) -> None:
+    from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
+
+    log: Final = tmp_path / "logged.txt"
+    log.touch()
+    completed: Final = run_child_interpreter(f"LOG = {str(log)!r}\n" + _EXITS_RIGHT_AFTER_ACOMPLETION, timeout=120)
+
+    assert completed.returncode == 0, completed.stderr
+    assert sorted(log.read_text().split()) == ["async", "sync"], completed.stderr
 
 
 def test_get_user_agent_tags():

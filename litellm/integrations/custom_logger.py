@@ -1001,7 +1001,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     def redacts_messages_itself(self) -> bool:
         return False
 
-    def reads_messages_before_masking(self) -> bool:
+    def reads_messages_before_masking(self, call_type: str) -> bool:
         return False
 
     def exempt_from_message_redaction(self) -> bool:

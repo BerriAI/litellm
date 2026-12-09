@@ -417,5 +417,5 @@ class PrefixBlockHashes(CustomLogger):
             **_logging_payload_with_hash_result(kwargs, outcome),
         }, result
 
-    def reads_messages_before_masking(self) -> bool:
-        return True
+    def reads_messages_before_masking(self, call_type: str) -> bool:
+        return call_type in _CHAT_CALL_TYPES and bool(self._secret())

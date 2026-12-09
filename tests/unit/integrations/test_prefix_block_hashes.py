@@ -193,6 +193,44 @@ async def test_callbacks_and_spend_row_get_hashes_of_the_unmasked_prompt(
     assert _hashes(sync_payload) == expected_ids
 
 
+def _async_chat_logging(call_type: str, prompt: str, call_id: str) -> Logging:
+    logging: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id=call_id,
+        function_id="unit",
+    )
+    logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy method accepts untyped dictionaries
+        litellm_params={"acompletion": True}, optional_params={}
+    )
+    return logging
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "has_secret"), (("aembedding", True), ("acompletion", False)), ids=("embedding", "no-secret")
+)
+async def test_sync_callbacks_are_not_held_for_calls_the_hasher_skips(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, has_secret: bool
+) -> None:
+    if not has_secret:
+        monkeypatch.delenv("LITELLM_PREFIX_BLOCK_HASHES_SECRET")
+    sync_recorder: Final = _SyncSuccessRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [PrefixBlockHashes(tokenizer=_prompt_tokens)])
+    monkeypatch.setattr(litellm, "success_callback", [sync_recorder])
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = _async_chat_logging(call_type, "hello", f"not-held-{call_type}")
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+
+    logging.handle_sync_success_callbacks_for_async_calls(result=response, start_time=timestamp, end_time=timestamp)
+
+    received: Final = await asyncio.to_thread(sync_recorder.received.get, timeout=10)
+    assert received["litellm_call_id"] == f"not-held-{call_type}"
+
+
 @pytest.mark.asyncio
 async def test_logging_payload_gets_the_hashes_written_to_the_spend_row() -> None:
     kwargs: Final = {

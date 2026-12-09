@@ -946,12 +946,14 @@ def _v2_call(owner: "Logging | None", args: HookArgs | None) -> CallFacts | None
     return None if owner is None else owner.v2_call_facts(None if args is None else args.end_time)
 
 
-def _reads_messages_before_masking(callback: object) -> bool:
-    return isinstance(callback, CustomLogger) and callback.reads_messages_before_masking() is True
+def _reads_messages_before_masking(callback: object, call_type: str) -> bool:
+    return isinstance(callback, CustomLogger) and callback.reads_messages_before_masking(call_type) is True
 
 
-def _log_prepare_callbacks(callbacks: Iterable[object]) -> tuple[object, ...]:
-    return tuple(sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback)))
+def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
+    return tuple(
+        sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback, call_type))
+    )
 
 
 # include_v2=False runs only the legacy callbacks in the list. Sync handlers pass it when they also run for an async
@@ -4863,7 +4865,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
             ## LOGGING HOOK ##
-            hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks))
+            hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
             include_v2: Final = not for_async_request and not (
                 bool(self.stream) and complete_streaming_response is None
             )
@@ -5532,7 +5534,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks))
+        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
         include_v2: Final = self.stream is not True or delivers_final_stream_log
         prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
@@ -5571,12 +5573,9 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
         if not self.stream:
-            try:
-                self.handle_sync_success_callbacks_for_async_calls(
-                    result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit
-                )
-            except RuntimeError:
-                verbose_logger.exception("Could not schedule synchronous success callbacks")
+            self.handle_sync_success_callbacks_for_async_calls(
+                result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit
+            )
         await flush_post_call_redis_batches()
 
     def _async_logging_hook_start(
@@ -6402,7 +6401,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return (
             not self.stream
             and self.model_call_details.get("has_logged_async_success") is not True
-            and any(_reads_messages_before_masking(callback) for callback in async_callbacks)
+            and any(_reads_messages_before_masking(callback, self.call_type) for callback in async_callbacks)
         )
 
     def _release_held_sync_success(self) -> None:
@@ -6421,14 +6420,10 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         if not self.claim_sync_success_log():
             return
-        executor.submit(
-            self.success_handler,
-            result,
-            start_time,
-            end_time,
-            cache_hit,
-            for_async_request=True,
-        )
+        try:
+            executor.submit(self.success_handler, result, start_time, end_time, cache_hit, for_async_request=True)
+        except RuntimeError:
+            self.success_handler(result, start_time, end_time, cache_hit, for_async_request=True)
 
     def handle_sync_cache_hit_success_callbacks(
         self,
