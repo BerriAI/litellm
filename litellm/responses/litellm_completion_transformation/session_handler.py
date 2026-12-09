@@ -626,7 +626,7 @@ _SAME_OWNER_AS_REFERENCED: Final = """
 
 _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
-        SELECT session_id, api_key, "user", team_id
+        SELECT session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
         WHERE request_id = ANY($1::text[])
     )
@@ -649,11 +649,25 @@ _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
     same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
 )
 
+_SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
+    same_owner=_SAME_OWNER_AS_REFERENCED.format(
+        same_conversation='matching_session.session_id = logs.session_id AND logs."endTime" < matching_session."endTime"'
+    )
+)
+
 
 async def _spend_logs_along(
     read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
     return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+
+
+async def _with_session_turns_before(
+    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    in_hand: Final = frozenset(spend_log.get("request_id") for spend_log in spend_logs)
+    session_turns_before: Final = await read_spend_logs(_SESSION_BEFORE_QUERY, [spend_logs[0].get("request_id")])
+    return (*(turn for turn in session_turns_before if turn.get("request_id") not in in_hand), *spend_logs)
 
 
 async def _with_turns_before_missed_lookups(
@@ -663,19 +677,24 @@ async def _with_turns_before_missed_lookups(
     spend_logs: Sequence[Mapping[str, object]],
     depth: int = 0,
 ) -> Sequence[Mapping[str, object]]:
-    """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path."""
-    read_ids: Final = frozenset(path)
-    first_turns_path: Final = (_stored_previous_response_ids(spend_logs[0]) if spend_logs else None) or ()
-    unread_path: Final = tuple(request_id for request_id in first_turns_path if request_id not in read_ids)
-    if not unread_path or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+    """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path,
+    or from its session when the walk stops at a turn that is not a conversation's first."""
+    if not spend_logs:
         return spend_logs
-    return await _with_turns_before_missed_lookups(
-        read_spend_logs,
-        request_ids,
-        (*unread_path, *path),
-        (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
-        depth + 1,
-    )
+    read_ids: Final = frozenset(path)
+    first_turns_path: Final = _stored_previous_response_ids(spend_logs[0])
+    unread_path: Final = tuple(request_id for request_id in first_turns_path or () if request_id not in read_ids)
+    if unread_path and depth < DEFAULT_MAX_RECURSE_DEPTH:
+        return await _with_turns_before_missed_lookups(
+            read_spend_logs,
+            request_ids,
+            (*unread_path, *path),
+            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            depth + 1,
+        )
+    if first_turns_path == ():
+        return spend_logs
+    return await _with_session_turns_before(read_spend_logs, spend_logs)
 
 
 class ResponsesSessionHandler:

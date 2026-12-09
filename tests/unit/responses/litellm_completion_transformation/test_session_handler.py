@@ -1580,8 +1580,74 @@ async def test_a_follow_up_of_missed_lookups_reads_each_turn_once_after_retentio
     replayed: Final = await _history_request_ids(sqlite_db, "missed-3")
 
     assert replayed == ["kept", "missed-1", "missed-2", "missed-3"]
-    assert len(sqlite_db.reads) <= len(replayed) + 1
+    assert len(sqlite_db.reads) <= len(replayed) + 2
     assert sum(map(len, sqlite_db.reads)) <= len(replayed) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "metadata", "previous_response_id", "replayed"),
+    [
+        pytest.param(
+            [
+                ("root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("other-branch", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {"root": _stored_path(), "child": _stored_path("never-logged"), "other-branch": _stored_path("root")},
+            "child",
+            ["root", "child"],
+            id="the turn a missed lookup continued was never logged",
+        ),
+        pytest.param(
+            [
+                ("old-1", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("old-2", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ],
+            {"child": _stored_path("old-2")},
+            "child",
+            ["old-1", "old-2", "child"],
+            id="the turn a missed lookup continued was logged before paths existed",
+        ),
+        pytest.param(
+            [
+                ("root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("grandchild", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ],
+            {"root": _stored_path(), "child": _stored_path("never-logged"), "grandchild": _stored_path("child")},
+            "grandchild",
+            ["root", "child", "grandchild"],
+            id="a later turn logged with an earlier clock",
+        ),
+        pytest.param(
+            [
+                ("earlier-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("earlier-reply", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("root", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {
+                "earlier-root": _stored_path(),
+                "earlier-reply": _stored_path("earlier-root"),
+                "root": _stored_path(),
+                "child": _stored_path("root"),
+            },
+            "child",
+            ["root", "child"],
+            id="a new conversation reusing the session",
+        ),
+    ],
+)
+async def test_turns_before_a_gap_in_a_stored_path_come_from_the_session_and_a_conversations_first_turn_ends_it(
+    rows: list[tuple[str, str, str, str, str | None, str | None]],
+    metadata: Mapping[str, Mapping[str, object]],
+    previous_response_id: str,
+    replayed: list[str],
+):
+    """The session replayed every earlier turn before paths were stored, so a gap the path cannot cross falls back to it."""
+    assert await _history_request_ids(_SqliteBackedPrismaDB(rows, metadata), previous_response_id) == replayed
 
 
 @pytest.mark.asyncio
