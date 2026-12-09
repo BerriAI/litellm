@@ -325,6 +325,20 @@ def test_history_trimmed_past_an_inline_change_sends_the_current_settings_at_req
     assert trimmed_turn.request_data["reasoning"] == {"effort": "high"}
 
 
+def test_an_azure_endpoint_behind_the_openai_provider_rewrites_a_format_change_instead_of_inlining_it() -> None:
+    azure_v1: Final = {"custom_llm_provider": "openai", "api_base": "https://example-resource.openai.azure.com/openai/v1"}
+    plain: Final = {"reasoning_effort": "low", "tools": [_function_tool("get_weather")]}
+    structured: Final = {**plain, "response_format": _SCHEMA_FORMAT}
+    turn_1: Final = _bridged([_user("one")], plain, litellm_params=azure_v1)
+    turn_2: Final = _bridged(
+        [_user("one"), _reply(turn_1, plain, text="first"), _user("two")], structured, litellm_params=azure_v1
+    )
+
+    assert _configuration_items(turn_2) == []
+    rewritten: Final = _bridged([_user("one")], structured, litellm_params=azure_v1)
+    assert turn_2.request_data["text"] == rewritten.request_data["text"]
+
+
 def _with_note(reply: Mapping[str, object], note: object) -> Mapping[str, object]:
     fields: Final = cast(Mapping[str, object], reply["provider_specific_fields"])
     kept: Final = {key: value for key, value in fields.items() if key != CONFIGURATION_FIELD}

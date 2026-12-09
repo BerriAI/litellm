@@ -246,6 +246,7 @@ class _Caller:
     model: str
     stream: bool
     keep_extra_fields: bool
+    sorts_stored_keys: bool = False
 
     def reply(self, messages: Sequence[JsonValue], settings: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
         body: Final[dict[str, JsonValue]] = {
@@ -264,7 +265,8 @@ class _Caller:
                 object_value(list_value(_JSON_OBJECT.validate_json(response.content)["choices"])[0])["message"]
             )
         )
-        return message if self.keep_extra_fields else _stripped(message)
+        kept: Final = message if self.keep_extra_fields else _stripped(message)
+        return object_value(json.loads(json.dumps(kept, sort_keys=True))) if self.sorts_stored_keys else kept
 
     def ask(
         self, history: tuple[JsonValue, ...], question: str, settings: Mapping[str, JsonValue]
@@ -326,10 +328,11 @@ def _run(
     route: str = "openai-pinned",
     model: str = _GPT6_MODEL,
     keep_extra_fields: bool = True,
+    sorts_stored_keys: bool = False,
 ) -> tuple[dict[str, JsonValue], ...]:
     with wire_server(_respond) as wire, gateway.scenario() as scenario:
         deployment: Final = _ROUTES[route](scenario, wire, model)
-        _Caller(gateway, deployment, stream, keep_extra_fields).converse(turns)
+        _Caller(gateway, deployment, stream, keep_extra_fields, sorts_stored_keys).converse(turns)
         bodies: Final = _posted_bodies(wire)
     assert len(bodies) == len(turns), bodies
     return bodies
@@ -436,6 +439,19 @@ def test_regression_gpt6_response_format_change_becomes_a_configuration_update(g
     _assert_top_level_stays_at_the_first_turn(bodies)
     assert [_count(body, _CONFIGURATION_UPDATE) for body in bodies] == [0, 0, 1, 1], bodies
     assert _before_question(bodies[2], 3) == {"type": _CONFIGURATION_UPDATE, "text": {"format": country_format}}
+    _assert_each_turn_extends_the_previous_input(bodies)
+
+
+def test_regression_gpt6_reply_stored_with_sorted_keys_keeps_sending_the_callers_schema_order(
+    gateway: Gateway,
+) -> None:
+    structured: Final = {"reasoning_effort": "low", "response_format": _COUNTRY_FORMAT}
+    raised: Final = {**structured, "reasoning_effort": "high"}
+    bodies: Final = _run(gateway, [structured, structured, raised], stream=False, sorts_stored_keys=True)
+    serialized_text: Final = [json.dumps(body["text"]) for body in bodies]
+
+    assert serialized_text == [serialized_text[0]] * 3, serialized_text
+    assert [_count(body, _CONFIGURATION_UPDATE) for body in bodies] == [0, 0, 1], bodies
     _assert_each_turn_extends_the_previous_input(bodies)
 
 

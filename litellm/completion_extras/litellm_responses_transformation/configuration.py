@@ -8,6 +8,7 @@ from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm.integrations.anthropic_cache_control_hook import CostMap, routed_cost_map, routed_model_info
+from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.responses.additional_tools import tool_identity
 from litellm.responses.configuration_update import (
@@ -142,9 +143,9 @@ def updates_configuration_inline(model: str, provider: str | None, litellm_param
     return any(OpenAIGPT5Config.is_model_gpt_6_plus_model(name) for name in names)
 
 
-def updates_text_format_inline(provider: str | None) -> bool:
+def updates_text_format_inline(provider: str | None, api_base: object) -> bool:
     # Azure answers 400 "Updates to 'text.format' are not enabled for this organization"
-    return provider != "azure"
+    return provider != "azure" and not (isinstance(api_base, str) and is_azure_openai_host(api_base))
 
 
 def _digest(tool: Mapping[str, object]) -> str:
@@ -358,6 +359,15 @@ def _trusted(stored: Settings, requested: Settings) -> bool:
     )
 
 
+def _in_caller_order(stored: Settings, requested: Settings) -> Settings:
+    return stored.model_copy(
+        update={
+            "reasoning": requested.reasoning if stored.reasoning == requested.reasoning else stored.reasoning,
+            "text": requested.text if stored.text == requested.text else stored.text,
+        }
+    )
+
+
 def _inline(
     messages: Sequence[_Message],
     requested: Settings,
@@ -373,16 +383,15 @@ def _inline(
         return None
     if not all(_trusted(stamped.note.in_effect(), requested) for stamped in segment):
         return None
-    transitions: Final = _transitions(
-        (*(stamped.note.in_effect() for stamped in segment), requested), updates_text_format=updates_text_format
-    )
+    effectives: Final = tuple(_in_caller_order(stamped.note.in_effect(), requested) for stamped in segment)
+    transitions: Final = _transitions((*effectives, requested), updates_text_format=updates_text_format)
     if transitions is None:
         return None
     placed: Final = (
         (_transition_end(messages, stamped.index), _transition_items(transition, definitions))
         for stamped, transition in zip(segment, transitions, strict=True)
     )
-    base: Final = segment[0].note.base
+    base: Final = _in_caller_order(segment[0].note.base, requested)
     return ConfigurationPlan(
         top_level=_top_level(base, definitions),
         inserts=MappingProxyType({index: items for index, items in placed if items}),

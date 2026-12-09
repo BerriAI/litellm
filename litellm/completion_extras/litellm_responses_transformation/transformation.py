@@ -1712,7 +1712,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 messages,
                 responses_api_request,
                 rewrites_history=preserve_system_instructions or _manages_context(responses_api_request),
-                updates_text_format=updates_text_format_inline(provider),
+                updates_text_format=updates_text_format_inline(provider, litellm_params.get("api_base")),
             )
             if replays_responses_history(provider) and updates_configuration_inline(model, provider, litellm_params)
             else None
