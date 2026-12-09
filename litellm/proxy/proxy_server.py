@@ -20100,13 +20100,12 @@ async def model_group_info(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
+    unpaused_names: Final = tuple(name for name, _ in kept_entries if name not in blocked_names)
     requested_entries: Final = tuple(
-        _described_by_its_own_group(entry, caller_aliases)
+        _described_by_the_listed_group_it_reaches(entry, caller_aliases, unpaused_names)
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
-            TeamModelNameTranslator.public_name_entries(
-                tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
-            ),
+            TeamModelNameTranslator.public_name_entries(unpaused_names, internal_to_public),
             caller_aliases,
             _describable_model_groups(
                 kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
@@ -20147,9 +20146,12 @@ def _names_a_model_group_row_reads(model_group: str, aliases: CallerAliases, rou
     return names | frozenset(target for target in router_targets if target is not None)
 
 
-def _described_by_its_own_group(entry: tuple[str, str], aliases: CallerAliases) -> tuple[str, str]:
+def _described_by_the_listed_group_it_reaches(
+    entry: tuple[str, str], aliases: CallerAliases, unpaused_names: Container[str]
+) -> tuple[str, str]:
     name, _ = entry
-    return (name, name) if dispatched_model(name, aliases) == name else entry
+    target: Final = dispatched_model(name, aliases)
+    return (name, target) if target == name or target in unpaused_names else entry
 
 
 def _listing_with_aliases_to_unpaused_models(
