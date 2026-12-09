@@ -539,6 +539,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "AzureSpeechAudioTranscriptionConfig",
                 ),
                 "HostedVLLMChatConfig": (".llms.hosted_vllm.chat.transformation", "HostedVLLMChatConfig"),
+                "SGLangChatConfig": (".llms.sglang.chat.transformation", "SGLangChatConfig"),
                 "HostedVLLMEmbeddingConfig": (
                     ".llms.hosted_vllm.embedding.transformation",
                     "HostedVLLMEmbeddingConfig",

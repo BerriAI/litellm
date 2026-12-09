@@ -2359,6 +2359,9 @@ if TYPE_CHECKING:
     from .llms.hosted_vllm.chat.transformation import (
         HostedVLLMChatConfig as HostedVLLMChatConfig,
     )
+    from .llms.sglang.chat.transformation import (
+        SGLangChatConfig as SGLangChatConfig,
+    )
     from .llms.hosted_vllm.embedding.transformation import (
         HostedVLLMEmbeddingConfig as HostedVLLMEmbeddingConfig,
     )
