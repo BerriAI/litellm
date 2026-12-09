@@ -170,22 +170,15 @@ def _hyper3d_payload(
         return "Hyper3D supports output_format glb, obj, stl, fbx, or usdz"
     if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
         return "Use the unified 3D fields instead of overriding Ark's generation fields"
-    if any(isinstance(value, str) and "--" in value for name, value in options.items() if name in _HYPER3D_COMMANDS):
-        return "Hyper3D provider options cannot contain -- commands"
-    commands: Final = {
-        "fileformat": output_format,
-        "subdivisionlevel": detail,
-        **{name: value for name, value in options.items() if name in _HYPER3D_COMMANDS},
+    rendered: Final = {
+        name: value if isinstance(value, str) else dumps(value, separators=(",", ":"))
+        for name, value in options.items()
+        if name in _HYPER3D_COMMANDS
     }
-    text: Final = " ".join(
-        (
-            *((prompt,) if prompt else ()),
-            *(
-                f"--{name} {value if isinstance(value, str) else dumps(value, separators=(',', ':'))}"
-                for name, value in commands.items()
-            ),
-        )
-    )
+    if any("--" in value for value in rendered.values()):
+        return "Hyper3D provider options cannot contain -- commands"
+    commands: Final = {"fileformat": output_format, "subdivisionlevel": detail, **rendered}
+    text: Final = " ".join((*((prompt,) if prompt else ()), *(f"--{name} {value}" for name, value in commands.items())))
     return {
         **{name: value for name, value in options.items() if name not in _HYPER3D_COMMANDS},
         "model": model,
