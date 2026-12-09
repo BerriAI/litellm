@@ -98,6 +98,7 @@ def request(
     end_user_id: str | None = None,
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
+    served_by_builtin_handler: bool = False,
 ) -> AuthRequest:
     return AuthRequest(
         route=route,
@@ -106,12 +107,18 @@ def request(
         model=model,
         end_user_id=end_user_id,
         team_header=team_header(headers),
-        is_llm_api_route=RouteChecks.is_llm_api_route(route=route),
-        runs_inference_checks=RouteChecks.runs_inference_checks(route=route),
-        auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
-            route=route, method=method.upper() if isinstance(method, str) else None
+        is_llm_api_route=RouteChecks.is_llm_api_route(route=route, served_by_builtin_handler=served_by_builtin_handler),
+        runs_inference_checks=RouteChecks.runs_inference_checks(
+            route=route, served_by_builtin_handler=served_by_builtin_handler
         ),
-        forwarded_routes=RouteChecks.forwarded_pass_through_routes(route),
+        auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
+            route=route,
+            method=method.upper() if isinstance(method, str) else None,
+            served_by_builtin_handler=served_by_builtin_handler,
+        ),
+        forwarded_routes=RouteChecks.forwarded_pass_through_routes(
+            route, served_by_builtin_handler=served_by_builtin_handler
+        ),
         is_info_route=RouteChecks.is_info_route(route=route),
         now=time.time(),
         pass_through_open=pass_through_open,

@@ -4946,7 +4946,11 @@ async def _register_pass_through_endpoint(
     visited_endpoints.add(f"{endpoint_id}:exact:{path}:{methods_str}")
 
     if endpoint_data.get("include_subpath", False) is True:
-        if auth is not None and str(auth).lower() == "true":
+        if (
+            auth is not None
+            and str(auth).lower() == "true"
+            and not SafeRouteAdder.served_by_builtin_route(app, f"{path}/{{subpath:path}}", methods)
+        ):
             wildcard_path: Final = path.rstrip("/") + "/*"
             if wildcard_path not in LiteLLMRoutes.openai_routes.value:
                 LiteLLMRoutes.openai_routes.value.append(wildcard_path)

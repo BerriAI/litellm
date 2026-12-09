@@ -27,7 +27,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.requests import Request
-
+from starlette.routing import Match
 
 from litellm.proxy._types import LiteLLMRoutes, PassThroughGenericEndpoint, ProxyException
 from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
@@ -167,3 +167,75 @@ async def test_a_pass_through_on_a_built_in_path_leaves_that_path_to_the_built_i
 
     assert classified == (False, False, False), classified
     assert [route.path for route in app.routes if isinstance(route, APIRoute)] == ["/built-in/admin/reset"]
+
+
+def _dispatched_request(app: FastAPI, method: str, path: str) -> Request:
+    scope: Final = {"type": "http", "method": method, "path": path, "headers": [], "query_string": b""}
+    matched: Final = next(
+        child_scope
+        for match, child_scope in (route.matches(scope) for route in app.router.routes)
+        if match is Match.FULL
+    )
+    return Request({**scope, **matched})
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "authorized_as_pass_through"),
+    [
+        ("POST", "/built-in/admin/reset", False),
+        ("GET", "/built-in/admin/reset", True),
+        ("GET", "/built-in/teams", False),
+        ("GET", "/built-in/forwarded", True),
+        ("GET", "/model-host/extractor", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_a_request_the_pass_through_handler_serves_is_authorized_as_pass_through(
+    method: str, path: str, authorized_as_pass_through: bool
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    app: Final = FastAPI()
+    app.add_api_route("/built-in/admin/reset", lambda: {"built_in": True}, methods=["POST"])
+    app.add_api_route("/built-in/teams", lambda: {"built_in": True}, methods=["GET"])
+    endpoints: Final = (
+        PassThroughGenericEndpoint(
+            id="other-method", path="/built-in/admin/reset", target="https://example.com", auth=True, methods=["GET"]
+        ),
+        PassThroughGenericEndpoint(
+            id="parent", path="/built-in", target="https://example.com", auth=True, include_subpath=True
+        ),
+        PassThroughGenericEndpoint(
+            id="apart", path="/model-host/extractor", target="https://example.com", auth=True, include_subpath=True
+        ),
+    )
+
+    try:
+        for endpoint in endpoints:
+            await _register_pass_through_endpoint(
+                endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set()
+            )
+        served_by_builtin_handler: Final = RouteChecks.served_by_builtin_handler(_dispatched_request(app, method, path))
+        classified: Final = (
+            RouteChecks.is_auth_enforced_pass_through_route(
+                path, method, served_by_builtin_handler=served_by_builtin_handler
+            ),
+            RouteChecks.is_llm_api_route(path, served_by_builtin_handler=served_by_builtin_handler),
+        )
+        forwarded: Final = RouteChecks.forwarded_pass_through_routes(
+            path, served_by_builtin_handler=served_by_builtin_handler
+        )
+        classified_without_a_dispatched_request: Final = RouteChecks.is_auth_enforced_pass_through_route(
+            path, method, served_by_builtin_handler=RouteChecks.served_by_builtin_handler(None)
+        )
+    finally:
+        for endpoint in endpoints:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint.id)
+        InitPassThroughEndpointHelpers.drop_llm_api_routes(
+            frozenset(route for endpoint in endpoints for route in (endpoint.path, f"{endpoint.path}/*"))
+        )
+
+    assert classified == (authorized_as_pass_through,) * 2, classified
+    assert served_by_builtin_handler is False or forwarded == (path,), forwarded
+    assert classified_without_a_dispatched_request is True

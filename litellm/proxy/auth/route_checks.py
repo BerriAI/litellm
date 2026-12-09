@@ -28,6 +28,7 @@ from litellm.rust_bridge._rust import (
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
 )
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -124,6 +125,7 @@ _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+_BUILTIN_OPENAI_ROUTES: Final = tuple(LiteLLMRoutes.openai_routes.value)
 
 
 def _unclamped_subpath(subpath: str) -> str | None:
@@ -212,6 +214,7 @@ class RouteChecks:
             return True
 
         denied_auth_enforced_pass_through_route = False
+        served_by_builtin_handler: Final = RouteChecks.served_by_builtin_handler(request)
 
         # explicit check for allowed routes (exact match or prefix match)
         for allowed_route in valid_token.allowed_routes:
@@ -231,6 +234,7 @@ class RouteChecks:
                             and RouteChecks.is_auth_enforced_pass_through_route(
                                 route=route,
                                 method=RouteChecks.get_request_method(request=request),
+                                served_by_builtin_handler=served_by_builtin_handler,
                             )
                         ):
                             if RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token):
@@ -250,7 +254,10 @@ class RouteChecks:
                             InitPassThroughEndpointHelpers,
                         )
 
-                        if InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
+                        if (
+                            not served_by_builtin_handler
+                            and InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
+                        ):
                             if RouteChecks.is_auth_enforced_pass_through_route(
                                 route=route,
                                 method=RouteChecks.get_request_method(request=request),
@@ -386,16 +393,18 @@ class RouteChecks:
             route=route,
         )
 
+        served_by_builtin_handler: Final = RouteChecks.served_by_builtin_handler(request)
         if RouteChecks.is_auth_enforced_pass_through_route(
             route=route,
             method=RouteChecks.get_request_method(request=request),
+            served_by_builtin_handler=served_by_builtin_handler,
         ):
             RouteChecks._require_auth_pass_through_access(
                 route=route,
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks.is_llm_api_route(route=route):
+        elif RouteChecks.is_llm_api_route(route=route, served_by_builtin_handler=served_by_builtin_handler):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -521,11 +530,13 @@ class RouteChecks:
         )
 
     @staticmethod
-    def runs_inference_checks(route: str) -> bool:
-        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
+    def runs_inference_checks(route: str, *, served_by_builtin_handler: bool = False) -> bool:
+        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(
+            route=route, served_by_builtin_handler=served_by_builtin_handler
+        )
 
     @staticmethod
-    def is_llm_api_route(route: str) -> bool:
+    def is_llm_api_route(route: str, *, served_by_builtin_handler: bool = False) -> bool:
         """
         Helper to checks if provided route is an OpenAI route
 
@@ -538,7 +549,10 @@ class RouteChecks:
         if not isinstance(route, str):
             return False
 
-        if route in LiteLLMRoutes.openai_routes.value:
+        openai_routes: Final = (
+            _BUILTIN_OPENAI_ROUTES if served_by_builtin_handler else LiteLLMRoutes.openai_routes.value
+        )
+        if route in openai_routes:
             return True
 
         if route in LiteLLMRoutes.anthropic_routes.value:
@@ -558,7 +572,7 @@ class RouteChecks:
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
-        for openai_route in LiteLLMRoutes.openai_routes.value:
+        for openai_route in openai_routes:
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:
@@ -799,7 +813,26 @@ class RouteChecks:
         )
 
     @staticmethod
-    def is_auth_enforced_pass_through_route(route: str, method: str | None = None) -> bool:
+    def served_by_builtin_handler(request: Request | None) -> bool:
+        """Whether FastAPI resolved this request to a handler that is not a user-defined pass-through endpoint.
+
+        A configured pass-through endpoint whose path, or whose forwarded subpaths, overlap a route the proxy
+        itself defines never serves the overlapping request, so its registration must not change how that
+        request is authorized. False when routing has not run, so a caller without a dispatched request keeps
+        classifying by route alone.
+        """
+        scope: Final[object] = getattr(request, "scope", None)
+        if not isinstance(scope, dict):
+            return False
+        endpoint: Final[object] = cast("dict[str, object]", scope).get(  # cast-ok: an ASGI scope is keyed by str
+            "endpoint"
+        )
+        return endpoint is not None and getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True
+
+    @staticmethod
+    def is_auth_enforced_pass_through_route(
+        route: str, method: str | None = None, *, served_by_builtin_handler: bool = False
+    ) -> bool:
         """
         True for config/DB pass-through endpoints registered with auth=true.
 
@@ -813,6 +846,8 @@ class RouteChecks:
 
         if is_proxy_credential_pass_through_route(route):
             return True
+        if served_by_builtin_handler:
+            return False
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
         if route_info is None:
             return False
@@ -834,11 +869,13 @@ class RouteChecks:
         return auth_route_matches_denied(route, denied_route)
 
     @staticmethod
-    def forwarded_pass_through_routes(route: str) -> tuple[str, ...]:
+    def forwarded_pass_through_routes(route: str, *, served_by_builtin_handler: bool = False) -> tuple[str, ...]:
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             InitPassThroughEndpointHelpers,
         )
 
+        if served_by_builtin_handler:
+            return RouteChecks._proxy_credential_forwarded_routes(route)
         return tuple(
             dict.fromkeys(
                 chain.from_iterable(
