@@ -1245,6 +1245,18 @@ class BaseResponsesAPIStreamingIterator:
         stamp_responses_usage_cost(partial, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
+    @property
+    def relayed_no_billable_output(self) -> bool:
+        """Whether a consumer leaving now leaves nothing to bill: no text or tool arguments were relayed, and no
+        terminal event or failure log billed the stream."""
+        return not (
+            self._replays_stored_stream
+            or self._billed_without_disconnect()
+            or self._usage_of_the_response_failed_while_read_on() is not None
+            or self._generated_content
+            or self._generated_tool_arguments
+        )
+
     def _billed_without_disconnect(self) -> bool:
         if self._failed_while_read_on():
             return False

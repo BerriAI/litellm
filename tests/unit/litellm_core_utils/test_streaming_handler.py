@@ -689,6 +689,67 @@ async def test_merged_reasoning_stream_cut_mid_reasoning_fails_instead_of_closin
     assert excinfo.value.generated_content == "<think>Still thinking"
 
 
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (_stream_chunk({"content": ""}, "stop"),),
+        (_stream_chunk({"content": "Hi"}), _stream_chunk({"content": ""}, "stop")),
+    ],
+    ids=["no_content_before_finish", "content_before_finish"],
+)
+def test_stream_sends_the_assistant_role_exactly_once(
+    logging_obj: Logging, chunks: tuple[ModelResponseStream, ...]
+) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.role for chunk in emitted if chunk.choices] == ["assistant"] + [None] * (
+        len(chunks) - 1
+    ), emitted
+    assert emitted[-1].choices[0].finish_reason == "stop", emitted
+
+
+def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_chunk(logging_obj: Logging) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": "A"}, "finish_reason": None}]),
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": ""}, "finish_reason": "stop"}]),
+                ModelResponseStream(choices=[{"index": 0, "delta": {"content": "B"}, "finish_reason": None}]),
+            ]
+        ),
+        model="gpt-4.1-mini",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [
+        (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
+    ] == [("A", "assistant"), (None, None), ("B", "assistant")], emitted
+
+
+def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
+    mcp_list_tools: Final = [{"name": "get_weather"}]
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[_stream_chunk({"content": ""}, "stop")]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+    response._hidden_params = {"mcp_metadata": {"mcp_list_tools": mcp_list_tools}}
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.model_dump(exclude_none=True) for chunk in emitted if chunk.choices] == [
+        {"role": "assistant", "provider_specific_fields": {"mcp_list_tools": mcp_list_tools}}
+    ], emitted
+
+
 def test_strip_sse_data_from_chunk():
     """Test the static method that strips 'data: ' prefix from SSE chunks"""
     # Test with string inputs

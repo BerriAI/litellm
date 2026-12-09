@@ -63,6 +63,7 @@ from litellm.llms.base_llm.harness.utils import (
     stderr_tail_text,
     turn_prompt,
 )
+from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
 
 if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
@@ -347,9 +348,18 @@ def permission_rules(permissions: PermissionMode, disable_tools: Sequence[str]) 
     return dict(rules)  # mutable-ok: opencode config JSON
 
 
+def takes_images(model: str, through_gateway: bool) -> bool:
+    """Whether opencode is told the model takes images. It swaps every image for a note that the model cannot read
+    it otherwise, so only a model LiteLLM's model map lists without vision is left that way. The map is read without
+    asking the provider, and a gateway model group is looked up as litellm_proxy, the way the SDK prices it."""
+    info: Final = lookup_catalog_model_info(model, "litellm_proxy" if through_gateway else None)
+    return isinstance(info, ModelInfoLookupMiss) or info.get("supports_vision") is True
+
+
 def build_opencode_config(
     *,
     model: str,
+    images: bool,
     base_url: str,
     token_path: str,
     permissions: PermissionMode,
@@ -374,7 +384,10 @@ def build_opencode_config(
         *extra_skills,
     ]  # mutable-ok: opencode config JSON
     options: Final = {"baseURL": base_url, "apiKey": "{file:" + token_path + "}"}  # mutable-ok: opencode config JSON
-    models: Final[dict[str, Mapping[str, object]]] = {model: {}}  # mutable-ok: opencode config JSON
+    image_input: Final = {"input": ("text", "image"), "output": ("text",)}
+    models: Final[dict[str, Mapping[str, object]]] = {  # mutable-ok: opencode config JSON
+        model: {"attachment": True, "modalities": image_input} if images else {}
+    }
     provider: Final = {  # mutable-ok: opencode config JSON
         "npm": OPENCODE_PROVIDER_NPM,
         "name": "LiteLLM",
@@ -436,6 +449,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         )
         config = build_opencode_config(
             model=model,
+            images=takes_images(model, through_gateway=ctx.gateway is not None),
             base_url=ctx.sandbox.host_url(ctx.endpoint.port).rstrip("/") + "/v1",
             token_path=f"{private_dir}/{TOKEN_FILENAME}",
             permissions=ctx.permissions,
