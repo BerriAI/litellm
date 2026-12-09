@@ -1,13 +1,16 @@
 import datetime
 import http.server
 import json
+import os
 import ssl
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
+import certifi
 import pytest
 import truststore
 from cryptography import x509
@@ -96,6 +99,38 @@ def test_lite_reaches_a_proxy_signed_by_a_root_in_the_system_trust_store(
     output: Final = _lite_version_output(base_url, monkeypatch, capsys)
 
     assert "LiteLLM Proxy Server Version: 9.9.9-private-ca" in output, output
+
+
+def _certifi_bundle_with(ca_file: Path, tmp_path: Path) -> Path:
+    bundle: Final = tmp_path / "certifi-bundle.pem"
+    bundle.write_bytes(Path(certifi.where()).read_bytes() + ca_file.read_bytes())
+    package: Final = tmp_path / "certifi-with-private-root" / "certifi"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"def where() -> str:\n    return {str(bundle)!r}\n")
+    return package.parent
+
+
+def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts(private_ca_proxy: tuple[str, Path], tmp_path: Path):
+    base_url, ca_file = private_ca_proxy
+    certifi_dir: Final = _certifi_bundle_with(ca_file, tmp_path)
+    no_system_roots: Final = tmp_path / "no-system-roots.pem"
+    no_system_roots.write_text("")
+    inherited: Final = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"}
+    }
+    python_path: Final = os.pathsep.join(filter(None, (str(certifi_dir), inherited.get("PYTHONPATH"))))
+
+    lite: Final = subprocess.run(
+        [sys.executable, "-P", "-c", "from litellm.cli.main import cli; cli()", "--base-url", base_url, "--version"],
+        env={**inherited, "PYTHONPATH": python_path, "SSL_CERT_FILE": str(no_system_roots)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert "LiteLLM Proxy Server Version: 9.9.9-private-ca" in lite.stdout, lite.stdout + lite.stderr
 
 
 def test_lite_rejects_a_proxy_signed_by_a_root_the_system_does_not_trust(
