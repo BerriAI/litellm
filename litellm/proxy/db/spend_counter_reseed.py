@@ -24,6 +24,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.models.budget_schedule import is_scheduled_duration
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
@@ -316,6 +317,8 @@ class SpendCounterReseed:
             _, separator, duration = counter_key.rpartition(":window:")
             if not separator or not duration:
                 return False
+            if is_scheduled_duration(duration):
+                return True
             try:
                 duration_in_seconds(duration)
             except Exception:
@@ -405,7 +408,10 @@ class SpendCounterReseed:
 
         Returns None for a missing, stale or unreadable row so the caller falls
         back to the spend-logs aggregate. ``entity_type`` is the counter-facing
-        label ("Key"/"Team"); anything else has no row and returns None.
+        label ("Key"/"Team"); anything else has no row and returns None. A
+        scheduled period with no row has no spend, and an unreadable one stays
+        unknown, because the aggregate groups by model start time and would
+        count a request the previous period was charged for.
         """
         if prisma_client is None:
             return None
@@ -432,7 +438,10 @@ class SpendCounterReseed:
             )
             return None
 
-        return recorded_window_spend(row, entity_type, expected_window_start)
+        recorded: Final = recorded_window_spend(row, entity_type, expected_window_start)
+        if recorded is None and is_scheduled_duration(window_duration):
+            return 0.0
+        return recorded
 
     @staticmethod
     async def window_from_db(
@@ -458,7 +467,7 @@ class SpendCounterReseed:
                 window_duration=window_duration,
                 expected_window_start=window_start,
             )
-            if from_table is not None:
+            if from_table is not None or is_scheduled_duration(window_duration):
                 return from_table
         return await SpendCounterReseed.window_from_spend_logs(
             prisma_client=prisma_client,

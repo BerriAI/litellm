@@ -31330,6 +31330,8 @@ export interface components {
             max_budget: number;
             /** Reset At */
             reset_at?: string | null;
+            /** @description Recurring local wall-clock period this window applies to. Its budget_duration is derived. */
+            schedule?: components["schemas"]["BudgetSchedule"] | null;
             /**
              * Window Start
              * @description Server-managed start of the current spend window.
@@ -31378,6 +31380,34 @@ export interface components {
         BudgetRequest: {
             /** Budgets */
             budgets: string[];
+        };
+        /** BudgetSchedule */
+        BudgetSchedule: {
+            /**
+             * Days
+             * @default [
+             *       "mon",
+             *       "tue",
+             *       "wed",
+             *       "thu",
+             *       "fri",
+             *       "sat",
+             *       "sun"
+             *     ]
+             */
+            days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
+            /**
+             * End
+             * Format: time
+             */
+            end: string;
+            /**
+             * Start
+             * Format: time
+             */
+            start: string;
+            /** Timezone */
+            timezone: string;
         };
         /** BudgetTemplate */
         BudgetTemplate: {
@@ -44245,7 +44275,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */
@@ -45871,7 +45901,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */
@@ -52886,6 +52916,30 @@ export interface components {
             /** Updated Users */
             updated_users: components["schemas"]["LiteLLM_UserTable"][];
         };
+        /**
+         * TeamBudgetLimit
+         * @description The team request shape of a window, where budget_duration may be left out when a schedule is set.
+         *
+         *     Saved BudgetLimit rows are accepted as they are, so an update can pass back what it read.
+         */
+        TeamBudgetLimit: {
+            /**
+             * Budget Duration
+             * @description Positive duration such as '1h', '7d', '1mo' or '12mo'.
+             */
+            budget_duration?: string;
+            /** Max Budget */
+            max_budget: number;
+            /** Reset At */
+            reset_at?: string | null;
+            /** @description Recurring local wall-clock period this window applies to. Its budget_duration is derived. */
+            schedule?: components["schemas"]["BudgetSchedule"] | null;
+            /**
+             * Window Start
+             * @description Server-managed start of the current spend window.
+             */
+            window_start?: string | null;
+        };
         /** TeamCallbackDeleteResponse */
         TeamCallbackDeleteResponse: {
             data: components["schemas"]["TeamCallbackDeleteResponseData"];
@@ -55548,7 +55602,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */

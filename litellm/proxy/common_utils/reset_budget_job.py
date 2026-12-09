@@ -40,6 +40,12 @@ from litellm.litellm_core_utils.duration_parser import (
     rolled_budget_window_start,
 )
 from litellm.models.budget import active_rollover_credit
+from litellm.models.budget_schedule import (
+    SCHEDULE_PERIOD_RETENTION,
+    SCHEDULE_PREFIX,
+    BudgetSchedule,
+    is_scheduled_duration,
+)
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
     LiteLLM_BudgetTableFull,
@@ -53,6 +59,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
     compute_budget_reset_at,
     get_budget_reset_settings,
+    get_budget_window_reset_fields,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_window_spend_writer import (
@@ -92,6 +99,7 @@ from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import PrismaBatch, SpendLinkedTable
 from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.table_repositories import (
+    BudgetWindowSpendRepository,
     CustomerMemberRepository,
     CustomerOrganizationRepository,
     CustomerTeamRepository,
@@ -706,6 +714,21 @@ class _WindowReset:
     counter: tuple[str, float] | None = None
 
 
+def _moved_schedule_bounds(window: Mapping[str, object], now: datetime) -> _WindowReset | None:
+    """A scheduled window's saved bounds only describe it, so they follow the schedule and its spend is left alone.
+
+    Each period has its own counter and spend row, which is why nothing is reset here."""
+    duration: Final = str(window["budget_duration"])
+    if BudgetSchedule.from_label(duration) is None:
+        return None
+    bounds: Final = get_budget_window_reset_fields(duration, now=_as_utc(now))
+    if all(window.get(field) == value for field, value in bounds.items()):
+        return None
+    return _WindowReset(
+        datetime.fromisoformat(bounds["reset_at"]), duration, datetime.fromisoformat(bounds["window_start"])
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _WindowSource:
     """A table whose rows carry their own per-window budget limits."""
@@ -868,6 +891,7 @@ class ResetBudgetJob:
             await self.reset_budget_for_litellm_teams()
             await self.reset_budget_for_litellm_budget_table()
             await self.reset_budget_windows()
+            await self.prune_expired_schedule_periods()
         finally:
             if lease is _Lease.LEADER and self.pod_lock_manager is not None:
                 await self.pod_lock_manager.release_lock(cronjob_id=RESET_BUDGET_JOB_NAME)
@@ -2103,6 +2127,8 @@ class ResetBudgetJob:
         reset_settings: BudgetResetSettings,
         planned_counters: dict[str, float] | None = None,  # mutable-ok: ordered per-attempt keyed fold
     ) -> _WindowReset | None:
+        if is_scheduled_duration(window.get("budget_duration")):
+            return _moved_schedule_bounds(window, now)
         next_reset_at: Final = ResetBudgetJob._next_window_reset(window, now, reset_settings)
         if next_reset_at is None:
             return None
@@ -2220,6 +2246,22 @@ class ResetBudgetJob:
             except Exception as e:
                 verbose_proxy_logger.exception("Failed to reset budget windows for %s: %s", source.log_subject, e)
 
+    async def prune_expired_schedule_periods(self) -> None:
+        """Drop scheduled period rows no request can still charge.
+
+        A period lasts at most a day, so a week of margin covers requests and retries that finish after it ends.
+        """
+        cutoff: Final = datetime.now(timezone.utc) - SCHEDULE_PERIOD_RETENTION
+        try:
+            await self._with_db_write_retry(
+                lambda: BudgetWindowSpendRepository(self.prisma_client, use_writer=True).table.delete_many(
+                    where={"window_duration": {"startswith": SCHEDULE_PREFIX}, "window_start": {"lt": cutoff}}
+                ),
+                reason="reset_budget_prune_schedule_periods_failure",
+            )
+        except Exception as e:  # noqa: BLE001  # pruning is best effort and must never stop the budget sweep
+            verbose_proxy_logger.exception("Failed to prune expired scheduled budget periods: %s", e)
+
     async def _reset_windows_for(
         self,
         source: _WindowSource,
@@ -2311,7 +2353,10 @@ class ResetBudgetJob:
         spend_windows: Final = tuple(
             (reset.budget_duration, reset.window_start)
             for reset in resets
-            if source.counters is not None and reset is not None and reset.window_start is not None
+            if source.counters is not None
+            and reset is not None
+            and reset.window_start is not None
+            and not is_scheduled_duration(reset.budget_duration)
         )
         async with self.prisma_client.tx() as tx_ctx:
             transaction: Final = cast("BudgetLimitsTransaction", tx_ctx)  # cast-ok: Prisma raw transaction queries
