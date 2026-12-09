@@ -6015,3 +6015,60 @@ def test_cache_control_as_prompt_cache_breakpoints_leaves_unmarked_parts_with_no
         unmarked_part,
         {"type": "text", "text": "Stable prefix", "prompt_cache_breakpoint": {"mode": "explicit"}},
     ]
+
+
+@pytest.mark.parametrize(
+    ("system_control", "placed"),
+    [
+        pytest.param({"type": "ephemeral"}, {"type": "ephemeral"}, id="client-default-mark"),
+        pytest.param({"type": "ephemeral", "ttl": "5m"}, {"type": "ephemeral"}, id="client-five-minute-mark"),
+        pytest.param({"type": "ephemeral", "ttl": "1h"}, {"type": "ephemeral", "ttl": "1h"}, id="client-one-hour-mark"),
+        pytest.param(None, {"type": "ephemeral", "ttl": "1h"}, id="no-client-mark"),
+    ],
+)
+def test_one_hour_point_after_a_client_short_system_mark_is_placed_at_the_default_ttl(system_control, placed):
+    system_block = {"type": "text", "text": "You are terse."}
+    system = [system_block if system_control is None else {**system_block, "cache_control": system_control}]
+    messages, sent_system, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        [
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+            {"role": "user", "content": "three"},
+        ],
+        system,
+        [{"location": "message", "index": -3, "control": {"type": "ephemeral", "ttl": "1h"}}],
+    )
+
+    assert sent_system == system
+    assert messages == [
+        {"role": "user", "content": [{"type": "text", "text": "one", "cache_control": placed}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+        {"role": "user", "content": [{"type": "text", "text": "three"}]},
+    ]
+
+
+@pytest.mark.parametrize(("index", "placed"), [(0, {"type": "ephemeral", "ttl": "1h"}), (-1, {"type": "ephemeral"})])
+def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(index, placed):
+    client_mark = {"type": "ephemeral", "ttl": "5m"}
+    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model="anthropic/claude-sonnet-4-6",
+        messages=[
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": [{"type": "text", "text": "two", "cache_control": client_mark}]},
+            {"role": "user", "content": "three"},
+        ],
+        non_default_params={
+            "cache_control_injection_points": [
+                {"location": "message", "index": index, "control": {"type": "ephemeral", "ttl": "1h"}}
+            ]
+        },
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert messages == [
+        {"role": "user", "content": "one", **({"cache_control": placed} if index == 0 else {})},
+        {"role": "assistant", "content": [{"type": "text", "text": "two", "cache_control": client_mark}]},
+        {"role": "user", "content": "three", **({"cache_control": placed} if index == -1 else {})},
+    ]

@@ -1203,7 +1203,7 @@ async def test_deferred_one_hour_point_promotes_only_an_earlier_injected_positio
             {
                 "type": "text",
                 "text": "Reply only with OK.",
-                "cache_control": {"type": "ephemeral"} if case == "last" else one_hour,
+                "cache_control": {"type": "ephemeral"} if case in ("last", "client") else one_hour,
             }
         ],
     ]
@@ -1250,6 +1250,34 @@ async def test_converse_tool_result_inherits_ttl_from_the_reminder_moved_after_i
         (["text"], [{"type": "default", "ttl": "1h"}]),
         (["toolUse"], []),
         (["toolResult"], [{"type": "default", "ttl": "1h"}, {"type": "default", "ttl": "1h"}, {"type": "default"}]),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["system", "developer"])
+async def test_tool_role_point_inherits_ttl_from_the_reminder_between_tool_outputs(role: str) -> None:
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    body = await _bridged_body(
+        AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200)),
+        points=[{"location": "message", "role": "tool"}],
+        input=[
+            {"role": "user", "content": "Check the weather."},
+            {"type": "function_call", "call_id": "call_first", "name": "weather", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_second", "name": "weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_first", "output": "Sunny."},
+            {"role": role, "content": [{"type": "input_text", "text": "Be concise.", "cache_control": one_hour}]},
+            {"type": "function_call_output", "call_id": "call_second", "output": "Rain."},
+            {"role": "user", "content": "Reply only with OK."},
+        ],
+        instructions=None,
+    )
+
+    assert [(part["type"], part.get("cache_control")) for part in body["messages"][2]["content"]] == [
+        ("tool_result", one_hour),
+        ("tool_result", one_hour),
+        ("text", None),
+        ("text", one_hour),
+        ("text", None),
     ]
 
 

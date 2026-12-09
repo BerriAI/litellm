@@ -890,6 +890,54 @@ def _message_has_one_hour_cache_control(message: AllMessageValues, answered_tool
     )
 
 
+def _block_has_short_cache_control(block: object) -> bool:
+    control: Final = _attribute_or_key(block, "cache_control")
+    if (
+        control is not None
+        and not isinstance(control, ProvisionalCacheControl)
+        and not _block_has_one_hour_control(control)
+    ):
+        return True
+    if _attribute_or_key(block, "type") != "tool_result":
+        return False
+    return any(map(_block_has_short_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
+
+
+def _message_has_short_cache_control(message: AllMessageValues, answered_tool_ids: Container[str]) -> bool:
+    if _message_mark_reaches_provider(message) and _block_has_short_cache_control(message):
+        return True
+    if any(map(_block_has_short_cache_control, _as_object_list(_attribute_or_key(message, "content")) or ())):
+        return True
+    return any(
+        _block_has_short_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
+        for call in _as_object_list(_attribute_or_key(message, "tool_calls")) or ()
+    )
+
+
+def _ids_after_first_short_cache_control(
+    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool
+) -> frozenset[int]:
+    first_short: Final = (
+        -1
+        if leading_short
+        else next(
+            (
+                index
+                for index, message in enumerate(ordered)
+                if _message_has_short_cache_control(message, answered_tool_ids)
+            ),
+            len(ordered),
+        )
+    )
+    return frozenset(map(id, ordered[first_short + 1 :]))
+
+
+def _control_without_ttl(control: ChatCompletionCachedContent) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: the same cache-control dictionary minus its ttl
+        ChatCompletionCachedContent, {key: value for key, value in control.items() if key != "ttl"}
+    )
+
+
 def _last_one_hour_cache_control_index(
     messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset()
 ) -> int:
@@ -903,6 +951,14 @@ def _last_one_hour_cache_control_index(
     )
 
 
+def _developer_as_system(message: AllMessageValues) -> AllMessageValues:
+    if string_field(message, "role") != "developer":
+        return message
+    return cast(  # cast-ok: the system message the provider transform maps a developer message to
+        AllMessageValues, {**message, "role": "system"}
+    )
+
+
 def _messages_in_cache_order(
     messages: Sequence[AllMessageValues],
     model: str | None,
@@ -910,18 +966,21 @@ def _messages_in_cache_order(
     provisional_order: ProvisionalCacheOrder | None,
 ) -> Sequence[AllMessageValues]:
     complete: Final = messages if provisional_order is None else provisional_order.with_omitted_messages(messages)
-    _, conversation = split_leading_system_run(complete)
-    if model is None or not any(string_field(turn, "role") == "system" for turn in conversation):
-        return complete
-    if any(string_field(turn, "role") is None for turn in conversation):
+    if model is None:
         return complete
     converse: Final = _uses_bedrock_converse(model, provider)
     if not converse and not _builds_anthropic_messages(model, provider):
         return complete
+    translated: Final = tuple(map(_developer_as_system, complete))
+    _, conversation = split_leading_system_run(translated)
+    if not any(string_field(turn, "role") == "system" for turn in conversation):
+        return complete
+    if any(string_field(turn, "role") is None for turn in conversation):
+        return complete
 
-    if provisional_order is None:
-        return _adapter_cache_message_order(complete, model, provider, converse)
-    normalized: Final = tuple(map(provisional_order.normalized_for_placement, complete))
+    normalized: Final = (
+        translated if provisional_order is None else tuple(map(provisional_order.normalized_for_placement, translated))
+    )
     originals_by_id: Final = {id(message): original for message, original in zip(normalized, complete, strict=True)}
     return tuple(
         originals_by_id[id(message)] for message in _adapter_cache_message_order(normalized, model, provider, converse)
@@ -1286,6 +1345,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         provider: str | None = None,
         provisional_order: ProvisionalCacheOrder | None = None,
         carry_short_injections: bool = False,
+        leading_short_mark: bool = False,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1303,6 +1363,20 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         )
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
+        )
+        # A client's shorter mark is never rewritten, so a one-hour point landing after it
+        # is placed at the default TTL instead of drawing the provider's ordering error.
+        injects_one_hour: Final = not openai_dialect and any(
+            _block_has_one_hour_control(point.get("control")) for point in points
+        )
+        after_client_short_ids: Final = (
+            _ids_after_first_short_cache_control(
+                _messages_in_cache_order(messages, model, provider, provisional_order),
+                client_answers,
+                leading_short_mark,
+            )
+            if injects_one_hour
+            else frozenset[int]()
         )
         short_injections: tuple[tuple[int, ChatCompletionCachedContent], ...] = ()  # rebind-ok: at most four placements
 
@@ -1328,7 +1402,11 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     continue
 
                 messages[target_index] = AnthropicCacheControlHook._safe_insert_cache_control_in_message(
-                    messages[target_index], placed_control, openai_dialect
+                    messages[target_index],
+                    _control_without_ttl(control)
+                    if id(messages[target_index]) in after_client_short_ids
+                    else placed_control,
+                    openai_dialect,
                 )
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
@@ -1645,7 +1723,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         max_blocks: Final = MAX_CACHE_CONTROL_BLOCKS - reserved_blocks
 
         message_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages)
-        system_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints((), processed_system)
+        client_system_blocks: Final = _as_object_list(processed_system) or ()
+        system_blocks: Final = sum(1 for block in client_system_blocks if _carries_cache_breakpoint(block))
+        client_system_is_short: Final = any(map(_block_has_short_cache_control, client_system_blocks))
         system_target: Final = isinstance(processed_system, str) or (
             isinstance(processed_system, list) and bool(processed_system) and isinstance(processed_system[-1], dict)
         )
@@ -1664,6 +1744,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             max_blocks=max_blocks - system_blocks - int(inject_system),
             openai_dialect=openai_dialect,
             trailing_one_hour=trailing_one_hour,
+            leading_short_mark=client_system_is_short,
         )
         later_one_hour: Final = not openai_dialect and (
             trailing_one_hour
