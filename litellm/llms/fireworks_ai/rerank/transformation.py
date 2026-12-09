@@ -5,12 +5,12 @@ Reference: https://docs.fireworks.ai/inference-api-reference/rerank
 """
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
-import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -26,6 +26,7 @@ from litellm.types.rerank import (
     RerankTokens,
 )
 from litellm.types.utils import ModelInfo
+from litellm.utils import catalog_with_runtime_registrations
 
 
 class _FireworksAIUsageFields(LiteLLMBaseModel):
@@ -47,21 +48,44 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
+_PRICE: Final = TypeAdapter(float | None)
 
 
-def _catalog_model_info(model: str) -> ModelInfo | None:
+def _catalog_name(model: str) -> str:
     name: Final = model.removeprefix("fireworks_ai/").removeprefix("fireworks/")
-    catalog_name: Final = name if name.startswith("accounts/") else f"accounts/fireworks/models/{name}"
-    try:
-        return litellm.get_model_info(model=catalog_name, custom_llm_provider="fireworks_ai")
-    except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
-        return None
+    return name if name.startswith("accounts/") else f"accounts/fireworks/models/{name}"
 
 
 def _has_rerank_price(model_info: ModelInfo | None) -> bool:
     return model_info is not None and (
         model_info.get("input_cost_per_token") is not None or model_info.get("input_cost_per_query") is not None
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Prices:
+    per_token: float | None = None
+    per_query: float | None = None
+
+
+def _prices(row: Mapping[str, object]) -> _Prices:
+    return _Prices(
+        per_token=_PRICE.validate_python(row.get("input_cost_per_token")),
+        per_query=_PRICE.validate_python(row.get("input_cost_per_query")),
+    )
+
+
+def _catalog_prices(model: str, model_info: ModelInfo | None) -> _Prices | None:
+    """The reranker's own prices, read without the rows routers register for their deployments.
+
+    A row found under a reranker's name may belong to another router deployment whose id is that name.
+    """
+    catalog: Final = catalog_with_runtime_registrations()
+    key: Final = model_info.get("key") if model_info else None
+    names: Final = (key, model) if isinstance(key, str) else (model,)
+    keys: Final = (*names, *(f"fireworks_ai/{_catalog_name(name)}" for name in names))
+    entry: Final = next((row for name in keys if (row := catalog.get(name)) is not None), None)
+    return _prices(entry) if entry is not None else None
 
 
 class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
@@ -93,25 +117,18 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        priced_model_info: Final = (
-            model_info if _has_rerank_price(model_info) else _catalog_model_info(model) or model_info
-        )
-        price_per_token: Final = (
-            priced_model_info.get("input_cost_per_token")
-            if priced_model_info and priced_model_info.get("input_cost_per_query") is None
-            else None
+        catalog_prices: Final = _catalog_prices(model, model_info)
+        prices: Final = (
+            _prices(model_info)
+            if model_info is not None and _has_rerank_price(model_info) and catalog_prices is None
+            else catalog_prices or _Prices()
         )
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
-        if billed_tokens is not None and billed_tokens < 0:
+        if billed_tokens is None or billed_tokens < 0:
             return 0.0, 0.0
-        if not price_per_token or not billed_tokens:
-            return super().calculate_rerank_cost(
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                billed_units=billed_units,
-                model_info=priced_model_info,
-            )
-        return price_per_token * billed_tokens, 0.0
+        if prices.per_query is not None:
+            return prices.per_query * billed_tokens, 0.0
+        return (prices.per_token or 0.0) * billed_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [
