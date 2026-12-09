@@ -128,10 +128,10 @@ class BudgetApprovalLensInsightsService:
             else 0.0
         )
         error_rate_pct: Final = round((failed_requests / total_requests) * 100.0, 1) if total_requests > 0 else 0.0
-        cache_hit_rate_pct: Final = (
-            round((cache_read_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0
+        cache_hit_rate_pct: Final = round((cache_read_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0
+        avg_tokens: Final = (
+            int(round((prompt_tokens + completion_tokens) / total_requests)) if total_requests > 0 else 0
         )
-        avg_tokens: Final = int(round((prompt_tokens + completion_tokens) / total_requests)) if total_requests > 0 else 0
         active_days: Final = max(1, len(day_totals))
         daily_burn: Final = round((total_model_spend or current_spend) / active_days, 6)
 
@@ -212,9 +212,7 @@ class BudgetApprovalLensInsightsService:
 
 def format_lens_slack_line(insights: BudgetApprovalLensInsights) -> str:
     driver: Final = (
-        f"{insights.top_model} ({insights.top_model_share_pct:.0f}%)"
-        if insights.top_model
-        else "active traffic"
+        f"{insights.top_model} ({insights.top_model_share_pct:.0f}%)" if insights.top_model else "active traffic"
     )
     return (
         f"*Lens Insight ({insights.verdict_label}):* {insights.recommendation}\n"

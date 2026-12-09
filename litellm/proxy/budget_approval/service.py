@@ -205,9 +205,7 @@ class KeyBudgetApprovalService:
 
     async def get_quota(self) -> BudgetApprovalQuota:
         is_enterprise: Final = (
-            self._is_enterprise_override
-            if self._is_enterprise_override is not None
-            else self._is_enterprise_license()
+            self._is_enterprise_override if self._is_enterprise_override is not None else self._is_enterprise_license()
         )
         used_all_time: Final = await self._count_all_time_requests()
         if is_enterprise:
@@ -479,7 +477,9 @@ class KeyBudgetApprovalService:
             await self._post_json(url=payload.response_url, payload=response_body)
         return response_body
 
-    async def list_budget_audit_logs(self, *, token: str | None = None, limit: int = 25) -> tuple[BudgetApprovalAuditRecord, ...]:
+    async def list_budget_audit_logs(
+        self, *, token: str | None = None, limit: int = 25
+    ) -> tuple[BudgetApprovalAuditRecord, ...]:
         where: Final = {
             "table_name": LitellmTableNames.KEY_TABLE_NAME.value,
             **({"object_id": token} if token else {}),

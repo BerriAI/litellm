@@ -33,7 +33,9 @@ class _FakeTable:
         key = str(where[self._id_field])
         return self.rows.get(key)
 
-    async def find_many(self, *, where: dict[str, object], order: object = None, take: int = 50) -> list[SimpleNamespace]:
+    async def find_many(
+        self, *, where: dict[str, object], order: object = None, take: int = 50
+    ) -> list[SimpleNamespace]:
         matched = [
             row
             for row in self.rows.values()
@@ -347,4 +349,3 @@ def test_lens_insights_detects_anomaly_and_optimization() -> None:
     )
     assert opt.verdict == "optimize_available"
     assert opt.top_model == "claude-sonnet-4-5"
-

@@ -131,8 +131,7 @@ class SlackBudgetApprovalBlocks:
             )
         else:
             status_line = (
-                f"*Denied* · `{key_label}` · cap unchanged at "
-                f"{_format_usd(request.current_max_budget)} by {reviewer}"
+                f"*Denied* · `{key_label}` · cap unchanged at {_format_usd(request.current_max_budget)} by {reviewer}"
             )
 
         audit_part: Final = f" · Audit `{audit_log_id[:8]}`" if audit_log_id else ""
