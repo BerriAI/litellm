@@ -2653,6 +2653,12 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
+CLAUDE_CODE_GATEWAY_DEFAULT_TEAM_SETTING: Final = "claude_code_gateway_default_team_id"
+CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
+ClaudeCodeGatewayDefaultTeamId: TypeAlias = Annotated[str, Field(strict=True, pattern=r"\S")] | None
+CLAUDE_CODE_GATEWAY_DEFAULT_TEAM_ADAPTER: Final = TypeAdapter[ClaudeCodeGatewayDefaultTeamId](
+    ClaudeCodeGatewayDefaultTeamId
+)
 
 
 class ConfigGeneralSettings(LiteLLMPydanticObjectBase):

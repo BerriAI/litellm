@@ -4219,13 +4219,18 @@ class TestCLIKeyRegenerationFlow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("posted_team_id", "chosen_team_id", "stored_teams"),
-        [("team-claude", "team-claude", ["team-claude", "team-ops"]), ("", None, ["team-ops", "team-claude"])],
-        ids=["chosen", "not_posted"],
+        ("posted_team_id", "chosen_team_id", "stored_teams", "default_team_id"),
+        [
+            ("team-claude", "team-claude", ["team-claude", "team-ops"], None),
+            ("", None, ["team-ops", "team-claude"], None),
+            ("team-ops", "team-claude", ["team-claude", "team-ops"], "team-claude"),
+        ],
+        ids=["chosen", "not_posted", "default_overrides_form"],
     )
     async def test_cli_sso_complete_records_the_team_chosen_in_the_browser(
-        self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str]
+        self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str], default_team_id: str | None
     ):
+        from litellm.proxy._types import CLI_SSO_DEFAULT_TEAM_ID
         from litellm.proxy.management_endpoints.ui_sso import (
             CLI_SSO_BROWSER_TEAM_CHOICE,
             CLI_SSO_CHOSEN_TEAM_ID,
@@ -4247,6 +4252,7 @@ class TestCLIKeyRegenerationFlow:
             "user_code_verified": False,
             "session_data": {"user_id": "dev-1", "teams": ["team-ops", "team-claude"]},
             CLI_SSO_BROWSER_TEAM_CHOICE: True,
+            CLI_SSO_DEFAULT_TEAM_ID: default_team_id,
         }
 
         with patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache):

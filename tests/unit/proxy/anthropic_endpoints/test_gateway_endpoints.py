@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import CLI_SSO_DEFAULT_TEAM_ID, ProxyException
 from litellm.proxy.anthropic_endpoints import gateway_endpoints
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management_endpoints.ui_sso import (
@@ -439,6 +439,31 @@ def test_token_mints_for_the_team_chosen_in_the_browser(
     assert session is not None
     assert (session.team_id, session.team_alias) == (minted_team_id, minted_alias)
     assert _opened_refresh(resp.json()["refresh_token"]).team_id == minted_team_id
+
+
+@pytest.mark.parametrize(
+    ("default_team_id", "chosen_team_id"),
+    [("team-a", None), ("team-a", "team-other"), ("missing-team", "missing-team")],
+    ids=["missing-choice", "different-choice", "unresolved-team"],
+)
+def test_device_grant_rejects_an_unverified_default_team(default_team_id: str, chosen_team_id: str | None) -> None:
+    with _gateway_env() as (client, cache):
+        device_code: Final = _start_device_flow(client)
+        _complete_flow(cache, device_code)
+        key: Final = _get_cli_sso_flow_cache_key(_login_id(device_code))
+        flow: Final = cache.get_cache(key=key)
+        assert isinstance(flow, dict)
+        cache.set_cache(
+            key=key, value={**flow, CLI_SSO_DEFAULT_TEAM_ID: default_team_id, "chosen_team_id": chosen_team_id}, ttl=600
+        )
+        response: Final = _request_token(client, device_code)
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "error": "invalid_grant",
+        "error_description": (
+            f"Ask your administrator for access to team {default_team_id} to sign in with the Claude gateway."
+        ),
+    }
 
 
 def test_token_refuses_a_browser_choice_that_is_no_longer_one_of_the_session_teams():

@@ -63,7 +63,7 @@ class _AccessToken(BaseModel):
     user_role: str | None
 
 
-def _owned_config(path: Path) -> Path:
+def _owned_config(path: Path, default_team_id: str | None = None) -> Path:
     config: Final = _JSON_OBJECT.validate_python(
         yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     )
@@ -72,7 +72,11 @@ def _owned_config(path: Path) -> Path:
         yaml.safe_dump(
             {
                 **config,
-                "general_settings": {**general_settings, "enable_claude_code_gateway": True},
+                "general_settings": {
+                    **general_settings,
+                    "enable_claude_code_gateway": True,
+                    **({"claude_code_gateway_default_team_id": default_team_id} if default_team_id is not None else {}),
+                },
             }
         )
     )
@@ -141,12 +145,10 @@ def identity_provider() -> Iterator[Wire]:
         yield wire
 
 
-@pytest.fixture(scope="module")
-def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def _enabled_gateway(identity_provider: Wire, directory: Path, default_team_id: str | None = None) -> Iterator[Gateway]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE is required for the generic SSO integration test"
     with gateway_from_environment() as base_gateway:
-        directory: Final = tmp_path_factory.mktemp("claude-code-gateway-oauth")
-        config: Final = _owned_config(directory / "gateway-oauth.yaml")
+        config: Final = _owned_config(directory / "gateway-oauth.yaml", default_team_id)
         overrides: Final = {
             "GENERIC_CLIENT_ID": _CLIENT_ID,
             "GENERIC_CLIENT_SECRET": _CLIENT_SECRET,
@@ -167,6 +169,21 @@ def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFa
             remove_environment=("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "PROXY_BASE_URL"),
         ) as owned:
             yield owned.gateway
+
+
+@pytest.fixture(scope="module")
+def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    yield from _enabled_gateway(identity_provider, tmp_path_factory.mktemp("claude-code-gateway-oauth"))
+
+
+@pytest.fixture(scope="module")
+def default_team_gateway(
+    identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[Gateway, str]]:
+    team_id: Final = f"integration-{uuid.uuid4().hex}"
+    directory: Final = tmp_path_factory.mktemp("claude-code-gateway-default-team")
+    for gateway in _enabled_gateway(identity_provider, directory, team_id):
+        yield gateway, team_id
 
 
 @pytest.mark.timeout(300)
@@ -639,6 +656,64 @@ def test_device_flow_mints_the_session_for_the_team_the_developer_picks_in_the_b
             served_models: Final = {model.id for model in sdk.models.list()}
         assert served_models == {team_models[chosen_team]}
         assert len(identity_provider.drain()) == 3
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("is_member", [True, False], ids=["member", "nonmember"])
+def test_device_sign_in_requires_membership_in_the_configured_default_team(
+    default_team_gateway: tuple[Gateway, str], identity_provider: Wire, is_member: bool
+) -> None:
+    gateway, default_team = default_team_gateway
+    with gateway.scenario() as scenario:
+        user_id: Final = scenario.user(user_id=_USER_ID, user_email=_USER_EMAIL, user_role="internal_user")
+        default_alias: Final = "Claude default team"
+        assert scenario.team(team_id=default_team, team_alias=default_alias) == default_team
+        other_team: Final = scenario.team()
+        for team in (other_team, default_team) if is_member else (other_team,):
+            gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user_id}})
+
+        start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
+        assert start.status_code == 200, start.text
+        authorization: Final = _DeviceAuthorization.model_validate_json(start.content)
+        login_id, _, poll_secret = authorization.device_code.partition(".")
+        browser: Final = gateway.client.get(authorization.verification_uri, follow_redirects=False)
+        assert browser.status_code == 303, browser.text
+        idp: Final = gateway.client.get(browser.headers["location"], follow_redirects=False)
+        assert idp.status_code == 302, idp.text
+        callback: Final = gateway.client.get(idp.headers["location"], follow_redirects=False)
+        assert len(identity_provider.drain()) == 3
+
+        if not is_member:
+            assert callback.status_code == 403, callback.text
+            assert f"Ask your administrator for access to team {default_team}" in callback.text
+            pending: Final = _device_code_grant(gateway, authorization.device_code)
+            assert pending.status_code == 400, pending.text
+            assert _JSON_OBJECT.validate_json(pending.content) == {"error": "authorization_pending"}
+            return
+
+        assert callback.status_code == 200, callback.text
+        assert "<select" not in callback.text
+        assert f"Requests are attributed to team <strong>{default_alias}</strong>" in callback.text
+        browser_token: Final = _BROWSER_TOKEN.search(callback.text)
+        assert browser_token is not None, callback.text
+        complete: Final = gateway.client.post(
+            f"/sso/cli/complete/{login_id}",
+            data={
+                "user_code": authorization.user_code,
+                "browser_complete_token": html.unescape(browser_token[1]),
+                "team_id": other_team,
+            },
+        )
+        assert complete.status_code == 200, complete.text
+        lite_poll: Final = gateway.client.get(
+            f"/sso/cli/poll/{login_id}",
+            headers={"x-litellm-cli-poll-secret": poll_secret},
+        )
+        assert lite_poll.status_code == 400, lite_poll.text
+        token: Final = _device_code_grant(gateway, authorization.device_code)
+        assert token.status_code == 200, token.text
+        access: Final = _AccessToken.model_validate_json(token.content)
+        assert (access.user_id, access.team_id) == (user_id, default_team)
 
 
 @pytest.mark.timeout(300)

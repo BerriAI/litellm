@@ -75,6 +75,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import (
+    CLI_SSO_DEFAULT_TEAM_ID,
     CommonProxyErrors,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -879,6 +880,10 @@ async def cli_sso_complete(request: Request, login_id: str):
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
     team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    if default_team_id is not None and default_team_id not in team_choice_flow.teams:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
+
     chosen_team_id: Final = _browser_chosen_team_id(team_choice_flow, form_values)
     if chosen_team_id is not None and chosen_team_id not in team_choice_flow.teams:
         raise HTTPException(status_code=400, detail="Choose one of the teams you belong to")
@@ -905,14 +910,21 @@ async def cli_sso_complete(request: Request, login_id: str):
     return HTMLResponse(content=html_content, status_code=200)
 
 
+def cli_sso_default_team_access_message(team_id: str) -> str:
+    return f"Ask your administrator for access to team {team_id} to sign in with the Claude gateway."
+
+
 class _CliSsoTeamChoiceFlow(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     browser_team_choice: bool = Field(default=False, validation_alias=CLI_SSO_BROWSER_TEAM_CHOICE)
+    default_team_id: str | None = Field(default=None, validation_alias=CLI_SSO_DEFAULT_TEAM_ID)
     teams: tuple[str, ...] = Field(default=(), validation_alias=AliasPath("session_data", "teams"))
 
 
 def _browser_chosen_team_id(flow: _CliSsoTeamChoiceFlow, form_values: Mapping[str, Sequence[str]]) -> str | None:
+    if flow.default_team_id is not None:
+        return flow.default_team_id
     if not flow.browser_team_choice:
         return None
     return (form_values.get("team_id") or [""])[0] or None
@@ -2855,8 +2867,16 @@ def _store_cli_sso_session(
     cli_sso_session_cache: DualCache,
     prefill_user_code: str | None,
 ) -> HTMLResponse:
-    resolved_teams: Final = _cli_sso_session_teams(team_details)
-    team_choices: Final = _browser_team_choices(_CliSsoTeamChoiceFlow.model_validate(flow), team_details)
+    team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    eligible_details: Final = (
+        team_details if default_team_id is None else tuple(t for t in team_details if t.team_id == default_team_id)
+    )
+    if default_team_id is not None and not eligible_details:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
+
+    resolved_teams: Final = _cli_sso_session_teams(eligible_details)
+    team_choices: Final = _browser_team_choices(team_choice_flow, eligible_details)
     browser_complete_token: Final = secrets.token_urlsafe(32)
     _set_cli_sso_flow(
         login_id=key,
@@ -2869,7 +2889,7 @@ def _store_cli_sso_session(
                 "models": models,
                 "user_email": user_email,
                 "teams": resolved_teams,
-                "team_details": [detail.model_dump() for detail in team_details],
+                "team_details": [detail.model_dump() for detail in eligible_details],
                 "attribution_metadata": attribution_metadata,
             },
             "sso_complete": True,
@@ -2998,6 +3018,8 @@ async def cli_poll_key(
         flow: Final = _get_cli_sso_flow_or_raise(login_id=key_id, cache=cli_sso_session_cache)
         if not _verify_cli_sso_poll_secret(flow=flow, poll_secret=x_litellm_cli_poll_secret):
             raise HTTPException(status_code=403, detail="Invalid CLI polling secret")
+        if flow.get(CLI_SSO_DEFAULT_TEAM_ID) is not None:
+            raise HTTPException(status_code=400, detail="Complete this login through the Claude gateway token endpoint")
 
         if not flow.get("sso_complete") or not flow.get("user_code_verified"):
             return {"status": "pending"}
