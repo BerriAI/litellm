@@ -301,3 +301,20 @@ def test_removed_counter_and_histogram_series_leave_the_push_window(keeps_promet
         if keeps_prometheus:
             REGISTRY.unregister(counter)
             REGISTRY.unregister(histogram)
+
+
+def test_expired_gauge_labels_are_released_when_the_scrape_keeps_the_children() -> None:
+    now = [0.0]
+    store: Final = PushedSeriesStore(gauge_ttl_seconds=60, clock=lambda: now[0])
+    budget: Final = PushedGauge("t_ttl_both", "budget", labelnames=["key"], push_store=store, keeps_prometheus=True)
+    try:
+        for index in range(100):
+            budget.labels(f"key-{index}").set(1)
+            now[0] += 61
+            store.drain()
+
+        assert store._expired_gauges == {}
+        assert store.drain().gauges == {}
+        assert len(budget._metrics) == 100, "the scrape's children are left to the Prometheus series cap"
+    finally:
+        REGISTRY.unregister(budget)

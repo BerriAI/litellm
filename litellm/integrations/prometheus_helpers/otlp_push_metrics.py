@@ -194,6 +194,9 @@ class PushedSeriesStore:
             ended_at: Final = self._window_started_at
         for forget_children in after_drain:
             forget_children()
+        with self._lock:
+            # Gauges that also serve the scrape keep their children, so nothing takes their expired labels.
+            self._expired_gauges.clear()
         return DrainedMetrics(
             started_at_unix_nano=started_at,
             ended_at_unix_nano=ended_at,
