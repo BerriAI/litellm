@@ -11,8 +11,9 @@
 //! while `store_model_in_db` is on, as the proxy does on each reload.
 //!
 //! With `store_model_in_db` off the proxy still loads its guardrails and policies from the
-//! database, at startup and on each reload (`reload_guardrails_and_policies_from_db`), so boot
-//! reads which of them it holds into [`StoredConfig::Unused(Some(StoredObjects::default()))`] and the poller reads that again.
+//! database, at startup and on each reload (`reload_guardrails_and_policies_from_db`), and still
+//! runs a scheduled model cost map reload (`check_periodic_reloads`), so boot reads which of them
+//! it holds into [`StoredConfig::Unused`] and the poller reads that again.
 //!
 //! Every stored string is decrypted the way Python decrypts it before it is layered in: each
 //! top-level string of a model's `litellm_params` (`_resolve_db_litellm_param`), each credential
@@ -112,9 +113,22 @@ pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
 }
 
 /// Whether the proxy loads `object` from its database with `store_model_in_db` off, as it does
-/// its guardrails and policies (`reload_guardrails_and_policies_from_db`).
+/// its guardrails and policies (`reload_guardrails_and_policies_from_db`) and a scheduled model
+/// cost map reload (`check_periodic_reloads`).
 pub(crate) fn loaded_while_off(object: DbObject) -> bool {
-    matches!(object, DbObject::Guardrails | DbObject::Policies)
+    matches!(
+        object,
+        DbObject::Guardrails | DbObject::Policies | DbObject::ModelCostMap
+    )
+}
+
+/// Each kind of object the proxy loads with `store_model_in_db` off that `objects` holds.
+pub(crate) fn held_while_off(objects: StoredObjects) -> Vec<DbObject> {
+    <DbObject as strum::VariantArray>::VARIANTS
+        .iter()
+        .copied()
+        .filter(|object| loaded_while_off(*object) && holds(objects, *object))
+        .collect()
 }
 
 /// A config the Rust app is built from, and whether it holds the config the proxy stores in its
@@ -184,6 +198,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
     let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let unreadable = matches!(connected, crate::db::Connected::Unread);
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
@@ -195,7 +210,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
                 "store_model_in_db is on and the gateway has no database to read it from, so python answers every request"
             );
         }
-        return Ok(without_stored(file, on));
+        return Ok(without_pools(file, on, unreadable));
     };
     let key = salt_key(&*environment, &file);
     let switched_on = store_model_in_db(
@@ -418,6 +433,23 @@ fn ui_settings_unread(file: Config) -> Loaded {
 
 /// `file` alone, which leaves every request to Python when `on`. Off, it is for a gateway with no
 /// database, which holds no stored object.
+/// What boot serves when the gateway has no pool, `unreadable` when the config names a database
+/// it cannot sign in to. With `store_model_in_db` off the proxy may still load guardrails and
+/// policies from that database, so they count as held.
+fn without_pools(file: Config, on: bool, unreadable: bool) -> Loaded {
+    if on || !unreadable {
+        return without_stored(file, on);
+    }
+    tracing::warn!(
+        "the gateway cannot read the database the proxy loads its guardrails and policies from, so python answers every request"
+    );
+    Loaded {
+        config: file,
+        stored: StoredConfig::Unused(None),
+        source: None,
+    }
+}
+
 fn without_stored(file: Config, on: bool) -> Loaded {
     Loaded {
         config: file,
@@ -1199,5 +1231,20 @@ mod tests {
                 .chain(matches!(expected.0, StoredConfig::Loaded(_)).then_some("stored"))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[rstest]
+    #[case::off_with_no_database(false, false, StoredConfig::Unused(Some(StoredObjects::default())))]
+    #[case::off_with_a_database_the_gateway_cannot_sign_in_to(true, false, StoredConfig::Unused(None))]
+    #[case::on_with_no_database(false, true, StoredConfig::Unread)]
+    #[case::on_with_a_database_the_gateway_cannot_sign_in_to(true, true, StoredConfig::Unread)]
+    fn without_a_pool_an_unreadable_database_counts_as_holding_what_the_proxy_loads(
+        #[case] unreadable: bool,
+        #[case] on: bool,
+        #[case] expected: StoredConfig,
+    ) {
+        let loaded = without_pools(Config::default(), on, unreadable);
+
+        assert_eq!((loaded.stored, loaded.source.is_none()), (expected, true));
     }
 }

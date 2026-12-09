@@ -349,6 +349,7 @@ impl Sent {
 #[case::store_model_in_db_off_objects("store_model_in_db_off_objects")]
 #[case::store_model_in_db_off_objects_left_out("store_model_in_db_off_objects_left_out")]
 #[case::store_model_in_db_off_objects_unread("store_model_in_db_off_objects_unread")]
+#[case::store_model_in_db_off_cost_map_reload("store_model_in_db_off_cost_map_reload")]
 #[case::store_model_in_db_nothing_held("store_model_in_db_nothing_held")]
 #[case::router_settings_by_group("router_settings_by_group")]
 #[case::groups_and_fallbacks("groups_and_fallbacks")]

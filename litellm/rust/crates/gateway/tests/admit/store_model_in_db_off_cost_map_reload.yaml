@@ -1,0 +1,21 @@
+# With store_model_in_db off the proxy still runs a model cost map reload scheduled in the database,
+# so a scheduled reload sends every request to Python, which reprices from the map it reloads.
+stored: unused
+held:
+  model_cost_map_reload: true
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: general_settings.supported_db_objects.model_cost_map

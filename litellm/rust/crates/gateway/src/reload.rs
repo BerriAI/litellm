@@ -165,7 +165,8 @@ impl Source {
     /// `live` to what `rebuild` builds from each config that changed, given the [`Served`] it
     /// replaces. Both go through one [`Reloader`], so they never read at once and always agree on
     /// what is served. Without a coordination Redis only the poll runs, as Python then neither
-    /// publishes nor subscribes.
+    /// publishes nor subscribes, and with `store_model_in_db` off, as Python then subscribes to
+    /// nothing.
     pub fn reload_on<R, F>(self, every: Duration, live: Arc<Live>, rebuild: R) -> Poller
     where
         R: Fn(Config, StoredConfig, Arc<Served>) -> F + Send + Sync + 'static,
@@ -177,6 +178,7 @@ impl Source {
             .redis
             .coordination
             .as_ref()
+            .filter(|_| self.reading.off.is_none())
             .map(|client| config_sync::subscribe(client, client.namespace().as_str()));
         tracing::info!(
             every_seconds = every.as_secs(),
@@ -500,11 +502,16 @@ impl Reading {
         let Some(now) = stored::objects_while_off(rows).await else {
             return Reloaded::Unread;
         };
-        if *was == Some(now) {
+        let now_held = stored::held_while_off(now);
+        if was.is_some_and(|was| stored::held_while_off(was) == now_held) {
             return Reloaded::Unchanged;
         }
         tracing::info!(
-            objects = objects(was.unwrap_or_default(), now).join(", "),
+            held = now_held
+                .iter()
+                .map(|object| <&str>::from(*object))
+                .collect::<Vec<_>>()
+                .join(", "),
             "the stored objects the proxy loads with store_model_in_db off changed"
         );
         let config = config.clone();
@@ -897,6 +904,12 @@ mod tests {
         ..GUARDED
     };
 
+    const COST_MAP: StoredObjects = StoredObjects {
+        model_cost_map_reload: true,
+        default_on_guardrails: false,
+        ..GUARDED
+    };
+
     const NONE: StoredObjects = StoredObjects {
         default_on_guardrails: false,
         ..GUARDED
@@ -1260,8 +1273,14 @@ mod tests {
     #[case::a_tool_policy_the_proxy_does_not_load_while_off(
         Ok(NONE),
         Ok(TOOLS),
-        Reloaded::Swapped,
+        Reloaded::Unchanged,
         None
+    )]
+    #[case::a_model_cost_map_reload_scheduled(
+        Ok(NONE),
+        Ok(COST_MAP),
+        Reloaded::Swapped,
+        Some("settings")
     )]
     #[case::a_read_after_boot_could_not_read_them(Err(()), Ok(NONE), Reloaded::Swapped, None)]
     #[case::a_read_that_fails_keeps_python_answering(
