@@ -50,6 +50,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
     MissingProfile,
     unusable_profile_detail,
 )
+from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
 from litellm.proxy.mcp_server.mcp_server_manager import (
     HTTPException as MCPServerManagerHTTPException,
@@ -1353,6 +1354,39 @@ async def test_tools_call_warmup_does_not_consume_mcp_server_rpm() -> None:
         )
 
     assert [tool.name for tool in listing.tools] == ["echo"]
+
+
+@pytest.mark.asyncio
+async def test_tools_call_warmup_propagates_upstream_auth_error() -> None:
+    server: Final = MCPServer(
+        server_id="oauth-server",
+        name="orders",
+        server_name="orders",
+        transport=MCPTransport.http,
+    )
+    auth_error: Final = MCPUpstreamAuthError(
+        status_code=401,
+        www_authenticate='Bearer realm="orders"',
+        server_name=server.name,
+        server_id=server.server_id,
+    )
+    with (
+        patch.object(operations.global_mcp_server_manager, "server_exposes_tool", return_value=False),
+        patch.object(operations, "_get_tools_from_mcp_servers", AsyncMock(side_effect=auth_error)),
+    ):
+        with pytest.raises(MCPUpstreamAuthError) as raised:
+            await operations._list_tools_before_first_call(
+                server=server,
+                tool_name="get_order",
+                allowed_mcp_servers=[server],
+                user_api_key_auth=UserAPIKeyAuth(api_key=hash_token("oauth-test-key")),
+                mcp_auth_header=None,
+                mcp_server_auth_headers=None,
+                oauth2_headers=None,
+                raw_headers=None,
+            )
+
+    assert raised.value is auth_error
 
 
 def _scoped_rig(

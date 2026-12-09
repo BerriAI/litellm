@@ -277,7 +277,7 @@ async def test_mcp_server_tool_call_strips_custom_litellm_key_header(_mcp_reques
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("required_scope, http_transport", [(None, False), (None, True), ("tools.write", True)])
-async def test_mcp_server_tool_call_relays_upstream_auth_error_as_iserror(
+async def test_mcp_server_tool_call_auth_error_includes_server_and_full_tool_name(
     _mcp_request_ctx, required_scope, http_transport
 ):
     from starlette.requests import Request
@@ -329,6 +329,8 @@ async def test_mcp_server_tool_call_relays_upstream_auth_error_as_iserror(
     # specific message and logs at info, never a traceback via verbose_logger.exception.
     assert "upstream authentication required" in result.content[0].text
     assert str(status_code) in result.content[0].text
+    assert "server 'pt'" in result.content[0].text
+    assert "tool 'test_tool'" in result.content[0].text
     exception_calls = [str(c.args[0]) for c in mock_logger.exception.call_args_list if c.args]
     assert not any("mcp_server_tool_call" in m for m in exception_calls), (
         "must not log a traceback for the expected re-auth"

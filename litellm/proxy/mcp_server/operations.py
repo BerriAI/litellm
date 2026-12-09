@@ -2278,6 +2278,8 @@ async def _list_tools_before_first_call(
         )
     except ProfileUnavailable:
         raise
+    except MCPUpstreamAuthError:
+        raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
 
@@ -3973,7 +3975,10 @@ async def _execute_mcp_server_tool_call(
         return CallToolResult(
             content=[
                 TextContent(
-                    text=f"Error: upstream authentication required (HTTP {e.status_code})",
+                    text=(
+                        f"Error: upstream authentication required by server '{e.server_name}' "
+                        f"for tool '{params.name}' (HTTP {e.status_code})"
+                    ),
                     type="text",
                 )
             ],
