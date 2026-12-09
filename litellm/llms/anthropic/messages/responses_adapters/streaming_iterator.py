@@ -178,6 +178,8 @@ class AnthropicResponsesStreamWrapper:
         self._pending_tool_ids: dict[str, str] = {}  # item_id -> call_id / name accumulator
         self._tool_input_settled_blocks: frozenset[int] = frozenset()
         self._thinking_block_without_item_id = -1
+        self._summary_chars_without_item_id = 0
+        self._reasoning_text_chars_without_item_id = 0
         self._sent_message_start = False
         self._sent_message_stop = False
         self._stream_failed = False
@@ -281,6 +283,26 @@ class AnthropicResponsesStreamWrapper:
             )
         )
 
+    def _relay_thinking_the_deltas_left_out(self, item: object, block_idx: int) -> None:
+        summary: Final = self._field(item, "summary")
+        whole: Final = "".join(
+            str(self._field(part, "text") or "") for part in iter_items(summary or self._field(item, "content") or ())
+        )
+        left_out: Final = whole[
+            self._summary_chars_without_item_id if summary else self._reasoning_text_chars_without_item_id :
+        ]
+        if not left_out:
+            return
+        if isinstance(self.responses_stream, _RecordsRelayedReasoning):
+            self.responses_stream.record_relayed_reasoning(left_out)
+        self._chunk_queue.append(
+            {
+                "type": "content_block_delta",
+                "index": block_idx,
+                "delta": {"type": "thinking_delta", "thinking": left_out},
+            }
+        )
+
     def _close_reasoning_item(self, item: object, item_id: str | None) -> None:
         still_open_without_item_id: Final = (
             self._current_block_index if self._thinking_block_without_item_id == self._current_block_index else -1
@@ -294,6 +316,8 @@ class AnthropicResponsesStreamWrapper:
         if block_idx < 0:
             self._replay_whole_reasoning_item(item, item_id)
             return
+        if block_idx == still_open_without_item_id:
+            self._relay_thinking_the_deltas_left_out(item, block_idx)
         encrypted_content: Final = self._field(item, "encrypted_content")
         signature: Final = (
             encrypted_reasoning_signature(encrypted_content)
@@ -444,6 +468,13 @@ class AnthropicResponsesStreamWrapper:
                 )
                 if not item_id:
                     self._thinking_block_without_item_id = block_idx
+                    self._summary_chars_without_item_id = 0
+                    self._reasoning_text_chars_without_item_id = 0
+            if not item_id and block_idx == self._thinking_block_without_item_id:
+                if event_type == "response.reasoning_summary_text.delta":
+                    self._summary_chars_without_item_id += len(delta)
+                else:
+                    self._reasoning_text_chars_without_item_id += len(delta)
             self._chunk_queue.append(
                 {
                     "type": "content_block_delta",
