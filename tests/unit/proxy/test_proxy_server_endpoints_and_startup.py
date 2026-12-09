@@ -1387,13 +1387,13 @@ async def test_initialize_scheduled_jobs_recovers_from_transient_read_error(monk
 
 
 @pytest.mark.asyncio
-async def test_initialize_scheduled_jobs_normalizes_string_general_settings(monkeypatch):
+async def test_initialize_scheduled_jobs_ignores_json_string_general_settings(monkeypatch):
     """
-    Regression (#32412): Prisma can return the general_settings JSON column as a
-    raw string rather than a parsed dict. The startup store_model_in_db lookup
-    must json.loads that string before reading the flag, otherwise a
-    DB-persisted store_model_in_db=True is silently skipped for string-valued
-    rows and the proxy comes up as if model storage were off.
+    ProxyConfig._update_general_settings ignores every stored general setting,
+    allowed_ips included, when the row is not a JSON object. The startup
+    store_model_in_db lookup must follow the same rule: honouring the flag from
+    a string-valued row would serve DB-backed models while the allowlist stored
+    next to it is dropped.
     """
     import types
 
@@ -1404,7 +1404,7 @@ async def test_initialize_scheduled_jobs_normalizes_string_general_settings(monk
     from litellm.proxy.proxy_server import ProxyStartupEvent
     from litellm.proxy.utils import ProxyLogging
 
-    record = types.SimpleNamespace(param_value='{"store_model_in_db": true}')
+    record = types.SimpleNamespace(param_value='{"store_model_in_db": true, "allowed_ips": ["10.0.0.1"]}')
     find_first = AsyncMock(return_value=record)
 
     mock_prisma_client = MagicMock()
@@ -1432,11 +1432,11 @@ async def test_initialize_scheduled_jobs_normalizes_string_general_settings(monk
                 proxy_logging_obj=mock_proxy_logging,
             )
 
-        assert scheduler.get_job("add_deployment_job") is not None
+        assert scheduler.get_job("add_deployment_job") is None
         assert find_first.await_count == 1
         mock_prisma_client.attempt_db_reconnect.assert_not_awaited()
-        mock_proxy_config.add_deployment.assert_awaited()
-        mock_proxy_config.init_mcp_servers_from_db.assert_not_called()
+        mock_proxy_config.add_deployment.assert_not_called()
+        mock_proxy_config.init_mcp_servers_from_db.assert_awaited_once()
     finally:
         scheduler.shutdown(wait=False)
 
