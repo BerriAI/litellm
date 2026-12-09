@@ -957,7 +957,8 @@ def test_token_refresh_params_keep_the_prisma_tls_dialect_but_not_the_schema():
 
 def test_token_refresh_keeps_verify_ca_chain_only_for_the_native_pool() -> None:
     translated: Final = translate_libpq_ssl_params(
-        "postgresql://u:TOKEN@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem"
+        "postgresql://u:TOKEN@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem",
+        "DATABASE_URL",
     )
     assert dict(token_refresh_params_from_url(translated)) == {
         "sslmode": "require",
@@ -1136,7 +1137,7 @@ def test_root_cert_resolver_receives_the_urls_host_and_default_port():
         return f"/pinned/{host}/{port}{cert_path}"
 
     url: Final = translate_libpq_ssl_params(
-        "postgresql://u:p@db.example.com/litellm_db?sslmode=verify-full&sslrootcert=/certs/bundle.pem", resolver
+        "postgresql://u:p@db.example.com/litellm_db?sslmode=verify-full&sslrootcert=/certs/bundle.pem", "DATABASE_URL", resolver
     )
 
     assert ("sslcert", "/pinned/db.example.com/5432/certs/bundle.pem") in _params(url)
@@ -1189,7 +1190,7 @@ def test_pinned_prisma_ssl_params_win_over_libpq_translation(monkeypatch):
     }
 
 
-def test_prisma_native_ssl_url_is_left_untouched(monkeypatch):
+def test_prisma_native_ssl_url_reads_the_same(monkeypatch):
     url = (
         "postgresql://u:p@db.example.com:5432/litellm_db"
         "?sslmode=require&sslcert=/certs/ca.pem&sslaccept=strict&max_idle_connection_lifetime=60"
@@ -1198,7 +1199,18 @@ def test_prisma_native_ssl_url_is_left_untouched(monkeypatch):
 
     _apply()
 
-    assert os.environ["DATABASE_URL"] == url
+    written: Final = urllib.parse.urlsplit(os.environ["DATABASE_URL"])
+    assert (written.netloc, written.path, _params(os.environ["DATABASE_URL"])) == (
+        "u:p@db.example.com:5432",
+        "/litellm_db",
+        _params(url),
+    )
+
+
+def test_text_the_pool_cannot_read_reaches_prisma_as_written() -> None:
+    url: Final = "postgresql://u@/litellm_db?host=/run/postgresql&sslmode=verify-full"
+
+    assert translate_libpq_ssl_params(url, "DATABASE_URL") == url
 
 
 def test_libpq_ssl_translation_covers_direct_url_and_read_replica(monkeypatch):

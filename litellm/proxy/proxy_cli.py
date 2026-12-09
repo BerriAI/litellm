@@ -1980,13 +1980,13 @@ def run_server(
                     dict(prisma_url_params),
                 )
                 os.environ["DATABASE_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, prisma_defaults)
+                    add_missing_query_params(modified_url, prisma_defaults), "DATABASE_URL"
                 )
             if os.getenv("DIRECT_URL", None) is not None:
                 database_url = os.getenv("DIRECT_URL")
                 modified_url = append_query_params(database_url, connection_url_params)
                 os.environ["DIRECT_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, lifetime_params)
+                    add_missing_query_params(modified_url, lifetime_params), "DIRECT_URL"
                 )
             if read_replica_url and reader_budget is not None:
                 reader_options: Final[str] = _pg_options_with_timeouts(
@@ -2007,7 +2007,8 @@ def run_server(
                             reader_shareable_params(prisma_url_params),
                         ),
                         prisma_defaults,
-                    )
+                    ),
+                    "DATABASE_URL_READ_REPLICA",
                 )
             print_startup_message(
                 postgres_connection_budget_message(

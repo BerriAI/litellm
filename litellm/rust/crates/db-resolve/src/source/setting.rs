@@ -1,5 +1,5 @@
-/// The setting a database url or its fields came from, displayed as the operator wrote its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
+/// The setting a database url or its fields came from, displayed and parsed as the operator writes its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum Setting {
     DatabaseUrl,
