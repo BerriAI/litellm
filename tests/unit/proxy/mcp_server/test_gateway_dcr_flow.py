@@ -1813,7 +1813,13 @@ class _Minter:
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
-            key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id, user_role="proxy_admin"
+            key=f"sk-cli-{user_id}",
+            expires_in=3600,
+            user_id=user_id,
+            team_id=team_id,
+            user_role="proxy_admin",
+            user_email=f"{user_id}@example.com",
+            user_alias="Ada Lovelace",
         )
 
 
@@ -2129,6 +2135,7 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
     assert payload["user_role"] == "proxy_admin"
+    assert (payload["user_email"], payload["user_alias"]) == ("u1@example.com", "Ada Lovelace")
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
