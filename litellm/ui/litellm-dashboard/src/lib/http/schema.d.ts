@@ -20601,6 +20601,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/upload/ui_theme_asset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Ui Theme Asset
+         * @description Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+         *
+         *     Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+         *     Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+         */
+        post: operations["upload_ui_theme_asset_upload_ui_theme_asset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/user/available_roles": {
         parameters: {
             query?: never;
@@ -31072,6 +31095,11 @@ export interface components {
             metadata?: string | null;
             /** Version */
             version?: string | null;
+        };
+        /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
+        Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
+            /** File */
+            file: string;
         };
         /** Body_video_create_character_v1_videos_characters_post */
         Body_video_create_character_v1_videos_characters_post: {
@@ -54768,6 +54796,12 @@ export interface components {
              * @default false
              */
             supports_similarity_threshold: boolean;
+            /**
+             * Ui Theme Image Uploads Available
+             * @description Whether UI Theme image uploads are enabled and S3 logging is configured to store them
+             * @default false
+             */
+            ui_theme_image_uploads_available: boolean;
             /** Values */
             values: {
                 [key: string]: unknown;
@@ -54782,6 +54816,18 @@ export interface components {
             kind: "text";
             /** Text */
             text: string;
+        };
+        /** UIThemeAssetUploadResponse */
+        UIThemeAssetUploadResponse: {
+            /** Media Type */
+            media_type: string;
+            /**
+             * Reference
+             * @description Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+             */
+            reference: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * UIThemeConfig
@@ -54809,6 +54855,11 @@ export interface components {
          * @description Response model for UI theme settings
          */
         UIThemeSettingsResponse: {
+            /**
+             * Favicon Url Via Proxy
+             * @default false
+             */
+            favicon_url_via_proxy: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -87935,6 +87986,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_ui_theme_asset_upload_ui_theme_asset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_ui_theme_asset_upload_ui_theme_asset_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
                 };
             };
             /** @description Validation Error */

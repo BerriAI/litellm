@@ -5924,6 +5924,11 @@
         "disableCustomApiKeys": {
           "label": "Disable custom Virtual Key values",
           "description": "If true, users cannot specify custom key values. All keys must be auto-generated."
+        },
+        "uiThemeImageUploads": {
+          "label": "Allow UI Theme image uploads",
+          "description": "Lets proxy admins upload the UI Theme logo, dark-mode logo and favicon instead of pointing at a hosted URL. Uploads are stored in the S3 bucket configured for logging.",
+          "unavailable": "S3 logging is not configured, so uploads are not available yet."
         }
       },
       "moyai": {
@@ -9430,7 +9435,8 @@
         "updated": "Theme settings updated successfully!",
         "updateFailed": "Failed to update theme settings",
         "reset": "Theme settings reset to default!",
-        "resetFailed": "Failed to reset theme settings"
+        "resetFailed": "Failed to reset theme settings",
+        "uploaded": "Image uploaded. Save changes to apply it."
       },
       "title": "UI Theme",
       "description": "Customize your LiteLLM admin dashboard with a custom logo and favicon.",
@@ -9447,7 +9453,14 @@
         "hint": "Enter a URL for your custom favicon (.ico, .png, or .svg) or leave empty for default"
       },
       "saveButton": "Save Changes",
-      "resetButton": "Reset to Default"
+      "resetButton": "Reset to Default",
+      "upload": {
+        "button": "Upload image",
+        "uploaded": "Uploaded image",
+        "remove": "Remove",
+        "fileInputLabel": "Upload image for {{field}}",
+        "hint": "You can also upload a PNG, JPEG, GIF, WEBP or ICO file up to 1 MB."
+      }
     }
   },
   "ui": {

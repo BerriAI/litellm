@@ -5891,6 +5891,11 @@
         "disableCustomApiKeys": {
           "label": "禁用自定义虚拟密钥值",
           "description": "启用后，用户不能自定义密钥值，所有密钥必须自动生成。"
+        },
+        "uiThemeImageUploads": {
+          "label": "允许上传 UI 主题图片",
+          "description": "允许代理管理员上传 UI 主题的徽标、深色模式徽标和网站图标，而不必指向托管的 URL。上传的图片存储在为日志配置的 S3 存储桶中。",
+          "unavailable": "尚未配置 S3 日志，因此暂时无法上传。"
         }
       },
       "moyai": {
@@ -9397,7 +9402,8 @@
         "updated": "主题设置更新成功！",
         "updateFailed": "更新主题设置失败，请重试",
         "reset": "主题设置已恢复默认！",
-        "resetFailed": "重置主题设置失败，请重试"
+        "resetFailed": "重置主题设置失败，请重试",
+        "uploaded": "图片已上传。保存更改后生效。"
       },
       "title": "UI 主题",
       "description": "使用自定义标志和网站图标，定制 LiteLLM 管理界面。",
@@ -9414,7 +9420,14 @@
         "hint": "输入自定义网站图标 URL（.ico、.png 或 .svg），留空则使用默认图标"
       },
       "saveButton": "保存更改",
-      "resetButton": "恢复默认设置"
+      "resetButton": "恢复默认设置",
+      "upload": {
+        "button": "上传图片",
+        "uploaded": "已上传的图片",
+        "remove": "移除",
+        "fileInputLabel": "为{{field}}上传图片",
+        "hint": "也可以上传不超过 1 MB 的 PNG、JPEG、GIF、WEBP 或 ICO 文件。"
+      }
     }
   },
   "ui": {
