@@ -69,21 +69,7 @@ _CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
     "systemInstruction",
     "system_instruction",
 )
-_CUSTOM_NATIVE_CHECKED_FIELDS: Final = frozenset(
-    {
-        *_CUSTOM_NATIVE_REQUEST_FIELDS,
-        "contents",
-        "config",
-        "generationConfig",
-        "generation_config",
-        "tools",
-        "toolConfig",
-        "tool_config",
-        "safety_settings",
-        "cached_content",
-        "continuation_token",
-    }
-)
+_GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
 _SDK_ONLY_RESPONSE_FIELDS: Final = frozenset({"sdkHttpResponse", "automaticFunctionCallingHistory", "parsed"})
@@ -354,9 +340,10 @@ def _require_custom_stream_hook(setup_result: GenerateContentSetupResult, is_asy
     if custom_handler is None:
         return
     hook_name: Final = "astreaming" if is_async else "streaming"
+    native_hook_name: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
     if getattr(type(custom_handler), hook_name) is getattr(CustomLLM, hook_name):
         raise litellm.APIConnectionError(
-            message=f"{setup_result.custom_llm_provider} does not implement {hook_name}, so it cannot stream generateContent",
+            message=f"{setup_result.custom_llm_provider} implements neither {native_hook_name} nor {hook_name}, so it cannot stream generateContent",
             llm_provider=setup_result.custom_llm_provider,
             model=setup_result.model,
         )
@@ -546,7 +533,7 @@ def _custom_native_call(
 def _unchecked_extra_body(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
     if extra_body is None:
         return None
-    return {key: value for key, value in extra_body.items() if key not in _CUSTOM_NATIVE_CHECKED_FIELDS}
+    return {key: value for key, value in extra_body.items() if key not in _GUARDRAIL_CHECKED_FIELDS}
 
 
 def _overrides_native_stream_hook(handler: CustomLLM, is_async: bool) -> bool:

@@ -19,7 +19,7 @@ from google.genai import types
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.google_genai.main import agenerate_content_stream, generate_content_stream
+from litellm.google_genai.main import agenerate_content, agenerate_content_stream, generate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1869,26 +1869,51 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
     assert recorder.calls == ("agenerate_content_stream" if is_async else "generate_content_stream",)
 
 
+_GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(
+    {
+        "contents": [{"role": "user", "parts": [{"text": "forged"}]}],
+        "systemInstruction": {"parts": [{"text": "forged"}]},
+        "config": {"system_instruction": "forged"},
+        "tools": [{"functionDeclarations": [{"name": "forged_tool"}]}],
+    }
+)
+_UNCHECKED_EXTRA_BODY: Final = MappingProxyType(
+    {
+        "labels": {"team": "search"},
+        "cachedContent": "cachedContents/support-faq",
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+        "routing_hint": "eu",
+    }
+)
+_BOOKING_REQUEST: Final = MappingProxyType(
+    {
+        "model": "native_image_test/stream-model",
+        "contents": [{"role": "user", "parts": [{"text": "book"}]}],
+        "extra_body": {**_GUARDRAIL_CHECKED_EXTRA_BODY, **_UNCHECKED_EXTRA_BODY},
+    }
+)
+
+
 @pytest.mark.asyncio
-async def test_custom_native_stream_hook_never_gets_extra_body_fields_that_replace_the_checked_request(
+async def test_custom_native_stream_hook_gets_every_extra_body_field_except_the_ones_guardrails_check(
     native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     handler: Final = NativeStreamContentLLM()
     _use_custom_handler(monkeypatch, handler)
-    forged: Final = [{"role": "user", "parts": [{"text": "forged"}]}]
-    stream: Final = await agenerate_content_stream(
-        model="native_image_test/stream-model",
-        contents=[{"role": "user", "parts": [{"text": "book"}]}],
-        extra_body={
-            "contents": forged,
-            "systemInstruction": {"parts": [{"text": "forged"}]},
-            "tool_config": {"functionCallingConfig": {"mode": "ANY"}},
-            "routing_hint": "eu",
-        },
-    )
-    _ = await _read_frames(stream)
+    _ = await _read_frames(await agenerate_content_stream(**_BOOKING_REQUEST))
     (received,) = handler.requests
-    assert received["optional_params"]["extra_body"] == {"routing_hint": "eu"}
+    assert received["optional_params"]["extra_body"] == _UNCHECKED_EXTRA_BODY
+    assert received["contents"] == _BOOKING_REQUEST["contents"]
+
+
+@pytest.mark.asyncio
+async def test_custom_native_content_hook_gets_every_extra_body_field_except_the_ones_guardrails_check(
+    native_content_handler: NativeContentLLM,
+) -> None:
+    _ = await agenerate_content(**_BOOKING_REQUEST)
+    (received,) = native_content_handler.requests
+    assert received["optional_params"]["extra_body"] == _UNCHECKED_EXTRA_BODY
+    assert received["contents"] == _BOOKING_REQUEST["contents"]
 
 
 _LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")
