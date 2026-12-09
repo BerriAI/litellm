@@ -8337,9 +8337,12 @@ def _commentary_message_events(index: int, item: ResponseOutputMessage) -> tuple
     )
 
 
+@pytest.mark.parametrize("structured_output", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("answer", [None, "", '{"city":"Paris"}'])
-def test_commentary_phase_preserves_json_and_separates_notes(stream: bool, answer: str | None) -> None:
+def test_commentary_phase_preserves_json_and_separates_notes(
+    stream: bool, answer: str | None, structured_output: bool
+) -> None:
     from litellm.completion_extras.litellm_responses_transformation.history import replay_items
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -8354,7 +8357,10 @@ def test_commentary_phase_preserves_json_and_separates_notes(stream: bool, answe
     expected_commentary: Final = "\n\n".join(notes) if answer else None
     if stream:
         iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
-            streaming_response=iter(()), sync_stream=True, replays_openai_history=True
+            streaming_response=iter(()),
+            sync_stream=True,
+            replays_openai_history=True,
+            structured_output=structured_output,
         )
         events: Final = tuple(
             chain.from_iterable(_commentary_message_events(index, item) for index, item in enumerate(items))
@@ -8366,7 +8372,7 @@ def test_commentary_phase_preserves_json_and_separates_notes(stream: bool, answe
         message: Final = assembled.choices[0].message
     else:
         choices: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
-            items, replay_openai_history=True, completed=True
+            items, replay_openai_history=True, completed=True, structured_output=structured_output
         )
         message: Final = choices[0].message
     assert message.content == expected_content

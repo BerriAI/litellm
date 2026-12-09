@@ -216,26 +216,32 @@ def retained_replay_fields(provider_specific_fields: object) -> Mapping[str, obj
     return retained.model_dump(exclude_none=True) or None
 
 
+def _answers(messages: Sequence[_OutputItem | None]) -> tuple[_OutputMessage, ...]:
+    return tuple(
+        item
+        for item in messages
+        if isinstance(item, _OutputMessage) and item.phase != "commentary" and any(part.text for part in item.content)
+    )
+
+
 def output_message_text(output_items: Sequence[object], *, first_message_only: bool) -> str:
     parsed: Final = map(_parsed_output_item, output_items)
     messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
-    if first_message_only:
-        return "".join(_texts(messages[:1]))
-    has_answer: Final = any(item.phase != "commentary" and any(part.text for part in item.content) for item in messages)
+    answers: Final = _answers(messages)
+    if first_message_only and answers:
+        return "".join(_texts(answers[:1]))
     visible: Final = tuple(item for item in messages if any(part.text for part in item.content))
-    kept: Final = tuple(item for item in visible if not has_answer or item.phase != "commentary")
+    kept: Final = tuple(item for item in visible if not answers or item.phase != "commentary")
     return "".join(
         ("\n\n" if index and item.phase == "commentary" else "") + "".join(part.text for part in item.content)
         for index, item in enumerate(kept)
     )
 
 
-def output_commentary(output_items: Sequence[object], *, first_message_only: bool) -> str:
-    if first_message_only:
-        return ""
+def output_commentary(output_items: Sequence[object]) -> str:
     parsed: Final = tuple(map(_parsed_output_item, output_items))
     messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
-    if not any(item.phase != "commentary" and any(part.text for part in item.content) for item in messages):
+    if not _answers(messages):
         return ""
     notes: Final = ("".join(part.text for part in item.content) for item in messages if item.phase == "commentary")
     return "\n\n".join(filter(None, notes))
@@ -319,7 +325,7 @@ def _matches(items: Sequence[_OutputItem], message: _ChatMessage) -> bool:
     searches: Final = sum(1 for item in items if isinstance(item, _OutputToolSearch))
     return (
         output_message_text(items, first_message_only=False) == (message.content or "")
-        and output_commentary(items, first_message_only=False)
+        and output_commentary(items)
         == ((message.provider_specific_fields.commentary or "") if message.provider_specific_fields else "")
         and reasoning_ids == tuple(item.id for item in message.reasoning_items or ())
         and len(calls) == len(tool_calls)
@@ -334,16 +340,13 @@ def _content_phase(
     messages: Final = tuple(item for raw, item in zip(output_items, parsed) if _is_message(raw))
     if not messages:
         return None
-    has_answer: Final = any(
-        isinstance(item, _OutputMessage) and item.phase != "commentary" and any(part.text for part in item.content)
-        for item in messages
-    )
+    answers: Final = _answers(messages)
     kept: Final = (
         tuple(item for item in messages if not isinstance(item, _OutputMessage) or item.phase != "commentary")
-        if has_answer
+        if answers
         else messages
     )
-    content_message: Final = messages[0] if first_message_only else kept[-1]
+    content_message: Final = answers[0] if first_message_only and answers else kept[-1]
     return content_message.phase if isinstance(content_message, _OutputMessage) else None
 
 

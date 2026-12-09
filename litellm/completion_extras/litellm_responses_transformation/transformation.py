@@ -800,18 +800,18 @@ def _fold_choices_into_one(
 ) -> "Choices":
     """Clients that only read choices[0] must still see every text and tool call.
 
-    Under a structured ``response_format`` each message item is a complete document, so
-    ``content`` is the first one, the same item the openai SDK returns as ``output_parsed``.
+    Under a structured ``response_format`` each answer item is a complete document, so ``content``
+    is the first one, and progress notes before it still go to ``commentary``.
     """
     from litellm.types.utils import Choices, Message
 
     messages: Final = tuple(choice.message for choice in choices)
-    has_answer: Final = any(m.content and requested_phase(m) != "commentary" for m in messages)
+    answers: Final = tuple(m for m in messages if m.content and requested_phase(m) != "commentary")
     content_messages: Final = (
-        messages[:1]
-        if structured_output
+        answers[:1]
+        if structured_output and answers
         else tuple(m for m in messages if requested_phase(m) != "commentary")
-        if has_answer
+        if answers
         else messages
     )
     texts: Final = tuple(str(message.content or "") for message in content_messages)
@@ -826,7 +826,7 @@ def _fold_choices_into_one(
     separators: Final = tuple("\n\n" if index in paragraph_starts else "" for index in range(len(texts)))
     ends: Final = tuple(accumulate(len(separator) + len(text) for separator, text in zip(separators, texts)))
     offsets: Final = tuple(end - len(text) for end, text in zip(ends, texts))
-    commentary: Final = output_commentary(output_items, first_message_only=structured_output)
+    commentary: Final = output_commentary(output_items)
     annotations: Final = tuple(_shifted_annotations(content_messages, offsets))
     commentary_annotations: Final = output_commentary_annotations(output_items) if commentary else ()
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
@@ -878,7 +878,7 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    commentary: Final = output_commentary(items, first_message_only=structured_output)
+    commentary: Final = output_commentary(items)
     annotations: Final = output_commentary_annotations(items) if commentary else ()
     provider_fields: Final = {
         **(tool_search_fields or {}),
@@ -1720,7 +1720,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             output_items: List of items from ResponsesAPIResponse.output
             handle_raw_dict_callback: Optional callback for handling raw dict items
             structured_output: The chat request carried a json response_format, so only the
-                first message item becomes content
+                first answer item becomes content
             replay_openai_history: Record the output's item sequence for the next turn
             completed: The response finished, so its item sequence is whole
             keeps_every_reasoning_item: Keep each reasoning item before an answer, not only the last
@@ -2511,6 +2511,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._commentary_texts: tuple[tuple[int | None, str], ...] = ()
+        self._released_note_count: int = 0
+        self._notes_released_as_commentary: bool = False
         self._answer_streamed: bool = False
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
 
@@ -2562,7 +2564,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             parsed_chunk: Dict containing the Responses API event chunk
             tool_call_index_map: Per-stream output_index -> sequential tool_call index map
             replays_openai_history: Record the completed output's item sequence for the next turn
-            structured_output: Only the first message item became content
+            structured_output: Only the first answer item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
 
@@ -2875,7 +2877,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if output_index in self._tool_call_index_map and output_index not in self._tool_arguments_streamed_outputs
             else None
         )
-        commentary_delta: Final = not self._structured_output and self._buffer_commentary(event)
+        commentary_delta: Final = self._buffer_commentary(event)
         translated: Final = (
             self._empty_content_chunk()
             if commentary_delta or self._is_text_delta_after_structured_answer(event)
@@ -2896,12 +2898,12 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             self._answer_streamed = True
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
-        if self._structured_output and _is_message_item_done(event):
+        if self._structured_output and self._answer_streamed and _is_message_item_done(event):
             self._first_message_item_done = True
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
-        return self._with_served_service_tier(self._with_stream_scoped_id(self._flush_commentary(event, translated)))
+        return self._with_served_service_tier(self._with_stream_scoped_id(self._release_commentary(event, translated)))
 
     def _buffer_commentary(self, chunk: _StreamEvent) -> bool:
         event: Final = _responses_event_type(chunk)
@@ -2922,36 +2924,41 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             return True
         return False
 
-    def _flush_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
-        if _responses_event_type(chunk) not in ("response.completed", "response.incomplete"):
-            return translated
-        text: Final = "\n\n".join(text for _, text in self._commentary_texts if text)
-        if not text:
-            return translated
+    def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
+        """Notes are held until the answer starts or the response ends, since only then is it known
+        whether they are ``commentary`` or content, and go out in front of the answer."""
         choice: Final = translated.choices[0]
-        annotations: Final = _completed_commentary_annotations(chunk)
-        delta: Final = choice.delta.model_copy(
-            update=(
-                {
-                    "provider_specific_fields": {
-                        **(choice.delta.provider_specific_fields or {}),
-                        "commentary": text,
-                        **({"commentary_annotations": list(annotations)} if annotations else {}),
-                    }
-                }
-                if self._answer_streamed
-                else {"content": text}
+        terminal: Final = _responses_event_type(chunk) in ("response.completed", "response.incomplete")
+        if not (terminal or choice.delta.content):
+            return translated
+        text: Final = "\n\n".join(text for _, text in self._commentary_texts[self._released_note_count :] if text)
+        self._released_note_count = len(self._commentary_texts)
+        released_before: Final = self._notes_released_as_commentary
+        self._notes_released_as_commentary = released_before or bool(text and self._answer_streamed)
+        if not text and not (terminal and released_before):
+            return translated
+        if not self._answer_streamed:
+            phase: Final = (
+                {"provider_specific_fields": {**(translated.provider_specific_fields or {}), PHASE_FIELD: "commentary"}}
+                if self._replays_openai_history
+                else {}
             )
-        )
-        phase: Final = (
-            {"provider_specific_fields": {**(translated.provider_specific_fields or {}), PHASE_FIELD: "commentary"}}
-            if self._replays_openai_history and not self._answer_streamed
-            else {}
-        )
-        return translated.model_copy(update={"choices": [choice.model_copy(update={"delta": delta})], **phase})
+            content_delta: Final = choice.delta.model_copy(update={"content": text})
+            return translated.model_copy(
+                update={"choices": [choice.model_copy(update={"delta": content_delta})], **phase}
+            )
+        annotations: Final = _completed_commentary_annotations(chunk) if terminal else ()
+        carried: Final = choice.delta.provider_specific_fields or {}
+        fields: Final = {
+            **{key: value for key, value in carried.items() if key != "commentary" or not released_before},
+            **({"commentary": text} if text else {}),
+            **({"commentary_annotations": list(annotations)} if annotations else {}),
+        }
+        delta: Final = choice.delta.model_copy(update={"provider_specific_fields": fields or None})
+        return translated.model_copy(update={"choices": [choice.model_copy(update={"delta": delta})]})
 
     def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
-        """Under a structured response_format the first message item is the whole answer, so
+        """Under a structured response_format the first answer item is the whole document, so
         text from any later message item is dropped, matching the non-stream fold."""
         return (
             self._structured_output

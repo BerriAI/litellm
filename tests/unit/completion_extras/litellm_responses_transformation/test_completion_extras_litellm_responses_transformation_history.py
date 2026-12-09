@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from itertools import groupby
+from itertools import chain, groupby
 from operator import itemgetter
 from types import MappingProxyType
 from typing import Final
@@ -503,13 +503,62 @@ def test_two_commentary_notes_before_a_tool_call_assemble_with_a_separator(strea
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
-def test_a_structured_output_turn_carries_the_phase_of_the_message_it_returns(stream: bool) -> None:
-    output: Final = (_with_text(COMMENTARY, '{"city":"Paris"}'), _with_text(FINAL_ANSWER, '{"city":"Lyon"}'))
+@pytest.mark.parametrize(
+    "response_format",
+    [{"type": "json_object"}, {"type": "json_schema", "json_schema": {"name": "city", "schema": {"type": "object"}}}],
+    ids=["json_object", "json_schema"],
+)
+def test_a_structured_output_turn_returns_the_answer_and_keeps_the_note_apart(
+    stream: bool, response_format: Mapping[str, object]
+) -> None:
+    second_answer: Final = {**_with_text(FINAL_ANSWER, '{"city":"Nice"}'), "id": "msg_second_answer"}
+    output: Final = (COMMENTARY, _with_text(FINAL_ANSWER, '{"city":"Lyon"}'), second_answer)
 
-    assistant: Final = _assistant_turn(output, stream=stream, response_format={"type": "json_object"})
+    assistant: Final = _assistant_turn(output, stream=stream, response_format=response_format)
 
-    assert assistant["content"] == '{"city":"Paris"}'
-    assert _replayed_fields(assistant)["phase"] == "commentary"
+    assert assistant["content"] == '{"city":"Lyon"}'
+    assert _replayed_fields(assistant)["commentary"] == "Checking the weather."
+    assert _replayed_fields(assistant)["phase"] == "final_answer"
+
+
+def _streamed_parts(chunk: ModelResponseStream) -> tuple[str, ...]:
+    delta: Final = chunk.choices[0].delta if chunk.choices else None
+    if delta is None:
+        return ()
+    return (
+        *(("note",) if (delta.provider_specific_fields or {}).get("commentary") else ()),
+        *((str(delta.content),) if delta.content else ()),
+        *(("tool call",) if delta.tool_calls else ()),
+    )
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ((COMMENTARY, FINAL_ANSWER), ["note", "Paris: ", "light rain."]),
+        (OUTPUT, ["tool call", "note", "Paris: ", "light rain."]),
+    ],
+    ids=["answer", "tool_call_then_answer"],
+)
+def test_a_streamed_note_arrives_before_the_answer(
+    output: Sequence[Mapping[str, object]], expected: Sequence[str]
+) -> None:
+    upstream_url, route_params = _route(OPENAI_MODEL)
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith=upstream_url).mock(return_value=_sse(output))
+        chunks: Final = list(
+            litellm.completion(
+                model=OPENAI_MODEL,
+                messages=[USER],
+                tools=list(TOOLS),
+                api_key="synthetic",
+                stream=True,
+                **route_params,
+            )
+        )
+
+    parts: Final = [part for part, _ in groupby(chain.from_iterable(map(_streamed_parts, chunks)))]
+    assert parts == expected
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
@@ -728,7 +777,7 @@ def test_an_interrupted_stream_records_no_replay() -> None:
     assistant: Final = litellm.stream_chunk_builder(list(received), messages=[USER]).choices[0].message.model_dump()
 
     assert assistant["content"] == "Paris: light rain."
-    assert _replayed_fields(assistant) == {}
+    assert _replayed_fields(assistant) == {"commentary": "Checking the weather."}
 
 
 def _text_chunk_phases(chunks: Sequence[object]) -> list[tuple[object, object]]:
