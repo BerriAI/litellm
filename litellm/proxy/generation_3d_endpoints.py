@@ -329,25 +329,16 @@ async def _run_3d(
     api_base: Final = _secret(active.litellm_params.api_base)
     match route:
         case "aget_3d_generation_content":
-            if owner in _downloading_owners:
-                raise HTTPException(status_code=429, detail="This key already has a 3D download in progress")
-            if len(_downloading_owners) >= _MAX_DELIVERIES:
-                raise HTTPException(status_code=429, detail="Too many 3D downloads are in progress, retry shortly")
-            _downloading_owners.add(owner)
-            try:
-                return _ModelDownload(
-                    await download_3d_generation(
-                        job.id,
-                        api_key=api_key,
-                        api_base=api_base,
-                        on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
-                    ),
-                    upstream.output_format,
-                    owner,
-                )
-            except BaseException:
-                _downloading_owners.discard(owner)
-                raise
+            return _ModelDownload(
+                await download_3d_generation(
+                    job.id,
+                    api_key=api_key,
+                    api_base=api_base,
+                    on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+                ),
+                upstream.output_format,
+                owner,
+            )
         case "aget_3d_generation":
             status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
             response_status: Final = status.model_copy(update={"id": generation_id})
@@ -452,7 +443,20 @@ async def get_generation(generation_id: str, request: Request, response: Respons
 @router.get("/{generation_id}/content", response_class=Response)
 async def get_generation_content(generation_id: str, request: Request, response: Response, auth: ProxyKey) -> object:
     """Download the model file of a completed 3D generation."""
-    return await _process_existing(generation_id, request, response, auth, "aget_3d_generation_content")
+    _, owner = _signature_context(auth)
+    if owner in _downloading_owners:
+        raise HTTPException(status_code=429, detail="This key already has a 3D download in progress")
+    if len(_downloading_owners) >= _MAX_DELIVERIES:
+        raise HTTPException(status_code=429, detail="Too many 3D downloads are in progress, retry shortly")
+    _downloading_owners.add(owner)
+    try:
+        download: Final = await _process_existing(generation_id, request, response, auth, "aget_3d_generation_content")
+    except BaseException:
+        _downloading_owners.discard(owner)
+        raise
+    if not isinstance(download, _ModelDownload):
+        _downloading_owners.discard(owner)
+    return download
 
 
 @router.delete("/{generation_id}", response_model=Generation3D)

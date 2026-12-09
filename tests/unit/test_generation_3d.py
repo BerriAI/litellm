@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZIP_LZMA, ZipFile
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
@@ -19,12 +19,13 @@ from litellm.cost.generation_3d import generation_3d_cost
 from litellm.exceptions import APIError, BadRequestError, RateLimitError
 from litellm.generation_3d import aget_3d_generation_content
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import ChargeOnceJob, charged_3d_generation_id, job_to_charge_once
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.volcengine import generation_3d
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.generation_3d_endpoints import dispatch_3d
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.generation_3d_endpoints import dispatch_3d, get_generation_content
 from litellm.proxy.route_llm_request import request_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.router import Router
@@ -877,21 +878,34 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
     )
     respx.get("https://assets.volces.com/model.zip").mock(side_effect=asset)
     router: Final = _deployment_router(output_cost_per_token=0.003)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
     busy_key: Final = UserAPIKeyAuth(token="busy-key")
     created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, busy_key)
     assert isinstance(created, Generation3D)
-    download: Final = {"generation_id": created.id}
-    first: Final = create_task(dispatch_3d("aget_3d_generation_content", download, router, busy_key))
+
+    async def download() -> Response:
+        scope: Final = {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/3d/generations",
+            "headers": [],
+            "query_string": b"",
+        }
+        delivered: Final = await get_generation_content(created.id, Request(scope), Response(), busy_key)
+        assert isinstance(delivered, Response)
+        return delivered
+
+    first: Final = create_task(download())
     try:
         await started.wait()
         with pytest.raises(HTTPException) as refused:
-            await dispatch_3d("aget_3d_generation_content", download, router, busy_key)
+            await download()
         assert refused.value.status_code == 429
     finally:
         release.set()
     undelivered: Final = await first
     with pytest.raises(HTTPException) as refused_before_delivery:
-        await dispatch_3d("aget_3d_generation_content", download, router, busy_key)
+        await download()
     assert refused_before_delivery.value.status_code == 429
     sent: Final[list[bytes]] = []  # mutable-ok: collects the ASGI body the response sends
 
@@ -899,10 +913,20 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, object]) -> None:
-        body = message.get("body")
+        body: Final = message.get("body")
         if isinstance(body, bytes):
             sent.append(body)
 
     await undelivered({"type": "http", "method": "GET"}, receive, send)
     assert b"".join(sent) == b"model bytes"
-    assert (await dispatch_3d("aget_3d_generation_content", download, router, busy_key)).body == b"model bytes"
+
+    class _RejectsResponses(CustomLogger):
+        async def async_post_call_success_hook(self, *_: object, **__: object) -> None:
+            raise HTTPException(status_code=400, detail="response rejected")
+
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsResponses()])
+    with pytest.raises(ProxyException) as rejected:
+        await download()
+    assert rejected.value.code == "400"
+    monkeypatch.setattr(litellm, "callbacks", [])
+    assert (await download()).body == b"model bytes"
