@@ -6792,3 +6792,84 @@ async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocke
     assert response.user_id == "new-user"
     generate_key_helper.assert_awaited_once()
     assert generate_key_helper.call_args.kwargs["metadata"] == {"disable_global_guardrails": True}
+
+
+def test_build_user_info_response_strips_team_callback_config_and_keeps_other_metadata() -> None:
+    from litellm.proxy._types import TeamListResponseObject
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _build_user_info_response
+
+    team_with_callbacks: Final = TeamListResponseObject(
+        team_id="team-b",
+        team_alias="beta",
+        team_memberships=[],
+        keys=[],
+        metadata={
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"langfuse_secret_key": "fake-callback-value"},
+                }
+            ],
+            "department": "platform",
+        },
+    )
+    team_without_metadata: Final = TeamListResponseObject(
+        team_id="team-a",
+        team_alias="alpha",
+        team_memberships=[],
+        keys=[],
+        metadata=None,
+    )
+
+    response: Final = _build_user_info_response(
+        user_id="user-1",
+        user_info={"user_id": "user-1"},
+        keys=[],
+        team_list=[team_with_callbacks, team_without_metadata],
+        teams_1=None,
+    )
+
+    assert [team.team_id for team in response.teams] == ["team-a", "team-b"]
+    assert response.teams[0].metadata is None
+    assert response.teams[1].metadata == {"department": "platform"}
+    assert team_with_callbacks.metadata is not None and "logging" in team_with_callbacks.metadata
+
+
+@pytest.mark.asyncio
+async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints import internal_user_endpoints
+
+    raw_team_row: Final = {
+        "team_id": "team-admin-1",
+        "team_alias": "alpha",
+        "metadata": {
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"langfuse_secret_key": "fake-callback-value"},
+                }
+            ],
+            "cost_center": "eng",
+        },
+    }
+
+    async def _fake_fetch_rows(_prisma_client: object, _sql: str) -> Sequence[Mapping[str, object]]:
+        return ({"teams": [raw_team_row], "keys": []},)
+
+    async def _fake_admin_row(_prisma_client: object, _admin_user_id: str | None) -> dict[str, object]:
+        return {"user_id": "admin-1"}
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", object())
+    monkeypatch.setattr(internal_user_endpoints, "_fetch_admin_teams_and_keys_rows", _fake_fetch_rows)
+    monkeypatch.setattr(internal_user_endpoints, "_get_admin_user_row", _fake_admin_row)
+
+    response: Final = await internal_user_endpoints._get_user_info_for_proxy_admin(
+        UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+
+    assert len(response.teams) == 1
+    assert response.teams[0].metadata == {"cost_center": "eng"}
