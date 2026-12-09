@@ -4,10 +4,10 @@ Cost calculator for OpenAI image generation models (gpt-image family)
 These models use token-based pricing instead of pixel-based pricing like DALL-E.
 """
 
-import re
 from typing import Final
 
 from litellm import verbose_logger
+from litellm.cost.image.svg_author import is_snapshot_of
 from litellm.cost.shared.utils import (
     ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
@@ -68,13 +68,9 @@ def svg_authoring_token_costs(
 def _author_deployment_pricing(svg_author: ImageSVGAuthorDeployment | None, author_model: str) -> ModelInfo | None:
     from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
 
-    if svg_author is None or not _is_snapshot_of(author_model, svg_author.provider_model):
+    if svg_author is None or not is_snapshot_of(author_model, svg_author.provider_model):
         return None
     return deployment_pricing_model_info(svg_author.deployment_id, author_model)
-
-
-def _is_snapshot_of(reported_model: str, provider_model: str) -> bool:
-    return re.fullmatch(rf"{re.escape(provider_model)}(-\d{{4}}-\d{{2}}-\d{{2}})?", reported_model) is not None
 
 
 def _rendering_cost(

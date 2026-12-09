@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -53,6 +54,10 @@ def svg_author_deployment_in(logged_params: object) -> ImageSVGAuthorDeployment 
         () if served_by is None else (served_by.get("id"), served_by.get("original_model_id"))
     )
     return next((stamp for stamp in stamps if any(i in stamp.image_deployment_ids for i in served_ids)), None)
+
+
+def is_snapshot_of(reported_model: str, provider_model: str) -> bool:
+    return re.fullmatch(rf"{re.escape(provider_model)}(-\d{{4}}-\d{{2}}-\d{{2}})?", reported_model) is not None
 
 
 def _stamps_in(value: object) -> tuple[ImageSVGAuthorDeployment, ...]:

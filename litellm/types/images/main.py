@@ -53,3 +53,10 @@ class ImageSVGAuthorDeployment(BaseModel):
     deployment_id: str
     provider_model: str
     image_deployment_ids: tuple[str, ...] = ()
+
+
+class ImageSVGAuthorBudget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sent_as: str
+    budget_models: tuple[str, ...]

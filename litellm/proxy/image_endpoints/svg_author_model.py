@@ -1,5 +1,7 @@
 import json
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import reduce
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
@@ -30,7 +32,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.hooks.model_max_budget_limiter import model_over_budget
 from litellm.proxy.litellm_pre_call_utils import customer_request_auth, request_served_model
-from litellm.types.images.main import ImageSVGAuthorDeployment
+from litellm.types.images.main import ImageSVGAuthorBudget, ImageSVGAuthorDeployment
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 if TYPE_CHECKING:
@@ -134,28 +136,34 @@ def _encoded_like(original: object, value: Mapping[str, object]) -> object:
     return json.dumps(value) if isinstance(original, str) else dict(value)
 
 
-def _with_author(svg: object, upstream: str) -> object:
+def _with_author(svg: object, sent_as: Mapping[str, str]) -> object:
     parsed: Final = _as_object(svg)
-    if parsed is None or _author_of(parsed) is None:
+    author: Final = None if parsed is None else _author_of(parsed)
+    if parsed is None or author is None or author not in sent_as:
         return svg
-    return _encoded_like(svg, {**parsed, "model": upstream})
+    return _encoded_like(svg, {**parsed, "model": sent_as[author]})
 
 
-def _rewritten_svg_fields(container: Mapping[str, object], upstream: str) -> Mapping[str, object]:
+def _rewritten_svg_fields(container: Mapping[str, object], sent_as: Mapping[str, str]) -> Mapping[str, object]:
+    form_author: Final = container.get(_SVG_FORM_MODEL_FIELD)
     return {
-        **({_SVG_FIELD: _with_author(container[_SVG_FIELD], upstream)} if _SVG_FIELD in container else {}),
-        **({_SVG_FORM_MODEL_FIELD: upstream} if isinstance(container.get(_SVG_FORM_MODEL_FIELD), str) else {}),
+        **({_SVG_FIELD: _with_author(container[_SVG_FIELD], sent_as)} if _SVG_FIELD in container else {}),
+        **(
+            {_SVG_FORM_MODEL_FIELD: sent_as[form_author]}
+            if isinstance(form_author, str) and form_author in sent_as
+            else {}
+        ),
     }
 
 
-def _rewritten_body_fields(body: Mapping[str, object], upstream: str) -> Mapping[str, object]:
+def _rewritten_body_fields(body: Mapping[str, object], sent_as: Mapping[str, str]) -> Mapping[str, object]:
     extra_body: Final = body.get(_EXTRA_BODY_FIELD)
     parsed_extra_body: Final = _as_extra_body(extra_body)
     extra_body_fields: Final[Mapping[str, object]] = (
-        {} if parsed_extra_body is None else _rewritten_svg_fields(parsed_extra_body, upstream)
+        {} if parsed_extra_body is None else _rewritten_svg_fields(parsed_extra_body, sent_as)
     )
     return {
-        **_rewritten_svg_fields(body, upstream),
+        **_rewritten_svg_fields(body, sent_as),
         **(
             {_EXTRA_BODY_FIELD: _encoded_like(extra_body, {**(parsed_extra_body or {}), **extra_body_fields})}
             if extra_body_fields
@@ -421,29 +429,72 @@ def _metadata_with_author_guardrails(
     return None if merged_metadata.get("guardrails") == metadata.get("guardrails") else merged_metadata
 
 
+def _metadata_with_authors_guardrails(
+    body: Mapping[str, object], served_authors: tuple[str, ...], llm_router: "Router | None"
+) -> Mapping[str, object] | None:
+    original: Final = _as_object(body.get("metadata")) or {}
+    merged: Final = reduce(
+        lambda metadata, served: (
+            _metadata_with_author_guardrails({**body, "metadata": dict(metadata)}, served, llm_router) or metadata
+        ),
+        served_authors,
+        original,
+    )
+    return None if merged is original else merged
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthorPlan:
+    author: str
+    served_author: str
+    provider_model: str | None
+    budget: ImageSVGAuthorBudget
+    price_stamps: tuple[ImageSVGAuthorDeployment, ...]
+
+
 async def svg_author_model_updates(
     body: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
     metadata_variable_name: str,
 ) -> Mapping[str, object]:
-    """The request fields to replace so ``svg.model`` is authorized, sent by its provider name, and billed by its deployment."""
-    match _svg_author_models(body):
-        case ():
-            return {}
-        case (author,):
-            return await _authorized_author_updates(author, body, user_api_key_dict, llm_router, metadata_variable_name)
-        case conflicting:
-            raise _invalid_svg_model(f"svg.model is set more than once with different values: {', '.join(conflicting)}")
+    """The request fields to replace so every ``svg.model`` the request names is authorized, sent by its provider name,
+    and billed by its deployment."""
+    authors: Final = _svg_author_models(body)
+    if not authors:
+        return {}
+    plans: Final = tuple([await _authorized_author(author, body, user_api_key_dict, llm_router) for author in authors])
+    sent_as: Final = {plan.author: plan.provider_model for plan in plans if plan.provider_model is not None}
+    price_stamps: Final = tuple(chain.from_iterable(plan.price_stamps for plan in plans))
+    guarded_metadata: Final = _metadata_with_authors_guardrails(
+        body, tuple(plan.served_author for plan in plans if plan.provider_model is not None), llm_router
+    )
+    metadata: Final = (
+        guarded_metadata
+        if guarded_metadata is not None and metadata_variable_name == "metadata"
+        else _as_object(body.get(metadata_variable_name)) or {}
+    )
+    return {
+        **(_rewritten_body_fields(body, sent_as) if sent_as else {}),
+        **({"metadata": guarded_metadata} if guarded_metadata is not None else {}),
+        metadata_variable_name: {
+            **metadata,
+            SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: [plan.budget.model_dump() for plan in plans],
+            **(
+                {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp.model_dump() for stamp in price_stamps]}
+                if price_stamps
+                else {}
+            ),
+        },
+    }
 
 
-async def _authorized_author_updates(
+async def _authorized_author(
     author: str,
     body: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
-    metadata_variable_name: str,
-) -> Mapping[str, object]:
+) -> _AuthorPlan:
     model_group_alias: Final = (_as_object(body.get(_ROUTER_SETTINGS_FIELD)) or {}).get("model_group_alias")
     grouped_author: Final = resolve_model_group_alias(model_group_alias, author) or author
     served_author: Final = request_served_model(grouped_author, user_api_key_dict, None, llm_router)
@@ -466,24 +517,13 @@ async def _authorized_author_updates(
     _refuse_an_unpriced_author(served_author, llm_router)
     budget_models: Final = tuple(dict.fromkeys((*(name for name, _ in checks), served_author)))
     await _refuse_an_author_over_its_budget(budget_models, user_api_key_dict)
-    budget_stamp: Final = {SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: list(budget_models)}
-    if deployment is None:
-        return {metadata_variable_name: {**(_as_object(body.get(metadata_variable_name)) or {}), **budget_stamp}}
-    provider_model: Final = _provider_and_model(deployment.litellm_params)[1]
-    price_stamps: Final = _author_price_stamps(
-        author_deployments, provider_model, body, user_api_key_dict.team_id, llm_router
+    provider_model: Final = None if deployment is None else _provider_and_model(deployment.litellm_params)[1]
+    return _AuthorPlan(
+        author=author,
+        served_author=served_author,
+        provider_model=provider_model,
+        budget=ImageSVGAuthorBudget(sent_as=provider_model or author, budget_models=budget_models),
+        price_stamps=()
+        if provider_model is None
+        else _author_price_stamps(author_deployments, provider_model, body, user_api_key_dict.team_id, llm_router),
     )
-    guarded_metadata: Final = _metadata_with_author_guardrails(body, served_author, llm_router)
-    metadata: Final = (
-        guarded_metadata
-        if guarded_metadata is not None and metadata_variable_name == "metadata"
-        else _as_object(body.get(metadata_variable_name)) or {}
-    )
-    price_stamp: Final = (
-        {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp.model_dump() for stamp in price_stamps]} if price_stamps else {}
-    )
-    return {
-        **_rewritten_body_fields(body, provider_model),
-        **({"metadata": guarded_metadata} if guarded_metadata is not None else {}),
-        metadata_variable_name: {**metadata, **budget_stamp, **price_stamp},
-    }

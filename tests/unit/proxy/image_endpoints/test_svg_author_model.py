@@ -162,7 +162,9 @@ async def test_unrestricted_key_keeps_a_raw_provider_author_unchanged(
     request: Final = _request(shape, "gpt-5-mini")
     authorized: Final = await _authorize(request, UserAPIKeyAuth(), router)
     assert {**authorized, "metadata": {}} == request
-    assert authorized["metadata"] == {SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: ["gpt-5-mini"]}
+    assert authorized["metadata"] == {
+        SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: [{"sent_as": "gpt-5-mini", "budget_models": ("gpt-5-mini",)}]
+    }
 
 
 @pytest.mark.asyncio
@@ -173,17 +175,28 @@ async def test_request_without_svg_is_untouched(router: Router) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_shape", [_svg_in_extra_body, _svg_form_field_in_extra_body])
-async def test_conflicting_svg_authors_are_rejected(
+async def test_two_different_svg_authors_each_go_out_under_their_own_provider_model_when_both_are_allowed(
     second_shape: Callable[[str], Mapping[str, object]], router: Router
 ) -> None:
     request: Final = {**_request(_svg_top_level, "my-nano"), **second_shape("restricted-chat")}
-    with pytest.raises(ProxyException) as rejected:
-        await _authorize(request, UserAPIKeyAuth(), router)
-    assert (rejected.value.code, rejected.value.type, rejected.value.param) == (
-        "400",
-        "invalid_request_error",
-        "svg.model",
-    )
+    key: Final = UserAPIKeyAuth(models=["gpt-image-2.6", "my-nano", "restricted-chat"])
+    authorized: Final = await _authorize(request, key, router)
+    assert (_author_in(authorized), _author_sent(authorized)) == ("gpt-5-nano", "gpt-5.5")
+    assert authorized["metadata"][SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY] == [
+        {"sent_as": "gpt-5-nano", "budget_models": ("my-nano",)},
+        {"sent_as": "gpt-5.5", "budget_models": ("restricted-chat",)},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_shape", [_svg_in_extra_body, _svg_form_field_in_extra_body])
+async def test_two_different_svg_authors_are_refused_when_the_key_may_not_use_one_of_them(
+    second_shape: Callable[[str], Mapping[str, object]], router: Router
+) -> None:
+    request: Final = {**_request(_svg_top_level, "my-nano"), **second_shape("restricted-chat")}
+    with pytest.raises(ProxyException) as denied:
+        await _authorize(request, UserAPIKeyAuth(models=["gpt-image-2.6", "my-nano"]), router)
+    assert (denied.value.code, denied.value.type, denied.value.param) == ("403", "key_model_access_denied", "svg.model")
 
 
 @pytest.mark.asyncio
@@ -751,7 +764,9 @@ async def test_svg_author_is_not_held_to_another_groups_budget_on_the_same_provi
     finally:
         await proxy_server.model_max_budget_limiter.dual_cache.async_delete_cache(spend_key)
     assert _author_sent(authorized) == "gpt-5-nano"
-    assert authorized["metadata"][SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY] == ["my-nano"]
+    assert authorized["metadata"][SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY] == [
+        {"sent_as": "gpt-5-nano", "budget_models": ("my-nano",)}
+    ]
 
 
 @pytest.mark.asyncio

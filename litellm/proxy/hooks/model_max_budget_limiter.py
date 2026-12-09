@@ -23,7 +23,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY
-from litellm.cost.image.svg_author import svg_authoring_model_cost
+from litellm.cost.image.svg_author import is_snapshot_of, svg_authoring_model_cost
 from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
 from litellm.litellm_core_utils.batch_utils import (
@@ -50,6 +50,7 @@ from litellm.router_strategy.budget_limiter import (
     budget_window_seconds,
     cost_left_after_failed_attempts,
 )
+from litellm.types.images.main import ImageSVGAuthorBudget
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import BudgetConfig, LiteLLMRealtimeStreamLoggingObject, LlmProviders, StandardLoggingPayload
 
@@ -938,14 +939,24 @@ def _live_delegated_costs(kwargs: Mapping[str, object], response_obj: object) ->
     )
 
 
-_SVG_BUDGET_MODELS: Final = TypeAdapter(tuple[str, ...])
+_SVG_AUTHOR_BUDGETS: Final = TypeAdapter(tuple[ImageSVGAuthorBudget, ...])
 
 
-def _svg_budget_models(value: object) -> tuple[str, ...]:
+def _svg_author_budgets(value: object) -> tuple[ImageSVGAuthorBudget, ...]:
     try:
-        return _SVG_BUDGET_MODELS.validate_python(value)
+        return _SVG_AUTHOR_BUDGETS.validate_python(value)
     except ValidationError:
         return ()
+
+
+def _svg_budget_names(author_model: str, admitted: tuple[ImageSVGAuthorBudget, ...]) -> tuple[str, ...]:
+    """The svg.model names the author OpenAI ran was admitted under, or every admitted name when the reported model
+    matches none of them."""
+    ran: Final = tuple(budget for budget in admitted if is_snapshot_of(author_model, budget.sent_as))
+    names: Final = tuple(
+        dict.fromkeys(itertools.chain.from_iterable(budget.budget_models for budget in ran or admitted))
+    )
+    return names or budget_names_of(author_model)
 
 
 def _svg_authoring_charges(
@@ -953,9 +964,9 @@ def _svg_authoring_charges(
 ) -> tuple[tuple[tuple[str, ...], float], ...]:
     """What the model OpenAI ran to write an SVG cost, charged to the svg.model names the request was admitted under,
     on top of the image model's budget, which keeps counting the whole request."""
-    admitted_as: Final = _svg_budget_models(metadata.get(SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY))
+    admitted: Final = _svg_author_budgets(metadata.get(SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY))
     return tuple(
-        (admitted_as or budget_names_of(author_model), cost)
+        (_svg_budget_names(author_model, admitted), cost)
         for author_model, cost in svg_authoring_model_cost(
             response_obj, kwargs.get("custom_llm_provider"), kwargs.get("litellm_params")
         )
