@@ -345,6 +345,15 @@ def _attempt_spend_row_kwargs(
     return row
 
 
+def _hand_off_budget_reservation(kwargs: ObjectMapping) -> None:
+    litellm_params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+    sources: Final = (litellm_params.get("litellm_metadata"), litellm_params.get("metadata"))
+    reservations: Final = (budget_reservation_from_metadata(_str_keyed_fields(source)) for source in sources)
+    handed_off: Final = next((reservation for reservation in reservations if reservation is not None), None)
+    if handed_off is not None:
+        handed_off["finalized"] = True
+
+
 class _ProxyDBLogger(CustomLogger):
     def __init__(
         self,
@@ -382,6 +391,7 @@ class _ProxyDBLogger(CustomLogger):
             verbose_proxy_logger.warning("collector: tracking cost in-process, event not buildable: %s", event.reason)
             await self._PROXY_track_cost_callback(kwargs, response_obj, start_time, end_time)
             return
+        _hand_off_budget_reservation(kwargs)
         await self.spend_event_producer.publish(event)
 
     async def record_fal_result(

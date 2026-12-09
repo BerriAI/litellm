@@ -651,6 +651,7 @@ class BaseResponsesAPIStreamingIterator:
                 self.logging_obj.track_stream_success_log(asyncio.create_task(logging_coroutine))
             else:
                 logging_coroutine.close()
+                return
         else:
             run_async_function(
                 async_function=self.logging_obj.async_success_handler,
