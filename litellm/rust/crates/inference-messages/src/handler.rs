@@ -40,7 +40,7 @@ use super::{
 use litellm_inference::{
     caching::{CacheRequest, CallCache},
     context::CallContext,
-    outbound::{raw_leaf_body, serialized_outbound_request},
+    outbound::{ExchangeObserver, TimedExchange, raw_leaf_body, serialized_outbound_request},
 };
 
 pub(super) async fn lookup_cached_response(
@@ -208,7 +208,14 @@ pub(super) async fn execute(
     let (output, source) = match hit {
         Some(hit) => hit,
         None => (
-            call_provider(&route.http, route.transport.as_deref(), request, context).await?,
+            call_provider(
+                &route.http,
+                route.transport.as_deref(),
+                route.exchanges.as_deref(),
+                request,
+                context,
+            )
+            .await?,
             ResultSource::Provider,
         ),
     };
@@ -283,14 +290,18 @@ enum Upstream {
 async fn call_provider(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&dyn ExchangeObserver>,
     request: ProviderCall,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
     let timeout = request
         .timeout
         .unwrap_or(Duration::from_secs(MESSAGES_TIMEOUT_SECS));
-    let (upstream, sent_body) =
-        send_recovering(http, transport, &request, timeout, context).await?;
+    let Sent {
+        upstream,
+        body: sent_body,
+        exchange,
+    } = send_recovering(http, transport, exchanges, &request, timeout, context).await?;
     let response = match upstream {
         Upstream::Native(response) => response,
         Upstream::Hosted(response) => {
@@ -315,6 +326,7 @@ async fn call_provider(
         streamed: stream,
     };
     if stream {
+        drop(exchange);
         context
             .raw_response_received(RawResponse::new(String::new()).with_head(head))
             .await?;
@@ -334,6 +346,7 @@ async fn call_provider(
     }
     let status = head.status;
     let text = read_body(response, timeout).await?;
+    drop(exchange);
     log_response_body(&text);
     context
         .raw_response_received(RawResponse::new(text.clone()).with_head(head))
@@ -450,13 +463,22 @@ fn unsendable_url(provider: MessagesProvider, url: &str) -> Option<UnsendableUrl
         .flatten()
 }
 
-async fn send_recovering(
+/// The provider's answer to the exchange the call keeps, the body sent for it, and that exchange's
+/// timing while its answer is still being read.
+struct Sent<'a> {
+    upstream: Upstream,
+    body: Bytes,
+    exchange: Option<TimedExchange<'a>>,
+}
+
+async fn send_recovering<'a>(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&'a dyn ExchangeObserver>,
     request: &ProviderCall,
     timeout: Duration,
     context: &CallContext<'_, impl Interceptors<Error>>,
-) -> Result<(Upstream, Bytes), Error> {
+) -> Result<Sent<'a>, Error> {
     let config = request.provider.config();
     let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
     let mut attempt = 1;
@@ -487,6 +509,9 @@ async fn send_recovering(
             signer: request.signer.clone(),
         };
         let sent_body = raw_leaf_body(&body)?;
+        let exchange = exchanges
+            .filter(|_| transport.is_none())
+            .map(TimedExchange::start);
         let response = match transport {
             None => Upstream::Native(
                 send(
@@ -523,7 +548,11 @@ async fn send_recovering(
         }
         let failure = match response {
             Upstream::Native(response) if response.status().is_success() => {
-                return Ok((Upstream::Native(response), sent_body));
+                return Ok(Sent {
+                    upstream: Upstream::Native(response),
+                    body: sent_body,
+                    exchange,
+                });
             }
             Upstream::Native(response) => {
                 provider_failure(response, timeout, request.stream).await?
@@ -541,8 +570,15 @@ async fn send_recovering(
                     raised: Some(error),
                 }
             }
-            hosted @ Upstream::Hosted(_) => return Ok((hosted, sent_body)),
+            hosted @ Upstream::Hosted(_) => {
+                return Ok(Sent {
+                    upstream: hosted,
+                    body: sent_body,
+                    exchange,
+                });
+            }
         };
+        drop(exchange);
         if let Some(fallback) = request.native_output_fallback.as_ref().filter(|_| {
             config.retries_without_native_output(
                 failure.status,

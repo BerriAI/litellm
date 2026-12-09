@@ -179,12 +179,15 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
-HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes", "skill_hub_catalog_routes", "skill_hub_upload_routes")
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
-a server rather than the user's machine, so it gets the inference routes, never the management ones,
-and expires in minutes. The rotating refresh token, which a revocation ends, renews it. Both are bound
-to the key the client proved at the token endpoint (RFC 9449), so neither is usable without it."""
+a server rather than the user's machine, so it gets the routes a user works with (models, MCP tools,
+A2A agents, and listing, downloading and uploading Skills Hub skills), each under that user's and team's
+current grants, never the key, team or user management ones nor the Skills Hub's editing, deleting,
+importing, publishing, review and version ones, and expires in minutes. The rotating refresh token, which a revocation ends,
+renews it. Both are bound to the key the client proved at the token endpoint (RFC 9449), so neither is
+usable without it."""
 _DPOP_REPLAY_CACHE_PREFIX: Final = "mcp_gateway_dcr_dpop_used:"
 _DPOP_REQUIRED_DESCRIPTION: Final = (
     f"a grant for a hosted callback needs a DPoP proof ({DPOP_ALGORITHM}) for POST on the token endpoint"
@@ -832,6 +835,7 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
@@ -841,7 +845,11 @@ async def native_client_authorize(
     ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
     credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
-    into the per-flow cookie and its handle carried only in the form, never in a URL."""
+    into the per-flow cookie and its handle carried only in the form, never in a URL. Connecting
+    that hosted app was the admin's approval of its sign-in callback, so a user returning to exactly
+    that callback is not asked again: they go straight back, or first pick a team when they have several.
+    Nobody reviews a team picked that way, so those teams are read from the database row the minter
+    re-checks instead of the cached user."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
@@ -850,19 +858,16 @@ async def native_client_authorize(
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
-    if (
-        not is_loopback_redirect_host(urlparse(redirect_uri))
-        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
-    ):
+    hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
+    if hosted and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None:
         return _oauth_error(
             400,
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    teams: Final = await lookup_consent_teams(session_user_id)
+    teams: Final = await (lookup_teams_from_database if hosted else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
-    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -872,12 +877,17 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
+    if hosted and len(teams) <= 1:
+        team_id: Final = teams[0].team_id if teams else None
+        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
+    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
+        team_choice_only=hosted,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -1414,7 +1424,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303)
+    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:

@@ -1838,6 +1838,7 @@ async def _native_authorize(client_id, session_user_id="u1", lookup=None, **over
         "response_type": "code",
         "session_user_id": session_user_id,
         "lookup_consent_teams": lookup if lookup is not None else _ConsentTeams(),
+        "lookup_teams_from_database": lookup if lookup is not None else _ConsentTeams(),
     }
     return await native_client_authorize(**{**arguments, **overrides})
 
@@ -2033,11 +2034,14 @@ async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callba
     signs in at the callback under that path."""
     callback = "https://moyai.example/next/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
-    page = await _native_authorize(
-        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/next/")
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=callback,
+        lookup=_ConsentTeams(()),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/next/"),
     )
-    assert page.status_code == 200
-    assert "https://moyai.example" in page.body.decode()
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{callback}?code=")
 
 
 MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -2071,8 +2075,7 @@ async def _moyai_code(cache, also_registered=()):
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
     assert consent.status_code == 200
-    assert "https://moyai.example" in consent.body.decode()
-    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    approved = await _complete_consent(consent, cache=cache, team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
     return (
@@ -2142,6 +2145,119 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+MOYAI_CALLBACK = "https://moyai.example/auth/litellm/callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "teams, team_id",
+    [((), None), ((ConsentTeam(team_id="team-b"),), "team-b")],
+    ids=["no team", "one team"],
+)
+async def test_a_user_returns_to_the_connected_moyai_without_an_approval_page(teams, team_id):
+    """The admin approved Moyai's sign-in callback by connecting it, so someone with nothing to choose
+    goes straight back with a code for their team, and that code buys the same key-bound credential."""
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup=_ConsentTeams(teams),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+    assert "state=client-state-123" in returned.headers["location"]
+    assert returned.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in returned.headers
+    minter = _Minter()
+    redeemed = await _redeem(
+        _code_from(returned),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert (redeemed.status_code, json.loads(redeemed.body)["token_type"]) == (200, "DPoP")
+    assert minter.calls == [("u1", team_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moyai():
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    chooser = await _native_authorize(
+        client_id, redirect_uri=MOYAI_CALLBACK, lookup_hosted_redirect_origin=_connected("https://moyai.example")
+    )
+    page = chooser.body.decode()
+    assert chooser.status_code == 200
+    assert "Choose a team for Moyai" in page
+    assert '<select id="team_id" name="team_id" required>' in page
+    assert '<button type="submit" class="approve">Continue</button>' in page
+    assert 'name="decision"' not in page
+    continued = await _complete_consent(chooser, team_id="team-a")
+    assert continued.status_code == 303
+    assert continued.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+
+
+@pytest.mark.asyncio
+async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database():
+    """Nobody reviews a team picked without an approval page, so it comes from the database row the
+    minter re-checks: a user the cache still shows with no team returns with the team they just joined,
+    and one it shows with a single team is asked which of their two to use. Every other sign-in keeps
+    reading the cached user."""
+    client_id = (await _register([MOYAI_CALLBACK, LOOPBACK_REDIRECT_URI]))["client_id"]
+    cached, moyai = _ConsentTeams(()), {"lookup_hosted_redirect_origin": _connected("https://moyai.example")}
+    joined_first_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        **moyai,
+    )
+    minter = _Minter()
+    await _redeem(
+        _code_from(joined_first_team),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        **moyai,
+    )
+    assert minter.calls == [("u1", "team-b")]
+    joined_second_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams(),
+        **moyai,
+    )
+    assert (
+        '<option value="team-a">Team A</option><option value="team-b">team-b</option>'
+        in joined_second_team.body.decode()
+    )
+    assert cached.calls == []
+    database = _ConsentTeams()
+    await _native_authorize(client_id, lookup_consent_teams=cached, lookup_teams_from_database=database, **moyai)
+    assert (cached.calls, database.calls) == (["u1"], [])
+
+
+@pytest.mark.asyncio
+async def test_a_client_on_the_users_own_machine_is_still_asked_to_approve_while_moyai_is_connected():
+    """The admin approved one callback, the connected deployment's. A loopback client still needs the
+    user's own Approve before a code is sent there."""
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    consent = await _native_authorize(
+        client_id,
+        lookup=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example"),
+    )
+    assert consent.status_code == 200
+    assert '<button type="submit" name="decision" value="approve"' in consent.body.decode()
+    assert '<button type="submit" name="decision" value="deny"' in consent.body.decode()
 
 
 @pytest.mark.asyncio
