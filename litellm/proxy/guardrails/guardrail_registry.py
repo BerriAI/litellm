@@ -32,7 +32,11 @@ from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX, is_sensitive_callback_key
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.common_utils.fips import fips_mode_active
-from litellm.proxy.guardrails.config_versioning import GuardrailConfigWrite, GuardrailDatabaseOwner
+from litellm.proxy.guardrails.config_versioning import (
+    ACTIVE_GUARDRAIL_STATUS,
+    GuardrailConfigWrite,
+    GuardrailDatabaseOwner,
+)
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockGuardrail,
 )
@@ -629,7 +633,7 @@ class GuardrailRegistry:
         """
         try:
             guardrails_from_db: Final = await _guardrail_table(prisma_client).find_many(
-                where={"status": "active"},
+                where={"status": ACTIVE_GUARDRAIL_STATUS},
                 order={"created_at": "desc"},
             )
 

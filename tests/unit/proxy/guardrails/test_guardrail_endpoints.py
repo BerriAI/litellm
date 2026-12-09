@@ -285,7 +285,7 @@ def mock_guardrail_registry(mocker, _guardrail_history_encryption_key):
 
 
 def _transactional_prisma(client: Mock) -> Mock:
-    client.db.query_raw = AsyncMock(return_value=[])
+    client.db.query_raw = AsyncMock(return_value=[{"status": "active"}])
     client.db.execute_raw = AsyncMock(return_value=1)
     client.tx.return_value = MagicMock()
     client.tx.return_value.__aenter__.return_value = client.db

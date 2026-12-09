@@ -162,6 +162,37 @@ def _register(
     return created.guardrail_id
 
 
+def test_guardrail_history_starts_with_approved_configuration(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team()
+        name: Final = f"submission-history-{uuid.uuid4().hex}"
+        guardrail_id: Final = _register(
+            gateway, scenario.cleanups, name, team_id, gateway.key, "https://example.com/guardrail"
+        )
+        path: Final = f"/guardrails/{guardrail_id}"
+        versions_path: Final = f"{path}/versions"
+        approved_name: Final = f"{name}-reviewed"
+        pending_edit: Final = gateway.request("PATCH", path, {"guardrail_name": approved_name})
+        assert pending_edit.status_code == 200, pending_edit.text
+        pending_history: Final = gateway.request("GET", versions_path)
+        assert pending_history.status_code == 200 and pending_history.json() == [], pending_history.text
+
+        approval: Final = gateway.request("POST", f"/guardrails/submissions/{guardrail_id}/approve")
+        assert approval.status_code == 200, approval.text
+        active_edit: Final = gateway.request("PATCH", path, {"guardrail_name": f"{name}-updated"})
+        assert active_edit.status_code == 200, active_edit.text
+        history: Final = gateway.request("GET", versions_path)
+        assert history.status_code == 200, history.text
+        assert [(entry["version"], entry["change_type"]) for entry in history.json()] == [
+            (2, "update"),
+            (1, "baseline"),
+        ]
+        baseline: Final = gateway.request("GET", f"{versions_path}/1")
+        assert baseline.status_code == 200 and baseline.json()["snapshot"]["guardrail_name"] == approved_name, (
+            baseline.text
+        )
+
+
 def _chat(gateway: Gateway, model: str, key: str, text: str, guardrail: str) -> _ChatResponse:
     response: Final = gateway.request(
         "POST",

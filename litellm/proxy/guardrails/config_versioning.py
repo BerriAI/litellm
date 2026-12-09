@@ -26,6 +26,7 @@ class GuardrailDatabaseOwner(Protocol):
 _GUARDRAIL: Final = TypeAdapter(Guardrail)
 _PARAMS: Final = TypeAdapter(dict[str, object])
 _VISIBLE_PARAMS: Final = ("guardrail", "mode", "default_on")
+ACTIVE_GUARDRAIL_STATUS: Final = "active"
 
 
 def guardrail_version_response(saved: ConfigVersionDetail) -> ConfigVersionDetail:
@@ -59,6 +60,7 @@ class GuardrailConfigWrite:
     change: ConfigChange
     table: "TableActions[LiteLLM_GuardrailsTable]"
     undo_runtime: ExitStack
+    is_active: bool
 
     def preserve_runtime(self, handler: "InMemoryGuardrailHandler", guardrail_id: str) -> None:
         self.undo_runtime.callback(handler.runtime_restore(guardrail_id))
@@ -66,6 +68,8 @@ class GuardrailConfigWrite:
     async def record(
         self, guardrail_id: str, guardrail: Mapping[str, object], *, before: Mapping[str, object] | None = None
     ) -> None:
+        if not self.is_active:
+            return
         if before is not None:
             await self.change.record(self.db, guardrail_id, _snapshot(before), baseline=True)
         await self.change.record(self.db, guardrail_id, _snapshot(guardrail))
@@ -80,16 +84,20 @@ async def guardrail_config_write(
     async with GUARDRAIL_RECONCILE_LOCK:
         with ExitStack() as undo_runtime:
             async with prisma_client.tx() as tx:
-                if guardrail_id is not None:
-                    rows: Final = await tx.query_raw(
+                rows: Final = (
+                    await tx.query_raw(
                         'SELECT status FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = $1 FOR UPDATE', guardrail_id
                     )
-                    if (
-                        change.change_type == "rollback"
-                        and rows
-                        and _PARAMS.validate_python(rows[0]).get("status") != "active"
-                    ):
-                        raise HTTPException(status_code=409, detail="Only active guardrails can be rolled back")
-                yield GuardrailConfigWrite(tx, change, tx.litellm_guardrailstable, undo_runtime)
+                    if guardrail_id is not None
+                    else ()
+                )
+                is_active: Final = (
+                    _PARAMS.validate_python(rows[0]).get("status") == ACTIVE_GUARDRAIL_STATUS
+                    if rows
+                    else guardrail_id is None
+                )
+                if change.change_type == "rollback" and rows and not is_active:
+                    raise HTTPException(status_code=409, detail="Only active guardrails can be rolled back")
+                yield GuardrailConfigWrite(tx, change, tx.litellm_guardrailstable, undo_runtime, is_active)
             undo_runtime.pop_all()
     await publish_config_change_for_object_type("litellm_guardrailstable")
