@@ -16,6 +16,7 @@ The mechanism works without any cache and supports two encoding strategies:
 """
 
 import datetime
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import respx
 from pydantic import TypeAdapter
 
 import litellm
@@ -3752,7 +3754,10 @@ async def test_replay_pins_the_newest_origin_in_the_serving_priority(priorities,
 
 
 @pytest.mark.asyncio
-async def test_fallback_replays_its_reasoning_after_the_primary_attempt_strips_it():
+async def test_fallback_replays_its_reasoning_after_the_primary_attempt_strips_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router = litellm.Router(
         model_list=[_regional_deployment("primary", "a", "first"), _regional_deployment("backup", "b", "second")],
         fallbacks=[{"primary": ["backup"]}],
@@ -3761,15 +3766,18 @@ async def test_fallback_replays_its_reasoning_after_the_primary_attempt_strips_i
     )
     reasoning = _recorded_reasoning("b", "fallback reasoning")
     history = [reasoning, {"role": "user", "content": "next question"}]
-    primary_error = litellm.InternalServerError("primary unavailable", model="primary", llm_provider="openai")
-    handler = AsyncMock(side_effect=[primary_error, _build_mock_response(output_items=[])])
+    respx_mock.post("https://a.example.invalid/v1/responses").respond(
+        500, json={"error": {"message": "primary unavailable"}}
+    )
+    respx_mock.post("https://b.example.invalid/v1/responses").respond(
+        200, json=_build_mock_response(output_items=[]).model_dump(mode="json")
+    )
     try:
-        with patch("litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler", handler):
-            response = await router.aresponses(model="primary", input=history, litellm_metadata={})
+        response = await router.aresponses(model="primary", input=history, litellm_metadata={})
         assert response._hidden_params["model_id"] == "b"
-        assert [attempt.kwargs["input"] for attempt in handler.await_args_list] == [
-            [{"type": "reasoning", "summary": reasoning["summary"]}, history[1]],
-            [{**reasoning, "encrypted_content": "fallback reasoning"}, history[1]],
+        assert [(call.request.url.host, json.loads(call.request.content)["input"]) for call in respx_mock.calls] == [
+            ("a.example.invalid", [{"type": "reasoning", "summary": reasoning["summary"]}, history[1]]),
+            ("b.example.invalid", [{**reasoning, "encrypted_content": "fallback reasoning"}, history[1]]),
         ]
         assert history == [_recorded_reasoning("b", "fallback reasoning"), {"role": "user", "content": "next question"}]
     finally:
