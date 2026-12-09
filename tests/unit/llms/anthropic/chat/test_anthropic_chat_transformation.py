@@ -10243,8 +10243,22 @@ def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself()
     assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
 
 
-def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration():
-    executor: Final = "claude-sonnet-5-5"
+@pytest.mark.parametrize("rate_set_on", ["the call", "the deployment"])
+def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration(
+    monkeypatch: pytest.MonkeyPatch, rate_set_on: str
+):
+    executor: Final = "lit-advisor-billed-by-duration"
+    seconds: Final = 2.0
+    rate: Final = 0.01
+    monkeypatch.setitem(
+        litellm.model_cost,
+        executor,
+        {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            **({"input_cost_per_second": rate} if rate_set_on == "the deployment" else {}),
+        },
+    )
 
     def cost(*iterations: dict[str, object]) -> float:
         usage: Final = AnthropicConfig().calculate_usage(
@@ -10255,14 +10269,15 @@ def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration():
             ModelResponse(model=executor, usage=usage),
             model=executor,
             custom_llm_provider="anthropic",
-            custom_cost_per_second=0.01,
-            total_time=2000.0,
+            custom_cost_per_second=rate if rate_set_on == "the call" else None,
+            custom_pricing=rate_set_on == "the deployment",
+            total_time=seconds * 1000,
         )
 
     message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
     advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
 
-    assert cost(message, advisor) == cost(message) > 0
+    assert cost(message, advisor) == cost(message) == pytest.approx(seconds * rate)
 
 
 def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():
