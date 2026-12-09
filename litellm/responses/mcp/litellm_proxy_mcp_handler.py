@@ -1006,6 +1006,9 @@ class LiteLLM_Proxy_MCP_Handler:
             else None
         )
         executed_any_tool = False  # rebind-ok: tracks whether any tool call started before finally
+        succeeded_tool_calls: Final[
+            list[object]
+        ] = []  # mutable-ok: tracks completed tools for local collector accounting
         try:
             for tool_call in tool_calls:
                 logging_request_data: dict[str, object] = {}
@@ -1210,6 +1213,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
 
                     # Format result for inclusion in response
+                    succeeded_tool_calls.append(tool_call)
                     result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
                     tool_results.append(
                         {
@@ -1308,12 +1312,28 @@ class LiteLLM_Proxy_MCP_Handler:
                         reserved_at=batch_reserved_at,
                     )
                 elif not _proxy_server.spend_counter_store.has_redis:
-                    await release_additional_budget(
-                        budget_reservation=budget_reservation,
-                        additional_cost=reserved_batch_cost,
-                        reserved_at=batch_reserved_at,
-                        decrement_counters=False,
+                    charged_batch_cost: Final = min(
+                        reserved_batch_cost,
+                        LiteLLM_Proxy_MCP_Handler._surcharged_tool_batch_cost(
+                            tool_server_map=tool_server_map,
+                            tool_calls=succeeded_tool_calls,
+                            user_api_key_auth=typed_user_api_key_auth,
+                        ),
                     )
+                    unbilled_batch_cost: Final = max(reserved_batch_cost - charged_batch_cost, 0.0)
+                    if unbilled_batch_cost > 0:
+                        await release_additional_budget(
+                            budget_reservation=budget_reservation,
+                            additional_cost=unbilled_batch_cost,
+                            reserved_at=batch_reserved_at,
+                        )
+                    if charged_batch_cost > 0:
+                        await release_additional_budget(
+                            budget_reservation=budget_reservation,
+                            additional_cost=charged_batch_cost,
+                            reserved_at=batch_reserved_at,
+                            decrement_counters=False,
+                        )
 
         return tool_results
 
