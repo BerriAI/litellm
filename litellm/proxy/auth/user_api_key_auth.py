@@ -162,6 +162,7 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
+from litellm.proxy.auth.key_scope import enforce_key_scope, owner_with_scope_permissions, with_scope_permissions
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -2382,7 +2383,19 @@ async def user_api_key_auth_builder(
                 else None
             )
         if isinstance(custom, UserAPIKeyAuth):
-            return await _custom_auth_identity(custom, request, request_data, route, parent_otel_span)
+            return await _custom_auth_identity(
+                enforce_key_scope(
+                    with_scope_permissions(custom),
+                    route,
+                    RouteChecks.get_request_method(request=request),
+                    request.scope.get("query_string", b""),
+                    False,
+                ),
+                request,
+                request_data,
+                route,
+                parent_otel_span,
+            )
         handed_key: Final = isinstance(custom, str)
         if isinstance(custom, str):
             api_key = custom  # rebind-ok: custom auth handed back the key to authenticate with
@@ -2416,12 +2429,29 @@ async def user_api_key_auth_builder(
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
-        authenticated: Final = await auth_identity.project(outcome, rust_host)
+        authenticated: Final = with_scope_permissions(await auth_identity.project(outcome, rust_host))
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
+        if not actor_is_master_key and authenticated.allowed_scope is not None:
+            denied_key = authenticated  # rebind-ok: a scope refusal is logged with the key it refused
+        impersonation: Final = read_impersonation_request(
+            Headers(scope=request.scope) if "headers" in request.scope else Headers()
+        )
+        actor: Final = (
+            authenticated
+            if actor_is_master_key
+            else enforce_key_scope(
+                authenticated,
+                route,
+                RouteChecks.get_request_method(request=request),
+                request.scope.get("query_string", b""),
+                impersonation is not None,
+            )
+        )
         return await _apply_impersonation_if_requested(
-            actor=authenticated,
+            actor=actor,
+            impersonation=impersonation,
             request=request,
             request_data=request_data,
             route=route,
@@ -2466,6 +2496,7 @@ def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str,
 
 async def _apply_impersonation_if_requested(
     actor: UserAPIKeyAuth,
+    impersonation: ImpersonationRequest | None,
     request: Request,
     request_data: Mapping[str, object],
     route: str,
@@ -2477,9 +2508,6 @@ async def _apply_impersonation_if_requested(
     model_max_budget_limiter: _UserModelBudgetLimiter,
     actor_is_master_key: bool,
 ) -> UserAPIKeyAuth:
-    impersonation: Final = read_impersonation_request(
-        Headers(scope=request.scope) if "headers" in request.scope else Headers()
-    )
     if impersonation is None:
         return actor
 
@@ -3044,7 +3072,9 @@ async def run_centralized_common_checks(
             _team_obj_from_token(user_api_key_auth_obj) if user_api_key_auth_obj.team_id == UI_TEAM_ID else team_result
         )
 
-    user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    user_object: LiteLLM_UserTable | None = owner_with_scope_permissions(
+        user_api_key_auth_obj, user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
@@ -3081,7 +3111,7 @@ async def run_centralized_common_checks(
     # username/password login) keeps the row's personal budget (max_budget,
     # and user_email for budget alerts) so common_checks enforces it; every
     # other field keeps its default.
-    if user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
+    if with_scope_permissions(user_api_key_auth_obj).user_role == LitellmUserRoles.PROXY_ADMIN:
         budget_row: Final = (
             user_object
             if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.user_id != litellm_proxy_admin_name

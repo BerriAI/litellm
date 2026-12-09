@@ -1421,3 +1421,51 @@ async def test_route_a2a_bridge_agent_call_whose_oauth_token_request_fails_is_at
             await route_a2a_agent_request(data=data, route_type="acompletion")
 
     assert logging_obj.model_call_details["agent_id"] == "dbx-app-id"
+
+
+@pytest.mark.asyncio
+async def test_personal_scoped_admin_key_needs_agent_access_like_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
+
+    registry = Mock()
+    registry.get_agent_by_id = Mock(return_value=None)
+    registry.get_agent_by_name = Mock(
+        return_value=AgentResponse(
+            agent_id="reports-agent-id",
+            agent_name="reports-agent",
+            agent_card_params={"url": "http://agent.example.com"},
+            litellm_params=None,
+        )
+    )
+    completion = AsyncMock(return_value={"id": "agent-answer"})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry)
+    monkeypatch.setattr(litellm, "acompletion", completion)
+
+    async def status(role: LitellmUserRoles, allowed_scope: str | None) -> int:
+        try:
+            await route_a2a_agent_request(
+                {"model": "a2a/reports-agent", "messages": [{"role": "user", "content": "Hello"}]},
+                "acompletion",
+                UserAPIKeyAuth(
+                    api_key="key",
+                    user_id="owner",
+                    user_role=role,
+                    allowed_scope=allowed_scope,
+                    object_permission=LiteLLM_ObjectPermissionTable(
+                        object_permission_id="other-agent-only", agents=["another-agent-id"]
+                    ),
+                ),
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return 200
+
+    assert (
+        await status(LitellmUserRoles.PROXY_ADMIN, "personal"),
+        await status(LitellmUserRoles.INTERNAL_USER, "personal"),
+        await status(LitellmUserRoles.PROXY_ADMIN, None),
+    ) == (403, 403, 200)

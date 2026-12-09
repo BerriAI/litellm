@@ -26,6 +26,8 @@ import litellm.proxy
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.proxy._types import (
     LiteLLM_AccessGroupTable,
     LiteLLM_TeamTableCachedObj,
@@ -61,7 +63,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -3300,6 +3302,273 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer_failure",
+    [None, RustDatabaseFailure("connection refused"), DBLookupDeadlineExceeded("key", 1.0)],
+)
+async def test_key_scope_is_decided_from_the_authenticated_key_without_asking_the_writer(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer_failure: Exception | None
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    tokens: Final = {scope: server.hash_token(f"sk-scope-{scope}") for scope in (None, "personal")}
+    rust_auth_stores.key.rows.update(
+        {token: {"token": token, "user_id": "owner", "allowed_scope": scope} for scope, token in tokens.items()}
+    )
+    rust_auth_stores.key.writer = {} if writer_failure is None else dict.fromkeys(tokens.values(), writer_failure)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+
+    def request() -> StarletteRequest:
+        return StarletteRequest({"type": "http", "method": "GET", "path": "/key/info", "headers": []})
+
+    unscoped: Final = await user_api_key_auth(request=request(), api_key="Bearer sk-scope-None")
+    assert (unscoped.token, unscoped.allowed_scope) == (tokens[None], None)
+    with pytest.raises(ProxyException) as denied:
+        await user_api_key_auth(
+            request=StarletteRequest({"type": "http", "method": "GET", "path": "/key/list", "headers": []}),
+            api_key="Bearer sk-scope-personal",
+        )
+    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
+    assert {(token, use_writer) for token, use_writer in rust_auth_stores.key.lookups} == {
+        (token, False) for token in tokens.values()
+    }
+
+
+def _bodiless_key_info_request() -> StarletteRequest:
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b""}
+
+    return StarletteRequest({"type": "http", "method": "GET", "path": "/key/info", "headers": []}, receive)
+
+
+def _chat_request(model: str) -> StarletteRequest:
+    async def receive() -> Message:
+        return {"type": "http.request", "body": json.dumps({"model": model, "messages": []}).encode()}
+
+    return StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+
+@pytest.mark.asyncio
+async def test_personal_key_of_a_proxy_admin_calls_only_the_owners_models_beside_the_owners_unscoped_key(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    tokens: Final = {scope: server.hash_token(f"sk-owned-{scope}") for scope in (None, "personal")}
+    rust_auth_stores.key.rows.update(
+        {
+            token: {"token": token, "user_id": "scoped-key-owner", "allowed_scope": scope}
+            for scope, token in tokens.items()
+        }
+    )
+    rust_auth_stores.user.rows["scoped-key-owner"] = {
+        "user_id": "scoped-key-owner",
+        "user_role": "proxy_admin",
+        "models": ["owner-model"],
+    }
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+
+    async def outcome(scope: str | None, model: str) -> tuple[object, ...]:
+        try:
+            key: Final = await user_api_key_auth(request=_chat_request(model), api_key=f"Bearer sk-owned-{scope}")
+        except ProxyException as refused:
+            return (refused.code,)
+        return (key.user_role, key.user_id, key.token)
+
+    as_internal_user: Final = (LitellmUserRoles.INTERNAL_USER, "scoped-key-owner", tokens["personal"])
+    as_admin: Final = (LitellmUserRoles.PROXY_ADMIN, "scoped-key-owner", tokens[None])
+    assert [
+        await outcome("personal", "owner-model"),
+        await outcome("personal", "other-model"),
+        await outcome(None, "other-model"),
+        await outcome("personal", "other-model"),
+        await outcome("personal", "owner-model"),
+    ] == [as_internal_user, ("403",), as_admin, ("403",), as_internal_user]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
+async def test_personal_key_of_an_admin_owner_is_held_to_the_owners_budget_as_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, owner_role: LitellmUserRoles
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    token: Final = server.hash_token("sk-owned-budget")
+    owner_id: Final = f"budgeted-{owner_role.value}"
+    rust_auth_stores.key.rows[token] = {"token": token, "user_id": owner_id, "allowed_scope": "personal"}
+    rust_auth_stores.user.rows[owner_id] = {"user_id": owner_id, "user_role": owner_role.value, "max_budget": 5.0}
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+
+    within_budget: Final = await user_api_key_auth(request=_chat_request("any-model"), api_key="Bearer sk-owned-budget")
+    rust_auth_stores.user.rows[owner_id] = {**rust_auth_stores.user.rows[owner_id], "spend": 9.0}
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    with pytest.raises(ProxyException) as over_budget:
+        await user_api_key_auth(request=_chat_request("any-model"), api_key="Bearer sk-owned-budget")
+
+    assert (within_budget.user_role, within_budget.user_id, within_budget.token, within_budget.user_max_budget) == (
+        LitellmUserRoles.INTERNAL_USER,
+        owner_id,
+        token,
+        5.0,
+    )
+    assert over_budget.value.type == ProxyErrorTypes.budget_exceeded
+    assert f"User={owner_id} over budget" in over_budget.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "is_admin_downstream", "s3_refusal", "usage_status"),
+    [("personal", False, 403, 403), (None, True, None, 503)],
+)
+async def test_downstream_admin_exemptions_follow_the_key_scope_of_a_proxy_admin_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    scope: str | None,
+    is_admin_downstream: bool,
+    s3_refusal: int | None,
+    usage_status: int,
+) -> None:
+    from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+    from litellm.proxy.common_request_processing import refuse_s3_media_the_key_may_not_read
+    from litellm.proxy.litellm_pre_call_utils import resolve_customer_request_usage
+
+    server: Final = litellm.proxy.proxy_server
+    token: Final = server.hash_token("sk-downstream")
+    rust_auth_stores.key.rows[token] = {"token": token, "user_id": "scoped-key-owner", "allowed_scope": scope}
+    rust_auth_stores.user.rows["scoped-key-owner"] = {"user_id": "scoped-key-owner", "user_role": "proxy_admin"}
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    key: Final = await user_api_key_auth(
+        request=_bodiless_key_info_request(),
+        api_key="Bearer sk-downstream",
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "s3://unlisted-bucket/cat.png"}}
+
+    async def s3_status() -> int | None:
+        try:
+            await refuse_s3_media_the_key_may_not_read(
+                {"messages": [{"role": "user", "content": [image]}]}, key, {}, None
+            )
+        except HTTPException as refused:
+            return refused.status_code
+        return None
+
+    monkeypatch.setattr(server, "prisma_client", None)
+    with pytest.raises(HTTPException) as usage:
+        await resolve_customer_request_usage({"customer_org_id": "org-1"}, key, ledger_enabled=True)
+    assert (
+        is_proxy_admin_request({"metadata": {"user_api_key_auth": key}}),
+        await s3_status(),
+        usage.value.status_code,
+        key.user_id,
+    ) == (is_admin_downstream, s3_refusal, usage_status, "scoped-key-owner")
+
+
+@pytest.mark.asyncio
+async def test_refused_request_is_attributed_to_the_key_only_when_its_scope_refused_it(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    tokens: Final = {scope: server.hash_token(f"sk-attributed-{scope}") for scope in (None, "personal")}
+    rust_auth_stores.key.rows.update(
+        {token: {"token": token, "user_id": "owner", "allowed_scope": scope} for scope, token in tokens.items()}
+    )
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    monkeypatch.setattr(server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    async def refused_owner(scope: str | None) -> str | None:
+        failure_hook.reset_mock()
+        with pytest.raises(ProxyException):
+            await user_api_key_auth(
+                request=StarletteRequest(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/user/info",
+                        "headers": [(IMPERSONATE_USER_HEADER.lower().encode(), b"another-user")],
+                    }
+                ),
+                api_key=f"Bearer sk-attributed-{scope}",
+            )
+        return failure_hook.call_args.kwargs["user_api_key_dict"].user_id
+
+    assert (await refused_owner("personal"), await refused_owner(None)) == ("owner", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [{"api_key": "sk-custom-personal"}, {}])
+async def test_personal_identity_from_custom_auth_is_held_to_its_scope_as_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch, credential: dict[str, str]
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    identity: Final = UserAPIKeyAuth(
+        user_id="custom-owner",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        allowed_scope="personal",
+        **credential,
+    )
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=identity))
+
+    async def authenticate(path: str) -> UserAPIKeyAuth:
+        return await user_api_key_auth_builder(
+            request=StarletteRequest({"type": "http", "method": "GET", "path": path, "headers": []}),
+            api_key="Bearer sk-custom-personal",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+
+    served: Final = await authenticate("/key/info")
+    with pytest.raises(ProxyException) as refused:
+        await authenticate("/key/list")
+
+    assert (served.user_role, served.user_id, served.allowed_scope) == (
+        LitellmUserRoles.INTERNAL_USER,
+        "custom-owner",
+        "personal",
+    )
+    assert (refused.value.code, refused.value.param) == ("403", "allowed_scope")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("cached_team", [False, True])
 @pytest.mark.parametrize("last_refreshed_at", [None, 1])
@@ -3328,7 +3597,10 @@ async def test_cached_admin_service_key_applies_impersonation_header(
     team: Final = LiteLLM_TeamTableCachedObj(team_id=actor.team_id, blocked=blocked, last_refreshed_at=2)
     install_rust_auth_stores(
         monkeypatch,
-        RustAuthStores(team=FakeTeamStore(rows={team.team_id: {"team_id": team.team_id, "blocked": blocked}})),
+        RustAuthStores(
+            key=FakeKeyStore(rows={token: {"token": token, "user_id": actor.user_id}}),
+            team=FakeTeamStore(rows={team.team_id: {"team_id": team.team_id, "blocked": blocked}}),
+        ),
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", MagicMock())
     monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)

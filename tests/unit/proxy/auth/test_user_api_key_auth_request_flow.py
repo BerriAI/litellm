@@ -3712,8 +3712,10 @@ async def test_centralized_common_checks_runs_for_standard_auth():
             setattr(_proxy_server_mod, k, v)
 
 
-async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPIKeyAuth) -> None:
-    """Run the centralized gate for `token` on /chat/completions with `db_user` as
+async def _run_checks_for_cached_user(
+    db_user: LiteLLM_UserTable, token: UserAPIKeyAuth, route: str = "/chat/completions"
+) -> None:
+    """Run the centralized gate for `token` on `route` with `db_user` as
     the cached row its user_id resolves to."""
     import litellm.proxy.proxy_server as _proxy_server_mod
     from fastapi import Request
@@ -3723,7 +3725,7 @@ async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPI
     from litellm.proxy.utils import ProxyLogging
 
     request = Request(scope={"type": "http"})
-    request._url = URL(url="/chat/completions")
+    request._url = URL(url=route)
     key_cache = UserApiKeyCache()
     key_cache.set_cache(key=AuthObject.user(db_user.user_id), value=db_user)
     attrs = {
@@ -3741,7 +3743,7 @@ async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPI
             user_api_key_auth_obj=token,
             request=request,
             request_data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-            route="/chat/completions",
+            route=route,
         )
     finally:
         for k, v in originals.items():
@@ -3799,6 +3801,41 @@ async def test_centralized_common_checks_admin_name_ignores_its_row_window_budge
     token: Final = UserAPIKeyAuth(api_key=api_key, user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
     await _run_checks_for_cached_user(db_user, token)
     assert token.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row_limit", "refusal"),
+    [
+        pytest.param(
+            {"budget_limits": [{"budget_duration": "1h", "max_budget": 0.0}]}, litellm.BudgetExceededError, id="budget"
+        ),
+        pytest.param({"models": ["claude-haiku-4-5"]}, ProxyException, id="models"),
+    ],
+)
+async def test_centralized_common_checks_admin_name_row_limits_bind_only_a_scoped_key(
+    row_limit: dict[str, object], refusal: type[Exception]
+) -> None:
+    db_user: Final = LiteLLM_UserTable.model_validate({"user_id": "admin", "user_role": "proxy_admin", **row_limit})
+    unscoped: Final = UserAPIKeyAuth(api_key="sk-ui-session", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    await _run_checks_for_cached_user(db_user, unscoped)
+    with pytest.raises((litellm.BudgetExceededError, ProxyException)) as refused:
+        await _run_checks_for_cached_user(db_user, unscoped.model_copy(update={"allowed_scope": "personal"}))
+    assert isinstance(refused.value, refusal)
+    assert (db_user.user_role, unscoped.user_role) == ("proxy_admin", LitellmUserRoles.PROXY_ADMIN)
+
+
+@pytest.mark.asyncio
+async def test_centralized_common_checks_admin_owner_row_opens_admin_routes_only_to_an_unscoped_key() -> None:
+    db_user: Final = LiteLLM_UserTable(user_id="admin-owner", user_role="proxy_admin")
+    unscoped: Final = UserAPIKeyAuth(api_key="sk-test", user_id="admin-owner", user_role=LitellmUserRoles.PROXY_ADMIN)
+    await _run_checks_for_cached_user(db_user, unscoped, route="/team/new")
+    with pytest.raises(ProxyException) as refused:
+        await _run_checks_for_cached_user(
+            db_user, unscoped.model_copy(update={"allowed_scope": "personal"}), route="/team/new"
+        )
+    assert "Route=/team/new. Your role=internal_user." in refused.value.message
+    assert db_user.user_role == "proxy_admin"
 
 
 @pytest.mark.asyncio
@@ -12585,7 +12622,7 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     )
     limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
     await limiter.async_pre_call_hook(
-        UserAPIKeyAuth(api_key=hash_token(api_key), team_rpm_limit=1000, **scopes),
+        UserAPIKeyAuth.model_validate({"api_key": hash_token(api_key), "team_rpm_limit": 1000, **scopes}),
         DualCache(),
         {"model": "gpt-5.6", "messages": []},
         "acompletion",
@@ -12593,7 +12630,9 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     user_api_key_cache: Final = DualCache()
     await cache_key_object(
         hashed_token=hash_token(api_key),
-        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), team_rpm_limit=1, models=["gpt-5.6"], **scopes),
+        user_api_key_obj=UserAPIKeyAuth.model_validate(
+            {"token": hash_token(api_key), "team_rpm_limit": 1, "models": ["gpt-5.6"], **scopes}
+        ),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=None,
     )

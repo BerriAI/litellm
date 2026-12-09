@@ -103,6 +103,7 @@ from litellm.proxy._types import (
     TeamModelDeleteRequest,
     UpdateTeamRequest,
     UserAPIKeyAuth,
+    user_api_key_has_uncapped_admin_view,
 )
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     TEAM_MAX_BUDGET_ALERT_EMAILS_KEY,
@@ -5591,11 +5592,11 @@ async def _persist_deleted_team_records(
     )
 
 
+_TEAM_OR_ORG_ADMIN_MEMBER: Final = TEAM_OR_ORG_ADMIN - {"proxy_admin"}
+
+
 async def validate_membership(user_api_key_dict: UserAPIKeyAuth, team_table: LiteLLM_TeamTable):
-    if (
-        user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
-        or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value
-    ):
+    if user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return
 
     if user_api_key_dict.team_id == team_table.team_id:  # allow team keys to check their info
@@ -5623,7 +5624,8 @@ async def validate_membership(user_api_key_dict: UserAPIKeyAuth, team_table: Lit
         return
 
     # Check if user is an org admin for the team's organization
-    if await get_team_access().allows(user_api_key_dict, team_table, TEAM_OR_ORG_ADMIN):
+    allowed_roles: Final = TEAM_OR_ORG_ADMIN if user_api_key_dict.allowed_scope is None else _TEAM_OR_ORG_ADMIN_MEMBER
+    if await get_team_access().allows(user_api_key_dict, team_table, allowed_roles):
         return
 
     raise HTTPException(

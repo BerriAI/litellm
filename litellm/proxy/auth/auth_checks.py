@@ -6214,7 +6214,7 @@ def personal_key_team_model_access_applies(valid_token: UserAPIKeyAuth | None) -
         )
         and valid_token.user_id is not None
         and valid_token.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
-        and valid_token.user_role != LitellmUserRoles.PROXY_ADMIN
+        and (valid_token.user_role != LitellmUserRoles.PROXY_ADMIN or valid_token.allowed_scope is not None)
     )
 
 
