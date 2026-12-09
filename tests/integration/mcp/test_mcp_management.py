@@ -191,6 +191,31 @@ def test_server_rollback_restores_an_explicit_null_alias(gateway: Gateway) -> No
         assert restored.json()["snapshot"]["alias"] is None, restored.text
 
 
+def test_server_delete_records_history_only_for_active_servers(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        suffix: Final = uuid.uuid4().hex[:8]
+        active_id: Final = register_mcp(scenario, peer, f"active{suffix}")
+        member: Final = scenario.key(team_id=scenario.team(), user_id=scenario.user())
+        registered: Final = gateway.request(
+            "POST",
+            "/v1/mcp/server/register",
+            {"server_name": f"pending{suffix}", **peer.registration()},
+            key=member,
+        )
+        assert registered.status_code == 201, registered.text
+        pending: Final = Submission.model_validate_json(registered.content)
+        scenario.cleanups.callback(forget_mcp, gateway, pending.server_id)
+        assert pending.approval_status == "pending_review", registered.text
+
+        for server_id, expected in ((active_id, ["delete", "create"]), (pending.server_id, [])):
+            path: Final = f"/v1/mcp/server/{server_id}"
+            deleted: Final = gateway.request("DELETE", path)
+            assert deleted.status_code == 202, deleted.text
+            history: Final = gateway.request("GET", f"{path}/versions")
+            assert history.status_code == 200, history.text
+            assert [entry["change_type"] for entry in history.json()] == expected, history.text
+
+
 def test_guardrail_rollback_restores_mcp_hook_settings_without_disclosing_code(gateway: Gateway) -> None:
     original_code: Final = 'def apply_guardrail(inputs, request_data, input_type):\n    return block("Original rule")\n'
     updated_code: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()\n"

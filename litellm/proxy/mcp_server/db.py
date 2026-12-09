@@ -1115,7 +1115,7 @@ async def delete_mcp_server(
             return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
         async with _db_transaction_manager(prisma_client) as tx:
             row: Final = await tx.litellm_mcpservertable.delete(where={"server_id": server_id})
-            if row is not None:
+            if row is not None and row.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
                 await config_change.record(tx, server_id, mcp_config_snapshot(row))
         if row is not None:
             await publish_config_change_for_object_type("litellm_mcpservertable")
