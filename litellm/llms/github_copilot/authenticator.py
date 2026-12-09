@@ -71,7 +71,13 @@ class _CopilotAPIBaseCache(Protocol):
 
 
 class _SyncGetClient(Protocol):
-    def get(self, url: str, *, headers: Mapping[str, str]) -> httpx.Response: ...
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout: float | None = None,
+    ) -> httpx.Response: ...
 
 
 _COPILOT_API_BASE_CACHE: Final[_CopilotAPIBaseCache] = cast(  # cast-ok: [LIT006] InMemoryCache methods lack type stubs
@@ -113,7 +119,12 @@ async def _alookup_api_base(access_token: str, endpoints: "GithubHostEndpoints")
     return await asyncio.shield(lookup)
 
 
-def _copilot_api_base_for_token(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
+def _copilot_api_base_for_token(
+    access_token: str,
+    endpoints: "GithubHostEndpoints",
+    *,
+    timeout: float | None = None,
+) -> str | None:
     cache_key: Final = _api_base_cache_key(access_token, endpoints)
     cached_api_base: Final[object] = _COPILOT_API_BASE_CACHE.get_cache(cache_key)
     if isinstance(cached_api_base, str):
@@ -123,12 +134,14 @@ def _copilot_api_base_for_token(access_token: str, endpoints: "GithubHostEndpoin
         return request_lookup[1]
 
     try:
-        response: Final = cast(  # cast-ok: [LIT006] HTTPHandler.get has no return annotation
+        client: Final = cast(  # cast-ok: [LIT006] HTTPHandler.get has no return annotation
             _SyncGetClient,
             get_httpx_client(),
-        ).get(
-            endpoints.copilot_user_url,
-            headers=github_api_headers(access_token),
+        )
+        response: Final = (
+            client.get(endpoints.copilot_user_url, headers=github_api_headers(access_token), timeout=timeout)
+            if timeout is not None
+            else client.get(endpoints.copilot_user_url, headers=github_api_headers(access_token))
         )
         if not response.is_success:
             return None
@@ -233,13 +246,15 @@ class Authenticator:
         """Return the stored GitHub access token, loading it with device flow when needed."""
         return self.get_access_token()
 
-    def get_api_base(self) -> str | None:
+    def get_api_base(self, *, timeout: float | None = None) -> str | None:
         """Return the Copilot API endpoint for a stored token without starting device flow."""
         from .github_host import github_host_endpoints, shared_login_github_host
 
         endpoints: Final = github_host_endpoints(shared_login_github_host())
         access_token: Final = self._stored_access_token()
-        looked_up: Final = None if access_token is None else _copilot_api_base_for_token(access_token, endpoints)
+        looked_up: Final = (
+            None if access_token is None else _copilot_api_base_for_token(access_token, endpoints, timeout=timeout)
+        )
         if looked_up is not None or endpoints.host == GITHUB_COPILOT_DEFAULT_HOST:
             return looked_up
         return os.getenv("GITHUB_COPILOT_API_BASE") or endpoints.default_copilot_api_base
@@ -261,6 +276,10 @@ class Authenticator:
             yield
         finally:
             _REQUEST_API_BASE_LOOKUP.reset(outer_lookup)
+
+    def stored_access_token(self) -> str | None:
+        """Return the cached GitHub access token on disk without starting device-code login."""
+        return self._stored_access_token()
 
     def _stored_access_token(self) -> str | None:
         try:
