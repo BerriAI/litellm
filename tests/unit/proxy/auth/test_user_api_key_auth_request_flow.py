@@ -12779,7 +12779,7 @@ async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_cal
 ) -> None:
     from litellm.proxy.utils import hash_token
 
-    api_key: Final = "sk-legacy-team-callbacks"
+    api_key: Final = "legacy-team-callbacks-key"
     cached_key: Final = UserAPIKeyAuth(
         token=hash_token(api_key),
         blocked=blocked,

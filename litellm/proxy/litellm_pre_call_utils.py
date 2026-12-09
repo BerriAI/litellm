@@ -1508,7 +1508,7 @@ def convert_key_logging_metadata_to_callback(
 def _validation_error_summary(error: PydanticValidationError) -> str:
     return _sanitize_for_log(
         "; ".join(
-            f"{'.'.join(str(part) for part in detail['loc']) or 'value'}: {detail['msg']}"
+            f"{'.'.join(str(part) for part in detail['loc']) or 'value'}: {detail['type']}"
             for detail in error.errors(include_url=False, include_context=False, include_input=False)
         )
     )
@@ -1539,48 +1539,62 @@ _TEAM_CALLBACK_VAR_NAMES: Final = frozenset(StandardCallbackDynamicParams.__anno
 
 
 def _team_callback_names(value: object) -> tuple[str, ...] | None:
+    if isinstance(value, str):
+        return (value,)
     items: Final = object_sequence(value)
     return None if items is None else tuple(name for name in items if isinstance(name, str))
 
 
 def _drops_team_callback_names(value: object) -> bool:
+    if value is None or isinstance(value, str):
+        return False
     items: Final = object_sequence(value)
-    if items is None:
-        return value is not None
-    return not all(isinstance(name, str) for name in items)
+    return items is None or not all(isinstance(name, str) for name in items)
 
 
-def _team_callback_var(value: object) -> str | None:
-    return str(value) if isinstance(value, (str, bool, int, float)) else None
+def _is_valid_team_callback_var(name: str, value: object) -> bool:
+    return name in _TEAM_CALLBACK_VAR_NAMES and isinstance(value, (str, bool, int, float))
+
+
+def _team_callback_var(name: str, value: object) -> str | None:
+    if _is_valid_team_callback_var(name, value):
+        return str(value)
+    return "True" if name == "turn_off_message_logging" and value is not None else None
 
 
 def _team_callback_vars(value: object) -> Mapping[str, str]:
     variables: Final = as_str_mapping(value) or {}
     return MappingProxyType(
-        {
-            name: kept
-            for name, raw in variables.items()
-            if name in _TEAM_CALLBACK_VAR_NAMES and (kept := _team_callback_var(raw)) is not None
-        }
+        {name: kept for name, raw in variables.items() if (kept := _team_callback_var(name, raw)) is not None}
     )
 
 
 def _dropped_team_callback_parts(fields: Mapping[str, object]) -> tuple[str, ...]:
     variables: Final = fields.get("callback_vars")
     variable_fields: Final = as_str_mapping(variables)
-    kept_variables: Final = _team_callback_vars(variables)
     return (
         *(name for name in _TEAM_CALLBACK_LIST_FIELDS if _drops_team_callback_names(fields.get(name))),
         *(("callback_vars",) if variables is not None and variable_fields is None else ()),
-        *(f"callback_vars.{name}" for name in variable_fields or {} if name not in kept_variables),
+        *(
+            f"callback_vars.{name}"
+            for name, raw in (variable_fields or {}).items()
+            if not _is_valid_team_callback_var(name, raw)
+        ),
     )
 
 
-def _validated_team_callback_settings(callback_settings: object) -> TeamCallbackMetadata | None:
-    fields: Final = as_str_mapping(callback_settings)
-    if fields is None:
+def _stored_team_callback_settings(team_metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if team_metadata is None or "callback_settings" not in team_metadata:
+        return None
+    stored: Final = team_metadata["callback_settings"]
+    if stored is not None and as_str_mapping(stored) is None:
         verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected an object")
         return None
+    decrypted: Final = decoded_json_object(decrypted_callback_metadata(team_metadata))
+    return decoded_json_object(decrypted.get("callback_settings") or {})
+
+
+def _validated_team_callback_settings(fields: Mapping[str, object]) -> TeamCallbackMetadata:
     dropped: Final = _dropped_team_callback_parts(fields)
     if dropped:
         verbose_proxy_logger.warning(
@@ -1655,7 +1669,7 @@ def get_dynamic_logging_metadata(
     #########################################################################################
     # Deprecated format - maintained for backwards compatibility
     #########################################################################################
-    elif user_api_key_dict.team_metadata is not None and "callback_settings" in user_api_key_dict.team_metadata:
+    elif (team_callback_settings := _stored_team_callback_settings(user_api_key_dict.team_metadata)) is not None:
         """
         callback_settings = {
             {
@@ -1665,8 +1679,7 @@ def get_dynamic_logging_metadata(
         }
         }
         """
-        team_metadata: Final = decoded_json_object(decrypted_callback_metadata(user_api_key_dict.team_metadata))
-        callback_settings_obj = _validated_team_callback_settings(team_metadata.get("callback_settings", None) or {})
+        callback_settings_obj = _validated_team_callback_settings(team_callback_settings)
         verbose_proxy_logger.debug("Team callback settings activated: %s", callback_settings_obj)
     #########################################################################################
     # Enter here when configured on the config.yaml file.

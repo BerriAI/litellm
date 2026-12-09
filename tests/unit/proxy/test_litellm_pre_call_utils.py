@@ -3137,7 +3137,7 @@ def test_invalid_stored_logging_entry_is_skipped_without_logging_its_secrets(
     entry: Final = {
         "callback_name": "langfuse",
         "callback_type": "success",
-        "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"},
+        "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"},
     }
     auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": [entry]}})
 
@@ -3146,11 +3146,48 @@ def test_invalid_stored_logging_entry_is_skipped_without_logging_its_secrets(
 
     assert result is None
     assert "Ignoring invalid" in caplog.text
-    assert "sk-canary" not in caplog.text
+    assert "stored-marker-value" not in caplog.text
 
 
-def test_non_object_team_callback_settings_are_skipped_without_the_config_team_callbacks(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+@pytest.mark.asyncio
+async def test_stored_logging_entry_with_an_invalid_langfuse_environment_is_skipped_without_logging_it(
+    source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry: Final = {
+        "callback_name": "langfuse",
+        "callback_type": "success",
+        "callback_vars": {"langfuse_environment": "STORED-MARKER-VALUE"},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        updated: Final = await add_litellm_data_to_request(
+            data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
+            request=_make_chat_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth.model_validate({"api_key": "hashed-key", source: {"logging": [entry]}}),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert updated["model"] == "gpt-5.5"
+    assert "success_callback" not in updated
+    assert "Ignoring invalid" in caplog.text
+    assert "STORED-MARKER-VALUE" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "callback_settings, success_callback, warned",
+    [
+        pytest.param("langfuse", ["langsmith"], True, id="string"),
+        pytest.param(["langfuse"], ["langsmith"], True, id="list"),
+        pytest.param(7, ["langsmith"], True, id="number"),
+        pytest.param(None, [], False, id="null-stays-an-empty-team-setting"),
+        pytest.param({}, [], False, id="empty-object-stays-an-empty-team-setting"),
+    ],
+)
+def test_non_object_team_callback_settings_fall_back_to_the_config_team_callbacks(
+    callback_settings: object, success_callback: list[str], warned: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
@@ -3159,53 +3196,87 @@ def test_non_object_team_callback_settings_are_skipped_without_the_config_team_c
         "litellm_settings": {"default_team_settings": [{"team_id": "team-legacy", "success_callback": ["langsmith"]}]}
     }
     auth: Final = UserAPIKeyAuth(
-        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": "langfuse"}
+        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": callback_settings}
     )
 
     with caplog.at_level(logging.WARNING):
         result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=proxy_config)
 
-    assert result is None
-    assert "Ignoring invalid team callback_settings" in caplog.text
+    assert result is not None
+    assert result.success_callback == success_callback
+    assert ("Ignoring invalid team callback_settings, expected an object" in caplog.text) is warned
+
+
+@pytest.mark.asyncio
+async def test_team_callback_settings_with_a_lone_callback_name_keep_that_callback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    callback_settings: Final = {
+        "success_callback": "langfuse",
+        "callback_vars": {"langfuse_public_key": "stored-public-value", "langfuse_secret_key": "stored-marker-value"},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        updated: Final = await add_litellm_data_to_request(
+            data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
+            request=_make_chat_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", team_metadata={"callback_settings": callback_settings}
+            ),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert updated["success_callback"] == ["langfuse"]
+    assert updated["langfuse_secret_key"] == "stored-marker-value"
+    assert "Ignoring invalid team callback_settings" not in caplog.text
 
 
 @pytest.mark.parametrize(
     "callback_settings, success_callback, callback_vars, dropped",
     [
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"}},
+            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"}},
             ["langfuse"],
-            {"langfuse_secret_key": "sk-canary"},
+            {"langfuse_secret_key": "stored-marker-value"},
             "callback_vars.bogus_var",
             id="unknown-callback-var-beside-the-team-langfuse-key",
         ),
         pytest.param(
-            {"success_callback": "langfuse", "callback_vars": {"langfuse_secret_key": "sk-canary"}},
+            {"success_callback": 7, "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             [],
-            {"langfuse_secret_key": "sk-canary"},
+            {"langfuse_secret_key": "stored-marker-value"},
             "success_callback",
-            id="callback-list-is-a-string",
+            id="callback-list-is-a-number",
         ),
         pytest.param(
-            {"success_callback": ["langfuse", 7], "callback_vars": {"langfuse_secret_key": "sk-canary"}},
+            {"success_callback": ["langfuse", 7], "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             ["langfuse"],
-            {"langfuse_secret_key": "sk-canary"},
+            {"langfuse_secret_key": "stored-marker-value"},
             "success_callback",
             id="callback-list-with-a-non-string",
         ),
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": ["sk-canary"]},
+            {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
             ["langfuse"],
             {},
             "callback_vars",
             id="callback-vars-not-an-object",
         ),
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": {"nested": "sk-canary"}}},
+            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": {"nested": "stored-marker-value"}}},
             ["langfuse"],
             {},
             "callback_vars.langfuse_public_key",
             id="callback-var-not-a-scalar",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": {"turn_off_message_logging": ["true"]}},
+            ["langfuse"],
+            {"turn_off_message_logging": "True"},
+            "callback_vars.turn_off_message_logging",
+            id="redaction-flag-not-a-scalar-turns-redaction-on",
         ),
     ],
 )
@@ -3233,6 +3304,8 @@ def test_team_callback_settings_keep_their_valid_parts_and_log_only_the_dropped_
     [
         pytest.param({"turn_off_message_logging": True}, id="json-bool"),
         pytest.param({"turn_off_message_logging": "true", "bogus_var": "x"}, id="beside-an-unknown-var"),
+        pytest.param({"turn_off_message_logging": ["true"]}, id="list-flag"),
+        pytest.param({"turn_off_message_logging": {"on": True}}, id="object-flag"),
     ],
 )
 @pytest.mark.asyncio
@@ -3245,19 +3318,10 @@ async def test_team_callback_settings_turn_off_message_logging_redacts_despite_m
     from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
-    request_mock: Final = MagicMock(spec=Request)
-    request_mock.url = MagicMock()
-    request_mock.url.path = "/v1/chat/completions"
-    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
-    request_mock.method = "POST"
-    request_mock.query_params = {}
-    request_mock.headers = {"Content-Type": "application/json"}
-    request_mock.client = MagicMock()
-    request_mock.client.host = "127.0.0.1"
 
     updated: Final = await add_litellm_data_to_request(
         data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
-        request=request_mock,
+        request=_make_chat_request_mock(),
         user_api_key_dict=UserAPIKeyAuth(
             api_key="hashed-key",
             team_metadata={"callback_settings": {"success_callback": ["langfuse"], "callback_vars": callback_vars}},
