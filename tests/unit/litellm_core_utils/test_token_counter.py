@@ -3694,6 +3694,19 @@ def test_only_a_model_stated_to_read_pdfs_but_see_no_images_prices_pages_as_text
     assert _pdf_cost("bedrock/my-pdf-model", _pdf_base64(("",))) == blank_page_cost
 
 
+def test_a_model_name_with_thousands_of_leading_segments_still_finds_its_cost_map_row_in_linear_time():
+    """The count routes take the model name from the caller, and a 32 KiB name used to take seconds to look up."""
+    prefix: Final = "a/" * 32_768
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    expected_text_count: Final = token_counter_new(model="gpt-4o", messages=messages)
+    expected_pdf_cost: Final = _text_cost(_BEDROCK_DEEPSEEK_R1_MODELS[0], _REVENUE_LINE)
+    started: Final = time.monotonic()
+
+    assert token_counter_new(model=prefix + "gpt-4o", messages=messages) == expected_text_count
+    assert _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))) == expected_pdf_cost
+    assert time.monotonic() - started < 1
+
+
 def test_messages_reach_token_count_prices_pdf_pages_like_token_counter():
     from litellm.litellm_core_utils.token_counter import messages_reach_token_count
 

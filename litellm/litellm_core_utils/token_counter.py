@@ -30,6 +30,7 @@ from litellm.constants import (
     ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX,
     ANTHROPIC_IMAGE_MAX_PIXELS,
     ANTHROPIC_IMAGE_PIXELS_PER_TOKEN,
+    COST_MAP_KEY_MAX_SEGMENTS,
     DEFAULT_IMAGE_HEIGHT,
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
@@ -995,10 +996,13 @@ def message_count_framing(model: str) -> MessageCountFraming:
     )
 
 
+def _cost_map_name_suffixes(model: str) -> Iterator[str]:
+    segments: Final = model.rsplit("/", COST_MAP_KEY_MAX_SEGMENTS)
+    return ("/".join(segments[start:]) for start in range(len(segments)))
+
+
 def _stated_capability(model: str, capability: str) -> object:
-    segments: Final = model.split("/")
-    names: Final = ("/".join(segments[start:]) for start in range(len(segments)))
-    stated: Final = (_cost_map_entry(name).get(capability) for name in names)
+    stated: Final = (_cost_map_entry(name).get(capability) for name in _cost_map_name_suffixes(model))
     return next((support for support in stated if support is not None), None)
 
 
@@ -1575,12 +1579,11 @@ def _tiktoken_o200k_model_name(model: str) -> str | None:
 
 
 def _listed_openai_model_name(model: str) -> str | None:
-    segments: Final = model.split("/")
-    suffixes: Final = ("/".join(segments[start:]) for start in range(len(segments)))
     listed: Final = any(
-        _is_openai_cost_map_model(suffix) or _is_openai_cost_map_model(f"azure/{suffix}") for suffix in suffixes
+        _is_openai_cost_map_model(suffix) or _is_openai_cost_map_model(f"azure/{suffix}")
+        for suffix in _cost_map_name_suffixes(model)
     )
-    return segments[-1] if listed else None
+    return model.rpartition("/")[2] if listed else None
 
 
 def _is_openai_cost_map_model(model: str) -> bool:
