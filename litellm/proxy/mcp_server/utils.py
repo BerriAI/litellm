@@ -409,6 +409,36 @@ def iter_known_tool_name_spellings(tool_name: str, server: MCPServer) -> Iterato
         yield add_server_prefix_to_name(tool_name, prefix)
 
 
+def _unresolved_short_wire_name(tool_name: str, server: MCPServer) -> str | None:
+    resolved_short: Final = getattr(server, "short_prefix", None)
+    if not (resolved_short and server.server_id):
+        return None
+    try:
+        candidate: Final = compute_short_server_prefix(server.server_id)
+    except ValueError:
+        return None
+    return add_server_prefix_to_name(tool_name, candidate) if candidate != resolved_short else None
+
+
+def registry_tool_name_forms(tool_name: str, server: MCPServer) -> tuple[str, ...]:
+    """Every name besides the bare ``tool_name`` a tool policy row may be keyed on."""
+    display_name: Final = (server.tool_name_to_display_name or {}).get(tool_name)
+    unresolved_short: Final = _unresolved_short_wire_name(tool_name, server)
+    return tuple(
+        dict.fromkeys(
+            (
+                *(
+                    form
+                    for form in iter_known_tool_name_spellings(tool_name, server)
+                    if form not in (tool_name, unresolved_short)
+                ),
+                f"{server.name}/{tool_name}",
+                *((f"{server.name}/{display_name}",) if display_name and display_name != tool_name else ()),
+            )
+        )
+    )
+
+
 def openapi_tool_name(operation_id: str) -> str:
     """Return the tool name ``_register_openapi_tools`` registers ``operation_id`` under.
 
@@ -861,6 +891,19 @@ def _flatten_leaf_groups(
     if any(group is None for group in materialized):
         return None
     return tuple(leaf for group in materialized if group is not None for leaf in group)
+
+
+def exceeds_json_nesting_depth(value: object, depth: int = 0) -> bool:
+    """Return True when ``value`` is nested past ``MAX_STRUCTURED_CONTENT_SCAN_DEPTH``."""
+    if depth > MAX_STRUCTURED_CONTENT_SCAN_DEPTH:
+        return True
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return any(exceeds_json_nesting_depth(item, depth + 1) for item in mapping.values())
+    listed: Final = as_object_list(value)
+    if listed is not None:
+        return any(exceeds_json_nesting_depth(item, depth + 1) for item in listed)
+    return False
 
 
 def json_string_leaves(value: object, path: JSONLeafPath = ()) -> tuple[tuple[JSONLeafPath, str], ...] | None:

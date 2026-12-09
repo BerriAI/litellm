@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -6,7 +7,9 @@ from fastapi import HTTPException
 from litellm.proxy._types import NewMCPServerRequest
 from litellm.proxy.mcp_server.utils import (
     build_synthetic_mcp_request,
+    compute_short_server_prefix,
     logging_safe_mcp_headers,
+    registry_tool_name_forms,
     upstream_credential_headers,
     validate_and_normalize_mcp_server_payload,
     validate_tool_display_names,
@@ -283,3 +286,64 @@ def test_structured_content_redaction_updates_shared_dictionary(field):
     assert set_mcp_tool_result_structured_content(result, {"secret": "[REDACTED]"}) is True
     assert mcp_tool_result_structured_content(logging_reference) == {"secret": "[REDACTED]"}
     assert set(result) == {field, "content"}
+
+
+@pytest.mark.parametrize(
+    ("server", "short_prefix", "expected"),
+    [
+        pytest.param(
+            MCPServer(server_id="srv-1", name="deepwiki", alias="wiki", transport="http"),
+            False,
+            ("wiki-get_pet", "srv-1-get_pet", "deepwiki/get_pet"),
+            id="alias-and-name",
+        ),
+        pytest.param(
+            MCPServer(server_id="srv-1", name="solo", transport="http"),
+            False,
+            ("srv-1-get_pet", "solo/get_pet"),
+            id="id-only-prefix",
+        ),
+        pytest.param(
+            MCPServer(
+                server_id="srv-1", name="deepwiki", transport="http", tool_name_to_display_name={"get_pet": "Get Pet"}
+            ),
+            False,
+            ("srv-1-get_pet", "deepwiki/get_pet", "deepwiki/Get Pet"),
+            id="display-name-is-server-qualified",
+        ),
+        pytest.param(
+            MCPServer(server_id="srv-1", name="deepwiki", alias="wiki", transport="http"),
+            True,
+            ("wiki-get_pet", "srv-1-get_pet", "deepwiki/get_pet"),
+            id="short-prefix-mode",
+        ),
+    ],
+)
+def test_registry_tool_name_forms_lists_every_extra_name_a_policy_row_may_use(
+    monkeypatch: pytest.MonkeyPatch, server: MCPServer, short_prefix: bool, expected: tuple[str, ...]
+) -> None:
+    if short_prefix:
+        monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
+    short: Final = f"{compute_short_server_prefix(server.server_id)}-get_pet"
+
+    forms: Final = registry_tool_name_forms("get_pet", server)
+
+    assert set(forms) == {*expected, short}
+    assert "get_pet" not in forms
+
+
+def test_registry_tool_name_forms_excludes_unresolved_short_prefix_and_bare_display_name() -> None:
+    server: Final = MCPServer(
+        server_id="srv-1",
+        name="deepwiki",
+        transport="http",
+        short_prefix="resolved123",
+        tool_name_to_display_name={"get_pet": "get_pet"},
+    )
+    unresolved: Final = f"{compute_short_server_prefix(server.server_id)}-get_pet"
+
+    forms: Final = registry_tool_name_forms("get_pet", server)
+
+    assert "resolved123-get_pet" in forms
+    assert unresolved not in forms
+    assert "get_pet" not in forms

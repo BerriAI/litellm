@@ -234,6 +234,7 @@ from litellm.proxy.mcp_server.utils import (
     normalize_server_name,
     openapi_tool_name,
     parse_admin_env_vars,
+    registry_tool_name_forms,
     server_answers_to,
     strip_known_server_prefix,
     validate_mcp_server_name,
@@ -6841,6 +6842,7 @@ class MCPServerManager:
                 else {}
             ),
             "litellm_logging_obj": litellm_logging_obj,
+            "mcp_tool_call_names": registry_tool_name_forms(name, server),
             MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
         }
 
