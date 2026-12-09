@@ -1,5 +1,6 @@
 import asyncio
 import json
+from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import accumulate, chain
@@ -400,8 +401,14 @@ def render_transcript(
 ) -> str:
     fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
     opening: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[:1]))
-    later: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[1:]))
-    return "\n".join(_lines_within_budget(opening, later, fitting.char_budget))
+    later_by_message: Final = tuple(_transcript_lines(message, fitting) for message in messages[1:])
+    newest_turn_start: Final = max(
+        (index for index, message in enumerate(messages[1:]) if message.get("role") == "assistant"),
+        default=max(len(later_by_message) - 1, 0),
+    )
+    later: Final = tuple(chain.from_iterable(later_by_message))
+    newest_turn: Final = tuple(chain.from_iterable(later_by_message[newest_turn_start:]))
+    return "\n".join(_lines_within_budget(opening, later, newest_turn, fitting.char_budget))
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -416,20 +423,26 @@ def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> Transc
 
 
 def _lines_within_budget(
-    opening: Sequence[_TranscriptLine], later: Sequence[_TranscriptLine], budget: int
+    opening: Sequence[_TranscriptLine],
+    later: Sequence[_TranscriptLine],
+    newest_turn: Sequence[_TranscriptLine],
+    budget: int,
 ) -> Sequence[str]:
     """Keep the opening message's newest lines within half the budget, then the user's own later messages
-    within half of what is left, then the newest other lines that fit, with a marker wherever lines were
-    dropped. Claude Code puts the user's request after its reminders, so the opening message is cut from its
-    start. The user's messages outlive the agent's turns because they carry what the user approved."""
+    within half of what is left, short of the room the newest turn needs, then the newest other lines that fit,
+    with a marker wherever lines were dropped. Claude Code puts the user's request after its reminders, so the
+    opening message is cut from its start. The user's messages outlive the agent's older turns because they
+    carry what the user approved, and the newest turn is what led to the call under review."""
     if _rendered_size(opening) + _rendered_size(later) <= budget:
         return tuple(line.text for line in (*opening, *later))
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
     marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
+    newest_turn_size: Final = _rendered_size(tuple(line for line in newest_turn if not line.from_user))
+    user_share: Final = min(budget_for_later // 2, budget_for_later - newest_turn_size)
     user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
     user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
-    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
+    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= user_share)
     kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
     budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
     rest_sizes: Final = (
@@ -512,17 +525,30 @@ def _clipped_input(tool_input: object, limit: int) -> object:
 
 
 def _clipped(text: str, limit: int) -> str:
-    if len(text) <= limit:
+    if _escaped_length(text[: limit + 1]) <= limit:
         return text
-    return text[:limit] + _TRUNCATION_MARKER
+    return _escaped_prefix(text, limit) + _TRUNCATION_MARKER
 
 
 def _clipped_in_the_middle(text: str, limit: int) -> str:
     """A long message from the user keeps both ends, since the ask or the approval often closes the message."""
-    if len(text) <= limit:
+    if _escaped_length(text[: limit + 1]) <= limit:
         return text
-    head: Final = limit // 2
-    return text[:head] + _USER_TEXT_TRUNCATION_MARKER + text[len(text) - (limit - head) :]
+    head: Final = _escaped_prefix(text, limit // 2)
+    tail: Final = _escaped_prefix(text[-(limit - limit // 2) :][::-1], limit - limit // 2)[::-1]
+    return head + _USER_TEXT_TRUNCATION_MARKER + tail
+
+
+def _escaped_prefix(text: str, limit: int) -> str:
+    """The longest start of the text that stays within the limit once JSON escapes it, since a control
+    character takes six characters in the transcript."""
+    candidate: Final = text[:limit]
+    end: Final = bisect_right(range(len(candidate) + 1), limit, key=lambda length: _escaped_length(candidate[:length]))
+    return candidate[: end - 1]
+
+
+def _escaped_length(text: str) -> int:
+    return len(_prompt_json(text)) - len('""')
 
 
 def _content_text(content: object) -> str:
