@@ -2600,8 +2600,7 @@ def client(original_function):
                     and not isinstance(result, Awaitable)
                 ):
                     chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
+                    chunks.extend(result)
                     return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
                 else:
                     return result
@@ -2699,8 +2698,7 @@ def client(original_function):
                     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
                     chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
+                    chunks.extend(result)
                     assembly_chunks: Final = (
                         result.chunks
                         if isinstance(result, CustomStreamWrapper)
@@ -5890,7 +5888,7 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
             del schema["additionalProperties"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_additional_properties(value)
 
     elif isinstance(schema, list):
@@ -5914,7 +5912,7 @@ def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
             del schema["strict"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
@@ -5950,7 +5948,7 @@ def remove_json_schema_refs(schema: _SchemaT, max_depth: int = 10) -> _SchemaT:
         schema.pop("$schema", None)
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_json_schema_refs(value, max_depth - 1)
 
     elif isinstance(schema, list):
@@ -7352,9 +7350,7 @@ def _infer_model_region(litellm_params: LiteLLM_Params) -> AllowedModelRegion | 
     - str (region) - "eu" or "us"
     - None (if region not found)
     """
-    model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-        model=litellm_params.model, litellm_params=litellm_params
-    )
+    _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=litellm_params.model, litellm_params=litellm_params)
 
     model_region: Final = _get_model_region(custom_llm_provider=custom_llm_provider, litellm_params=litellm_params)
 
@@ -10779,8 +10775,12 @@ _PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
     }
 )
 _PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(
-    {"max_output_tokens", "truncation", "max_tool_calls", "text", "include", "prompt_cache_options"}
+    {"max_output_tokens", "truncation", "max_tool_calls", "text", "include", "prompt_cache_options", "instructions"}
 )
+_PROMPT_TEMPLATE_CALL_SETTINGS: Final = frozenset(
+    {"tools", "tool_choice", "reasoning_effort", "thinking", "web_search_options", "user"}
+)
+_CallerSetting = TypeVar("_CallerSetting")
 _STOP_SEQUENCES_ADAPTER: Final = TypeAdapter[str | list[str] | None](str | list[str] | None)
 
 
@@ -10788,6 +10788,10 @@ _STOP_SEQUENCES_ADAPTER: Final = TypeAdapter[str | list[str] | None](str | list[
 class PromptTemplateSettings:
     chat: Mapping[str, object]
     responses_only: Mapping[str, object]
+    call: Mapping[str, object]
+
+    def call_setting(self, name: str, callers: _CallerSetting) -> _CallerSetting:
+        return cast(_CallerSetting, self.call.get(name, callers))  # cast-ok: unvalidated, like acompletion's overrides
 
 
 def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:
@@ -10814,6 +10818,7 @@ def prompt_template_settings(
     return PromptTemplateSettings(
         chat=_with_template_stop_sequences(_prompt_template_settings_among(_PROMPT_TEMPLATE_REQUEST_SETTINGS, changed)),
         responses_only=_prompt_template_settings_among(_PROMPT_TEMPLATE_RESPONSES_SETTINGS, changed),
+        call=_prompt_template_settings_among(_PROMPT_TEMPLATE_CALL_SETTINGS, changed),
     )
 
 

@@ -938,7 +938,8 @@ async def acompletion(
     )
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_changes: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_overrides: Final = {key: value for key, value in prompt_changes.items() if value is not None}
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
@@ -946,7 +947,7 @@ async def acompletion(
         and (
             prompt_hook_result[0] != model
             or tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook
-            or len(prompt_overrides) > 0
+            or len(prompt_changes) > 0
         )
         else MappingProxyType({})
     )
@@ -6361,6 +6362,26 @@ def completion(
     )
     if prompt_hook_result is not None:
         model, messages, _ = prompt_hook_result
+    tools = validate_and_fix_openai_tools(  # rebind-ok: the template's settings replace the caller's once its hook ran
+        tools=template_settings.call_setting("tools", tools)
+    )
+    tool_choice = validate_chat_completion_tool_choice(  # rebind-ok: the template's settings replace the caller's
+        tool_choice=template_settings.call_setting("tool_choice", tool_choice),
+        model=model,
+        drop_params=drops_unsupported_params(
+            cast("Mapping[str, object]", kwargs).get("drop_params")  # cast-ok: kwargs is the untyped request dict
+        ),
+    )
+    thinking = validate_and_fix_thinking_param(  # rebind-ok: the template's settings replace the caller's
+        thinking=template_settings.call_setting("thinking", thinking)
+    )
+    reasoning_effort = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "reasoning_effort", reasoning_effort
+    )
+    web_search_options = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "web_search_options", web_search_options
+    )
+    user = template_settings.call_setting("user", user)  # rebind-ok: the template's settings replace the caller's
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -6445,10 +6466,7 @@ def completion(
             routing_kwargs.get("metadata"), routing_kwargs.get("litellm_metadata")
         )
         chat_params: Final = drop_refused_extra_body_reasoning(
-            {
-                **non_default_params,
-                **(template_settings.responses_only if responses_api_model_info.get("mode") == "responses" else {}),
-            },
+            non_default_params,
             model=model,
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
@@ -6938,7 +6956,7 @@ def completion(
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
             bridge_optional_params: Final = _responses_bridge_optional_params(
-                optional_params,
+                {**optional_params, **template_settings.responses_only},
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,

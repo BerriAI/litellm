@@ -9081,6 +9081,16 @@ ONE_WORD: Final = "Answer in one word."
 ONE_WORD_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": ONE_WORD}
 ONE_SENTENCE_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": "Answer in one sentence."}
 SKY_QUESTION: Final[AllMessageValues] = {"role": "user", "content": "What color is the sky?"}
+WEATHER_TOOL: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Look up the weather in a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }
+)
 PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object]]]] = MappingProxyType(
     {
         "one-word": (ONE_WORD_INSTRUCTION, MappingProxyType({})),
@@ -9101,6 +9111,18 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
         "one-sentence-in-few-output-tokens": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"max_output_tokens": 64, "truncation": "auto", "max_tool_calls": 3}),
+        ),
+        "one-sentence-after-a-weather-lookup": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [dict(WEATHER_TOOL)],
+                    "tool_choice": "required",
+                    "reasoning_effort": "low",
+                    "user": "template-user",
+                    "instructions": "Name the city.",
+                }
+            ),
         ),
     }
 )
@@ -9611,6 +9633,11 @@ async def test_a_chat_call_sends_every_setting_its_template_sets(
     assert {key: sent.get(key) for key in sent_settings} == sent_settings
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
 @pytest.mark.parametrize(
     ("model", "path", "sent_settings"),
     [
@@ -9619,26 +9646,31 @@ async def test_a_chat_call_sends_every_setting_its_template_sets(
     ],
     ids=["responses-model", "chat-model"],
 )
-def test_a_completion_call_keeps_the_callers_settings_its_template_leaves_unset(
+async def test_a_chat_call_keeps_the_callers_settings_its_template_leaves_unset(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
     model: str,
     path: str,
     sent_settings: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
-
-    _ = litellm.completion(
-        model=model,
-        messages=[SKY_QUESTION],
-        prompt_id="one-sentence-leaving-settings-unset",
-        callbacks=[_SyncOnlyPromptManager()],
-        api_key="<API_KEY>",
-        api_base="https://api.openai.com/v1",
-        temperature=0.7,
-        max_tokens=32,
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": model,
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-leaving-settings-unset",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "temperature": 0.7,
+            "max_tokens": 32,
+        }
     )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert {key: sent.get(key) for key in sent_settings} == sent_settings
@@ -9683,6 +9715,66 @@ async def test_a_chat_call_to_a_chat_model_leaves_out_the_responses_settings_its
     )
 
     assert {"max_output_tokens", "truncation", "max_tool_calls"}.isdisjoint(json.loads(route.calls.last.request.content))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_responses_model_sends_the_tools_reasoning_and_user_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/gpt-5.5", "one-sentence-after-a-weather-lookup", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [tool["name"] for tool in sent["tools"]] == ["get_weather"]
+    assert (sent["tool_choice"], sent["reasoning"]["effort"], sent["user"]) == ("required", "low", "template-user")
+    assert "Name the city." in sent["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_moved_to_the_responses_api_by_tools_and_reasoning_sends_its_templates_responses_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "openai/gpt-5.5",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-in-few-output-tokens",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "tools": [dict(WEATHER_TOOL)],
+            "reasoning_effort": "low",
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("max_output_tokens"), sent.get("truncation"), sent.get("max_tool_calls")) == (64, "auto", 3)
 
 
 @pytest.mark.asyncio
