@@ -29,6 +29,7 @@ from typing import (
 import anyio
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
@@ -480,6 +481,7 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._relayed_web_search_calls: tuple[ResponseFunctionWebSearch, ...] = ()
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -1208,12 +1210,15 @@ class BaseResponsesAPIStreamingIterator:
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        self._relayed_web_search_calls = (*self._relayed_web_search_calls, call)
+
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         """
         The response.incomplete event to bill when the client went away mid-stream,
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
-        service_tier) plus the text and tool arguments relayed so far, with counted
+        service_tier) plus the text, tool arguments and web searches relayed so far, with counted
         usage since the provider never sent any. None when nothing was relayed yet,
         the stream already reached its terminal event and billed itself, or its failure
         log already billed the relayed output. A response the provider failed while the
@@ -1224,7 +1229,9 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._generated_content or self._generated_tool_arguments):
+        if reported is None and not (
+            self._generated_content or self._generated_tool_arguments or self._relayed_web_search_calls
+        ):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -1239,7 +1246,7 @@ class BaseResponsesAPIStreamingIterator:
             update={
                 "status": "incomplete",
                 "usage": usage,
-                "output": _partial_output_items(self._generated_content),
+                "output": [*_partial_output_items(self._generated_content), *self._relayed_web_search_calls],
             }
         )
         stamp_responses_usage_cost(partial, self.logging_obj)

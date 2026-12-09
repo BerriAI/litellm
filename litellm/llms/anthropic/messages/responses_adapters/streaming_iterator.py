@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Iterator, M
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 import anyio
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import ConfigDict, field_validator
 
 from litellm import verbose_logger
@@ -125,6 +126,11 @@ def _anthropic_error_chunk(status_code: int, message: str) -> dict[str, object]:
 @runtime_checkable
 class _RecordsRelayedToolArguments(Protocol):
     def record_relayed_tool_arguments(self, arguments: str) -> None: ...
+
+
+@runtime_checkable
+class _RecordsRelayedWebSearchCalls(Protocol):
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None: ...
 
 
 class AnthropicResponsesStreamWrapper:
@@ -463,9 +469,13 @@ class AnthropicResponsesStreamWrapper:
                 self._emit_tool_pair(*LiteLLMAnthropicToResponsesAPIAdapter.mcp_blocks_from_call(item))
                 return
             if self._field(item, "type") == "web_search_call":
-                search_pair: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_blocks_from_call(item)
-                if search_pair is not None:
-                    self._emit_tool_pair(*search_pair)
+                search_call: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_call(item)
+                search_pair: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_blocks_from_call(search_call)
+                if search_call is None or search_pair is None:
+                    return
+                self._emit_tool_pair(*search_pair)
+                if isinstance(self.responses_stream, _RecordsRelayedWebSearchCalls):
+                    self.responses_stream.record_relayed_web_search_call(search_call)
                 return
             block_idx = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
             if block_idx < 0:

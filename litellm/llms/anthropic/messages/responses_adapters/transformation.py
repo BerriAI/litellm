@@ -835,12 +835,15 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         )
 
     @staticmethod
+    def web_search_call(item: object) -> ResponseFunctionWebSearch | None:
+        return _web_search_call(item)
+
+    @staticmethod
     def web_search_blocks_from_call(
-        item: object,
+        call: ResponseFunctionWebSearch | None,
     ) -> tuple[dict[str, object], dict[str, object]] | None:  # mutable-ok: API payload
         """Each Responses search becomes the ``server_tool_use`` and ``web_search_tool_result`` pair Anthropic
         returns per search, which is what clients count searches by."""
-        call: Final = _web_search_call(item)
         if call is None or not isinstance(call.action, ActionSearch):
             return None
         tool_use_id: Final = f"{ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX}{call.id}"
@@ -1496,7 +1499,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             elif item_type == "mcp_call":
                 content.extend(self.mcp_blocks_from_call(item))
             elif item_type == "web_search_call":
-                content.extend(self.web_search_blocks_from_call(item) or ())
+                content.extend(self.web_search_blocks_from_call(self.web_search_call(item)) or ())
             elif item_type == "tool_search_call" and tool_search_name is not None:
                 content.append(
                     AnthropicResponseContentBlockToolUse.model_validate(

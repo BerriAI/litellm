@@ -19,6 +19,7 @@ from typing import Annotated, Final, Literal
 import anyio
 import httpx
 import pytest
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
@@ -1516,6 +1517,48 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
 
     assert billed_for_deltas
     assert billed_for_done_only == billed_for_deltas
+
+
+class _SearchesThenHangingProviderStream(httpx.AsyncByteStream):
+    def __init__(self, searches: tuple[Mapping[str, object], ...]) -> None:
+        self._searches: Final = searches
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield f"data: {json.dumps(_CREATED_TOOL_RESPONSE_EVENT)}\n\n".encode()
+        for output_index, search in enumerate(self._searches):
+            added: Final = {"type": "web_search_call", "id": search["id"], "status": "in_progress"}
+            for event in (
+                {"type": "response.output_item.added", "output_index": output_index, "item": added},
+                {"type": "response.output_item.done", "output_index": output_index, "item": search},
+            ):
+                yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+def test_a_disconnect_right_after_the_search_blocks_bills_each_search_the_client_received() -> None:
+    searches: Final = tuple(
+        {"type": "web_search_call", "id": call_id, "status": "completed", "action": {"type": "search", "query": query}}
+        for call_id, query in (("ws_0abc", "latest Python release"), ("ws_0def", "Python 3.15 release date"))
+    )
+
+    async def _disconnect_after_the_search_blocks() -> tuple[str, ...] | None:
+        upstream: Final = ResponsesAPIStreamingIterator(
+            response=httpx.Response(200, stream=_SearchesThenHangingProviderStream(searches)),
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+            request_data={"model": "gpt-5.4-nano", "input": "what is the latest Python release?"},
+            custom_llm_provider="openai",
+        )
+        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+        await _read_until_blocks_close(sse, 2 * len(searches))
+        partial: Final = sse.partial_response_on_disconnect()
+        await sse.aclose()
+        if partial is None:
+            return None
+        return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
+
+    assert asyncio.run(_disconnect_after_the_search_blocks()) == ("ws_0abc", "ws_0def")
 
 
 def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
