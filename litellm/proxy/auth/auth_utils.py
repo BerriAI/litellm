@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.vertex_ai.credentials_source import names_proxy_file_credential_source
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -384,6 +385,7 @@ def _allow_model_level_clientside_configurable_parameters(
 reject_server_owned_wif_params = _reject_server_owned_wif_params
 
 _CREDENTIAL_VALUES: Final = TypeAdapter(dict[str, object])
+_MAPPING_ENTRIES: Final = TypeAdapter(dict[object, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _LIST_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
@@ -1063,6 +1065,7 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    check_proxy_file_credentials: bool = True,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1198,7 +1201,84 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_proxy_file_credential_sources(request_body, enabled=check_proxy_file_credentials)  # pyright: ignore[reportUnknownArgumentType]  # request_body is an untyped dict
     return True
+
+
+_CREDENTIAL_KEYS: Final = ("vertex_credentials", "vertex_ai_credentials", "credentials", "gcs_path_service_account")
+_CONVERSATION_KEYS: Final = frozenset(
+    {"messages", "contents", "tools", "functions", "input", "prompt", "system", "documents"}
+)
+_JSON_CONTAINER_KEYS: Final = frozenset(
+    {
+        "litellm_params",
+        "metadata",
+        "litellm_metadata",
+        "extra_body",
+        "litellm_embedding_config",
+        "credential_values",
+        "user_config",
+        "default_litellm_params",
+        "router_settings",
+        "router_settings_override",
+    }
+)
+_MAX_CREDENTIAL_WALK_DEPTH: Final = 32
+
+
+def _json_container(key: object, child: object) -> object:
+    decoded: Final = _coerce_metadata_to_dict(child) if key in _JSON_CONTAINER_KEYS else None
+    return child if decoded is None else decoded
+
+
+def _proxy_file_credential_key(value: object, depth: int = 0, *, skip_conversation_keys: bool = True) -> str | None:
+    if depth > _MAX_CREDENTIAL_WALK_DEPTH:
+        return None
+    if isinstance(value, list):
+        for item in _LIST_ENTRIES.validate_python(value):
+            decoded_item = _coerce_metadata_to_dict(item) if isinstance(item, str) else None
+            found = _proxy_file_credential_key(
+                item if decoded_item is None else decoded_item, depth + 1, skip_conversation_keys=False
+            )
+            if found is not None:
+                return found
+    elif isinstance(value, Mapping):
+        for key, child in _MAPPING_ENTRIES.validate_python(value).items():
+            if skip_conversation_keys and key in _CONVERSATION_KEYS:
+                continue
+            if key in _CREDENTIAL_KEYS and names_proxy_file_credential_source(child):
+                return str(key)
+            found = _proxy_file_credential_key(
+                _json_container(key, child),
+                depth + 1,
+                skip_conversation_keys=depth == 0 and key == "extra_body",
+            )
+            if found is not None:
+                return found
+    return None
+
+
+def _reject_proxy_file_credential_sources(request_body: Mapping[str, object], *, enabled: bool = True) -> None:
+    if not enabled or litellm.vertex_file_credential_source_config_only is False:
+        return
+    scan_targets: Final[tuple[Mapping[str, object], ...]] = (
+        request_body,
+        *(
+            extract_nested_form_metadata(form_data=dict(request_body), prefix=f"{metadata_key}[")
+            for metadata_key in ("metadata", "litellm_metadata")
+            if any(key.startswith(f"{metadata_key}[") for key in request_body)
+        ),
+    )
+    credential_key: Final = next(
+        (key for target in scan_targets if (key := _proxy_file_credential_key(target)) is not None),
+        None,
+    )
+    if credential_key is not None:
+        raise ValueError(
+            f"Rejected Request: {credential_key} names a credential_source.file or credential_source.certificate, "
+            "a file on the proxy host, and cannot be set in a request body or through the API. "
+            f"Set it in the proxy config.yaml, or set {credential_key} to the path of a credentials file on the proxy host."
+        )
 
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:

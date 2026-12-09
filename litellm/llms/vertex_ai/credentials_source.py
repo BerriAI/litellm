@@ -2,9 +2,9 @@ import base64
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, NoReturn, TypeAlias, TypeVar
+from typing import Final, Literal, NoReturn, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
@@ -65,6 +65,15 @@ _Credentials = TypeVar("_Credentials")
 
 
 _JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+class _ExternalAccountSource(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["external_account"]
+    credential_source: Mapping[str, object]
+
+
 _INLINE_JSON_LEADING_NOISE: Final = " \t\r\n﻿\"'"
 _BASE64_PREFIX: Final = "base64:"
 _MAX_LOGGED_PATH_LENGTH: Final = 260
@@ -165,6 +174,30 @@ def vertex_credentials_file_version(path: str) -> str | None:
     except (OSError, ValueError):
         return None
     return f"{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+def _inline_credentials(credentials: object) -> Mapping[str, object] | None:
+    if isinstance(credentials, str):
+        parsed: Final = _parse_json_object(credentials) if _is_inline_credentials_json(credentials) else None
+        return parsed if isinstance(parsed, Mapping) else None
+    try:
+        return _JSON_OBJECT_ADAPTER.validate_python(credentials, strict=True)
+    except ValidationError:
+        return None
+
+
+def names_proxy_file_credential_source(credentials: object) -> bool:
+    inline: Final = _inline_credentials(credentials)
+    if inline is None:
+        return False
+    try:
+        account: Final = _ExternalAccountSource.model_validate(inline, strict=True)
+    except ValidationError:
+        return False
+    environment_id: Final = account.credential_source.get("environment_id", "")
+    is_aws: Final = isinstance(environment_id, str) and "aws" in environment_id
+    source: Final = account.credential_source
+    return not is_aws and "executable" not in source and ("file" in source or "certificate" in source)
 
 
 def build_vertex_credentials(

@@ -19433,3 +19433,32 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+def test_local_rate_limit_fallback_target_keeps_configured_vertex_file_credentials() -> None:
+    from litellm.proxy.common_request_processing import _local_rate_limit_fallback_target
+
+    configured: Final = {
+        "model": "vertex_ai/gemini-2.5-pro",
+        "vertex_credentials": {
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/idp",
+            "credential_source": {"file": "/var/run/secrets/tokens/gcp-token"},
+        },
+    }
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+    result: Final = _local_rate_limit_fallback_target(
+        configured,
+        request=request,
+        request_data={"model": "primary-model", "messages": [{"role": "user", "content": "hi"}]},
+        general_settings={"allow_client_side_credentials": True},
+        llm_router=None,
+        original_model="primary-model",
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="test-key"),
+        group_alias=None,
+    )
+    assert result is not None
+    model, served_model, merged = result
+    assert model == "vertex_ai/gemini-2.5-pro"
+    assert served_model == "vertex_ai/gemini-2.5-pro"
+    assert merged["vertex_credentials"] == configured["vertex_credentials"]

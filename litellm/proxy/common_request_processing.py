@@ -1498,6 +1498,7 @@ def _local_rate_limit_fallback_target(
             model=served_model,
             route=get_request_route(request),
             team_id=user_api_key_dict.team_id,
+            check_proxy_file_credentials=False,
         )
     except ValueError:
         return None
