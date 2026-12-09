@@ -100,11 +100,15 @@ async def test_a_worker_whose_gateway_traces_fail_to_start_keeps_refreshing_and_
     state: Final = CollectionState(CollectionStore(CollectionSettings(mode="everyone")), start_gateway_traces)
 
     await state.refresh()
-    assert (attempts, state.announced) == (["start"], False)
+    assert (attempts, state.announced, state.settings) == (["start"], False, None)
 
     await state.refresh()
     await state.refresh()
-    assert (attempts, state.announced) == (["start", "start"], True)
+    assert (attempts, state.announced, state.settings) == (
+        ["start", "start"],
+        True,
+        CollectionSettings(mode="everyone"),
+    )
 
 
 @pytest.mark.asyncio

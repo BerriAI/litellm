@@ -137,10 +137,10 @@ class CollectionState:
         self.task: asyncio.Task[None] | None = None
 
     def apply(self, settings: CollectionSettings) -> None:
-        self.settings = settings
         if settings.mode is not None and not self.announced:
             self.on_configured()
             self.announced = True
+        self.settings = settings
 
     async def refresh(self) -> None:
         try:
