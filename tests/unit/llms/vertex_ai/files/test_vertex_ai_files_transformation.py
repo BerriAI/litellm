@@ -3881,6 +3881,23 @@ def test_a_claude_line_without_custom_id_after_a_refused_line_reports_that_befor
     assert "custom_id is required on Claude lines" in problems[1]
 
 
+def test_a_claude_line_with_a_non_string_role_after_a_refused_line_reports_the_role_type(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    line_2: Final = _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": ["user"], "content": "hi"}])
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "Invalid type for 'messages[0].role': expected a string, got list" in problems[1]
+
+
 def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 

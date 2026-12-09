@@ -49,7 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import links_image_url_or_file_data_starting_with
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import string_field
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
@@ -886,7 +886,7 @@ _CLAUDE_DOWNLOADED_LINK_PREFIX: Final = "http"
 
 def _claude_conversion_downloads_media(messages: Iterable[AllMessageValues]) -> bool:
     return links_image_url_or_file_data_starting_with(
-        (message for message in messages if message_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES),
+        (message for message in messages if string_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES),
         _CLAUDE_DOWNLOADED_LINK_PREFIX,
     )
 
