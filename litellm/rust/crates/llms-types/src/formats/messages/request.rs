@@ -166,18 +166,11 @@ pub struct CacheControl {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_nullable_string"
+        with = "serde_with::rust::double_option"
     )]
     pub scope: Option<Option<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
-}
-
-fn present_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <Option<String> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 #[macro_rules_attribute::apply(crate::wire_type)]
