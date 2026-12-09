@@ -329,6 +329,17 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     Some("/ca.pem")
 )]
 #[case::prisma_cert_without_strict("?sslmode=require&sslcert=/ca.pem", SslMode::Require, None)]
+#[case::pinned_accept_invalid_certs_wins_over_libpq_verification(
+    "?sslmode=verify-full&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
+    SslMode::Require,
+    None
+)]
+#[case::prisma_cert_wins_over_libpq_root_cert(
+    "?sslmode=verify-full&sslcert=/prisma.pem&sslrootcert=/libpq.pem",
+    SslMode::VerifyFull,
+    Some("/prisma.pem")
+)]
+#[case::unrecognized_mode_without_verification_prefers("?sslmode=allow", SslMode::Prefer, None)]
 #[tokio::test]
 async fn tls_settings_are_read_in_both_dialects(
     #[case] query: &str,
@@ -368,6 +379,28 @@ async fn strict_tls_under_prefer_asks_the_server_once(
     assert_eq!(
         server.await.unwrap().as_slice(),
         [8_u32.to_be_bytes(), 80_877_103_u32.to_be_bytes()].concat()
+    );
+}
+
+#[tokio::test]
+async fn an_unrecognized_mode_that_verifies_requires_tls_without_asking_the_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"N").await.unwrap();
+    });
+
+    let database = resolve_url(&format!(
+        "postgresql://app@127.0.0.1:{port}/proxy?sslmode=allow&sslrootcert=/ca.pem"
+    ))
+    .await;
+    server.abort();
+
+    assert_eq!(database.writer.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        database.writer.ssl_root_cert,
+        Some(PathBuf::from("/ca.pem"))
     );
 }
 
@@ -597,6 +630,16 @@ fn budgeted_endpoint() -> ConnectOptions {
     ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
+        ..budgeted_endpoint()
+    }
+)]
+#[case::a_socket_verifies_as_if_the_server_offered_tls(
+    "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
+    ConnectOptions {
+        host: "localhost".to_owned(),
+        socket: Some(PathBuf::from("/run/postgresql")),
+        ssl_mode: SslMode::VerifyFull,
+        ssl_root_cert: Some(PathBuf::from("/ca.pem")),
         ..budgeted_endpoint()
     }
 )]
