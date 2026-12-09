@@ -820,11 +820,13 @@ def _content_items_before_upstream_error(items: Sequence[_StreamItem]) -> tuple[
     )
 
 
-def _streamed_input_index(event: Mapping[str, object]) -> int | None:
-    delta: Final = as_str_mapping(event.get("delta")) if event.get("type") == "content_block_delta" else None
-    if delta is None or delta.get("type") != "input_json_delta" or not delta.get("partial_json"):
-        return None
-    return _block_index(event)
+def _streams_input(item: _StreamItem) -> bool:
+    delta: Final = (
+        as_str_mapping(item.get("delta"))
+        if isinstance(item, Mapping) and item.get("type") == "content_block_delta"
+        else None
+    )
+    return delta is not None and delta.get("type") == "input_json_delta" and bool(delta.get("partial_json"))
 
 
 def _started_tool_use(event: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -832,9 +834,7 @@ def _started_tool_use(event: Mapping[str, object]) -> Mapping[str, object] | Non
     return block if block is not None and block.get("type") == "tool_use" else None
 
 
-def _with_tool_input_as_delta(
-    event: Mapping[str, object], streamed_input_indexes: frozenset[int]
-) -> tuple[Mapping[str, object], ...]:
+def _with_tool_input_as_delta(event: Mapping[str, object], streams_input: bool) -> tuple[Mapping[str, object], ...]:
     """A tool call's start event, with the input it carries moved into the delta assembly reads input from.
 
     A client takes a ``tool_use`` start's ``input`` as the call's input unless input deltas replace it.
@@ -844,14 +844,10 @@ def _with_tool_input_as_delta(
     if block is None or not tool_input:
         return (event,)
     start: Final = {**event, "content_block": {**block, "input": dict[str, object]()}}
-    if _block_index(event) in streamed_input_indexes:
+    if streams_input:
         return (start,)
     input_delta: Final = {"type": "input_json_delta", "partial_json": json.dumps(tool_input)}
     return start, {"type": "content_block_delta", "index": event.get("index"), "delta": input_delta}
-
-
-def _streamed_input_indexes(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
-    return frozenset(index for event in events if (index := _streamed_input_index(event)) is not None)
 
 
 _BLOCK_EVENT_TYPES: Final = frozenset({"content_block_start", "content_block_delta", "content_block_stop"})
@@ -923,9 +919,9 @@ def _event_type(item: _StreamItem) -> object:
     return item.get("type") if isinstance(item, Mapping) else None
 
 
-def _latest_start(index_starts: Sequence[int], position: int) -> int:
-    start_count: Final = bisect_right(index_starts, position)
-    return index_starts[start_count - 1] if start_count else position
+def _is_open_at(start: int, index_stops: Sequence[int], position: int) -> bool:
+    stop_count: Final = bisect_right(index_stops, start)
+    return start < position and (stop_count == len(index_stops) or index_stops[stop_count] >= position)
 
 
 def _block_order_key(block_start: Callable[[int, int], int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
@@ -936,24 +932,34 @@ def _block_order_key(block_start: Callable[[int, int], int], position: int, item
     return min(start, position), _event_type(item) == "content_block_stop", position
 
 
-def _in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
-    """The items with each delta and stop right after the start of its block.
+def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
+    """The items with each delta and stop right after the start of its block, each beside its block's position.
 
     A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. A stream
-    that starts an index twice never reads alike, so it is always rebuilt, and there an event is of the block that
-    last started at its index, the one reading that keeps every block's content.
+    that starts an index twice never reads alike, so it is always rebuilt, and there an event is of the one block open
+    at its index, from that block's start through the first stop at its index after it. With none or several open, it
+    falls back to the list position.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
+    stops_by_index: Final = _positions_by_block(items, "content_block_stop")
     restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
 
     def block_start(index: int, position: int) -> int:
-        if restarts_an_index:
-            return _latest_start(starts_by_index.get(index, ()), position)
-        return starts[index] if 0 <= index < len(starts) else position
+        listed_start: Final = starts[index] if 0 <= index < len(starts) else position
+        if not restarts_an_index:
+            return listed_start
+        index_stops: Final = stops_by_index.get(index, ())
+        open_starts: Final = tuple(
+            start for start in starts_by_index.get(index, ()) if _is_open_at(start, index_stops, position)
+        )
+        return open_starts[0] if len(open_starts) == 1 else listed_start
 
-    ordered: Final = sorted(enumerate(items), key=lambda positioned: _block_order_key(block_start, *positioned))
-    return tuple(item for _, item in ordered)
+    ordered: Final = sorted(
+        ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),
+        key=lambda keyed: keyed[0],
+    )
+    return tuple((block, item) for (block, _, _), item in ordered)
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
@@ -967,8 +973,8 @@ def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
     return _without_the_typescript_sdk_input_buffer(_delta_as_its_type_reads(item))
 
 
-def _with_its_input_as_delta(item: _StreamItem, streamed_input_indexes: frozenset[int]) -> tuple[_StreamItem, ...]:
-    return (item,) if isinstance(item, _UnappliedFrame) else _with_tool_input_as_delta(item, streamed_input_indexes)
+def _with_its_input_as_delta(item: _StreamItem, streams_input: bool) -> tuple[_StreamItem, ...]:
+    return (item,) if isinstance(item, _UnappliedFrame) else _with_tool_input_as_delta(item, streams_input)
 
 
 def _sse_frame_text(item: _StreamItem) -> str:
@@ -978,12 +984,10 @@ def _sse_frame_text(item: _StreamItem) -> str:
 
 
 def _canonical_sse_frames(items: Sequence[_StreamItem]) -> tuple[str, ...]:
-    sdk_items: Final = tuple(_as_the_sdks_apply(item) for item in _in_block_order(items))
-    streamed_input_indexes: Final = _streamed_input_indexes(
-        tuple(item for item in sdk_items if isinstance(item, Mapping))
-    )
+    sdk_items: Final = tuple((block, _as_the_sdks_apply(item)) for block, item in _in_block_order(items))
+    blocks_streaming_input: Final = frozenset(block for block, item in sdk_items if _streams_input(item))
     canonical_items: Final = chain.from_iterable(
-        _with_its_input_as_delta(item, streamed_input_indexes) for item in sdk_items
+        _with_its_input_as_delta(item, block in blocks_streaming_input) for block, item in sdk_items
     )
     return tuple(_sse_frame_text(item) for item in canonical_items)
 

@@ -4690,6 +4690,55 @@ _RM_RF_AT_BLOCK_0: Final = _call_frames(0, "Bash", _RM_RF, "tu_rm")
 _DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0: Final = {
     "denied-call-restarts-the-index": (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_RM_RF_AT_BLOCK_0, *_CLOSING),
     "allowed-call-restarts-the-index": (_OPENING[0], *_RM_RF_AT_BLOCK_0, *_READ_HOSTS_AT_BLOCK_0, *_CLOSING),
+    "both-started-before-either-input": (
+        _OPENING[0],
+        *(
+            _sse_frame(event)
+            for event in (
+                _tool_start(0, "Read", tool_id="tu_hosts"),
+                _tool_start(0, "Bash", tool_id="tu_rm"),
+                _input_delta(0, json.dumps(_HOSTS)),
+                _input_delta(1, json.dumps(_RM_RF)),
+                _block_stop(0),
+                _block_stop(1),
+            )
+        ),
+        *_CLOSING,
+    ),
+}
+_ALLOWED_CALLS_AT_A_RESTARTED_INDEX: Final = {
+    "one-after-the-other": (
+        (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"), *_CLOSING),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+    "both-started-before-either-input": (
+        (
+            _OPENING[0],
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(0, "Read", tool_id="tu_hosts"),
+                    _tool_start(0, "Read", tool_id="tu_hostname"),
+                    _input_delta(0, json.dumps(_HOSTS)),
+                    _input_delta(1, json.dumps(_HOSTNAME)),
+                    _block_stop(0),
+                    _block_stop(1),
+                )
+            ),
+            *_CLOSING,
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+    "first-input-in-its-start": (
+        (
+            _OPENING[0],
+            _sse_frame(_tool_start(0, "Bash", {"command": "ls"}, tool_id="tu_ls")),
+            _sse_frame(_block_stop(0)),
+            *_READ_HOSTS_AT_BLOCK_0,
+            *_CLOSING,
+        ),
+        [("tu_ls", _LS), ("tu_hosts", _HOSTS)],
+    ),
 }
 _UNSTOPPED_WEB_SEARCH_BEFORE_A_TEXT_BLOCK: Final = (
     _OPENING[0],
@@ -4951,18 +5000,16 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert [(call.id, call.input) for call in calls] == [(kept_id, _LS)]
 
     @pytest.mark.asyncio
-    async def test_allowed_calls_that_restart_a_block_index_reach_the_client_each_with_its_own_input(self):
-        chunks: Final = (
-            _OPENING[0],
-            *_READ_HOSTS_AT_BLOCK_0,
-            *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"),
-            *_CLOSING,
-        )
-
+    @pytest.mark.parametrize(
+        ("chunks", "expected"), _ALLOWED_CALLS_AT_A_RESTARTED_INDEX.values(), ids=_ALLOWED_CALLS_AT_A_RESTARTED_INDEX
+    )
+    async def test_allowed_calls_that_restart_a_block_index_reach_the_client_each_with_its_own_input(
+        self, chunks: tuple[bytes, ...], expected: list[tuple[str, dict[str, str]]]
+    ):
         out: Final = await self._drain(self._bash_ls_only("block"), chunks)
 
         calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
-        assert calls == [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)]
+        assert calls == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

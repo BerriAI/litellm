@@ -681,6 +681,40 @@ def test_tool_calls_at_a_restarted_index_each_assemble_whole(indexes: tuple[int,
     ] == [(call_id, "Read", json.dumps({"file_path": file_path})) for call_id, file_path in calls]
 
 
+def test_tool_calls_both_started_at_one_index_before_either_input_each_assemble_whole():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, {"type": "tool_use", "id": "toolu_hosts", "name": "Read", "input": {}}),
+            _block_start(0, {"type": "tool_use", "id": "toolu_hostname", "name": "Read", "input": {}}),
+            _tool_input(0, json.dumps({"file_path": "/etc/hosts"})),
+            _tool_input(1, json.dumps({"file_path": "/etc/hostname"})),
+            _stop(0),
+            _stop(1),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [(call.id, call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()] == [
+        ("toolu_hosts", json.dumps({"file_path": "/etc/hosts"})),
+        ("toolu_hostname", json.dumps({"file_path": "/etc/hostname"})),
+    ]
+
+
+def test_a_tool_call_whose_input_is_in_its_start_keeps_it_when_a_later_call_streams_input_at_its_index():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, {"type": "tool_use", "id": "toolu_ls", "name": "Bash", "input": {"command": "ls"}}),
+            _stop(0),
+            *_read_call(0, "toolu_hosts", "/etc/hosts"),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, json.loads(call.function.arguments)) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [("toolu_ls", {"command": "ls"}), ("toolu_hosts", {"file_path": "/etc/hosts"})]
+
+
 def test_a_tool_call_that_restarts_a_text_blocks_index_keeps_its_input():
     assembled: Final = assemble_anthropic_sse_stream(
         _message(
