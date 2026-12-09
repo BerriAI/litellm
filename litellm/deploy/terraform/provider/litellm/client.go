@@ -8,13 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
-
-	"golang.org/x/net/idna"
 )
 
 const keyStatusDeleted = "deleted"
@@ -49,38 +46,22 @@ func NewClient(apiBase, apiKey string, insecureSkipVerify bool) *Client {
 	return &Client{
 		APIBase:            apiBase,
 		APIKey:             apiKey,
-		httpClient:         &http.Client{Transport: tr, CheckRedirect: refuseCrossOriginRedirect},
+		httpClient:         &http.Client{Transport: tr, CheckRedirect: refuseCrossHostRedirect},
 		InsecureSkipVerify: insecureSkipVerify,
 	}
 }
 
-// Go's default policy sends x-api-key and the provider's headers to any host a redirect names.
-func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+func refuseCrossHostRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	first := via[0].URL
-	firstHost, firstErr := comparableHost(first)
-	nextHost, nextErr := comparableHost(req.URL)
-	if firstErr != nil || nextErr != nil || nextHost != firstHost {
-		return fmt.Errorf("refusing to follow a redirect from %s to another host, %s", first.Host, req.URL.Host)
+	if req.URL.Host != via[0].URL.Host {
+		return fmt.Errorf("refusing to follow a %d redirect to another host; set api_base to the URL LiteLLM serves on, and check that headers satisfy any authenticating proxy in front of it", req.Response.StatusCode)
 	}
-	if previous := via[len(via)-1].URL; previous.Scheme == "https" && req.URL.Scheme != "https" {
-		return fmt.Errorf("refusing to follow a redirect from https to %s on %s", req.URL.Scheme, req.URL.Host)
+	if req.URL.Scheme != "https" && via[len(via)-1].URL.Scheme == "https" {
+		return fmt.Errorf("refusing to follow a %d redirect from https to %s", req.Response.StatusCode, req.URL.Scheme)
 	}
 	return nil
-}
-
-func comparableHost(u *url.URL) (string, error) {
-	host, err := idna.Lookup.ToASCII(u.Hostname())
-	if err != nil {
-		return "", err
-	}
-	port := u.Port()
-	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
-		return host, nil
-	}
-	return net.JoinHostPort(host, port), nil
 }
 
 func (c *Client) do(req *http.Request) (*http.Response, error) {
