@@ -1949,6 +1949,38 @@ def fill_empty_content_on_reasoning_only_assistant_messages(
     ]
 
 
+OPENAI_RESPONSES_REPLAY_FIELD: Final = "openai_responses_replay"
+OPENAI_RESPONSES_CONFIGURATION_FIELD: Final = "openai_responses_configuration"
+_RESPONSES_BRIDGE_REPLY_FIELDS: Final = frozenset({OPENAI_RESPONSES_REPLAY_FIELD, OPENAI_RESPONSES_CONFIGURATION_FIELD})
+
+
+def _bridge_reply_fields(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    fields: Final = message.get("provider_specific_fields")
+    if message.get("role") != "assistant" or not isinstance(fields, Mapping):
+        return None
+    return fields if _RESPONSES_BRIDGE_REPLY_FIELDS.intersection(fields) else None
+
+
+def _without_bridge_reply_fields(message: AllMessageValues) -> AllMessageValues:
+    fields: Final = _bridge_reply_fields(message)
+    if fields is None:
+        return message
+    kept: Final = {key: value for key, value in fields.items() if key not in _RESPONSES_BRIDGE_REPLY_FIELDS}
+    rest: Final = {key: value for key, value in message.items() if key != "provider_specific_fields"}
+    return cast(
+        AllMessageValues, {**rest, **({"provider_specific_fields": kept} if kept else {})}
+    )  # cast-ok: same message
+
+
+def drop_responses_bridge_reply_fields(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    """Drop the notes the chat to Responses bridge stamps on assistant replies, which only that bridge reads back."""
+    if not any(_bridge_reply_fields(message) is not None for message in messages):
+        return messages
+    return [_without_bridge_reply_fields(message) for message in messages]
+
+
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})
 
 

@@ -3321,3 +3321,29 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 
     assert models == ["gemini-4-example"]
     assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+
+
+def test_a_resent_bridge_reply_reaches_openai_chat_without_the_bridge_only_notes() -> None:
+    reply: Final = {
+        "role": "assistant",
+        "content": "Paris.",
+        "provider_specific_fields": {
+            "phase": "final_answer",
+            "openai_responses_replay": {"items": []},
+            "openai_responses_configuration": {"version": 1, "base": {}},
+        },
+    }
+
+    request: Final = OpenAIGPT5Config().transform_request(
+        model="gpt-6.2",
+        messages=[{"role": "user", "content": "Capital of France?"}, reply, {"role": "user", "content": "And Spain?"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": "Paris.",
+        "provider_specific_fields": {"phase": "final_answer"},
+    }

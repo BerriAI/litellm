@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import Mock
 
+import openai
 import pytest
 
 import litellm
@@ -51,6 +52,7 @@ def _bridged(
     *,
     model: str = "gpt-6.2",
     litellm_params: Mapping[str, object] | None = None,
+    client: object | None = None,
 ) -> BridgedRequest:
     return LiteLLMResponsesTransformationHandler().transform_request_with_configuration(
         model=model,
@@ -59,6 +61,7 @@ def _bridged(
         litellm_params=dict(litellm_params or {"custom_llm_provider": "openai"}),
         headers={},
         litellm_logging_obj=Mock(),
+        client=client,
     )
 
 
@@ -325,21 +328,43 @@ def test_history_trimmed_past_an_inline_change_sends_the_current_settings_at_req
     assert trimmed_turn.request_data["reasoning"] == {"effort": "high"}
 
 
-def test_an_azure_endpoint_behind_the_openai_provider_rewrites_a_format_change_instead_of_inlining_it() -> None:
-    azure_v1: Final = {
+_AZURE_V1: Final = "https://example-resource.openai.azure.com/openai/v1"
+
+
+@pytest.mark.parametrize("reach", ["deployment_api_base", "environment_base_url", "client_base_url"])
+def test_an_azure_endpoint_behind_the_openai_provider_rewrites_a_format_change_instead_of_inlining_it(
+    reach: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if reach == "environment_base_url":
+        monkeypatch.setenv("OPENAI_BASE_URL", _AZURE_V1)
+    litellm_params: Final = {
         "custom_llm_provider": "openai",
-        "api_base": "https://example-resource.openai.azure.com/openai/v1",
+        **({"api_base": _AZURE_V1} if reach == "deployment_api_base" else {}),
     }
+    client: Final = openai.OpenAI(base_url=_AZURE_V1, api_key="<API_KEY>") if reach == "client_base_url" else None
     plain: Final = {"reasoning_effort": "low", "tools": [_function_tool("get_weather")]}
     structured: Final = {**plain, "response_format": _SCHEMA_FORMAT}
-    turn_1: Final = _bridged([_user("one")], plain, litellm_params=azure_v1)
+    turn_1: Final = _bridged([_user("one")], plain, litellm_params=litellm_params, client=client)
     turn_2: Final = _bridged(
-        [_user("one"), _reply(turn_1, plain, text="first"), _user("two")], structured, litellm_params=azure_v1
+        [_user("one"), _reply(turn_1, plain, text="first"), _user("two")],
+        structured,
+        litellm_params=litellm_params,
+        client=client,
     )
 
     assert _configuration_items(turn_2) == []
-    rewritten: Final = _bridged([_user("one")], structured, litellm_params=azure_v1)
+    rewritten: Final = _bridged([_user("one")], structured, litellm_params=litellm_params, client=client)
     assert turn_2.request_data["text"] == rewritten.request_data["text"]
+
+
+def test_reordering_the_same_tools_rewrites_so_the_provider_sees_the_callers_order() -> None:
+    in_order: Final = {"reasoning_effort": "low", "tools": [_function_tool("alpha"), _function_tool("beta")]}
+    reordered: Final = {"reasoning_effort": "low", "tools": [_function_tool("beta"), _function_tool("alpha")]}
+    turn_1: Final = _bridged([_user("one")], in_order)
+    turn_2: Final = _bridged([_user("one"), _reply(turn_1, in_order, text="first"), _user("two")], reordered)
+
+    assert _configuration_items(turn_2) == []
+    assert _top_level(turn_2) == _top_level(_bridged([_user("one")], reordered))
 
 
 def _with_note(reply: Mapping[str, object], note: object) -> Mapping[str, object]:

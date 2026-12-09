@@ -8,8 +8,10 @@ from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm.integrations.anthropic_cache_control_hook import CostMap, routed_cost_map, routed_model_info
+from litellm.litellm_core_utils.prompt_templates.common_utils import OPENAI_RESPONSES_CONFIGURATION_FIELD
 from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.additional_tools import tool_identity
 from litellm.responses.configuration_update import (
     ReasoningUpdate,
@@ -18,7 +20,7 @@ from litellm.responses.configuration_update import (
     configuration_update_item,
 )
 
-CONFIGURATION_FIELD: Final = "openai_responses_configuration"
+CONFIGURATION_FIELD: Final = OPENAI_RESPONSES_CONFIGURATION_FIELD
 SUPPORTS_CONFIGURATION_UPDATE: Final = "supports_configuration_update_input_item"
 _INLINE_TOOL_TYPES: Final = frozenset({"function", "custom"})
 _JSON_OBJECT: Final = "json_object"
@@ -143,9 +145,16 @@ def updates_configuration_inline(model: str, provider: str | None, litellm_param
     return any(OpenAIGPT5Config.is_model_gpt_6_plus_model(name) for name in names)
 
 
-def updates_text_format_inline(provider: str | None, api_base: object) -> bool:
+def _reached_base(api_base: object, client: object) -> str:
+    client_base: Final = getattr(client, "base_url", None)
+    if client_base is not None:
+        return str(client_base)
+    return OpenAIResponsesAPIConfig().get_complete_url(api_base if isinstance(api_base, str) else None, {})
+
+
+def updates_text_format_inline(provider: str | None, api_base: object, client: object) -> bool:
     # Azure answers 400 "Updates to 'text.format' are not enabled for this organization"
-    return provider != "azure" and not (isinstance(api_base, str) and is_azure_openai_host(api_base))
+    return provider != "azure" and not is_azure_openai_host(_reached_base(api_base, client))
 
 
 def _digest(tool: Mapping[str, object]) -> str:
@@ -286,6 +295,8 @@ def _added_tools(
     if previous_refs is None or following_refs is None:
         return _UNEXPRESSIBLE
     if any(following_refs.get(identity) != ref for identity, ref in previous_refs.items()):
+        return _UNEXPRESSIBLE
+    if tuple(identity for identity in following_refs if identity in previous_refs) != tuple(previous_refs):
         return _UNEXPRESSIBLE
     added: Final = tuple(ref for ref in following_refs.values() if ref.identity not in previous_refs)
     if not all(ref.inline for ref in added):

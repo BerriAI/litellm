@@ -8,7 +8,9 @@ from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-REPLAY_FIELD: Final = "openai_responses_replay"
+from litellm.litellm_core_utils.prompt_templates.common_utils import OPENAI_RESPONSES_REPLAY_FIELD
+
+REPLAY_FIELD: Final = OPENAI_RESPONSES_REPLAY_FIELD
 PHASE_FIELD: Final = "phase"
 
 Phase: TypeAlias = Literal["commentary", "final_answer"]
