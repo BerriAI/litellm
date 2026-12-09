@@ -149,22 +149,23 @@ async def _run_hook(
     end_of_stream_only: bool = False,
     buffer_until_moderated: bool = False,
     blocks: bool = True,
+    guardrail: CustomGuardrail | None = None,
 ) -> Tuple[StreamChunk, ...]:
-    guardrail = (
+    selected_guardrail: Final = guardrail or (
         _BlockingGuardrail(guardrail_name="test-blocking-guardrail", event_hook="post_call")
         if blocks
         else _PassingGuardrail(guardrail_name="test-passing-guardrail", event_hook="post_call")
     )
-    guardrail.streaming_sampling_rate = sampling_rate
-    guardrail.streaming_end_of_stream_only = end_of_stream_only
-    guardrail.streaming_buffer_until_moderated = buffer_until_moderated
+    selected_guardrail.streaming_sampling_rate = sampling_rate
+    selected_guardrail.streaming_end_of_stream_only = end_of_stream_only
+    selected_guardrail.streaming_buffer_until_moderated = buffer_until_moderated
 
-    unified_guardrail = UnifiedLLMGuardrails()
-    user_api_key_dict = UserAPIKeyAuth(api_key="test", request_route=route)
-    request_data = {
+    unified_guardrail: Final = UnifiedLLMGuardrails()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="test", request_route=route)
+    request_data: Final = {
         "messages": [{"role": "user", "content": "hi"}],
-        "guardrail_to_apply": guardrail,
-        "metadata": {"guardrails": [guardrail.guardrail_name]},
+        "guardrail_to_apply": selected_guardrail,
+        "metadata": {"guardrails": [selected_guardrail.guardrail_name]},
     }
 
     return tuple(
@@ -191,25 +192,31 @@ def _sse_payloads(collected: Tuple[StreamChunk, ...]) -> Tuple[JsonPayload, ...]
 
 
 def _assert_no_error_frame(collected: Tuple[StreamChunk, ...]) -> None:
-    raw = "".join(chunk.decode() for chunk in collected if isinstance(chunk, bytes))
+    raw: Final = "".join(chunk.decode() for chunk in collected if isinstance(chunk, bytes))
     assert '"error"' not in raw, f"unexpected error blob in stream: {raw!r}"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("buffer", [None, False], ids=["default", "live-opt-out"])
-async def test_apply_guardrail_holds_chat_content_by_default(monkeypatch: pytest.MonkeyPatch, buffer: bool | None):
-    guardrail = _BlockingGuardrail(
+async def test_apply_guardrail_holds_chat_content_by_default(
+    monkeypatch: pytest.MonkeyPatch, buffer: bool | None
+) -> None:
+    guardrail: Final = _BlockingGuardrail(
         guardrail_name="test-blocking-guardrail", event_hook="post_call", streaming_buffer_until_moderated=buffer
     )
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    chunks = tuple([
-        chunk
-        async for chunk in ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_iterator_hook(
-            response=_chat_stream(end=True),
-            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
-            request_data={"metadata": {"guardrails": [guardrail.guardrail_name]}},
-        )
-    ])
+    chunks: Final = tuple(
+        [
+            chunk
+            async for chunk in ProxyLogging(
+                user_api_key_cache=UserApiKeyCache()
+            ).async_post_call_streaming_iterator_hook(
+                response=_chat_stream(end=True),
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                request_data={"metadata": {"guardrails": [guardrail.guardrail_name]}},
+            )
+        ]
+    )
     assert any(isinstance(chunk, ModelResponseStream) for chunk in chunks) is (buffer is False)
     assert _sse_payloads(chunks)[-1]["choices"][0]["finish_reason"] == "content_filter"
 
@@ -263,28 +270,57 @@ async def test_chat_end_of_stream_block_terminates_cleanly():
 
 
 @pytest.mark.asyncio
-async def test_live_end_only_checks_stream_termination_in_linear_work(monkeypatch: pytest.MonkeyPatch):
-    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+async def test_live_end_only_checks_stream_termination_in_linear_work() -> None:
+    checked: int = 0
 
-    checked = 0
-    check_ended = OpenAIChatCompletionsHandler._check_streaming_has_ended
+    class ObservedChoice(StreamingChoices):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal checked
+            if name == "finish_reason":
+                checked += 1
+            return super().__getattribute__(name)
 
-    def count_checked(self, chunks):
-        nonlocal checked
-        checked += len(chunks)
-        return check_ended(self, chunks)
-
-    monkeypatch.setattr(OpenAIChatCompletionsHandler, "_check_streaming_has_ended", count_checked)
-
-    async def stream():
+    async def stream() -> AsyncGenerator[ModelResponseStream, None]:
         for _ in range(100):
-            yield _chat_chunk(Delta(content="word "))
+            chunk: Final = _chat_chunk(Delta(content="word "))
+            chunk.choices = [ObservedChoice(index=0, delta=Delta(content="word "))]
+            yield chunk
         yield _chat_chunk(Delta(), finish_reason="stop")
 
-    collected = await _run_hook("/v1/chat/completions", stream(), end_of_stream_only=True, blocks=False)
+    collected: Final = await _run_hook("/v1/chat/completions", stream(), end_of_stream_only=True, blocks=False)
     assert len(collected) == 101
     assert collected[-1].choices[0].finish_reason == "stop"
-    assert 0 < checked <= 2 * len(collected)
+    assert 0 < checked <= 8 * len(collected)
+
+
+@pytest.mark.asyncio
+async def test_buffered_masking_releases_only_moderated_chat_text() -> None:
+    class MaskingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: Any = None,
+        ) -> GenericGuardrailAPIInputs:
+            return {**inputs, "texts": ["Public answer."]}
+
+    guardrail: Final = MaskingGuardrail(
+        guardrail_name="test-masking-guardrail", event_hook="post_call", mask_response_content=True
+    )
+    collected: Final = await _run_hook(
+        "/v1/chat/completions", _chat_stream(end=True), buffer_until_moderated=True, guardrail=guardrail
+    )
+
+    assert (
+        "".join(
+            choice.delta.content or ""
+            for chunk in collected
+            if isinstance(chunk, ModelResponseStream)
+            for choice in chunk.choices
+        )
+        == "Public answer."
+    )
 
 
 @pytest.mark.asyncio
@@ -306,7 +342,7 @@ async def test_chat_end_of_stream_pass_releases_withheld_finish_chunk():
 @pytest.mark.asyncio
 async def test_responses_buffered_block_emits_full_event_sequence():
     """Buffered moderation blocks before anything streams: a complete synthetic
-    Responses stream from response.created through response.completed carrying
+    Responses stream from response.created through response.incomplete carrying
     the block message, with the original content never released."""
     collected = await _run_hook("/v1/responses", _responses_stream(end=True), buffer_until_moderated=True)
     _assert_no_error_frame(collected)

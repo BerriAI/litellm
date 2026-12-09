@@ -3,7 +3,7 @@ import base64
 import io
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -3991,8 +3991,10 @@ def _responses_api_events(
     )
 
 
-async def _drain_surface_hook(guardrail, chunks, request_data=None):
-    async def _stream():
+async def _drain_surface_hook(
+    guardrail: ModelArmorGuardrail, chunks: Sequence[object], request_data: dict[str, object] | None = None
+) -> list[object]:
+    async def _stream() -> AsyncGenerator[object, None]:
         for chunk in chunks:
             yield chunk
 
@@ -4012,7 +4014,9 @@ async def _drain_surface_hook(guardrail, chunks, request_data=None):
     ]
 
 
-async def _assert_stream_blocked(guardrail, chunks, request_data=None):
+async def _assert_stream_blocked(
+    guardrail: ModelArmorGuardrail, chunks: Sequence[object], request_data: dict[str, object] | None = None
+) -> None:
     with pytest.raises(HTTPException) as blocked:
         await _drain_surface_hook(guardrail, chunks, request_data=request_data)
     assert blocked.value.status_code == 400

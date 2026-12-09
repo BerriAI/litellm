@@ -1234,6 +1234,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         sampling_rate: Final = _streaming_setting("streaming_sampling_rate", 1 if moderate_each_chunk_default else 5)
         # Only apply the guardrail at end of stream (not per chunk).
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
+        requested_end_only: Final = end_of_stream_only
         streaming_transform_mode: Final = _streaming_setting("streaming_transform_mode", "block_only")
         background_requested: Final = bool(_streaming_setting("streaming_scan_in_background", False))
         configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
@@ -1255,26 +1256,18 @@ class UnifiedLLMGuardrails(CustomLogger):
         # A stream buffered until moderated already waits for a scan.
         hold_tool_calls: Final = bool(_streaming_setting("streaming_hold_tool_calls", False))
 
-        if (
-            buffer_until_moderated
-            and guardrail_to_apply is not None
-            and getattr(guardrail_to_apply, "mask_response_content", False)
-        ):
-            verbose_proxy_logger.warning(
-                "UnifiedLLMGuardrails: streaming_buffer_until_moderated is disabled for %s "
-                "because mask_response_content=True -- buffered replay would release "
-                "unredacted original chunks instead of the moderated output.",
-                guardrail_to_apply.guardrail_name,
-            )
-            buffer_until_moderated = False
-
-        if buffer_until_moderated and not release_on_scan:
+        buffered_masking: Final = bool(
+            buffer_until_moderated and guardrail_to_apply is not None and guardrail_to_apply.mask_response_content
+        )
+        if buffer_until_moderated and (not release_on_scan or buffered_masking):
             end_of_stream_only = True
 
         # Run each sampled scan as a background task so the stream keeps flowing; a failed scan ends
         # the stream before the next chunk, and the terminal frames wait for the final verdict.
         # Buffered and end-only streams already scan before releasing.
-        scan_in_background: Final = background_requested and not (buffer_until_moderated or end_of_stream_only)
+        scan_in_background = background_requested and not (
+            buffer_until_moderated or end_of_stream_only
+        )  # rebind-ok: masking depends on the inferred stream format
 
         if guardrail_to_apply is None:
             async for item in response:
@@ -1335,7 +1328,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         pending_end_of_stream_items: Final[list[object]] = []
         # The stream is read in whole frames: a transport read that stops inside a frame would hide its text, the
         # start of a tool call, and the end of the stream from a check that reads one item at a time.
-        holds_tool_calls: Final = hold_tool_calls and not buffer_until_moderated
+        holds_tool_calls = (
+            hold_tool_calls and not buffer_until_moderated
+        )  # rebind-ok: may switch to an unbuffered stream at format detection
         frame_tail: object | None = None  # rebind-ok: the unterminated end of the newest transport read
         # Whether any real response chunk has been forwarded to the client.
         # Drives how a block terminates the stream: continue the in-progress
@@ -1383,6 +1378,20 @@ class UnifiedLLMGuardrails(CustomLogger):
 
                 # Typed, so the type checker knows what the split returns.
                 framing_translation: BaseTranslation = stream_translation(call_type)
+                if (
+                    buffered_masking
+                    and buffer_until_moderated
+                    and not framing_translation.delivers_ended_stream_rewrites
+                ):
+                    verbose_proxy_logger.warning(
+                        "UnifiedLLMGuardrails: streaming_buffer_until_moderated is disabled for %s "
+                        "because this endpoint cannot deliver buffered masking rewrites.",
+                        guardrail_to_apply.guardrail_name,
+                    )
+                    buffer_until_moderated = False
+                    end_of_stream_only = requested_end_only
+                    scan_in_background = background_requested and not end_of_stream_only
+                    holds_tool_calls = hold_tool_calls
                 whole_frames, frame_tail = framing_translation.split_whole_stream_frames(frame_tail, item)
                 responses_so_far.pop()
                 if whole_frames is None:
