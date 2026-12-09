@@ -41,7 +41,6 @@ from litellm.litellm_core_utils.batch_utils import (
     defers_batch_cost,
     job_charged_once_marker_key,
     job_to_charge_once,
-    replays_recorded_batch_cost,
 )
 from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
@@ -596,7 +595,7 @@ class RouterBudgetLimiting(CustomLogger):
         model_id: Final[str] = str(standard_logging_payload.get("model_id", ""))
         custom_llm_provider: Final[str | None] = standard_logging_payload.get("custom_llm_provider")
 
-        if defers_batch_cost(callback_fields, polled_response) or replays_recorded_batch_cost(callback_fields):
+        if defers_batch_cost(callback_fields, polled_response):
             return
         if response_cost < 0:
             return

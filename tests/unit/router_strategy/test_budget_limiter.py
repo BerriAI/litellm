@@ -676,27 +676,6 @@ def _provider_budget_limiter(cache: DualCache) -> RouterBudgetLimiting:
 
 
 @pytest.mark.asyncio
-async def test_a_batch_retrieve_replaying_a_recorded_cost_charges_no_router_budget():
-    from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
-
-    cache: Final = DualCache()
-    limiter: Final = _provider_budget_limiter(cache)
-    priced: Final = _success_kwargs(
-        provider_in_litellm_params=None, provider_in_payload="openai", call_type="aretrieve_batch"
-    )
-    replayed: Final = {
-        **priced,
-        "litellm_params": {
-            "litellm_metadata": {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"response_cost": 0.25}}
-        },
-    }
-    await limiter.async_log_success_event(replayed, _completed_budget_batch("batch-replayed"), None, None)
-    assert await cache.async_get_cache("provider_spend:openai:1d") is None
-    await limiter.async_log_success_event(priced, _completed_budget_batch("batch-replayed"), None, None)
-    assert await cache.async_get_cache("provider_spend:openai:1d") == 0.25
-
-
-@pytest.mark.asyncio
 async def test_a_negative_cost_never_lowers_a_router_budget():
     cache: Final = DualCache()
     limiter: Final = _provider_budget_limiter(cache)
