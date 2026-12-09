@@ -17564,6 +17564,17 @@ class TestAnthropicMessagesStreamErrorFrame:
             proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
         )
 
+    async def test_http_refusal_before_the_first_messages_chunk_is_an_anthropic_json_error(self) -> None:
+        failure: Final = HTTPException(status_code=400, detail="Streaming response blocked by Model Armor")
+        response: Final = await create_response(self._sse_generator_failing_with(failure), "text/event-stream", {})
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 400
+        assert json.loads(response.body) == {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "Streaming response blocked by Model Armor"},
+        }
+
     @pytest.mark.parametrize(
         "status_code, expected_error_type",
         [
