@@ -44,19 +44,23 @@ class EnterpriseCustomGuardrailHelper:
 
         payload: Final[dict[str, object]] = data
         logged_params: Final = payload.get("litellm_params")
-        tag_source, stamped_metadata = (
-            (logged_params, logged_params.get("litellm_metadata") or logged_params.get("metadata"))
+        tag_source, stamp_source, other_stamp_source = (
+            (logged_params, logged_params.get("metadata"), logged_params.get("litellm_metadata"))
             if event_type is GuardrailEventHooks.logging_only and is_str_keyed_dict(logged_params)
-            else (payload, payload.get(get_metadata_variable_name_from_kwargs(payload)))
+            else (payload, payload.get(get_metadata_variable_name_from_kwargs(payload)), None)
         )
         proxy_server_request: Final = as_str_mapping(tag_source.get("proxy_server_request")) or {}
 
         request_tags = without_baggage_mapped_tags(
-            StandardLoggingPayloadSetup.get_request_tags(
-                litellm_params=tag_source,
-                proxy_server_request=proxy_server_request,
+            without_baggage_mapped_tags(
+                StandardLoggingPayloadSetup.get_request_tags(
+                    litellm_params=tag_source,
+                    proxy_server_request=proxy_server_request,
+                ),
+                stamp_source,
+                keep_serving_deployment_tags=True,
             ),
-            stamped_metadata,
+            other_stamp_source,
             keep_serving_deployment_tags=True,
         )
 

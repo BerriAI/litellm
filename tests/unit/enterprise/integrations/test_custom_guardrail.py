@@ -411,6 +411,12 @@ def _logging_payload(**litellm_params: object) -> dict[str, object]:
             False,
             id="tag_wins_over_default",
         ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}, default="logging_only"),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only",
+        ),
     ],
 )
 def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
@@ -428,10 +434,46 @@ def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
     assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
 
 
-@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
-@pytest.mark.parametrize(("caller_tags", "runs_logging_only"), [((), False), (("test_tag",), True)])
+@pytest.mark.parametrize(
+    ("stamped_slot", "beside"),
+    [
+        pytest.param("metadata", {}, id="stamped_metadata"),
+        pytest.param("litellm_metadata", {}, id="stamped_litellm_metadata"),
+        pytest.param(
+            "metadata",
+            {"litellm_metadata": {"user_api_key_team_id": "team"}},
+            id="stamped_metadata_beside_unstamped_litellm_metadata",
+        ),
+        pytest.param(
+            "litellm_metadata",
+            {"metadata": {"user_id": "caller"}},
+            id="stamped_litellm_metadata_beside_caller_metadata",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("mode", "caller_tags", "runs_logging_only"),
+    [
+        pytest.param(Mode(tags={"test_tag": "logging_only"}), (), False, id="baggage_only_selects_no_mode"),
+        pytest.param(Mode(tags={"test_tag": "logging_only"}), ("test_tag",), True, id="caller_sent_selects_the_mode"),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"), (), True, id="baggage_only_keeps_the_default"
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"),
+            ("test_tag",),
+            False,
+            id="caller_sent_wins_over_the_default",
+        ),
+    ],
+)
 def test_logging_only_tag_mode_ignores_logged_baggage_mapped_tags_the_caller_did_not_send(
-    monkeypatch: pytest.MonkeyPatch, metadata_slot: str, caller_tags: tuple[str, ...], runs_logging_only: bool
+    monkeypatch: pytest.MonkeyPatch,
+    stamped_slot: str,
+    beside: dict[str, object],
+    mode: Mode,
+    caller_tags: tuple[str, ...],
+    runs_logging_only: bool,
 ) -> None:
     from types import SimpleNamespace
     from typing import cast
@@ -443,15 +485,17 @@ def test_logging_only_tag_mode_ignores_logged_baggage_mapped_tags_the_caller_did
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     cg: Final = CustomGuardrail(
         guardrail_name="test_guardrail",
-        supported_event_hooks=[GuardrailEventHooks.logging_only],
-        event_hook=Mode(tags={"test_tag": "logging_only"}),
+        supported_event_hooks=[GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only],
+        event_hook=mode,
         default_on=True,
     )
     request: Final = cast(Request, SimpleNamespace(state=SimpleNamespace(litellm_baggage_mapped_tags=("test_tag",))))
-    data: Final = {"messages": [{"role": "user", "content": "test"}], metadata_slot: {"tags": []}}
+    data: Final = {
+        "messages": [{"role": "user", "content": "test"}],
+        stamped_slot: {"tags": [], "caller_tags": caller_tags},
+    }
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, data)
-    data[metadata_slot]["caller_tags"] = caller_tags
-    logged: Final = _logging_payload(**{metadata_slot: data[metadata_slot]})
+    logged: Final = _logging_payload(**{**beside, stamped_slot: data[stamped_slot]})
 
     assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs_logging_only
 

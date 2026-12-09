@@ -31,10 +31,13 @@ pytestmark: Final = pytest.mark.shares_worker_state
 FORBIDDEN_WORD: Final = "synthetic-forbidden-word"
 OBSERVE_TAG: Final = "observe-tag"
 ENFORCE_TAG: Final = "enforce-tag"
+ANOTHER_TAG: Final = "another-tag"
 BAGGAGE_MAPPED_TO_OBSERVE_TAG: Final = "scan=observe"
+BAGGAGE_MAPPED_TO_ENFORCE_TAG: Final = "scan=enforce"
 ALWAYS_OBSERVES: Final = "always-observes"
 OBSERVES_ITS_TAG: Final = "observes-its-tag"
 ENFORCES_ITS_TAG_ELSE_OBSERVES: Final = "enforces-its-tag-else-observes"
+ENFORCES_ANOTHER_TAG: Final = "enforces-another-tag"
 FLAGGED_REQUEST_CLEAN_RESPONSE: Final = ("guardrail_flagged", "success")
 CLEAN_REQUEST_CLEAN_RESPONSE: Final = ("success", "success")
 NOT_SCANNED: Final = ()
@@ -66,14 +69,26 @@ def _word_filter(name: str, mode: JsonValue) -> dict[str, JsonValue]:
 
 
 def _rig_config(root: Path) -> Path:
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    config["litellm_settings"]["cache"] = False
-    config["general_settings"]["request_tag_mappings"] = [{"key": "scan", "value": "observe", "tag": OBSERVE_TAG}]
-    config["guardrails"] = [
-        _word_filter(ALWAYS_OBSERVES, "logging_only"),
-        _word_filter(OBSERVES_ITS_TAG, {"tags": {OBSERVE_TAG: "logging_only"}}),
-        _word_filter(ENFORCES_ITS_TAG_ELSE_OBSERVES, {"tags": {ENFORCE_TAG: "pre_call"}, "default": "logging_only"}),
-    ]
+    base: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = {
+        **base,
+        "litellm_settings": {**base["litellm_settings"], "cache": False},
+        "general_settings": {
+            **base["general_settings"],
+            "request_tag_mappings": [
+                {"key": "scan", "value": "observe", "tag": OBSERVE_TAG},
+                {"key": "scan", "value": "enforce", "tag": ENFORCE_TAG},
+            ],
+        },
+        "guardrails": [
+            _word_filter(ALWAYS_OBSERVES, "logging_only"),
+            _word_filter(OBSERVES_ITS_TAG, {"tags": {OBSERVE_TAG: "logging_only"}}),
+            _word_filter(
+                ENFORCES_ITS_TAG_ELSE_OBSERVES, {"tags": {ENFORCE_TAG: "pre_call"}, "default": "logging_only"}
+            ),
+            _word_filter(ENFORCES_ANOTHER_TAG, {"tags": {ANOTHER_TAG: "pre_call"}}),
+        ],
+    }
     path: Final = root / "tag-mode-logging-only.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
@@ -189,7 +204,7 @@ def _scan_statuses(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]
     )
     return {
         name: tuple(entry["guardrail_status"] for entry in recorded if entry["guardrail_name"] == name)
-        for name in (ALWAYS_OBSERVES, OBSERVES_ITS_TAG, ENFORCES_ITS_TAG_ELSE_OBSERVES)
+        for name in (ALWAYS_OBSERVES, OBSERVES_ITS_TAG, ENFORCES_ITS_TAG_ELSE_OBSERVES, ENFORCES_ANOTHER_TAG)
     }
 
 
@@ -201,6 +216,7 @@ def test_tag_mapped_to_logging_only_gets_its_request_scanned(rig: Rig, tagged_ca
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: FLAGGED_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }
 
 
@@ -211,6 +227,7 @@ def test_untagged_request_gets_the_default_mode_and_skips_a_guardrail_with_no_de
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }
 
 
@@ -221,6 +238,7 @@ def test_tag_mapped_to_pre_call_keeps_the_default_logging_scan_off_its_request(r
         ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: ("success",),
+        ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should record its one pre_call check and no logging scan"
 
 
@@ -233,4 +251,24 @@ def test_baggage_mapped_tag_the_caller_did_not_send_selects_no_logging_mode(rig:
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_ANOTHER_TAG: NOT_SCANNED,
+    }
+
+
+@pytest.mark.parametrize(
+    ("baggage", "mapped_tag"),
+    ((BAGGAGE_MAPPED_TO_OBSERVE_TAG, OBSERVE_TAG), (BAGGAGE_MAPPED_TO_ENFORCE_TAG, ENFORCE_TAG)),
+)
+def test_baggage_mapped_tag_selects_no_logging_mode_after_a_pre_call_guardrail_scanned_the_request(
+    rig: Rig, baggage: str, mapped_tag: str
+) -> None:
+    response_id: Final = _chat(rig, _prompt("nothing forbidden"), {"x-litellm-tags": ANOTHER_TAG, "baggage": baggage})
+
+    row: Final = _spend_row(response_id)
+    assert mapped_tag in list_value(row["request_tags"]), row
+    assert _scan_statuses(row) == {
+        ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
+        OBSERVES_ITS_TAG: NOT_SCANNED,
+        ENFORCES_ITS_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_ANOTHER_TAG: ("success",),
     }
