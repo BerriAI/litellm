@@ -53,7 +53,9 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
     ]
 
     monkeypatch.setattr(
-        proxy_server, "general_settings", {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}
+        proxy_server,
+        "general_settings",
+        {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
     )
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY) is None
@@ -201,7 +203,7 @@ async def test_a_blocked_update_gets_its_page_back_even_when_its_old_visibility_
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool(
             "publish_artifact",
-            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "private", "artifact_id": public["artifact_id"]},
+            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "everyone", "artifact_id": public["artifact_id"]},
             OWNER_KEY,
         )
 

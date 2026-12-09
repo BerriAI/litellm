@@ -209,8 +209,8 @@ async def _published(
     call: PublishRequest, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
 ) -> "GatewayNativeToolRun":
     """Publish, with an undo that deletes the artifact this call created or puts back the page, the title, and
-    the sharing this call replaced. The visibility stays as the call left it when the gateway no longer allows
-    the one it replaced."""
+    the sharing this call replaced. The artifact goes private when the gateway no longer allows the visibility
+    this call replaced."""
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
     replaced: Final = (
@@ -237,7 +237,10 @@ async def _published(
         )
         # The gateway may no longer allow the old visibility, and the page and the title still go back.
         if isinstance(restored, Refused) and isinstance(
-            await service.publish(prisma_client, settings, viewer, content), Refused
+            await service.publish(
+                prisma_client, settings, viewer, content.model_copy(update={"visibility": ArtifactVisibility.PRIVATE})
+            ),
+            Refused,
         ):
             raise RuntimeError(f"Artifact {replaced.artifact_id} was not restored: {restored.reason}")
 
