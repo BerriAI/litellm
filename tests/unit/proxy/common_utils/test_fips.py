@@ -27,6 +27,7 @@ from litellm.proxy.common_utils.fips import (
     key_derivation_key,
     openssl_enforces_fips,
 )
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider
 from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
 _HEX_SALT_KEY: Final = "sk-" + bytes(range(32)).hex()
@@ -438,6 +439,120 @@ def test_turning_fips_mode_off_gives_botocore_its_crt_signers_and_its_own_hmac_b
     assert [botocore.auth.AUTH_TYPE_MAPS[name] for name in _V4_SIGNER_NAMES] == [_CrtSigner] * 4
     assert len(_sigv4_signature(_SHORT_AWS_SECRET_KEY)) == 64
     sigv4_hmac_digest.assert_not_called()
+
+
+@pytest.fixture
+def fips_mode_env_var(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "true")
+    yield
+    monkeypatch.delenv("LITELLM_FIPS_MODE")
+    enforce_fips_mode({})
+
+
+def _signs_with_hmac_digest(sigv4_hmac_digest: MagicMock) -> bool:
+    sigv4_hmac_digest.reset_mock()
+    _sigv4_signature(_AWS_SECRET_KEY)
+    return sigv4_hmac_digest.call_count == 5
+
+
+class _RdsClient:
+    def __init__(self, sigv4_hmac_digest: MagicMock) -> None:
+        self.sigv4_hmac_digest: Final = sigv4_hmac_digest
+        self.provider_hmac_when_signing: Final[list[bool]] = []
+
+    def generate_db_auth_token(self, *, DBHostname: str, Port: str, DBUsername: str, Region: str | None) -> str:
+        self.provider_hmac_when_signing.append(_signs_with_hmac_digest(self.sigv4_hmac_digest))
+        return "token"
+
+
+@pytest.mark.parametrize("env, provider_hmac", [("true", True), ("false", False), (None, False)])
+def test_the_rds_iam_token_is_signed_with_hmac_digest_when_the_fips_mode_environment_variable_is_on(
+    monkeypatch: pytest.MonkeyPatch, sigv4_hmac_digest: MagicMock, env: str | None, provider_hmac: bool
+) -> None:
+    from litellm.proxy.auth.rds_iam_token import generate_iam_auth_token
+
+    client: Final = _RdsClient(sigv4_hmac_digest)
+    with monkeypatch.context() as environment:
+        if env is not None:
+            environment.setenv("LITELLM_FIPS_MODE", env)
+        try:
+            generate_iam_auth_token("db.us-east-1.rds.amazonaws.com", "5432", "user", client)
+        finally:
+            compute_sigv4_hmac_in_fips_provider(False)
+
+    assert client.provider_hmac_when_signing == [provider_hmac]
+
+
+def test_kms_decrypts_environment_variables_with_hmac_digest_when_the_fips_mode_environment_variable_is_on(
+    fips_mode_env_var: None, monkeypatch: pytest.MonkeyPatch, sigv4_hmac_digest: MagicMock
+) -> None:
+    from litellm.secret_managers import aws_secret_manager
+
+    seen: Final[list[bool]] = []
+    monkeypatch.setattr(
+        aws_secret_manager,
+        "AWSKeyManagementService_V2",
+        lambda: seen.append(_signs_with_hmac_digest(sigv4_hmac_digest)),
+    )
+
+    aws_secret_manager.decrypt_env_var()
+
+    assert seen == [True]
+
+
+def test_the_config_bucket_is_read_with_hmac_digest_when_the_fips_mode_environment_variable_is_on(
+    fips_mode_env_var: None, monkeypatch: pytest.MonkeyPatch, sigv4_hmac_digest: MagicMock
+) -> None:
+    from litellm.proxy.common_utils import load_config_utils
+
+    seen: Final[list[bool]] = []
+
+    def credentials() -> Credentials:
+        seen.append(_signs_with_hmac_digest(sigv4_hmac_digest))
+        return Credentials("AKIDEXAMPLE", _AWS_SECRET_KEY)
+
+    monkeypatch.setattr(load_config_utils._ConfigBucketAWS, "get_credentials", lambda self: credentials())
+
+    load_config_utils.s3_object_reader("bucket")
+
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("general_settings", [{}, {"fips_mode": False}, {"fips_mode": "false"}])
+@pytest.mark.parametrize("env", ["true", " TRUE "])
+def test_the_fips_mode_environment_variable_turns_fips_mode_on_where_the_config_leaves_it_off(
+    fips_mode: None, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], env: str
+) -> None:
+    enforce_fips_mode({})
+    with monkeypatch.context() as environment:
+        environment.setenv("LITELLM_FIPS_MODE", env)
+        environment.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
+
+        enforce_fips_mode(general_settings)
+
+    assert fips_mode_active()
+
+
+@pytest.mark.parametrize("env", ["false", "1", "yes", ""])
+def test_a_fips_mode_environment_variable_that_is_not_true_leaves_fips_mode_to_the_config(
+    monkeypatch: pytest.MonkeyPatch, env: str
+) -> None:
+    with monkeypatch.context() as environment:
+        environment.setenv("LITELLM_FIPS_MODE", env)
+
+        enforce_fips_mode({})
+
+    assert not fips_mode_active()
+
+
+def test_the_fips_mode_environment_variable_does_not_accept_a_fips_mode_that_is_not_a_boolean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as environment:
+        environment.setenv("LITELLM_FIPS_MODE", "true")
+
+        with pytest.raises(FipsModeError, match="is not a boolean"):
+            enforce_fips_mode({"fips_mode": "yes"})
 
 
 class _OperatorHS256(HMACAlgorithm):

@@ -1,4 +1,5 @@
 import hmac
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final
 
@@ -8,6 +9,7 @@ if TYPE_CHECKING:
 # SP 800-131A Rev. 2 Table 9: HMAC keys shorter than 112 bits are disallowed.
 _MIN_HMAC_KEY_BYTES: Final = 14
 _SIGN: Final = "_sign"
+FIPS_MODE_ENV_VAR: Final = "LITELLM_FIPS_MODE"
 # With awscrt installed, botocore maps these names to its CRT signers, which sign in awscrt's own bundled AWS-LC.
 _PYTHON_SIGNERS: Final = {
     "v4": "SigV4Auth",
@@ -22,9 +24,7 @@ _REPLACED_SIGNERS: Final[dict[str, "type[BaseSigner]"]] = {}  # mutable-ok: put 
 
 def _provider_sign(signer: object, key: bytes, msg: str, hex: bool = False) -> bytes | str:
     if len(key) < _MIN_HMAC_KEY_BYTES:
-        raise ValueError(
-            "general_settings.fips_mode is on and needs an AWS secret access key of at least 10 characters"
-        )
+        raise ValueError("fips_mode needs an AWS secret access key of at least 10 characters")
     tag: Final = hmac.digest(key, msg.encode("utf-8"), "sha256")
     return tag.hex() if hex else tag
 
@@ -46,3 +46,14 @@ def compute_sigv4_hmac_in_fips_provider(enabled: bool) -> None:
     _REPLACED_SIGNERS.update({name: auth.AUTH_TYPE_MAPS[name] for name in _PYTHON_SIGNERS})
     setattr(auth.SigV4Auth, _SIGN, _provider_sign)
     auth.AUTH_TYPE_MAPS.update({name: getattr(auth, class_name) for name, class_name in _PYTHON_SIGNERS.items()})
+
+
+def fips_mode_environment_variable_is_on() -> bool:
+    return os.getenv(FIPS_MODE_ENV_VAR, "").strip().lower() == "true"
+
+
+def compute_sigv4_hmac_in_fips_provider_from_environment() -> None:
+    """LITELLM_FIPS_MODE=true turns fips_mode on before there is a config to read it from, for the AWS requests startup
+    signs first: the config bucket fetch, the KMS decrypt of environment variables, and the RDS IAM token."""
+    if fips_mode_environment_variable_is_on():
+        compute_sigv4_hmac_in_fips_provider(True)

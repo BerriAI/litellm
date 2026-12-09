@@ -6,7 +6,10 @@ from typing import Final
 from litellm.llms.custom_httpx.http_handler import exclude_rsa_key_exchange_and_chacha20
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.fips_jwt import compute_jwt_hmac_in_fips_provider
-from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider
+from litellm.proxy.common_utils.fips_sigv4 import (
+    compute_sigv4_hmac_in_fips_provider,
+    fips_mode_environment_variable_is_on,
+)
 from litellm.secret_managers.main import str_to_bool
 
 FIPS_MODE_SETTING: Final = "fips_mode"
@@ -31,14 +34,11 @@ def key_derivation_key(salt_key: str) -> bytes | None:
 
 
 def fips_mode_setting(general_settings: Mapping[str, object]) -> bool | None:
-    """general_settings.fips_mode as a boolean: False when the key is absent, None when it is not a boolean, including
-    a key with no value."""
-    if FIPS_MODE_SETTING not in general_settings:
-        return False
-    value: Final = general_settings[FIPS_MODE_SETTING]
-    if isinstance(value, bool):
-        return value
-    return str_to_bool(value) if isinstance(value, str) else None
+    """Whether fips_mode is on: general_settings.fips_mode as a boolean, False when the key is absent and None when it
+    is not a boolean, including a key with no value. LITELLM_FIPS_MODE=true turns on what the config leaves off."""
+    value: Final = general_settings.get(FIPS_MODE_SETTING, False)
+    setting: Final = value if isinstance(value, bool) else str_to_bool(value) if isinstance(value, str) else None
+    return True if setting is False and fips_mode_environment_variable_is_on() else setting
 
 
 def openssl_enforces_fips() -> bool:
@@ -75,7 +75,7 @@ def cryptography_enforces_fips() -> bool:
 
 
 def fips_mode_refusal(general_settings: Mapping[str, object]) -> str | None:
-    """Why the proxy must not start: general_settings.fips_mode is not a boolean, or is on but Python's or the
+    """Why the proxy must not start: general_settings.fips_mode is not a boolean, or fips_mode is on but Python's or the
     cryptography library's OpenSSL does not enforce FIPS, or LITELLM_SALT_KEY is not set or gives a key_derivation_key
     under 112 bits. None when it may start."""
     setting: Final = fips_mode_setting(general_settings)
