@@ -518,7 +518,7 @@ class TestPgBouncerProcess:
 
     @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
     def test_a_replacement_whose_readiness_check_is_told_to_exit_is_ended_and_not_replaced(
-        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ):
         port: Final = _free_port()
         pooler: Final = PgBouncerProcess(
@@ -530,14 +530,17 @@ class TestPgBouncerProcess:
         assert pooler.start() is None
         first_pid: Final = pooler.pid
         assert first_pid is not None
-        probed_pids: Final = queue.SimpleQueue[int | None]()
-        _unix_probe_raising_once(monkeypatch, SystemExit(), lambda: probed_pids.put(pooler.pid))
-        os.kill(first_pid, signal.SIGKILL)
-        unverified_pid: Final = probed_pids.get(timeout=5)
-        assert unverified_pid not in (None, first_pid)
-        assert _wait_until(
-            lambda: not any(thread.name == "litellm-pgbouncer-supervisor" for thread in threading.enumerate())
+        probes: Final = queue.SimpleQueue[tuple[int | None, threading.Thread]]()
+        _unix_probe_raising_once(
+            monkeypatch, SystemExit(), lambda: probes.put((pooler.pid, threading.current_thread()))
         )
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            os.kill(first_pid, signal.SIGKILL)
+            unverified_pid, restarting_thread = probes.get(timeout=5)
+            assert unverified_pid not in (None, first_pid)
+            restarting_thread.join(timeout=5)
+            assert not restarting_thread.is_alive()
+        assert [record.message for record in caplog.records if "could not be restarted" in record.message] == []
         with pytest.raises(ProcessLookupError):
             os.kill(unverified_pid, 0)
         assert not _listening(port)
