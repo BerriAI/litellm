@@ -413,7 +413,7 @@ _THINKING_PART_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 
 def _is_thinking_part(part: object) -> bool:
     fields: Final = as_str_mapping(part)
-    return fields is not None and fields.get("type") in _THINKING_PART_TYPES
+    return fields is not None and fields.get("type") in _THINKING_PART_TYPES and "text" not in fields
 
 
 def _is_replayed_as_reasoning(part: object, role: str) -> bool:
@@ -435,9 +435,15 @@ def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]: 
     stored: Final = [_reasoning_item_to_response_input(item) for item in items]
     if stored:
         return stored
-    raw_blocks: Final = msg.get("thinking_blocks") or _thinking_parts_in_content(msg)
-    blocks: Final = cast("Iterable[ChatCompletionThinkingBlock]", raw_blocks)  # cast-ok: untyped client json
-    replayed: Final = responses_reasoning_items_from_thinking_blocks(blocks)
+    blocks: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", msg.get("thinking_blocks") or ()
+    )
+    parts: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", _thinking_parts_in_content(msg)
+    )
+    replayed: Final = responses_reasoning_items_from_thinking_blocks(
+        blocks
+    ) or responses_reasoning_items_from_thinking_blocks(parts)
     return [dict(item) for item in replayed]
 
 
