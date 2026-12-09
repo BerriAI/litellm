@@ -602,7 +602,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
                     clock=self._clock,
                 )
             return [continuation]
-        excluded_ids: Final = frozenset(as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids")))
+        excluded_ids: Final = frozenset(
+            as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids"))
+        )
         retry_skipped_ids: Final = frozenset(
             as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids"))
         )
