@@ -477,11 +477,16 @@ def _sends_web_search(responses_kwargs: Mapping[str, object]) -> bool:
     return any(map(_is_web_search, as_object_list(responses_kwargs.get("tools")) or ()))
 
 
+_WEB_SEARCH_EFFORT_FLOOR: Final = "low"
+
+
 def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[str, object]) -> object:
     reasoning_params: Final = as_str_mapping(reasoning)
     if reasoning_params is None or reasoning_params.get("effort") != "minimal":
         return reasoning
-    return {**reasoning_params, "effort": "low"} if _sends_web_search(responses_kwargs) else reasoning
+    return (
+        {**reasoning_params, "effort": _WEB_SEARCH_EFFORT_FLOOR} if _sends_web_search(responses_kwargs) else reasoning
+    )
 
 
 def _sends_web_search_filters(responses_kwargs: Mapping[str, object]) -> bool:
@@ -720,6 +725,14 @@ def _build_responses_kwargs(
     )
     if target_reasoning is not None and not client_effort_dropped:
         responses_kwargs["reasoning"] = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+    lifts_deployment_effort: Final = (
+        target_reasoning is None and deployment_effort == "minimal" and _sends_web_search(responses_kwargs)
+    )
+    if lifts_deployment_effort:
+        responses_kwargs["reasoning"] = {
+            **(as_str_mapping(forwarded_kwargs.get("reasoning_effort")) or {}),
+            "effort": _WEB_SEARCH_EFFORT_FLOOR,
+        }
 
     if stream:
         responses_kwargs["stream"] = True
@@ -728,7 +741,11 @@ def _build_responses_kwargs(
     excluded: Final = (
         CONVERTED_STREAM_KEYS
         | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
+        | (
+            frozenset({"reasoning_effort"})
+            if client_effort_dropped or withholds_deployment_effort or lifts_deployment_effort
+            else frozenset()
+        )
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:

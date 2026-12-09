@@ -126,11 +126,6 @@ def _present_fields(source: Mapping[str, object], keys: Iterable[str]) -> Mappin
     return {key: source[key] for key in keys if source.get(key) is not None}
 
 
-def _is_web_search_tool(tool: Mapping[str, object]) -> bool:
-    tool_type: Final = tool.get("type", "")
-    return (isinstance(tool_type, str) and tool_type.startswith("web_search")) or tool.get("name") == "web_search"
-
-
 def _web_search_tool(tool: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: Responses tool payload
     """Domain filters only exist on Responses' ``web_search``, so a filtered search moves off ``web_search_preview``."""
     filters: Final = _present_fields(tool, _WEB_SEARCH_FILTER_KEYS)
@@ -160,7 +155,9 @@ def _max_tool_calls(
     tools: Sequence[Mapping[str, object]], responses_tools: Sequence[Mapping[str, object]]
 ) -> _Translation:
     """Responses caps every built-in tool call together, so ``max_uses`` maps only when web search is the one."""
-    capped: Final = tuple(tool for tool in tools if _is_web_search_tool(tool) and tool.get("max_uses") is not None)
+    capped: Final = tuple(
+        tool for tool in tools if is_anthropic_web_search_tool(tool) and tool.get("max_uses") is not None
+    )
     if not capped:
         return _Translation(fields={})
     built_in: Final = tuple(tool for tool in responses_tools if tool.get("type") != "function")
@@ -945,7 +942,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @staticmethod
     def _translate_tool_to_responses_api(tool_dict: Mapping[str, object]) -> dict[str, object]:
-        if _is_web_search_tool(tool_dict):
+        if is_anthropic_web_search_tool(tool_dict):
             return _web_search_tool(tool_dict)
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting

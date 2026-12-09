@@ -3184,11 +3184,12 @@ def test_drop_params_drops_a_web_search_max_uses_it_cannot_map():
             {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["docs.python.org"]},
             id="domain-filtered-web-search",
         ),
+        pytest.param({"type": "web_search_20250305", "name": "my_search"}, id="renamed-web-search"),
     ],
 )
 def test_forcing_web_search_forces_the_hosted_search_tool_it_is_sent_as(web_search: Dict[str, object]):
     tools: Final = [LOOKUP_TOOL, web_search]
-    forced_search: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": "web_search"})
+    forced_search: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": web_search["name"]})
     forced_lookup: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": "lookup"})
     sent_search: Final = cast(List[Dict[str, object]], forced_search["tools"])[1]
     assert sent_search["type"] in ("web_search", "web_search_preview")
@@ -3196,9 +3197,11 @@ def test_forcing_web_search_forces_the_hosted_search_tool_it_is_sent_as(web_sear
     assert forced_lookup["tool_choice"] == {"type": "function", "name": "lookup"}
 
 
-def test_forcing_a_client_tool_named_web_search_keeps_its_function_tool_choice():
+def test_a_client_function_named_web_search_is_sent_and_forced_as_that_function():
     client_search: Final = {**LOOKUP_TOOL, "name": "web_search"}
     kwargs: Final = _translate(False, tools=[client_search], tool_choice={"type": "tool", "name": "web_search"})
+    sent_tool: Final = cast(List[Dict[str, object]], kwargs["tools"])[0]
+    assert (sent_tool["type"], sent_tool["name"]) == ("function", "web_search")
     assert kwargs["tool_choice"] == {"type": "function", "name": "web_search"}
 
 

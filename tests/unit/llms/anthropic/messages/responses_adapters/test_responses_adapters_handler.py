@@ -523,6 +523,32 @@ def test_build_responses_kwargs_sends_low_instead_of_minimal_when_searching_the_
     assert _sent_reasoning(model, thinking, output_config, [web_search]) == expected
 
 
+@pytest.mark.parametrize(
+    "deployment_effort",
+    [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
+)
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
+def test_build_responses_kwargs_sends_low_for_a_deployment_pinned_to_minimal_when_searching_the_web(
+    model: str, deployment_effort: str | dict[str, str]
+) -> None:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model=f"openai/{model}",
+            tools=tools,
+            extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": deployment_effort},
+        )
+
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    not_searching: Final = build(None)
+    pinned: Final = deployment_effort if isinstance(deployment_effort, dict) else {"effort": deployment_effort}
+
+    assert searching.get("reasoning") == {**pinned, "effort": "low"}
+    assert "reasoning_effort" not in searching
+    assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == (None, deployment_effort)
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.1", "gpt-6-luna", "gpt-bridge-unmapped"])
 @pytest.mark.parametrize("thinking", [None, {"type": "adaptive"}], ids=["thinking-left-out", "adaptive"])
 def test_build_responses_kwargs_never_turns_on_reasoning_the_client_left_off(
