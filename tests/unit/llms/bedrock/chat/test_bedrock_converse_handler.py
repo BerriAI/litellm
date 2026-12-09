@@ -1209,18 +1209,27 @@ def _converse_answer_response(request: httpx.Request, stream: bool) -> httpx.Res
     )
 
 
+def _message_has_reasoning(message: Mapping[str, object]) -> bool:
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(block, dict) and "reasoningContent" in block for block in content)
+
+
+def _body_has_reasoning(body: Mapping[str, object]) -> bool:
+    messages: Final = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    return any(isinstance(msg, dict) and _message_has_reasoning(msg) for msg in messages)
+
+
 def _reject_signed_thinking_then_answer(
     seen: list[tuple[dict[str, object], str]], *, stream: bool
 ) -> Callable[[httpx.Request], httpx.Response]:
     def respond(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content.decode())
         seen.append((body, request.headers.get("authorization", "")))
-        has_reasoning: Final = any(
-            isinstance(block, dict) and "reasoningContent" in block
-            for msg in body.get("messages", [])
-            for block in msg.get("content", [])
-        )
-        if has_reasoning:
+        if _body_has_reasoning(body):
             return httpx.Response(400, content=_INVALID_THINKING_SIGNATURE_400.encode(), request=request)
         return _converse_answer_response(request, stream=stream)
 
@@ -1230,7 +1239,7 @@ def _reject_signed_thinking_then_answer(
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("stream", (False, True), ids=["non_stream", "stream"])
 def test_sync_converse_retries_once_without_thinking_on_invalid_signature_400(stream: bool) -> None:
-    seen: list[tuple[dict[str, object], str]] = []
+    seen: Final[list[tuple[dict[str, object], str]]] = []
     caller_messages: Final = _signed_thinking_history()
     snapshot: Final = copy.deepcopy(caller_messages)
     client: Final = HTTPHandler(
@@ -1267,7 +1276,7 @@ def test_sync_converse_retries_once_without_thinking_on_invalid_signature_400(st
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("stream", (False, True), ids=["non_stream", "stream"])
 async def test_async_converse_retries_once_without_thinking_on_invalid_signature_400(stream: bool) -> None:
-    seen: list[tuple[dict[str, object], str]] = []
+    seen: Final[list[tuple[dict[str, object], str]]] = []
     caller_messages: Final = _signed_thinking_history()
     snapshot: Final = copy.deepcopy(caller_messages)
     client: Final = AsyncHTTPHandler(
@@ -1303,7 +1312,7 @@ async def test_async_converse_retries_once_without_thinking_on_invalid_signature
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 async def test_converse_thinking_retry_is_bounded_to_one_attempt_when_retry_also_400s() -> None:
-    seen: list[dict[str, object]] = []
+    seen: Final[list[dict[str, object]]] = []
 
     def always_reject(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content.decode()))
@@ -1348,7 +1357,7 @@ async def test_converse_does_not_retry_when_error_or_request_is_ineligible(
     thinking: dict[str, object] | None,
     error_body: str,
 ) -> None:
-    seen: list[dict[str, object]] = []
+    seen: Final[list[dict[str, object]]] = []
 
     def reject(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content.decode()))
@@ -1375,7 +1384,7 @@ async def test_converse_does_not_retry_when_error_or_request_is_ineligible(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 async def test_converse_retry_drops_thinking_only_turn_and_keeps_tool_use_blocks() -> None:
-    seen: list[tuple[dict[str, object], str]] = []
+    seen: Final[list[tuple[dict[str, object], str]]] = []
     client: Final = AsyncHTTPHandler(
         transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=False))
     )
@@ -1429,7 +1438,7 @@ async def test_converse_retry_drops_thinking_only_turn_and_keeps_tool_use_blocks
     assert response.choices[0].message.content == "400"
     assert len(seen) == 2
     retry_messages: Final = seen[1][0]["messages"]
-    assert all("reasoningContent" not in block for msg in retry_messages for block in msg["content"])
+    assert not _body_has_reasoning(seen[1][0])
     assert all(len(msg["content"]) > 0 for msg in retry_messages)
     assert any("toolUse" in block for block in retry_messages[1]["content"])
     assert len(retry_messages) == 4
@@ -1442,16 +1451,12 @@ async def test_anthropic_messages_to_bedrock_converse_retries_without_thinking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    seen: list[dict[str, object]] = []
+    seen: Final[list[dict[str, object]]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content.decode())
         seen.append(body)
-        if any(
-            isinstance(block, dict) and "reasoningContent" in block
-            for msg in body.get("messages", [])
-            for block in msg.get("content", [])
-        ):
+        if _body_has_reasoning(body):
             return httpx.Response(400, content=_INVALID_THINKING_SIGNATURE_400.encode(), request=request)
         return _converse_answer_response(request, stream=False)
 
@@ -1489,7 +1494,7 @@ async def test_anthropic_messages_to_bedrock_converse_retries_without_thinking(
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("opt_out_type", ("disabled", "between_tools"))
 async def test_converse_retry_preserves_thinking_opt_outs(opt_out_type: str) -> None:
-    seen: list[tuple[dict[str, object], str]] = []
+    seen: Final[list[tuple[dict[str, object], str]]] = []
     client: Final = AsyncHTTPHandler(
         transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=False))
     )
