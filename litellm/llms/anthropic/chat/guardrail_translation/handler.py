@@ -1330,7 +1330,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 leading_systems: Final = tuple(takewhile(self._is_system, raw_messages))
                 if leading_systems and len(leading_systems) < len(raw_messages):
                     self._fold_leading_systems_into_top_level(data, leading_systems, include_existing_system=True)
-                    data["messages"] = list(raw_messages[len(leading_systems) :])
+                    data["messages"] = list(raw_messages[len(leading_systems) :])  # rebind-ok: remove rows sent as system
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
