@@ -99,7 +99,7 @@ async def test_a_worker_whose_gateway_traces_fail_to_start_follows_the_saved_set
 
     state: Final = CollectionState(CollectionStore(CollectionSettings(mode="paused")), start_gateway_traces)
 
-    await state.refresh()
+    state.apply(CollectionSettings(mode="paused"))
     assert (attempts, state.announced, state.settings) == (["start"], False, CollectionSettings(mode="paused"))
 
     await state.refresh()

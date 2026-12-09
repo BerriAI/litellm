@@ -139,25 +139,32 @@ class CollectionState:
     def apply(self, settings: CollectionSettings) -> None:
         self.settings = settings
         if settings.mode is not None and not self.announced:
-            self.on_configured()
+            try:
+                self.on_configured()
+            except Exception as error:  # noqa: BLE001  # A failed gateway trace start is retried by the refresh.
+                self._retrying(error)
+                return
             self.announced = True
+        self.failing = False
+
+    def _retrying(self, error: Exception) -> None:
+        if not self.failing:
+            verbose_proxy_logger.warning(
+                "Lens collection settings could not be read or gateway traces could not start, retrying. "
+                "This worker follows the last settings it read and sends no gateway traces until then: %r",
+                error,
+            )
+        self.failing = True
 
     async def refresh(self) -> None:
         try:
             settings: Final = await asyncio.wait_for(
                 read_settings(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS
             )
-            self.apply(settings)
-        except Exception as error:  # noqa: BLE001  # A failed read or gateway trace start is retried.
-            if not self.failing:
-                verbose_proxy_logger.warning(
-                    "Lens collection settings could not be read or gateway traces could not start, retrying. "
-                    "This worker follows the last settings it read and sends no gateway traces until then: %r",
-                    error,
-                )
-            self.failing = True
+        except Exception as error:  # noqa: BLE001  # A failed read keeps the last state and is retried.
+            self._retrying(error)
             return
-        self.failing = False
+        self.apply(settings)
 
     async def _run(self) -> None:
         while True:
