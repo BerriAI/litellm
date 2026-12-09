@@ -4,7 +4,7 @@ never loads an artifact's HTML from the gateway as a document."""
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Final, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
@@ -52,6 +52,14 @@ async def _viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
     return viewer
 
 
+def _uncached(response: Response) -> None:
+    """Who may open a page changes at any time, so no browser or CDN may keep a copy of an answer."""
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+_UNCACHED: Final = [Depends(_uncached)]
+
+
 def _raise_public(refused: Refused) -> NoReturn:
     raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
 
@@ -69,7 +77,7 @@ async def _opened(
     return artifact
 
 
-@router.get("/artifact/list", tags=["artifacts"])
+@router.get("/artifact/list", tags=["artifacts"], dependencies=_UNCACHED)
 async def list_artifacts(
     user_api_key_dict: Annotated[
         UserAPIKeyAuth,
@@ -90,7 +98,7 @@ async def list_artifacts(
     )
 
 
-@router.get("/public/artifact", tags=["artifacts"])
+@router.get("/public/artifact", tags=["artifacts"], dependencies=_UNCACHED)
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""
@@ -100,7 +108,7 @@ async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     return await _opened(prisma_client, settings, None, artifact_id)
 
 
-@router.get("/artifact/{artifact_id}", tags=["artifacts"])
+@router.get("/artifact/{artifact_id}", tags=["artifacts"], dependencies=_UNCACHED)
 async def open_artifact(
     artifact_id: str,
     user_api_key_dict: Annotated[

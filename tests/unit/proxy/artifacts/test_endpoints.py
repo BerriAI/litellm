@@ -57,6 +57,7 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
     assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert as_owner.headers["cache-control"] == "private, no-store"
     assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
     assert (
         (denied.status_code, denied.json())
@@ -70,7 +71,8 @@ async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_th
     await _publish(gateway.prisma, title="private")
     await _publish(gateway.prisma, title="for everyone", visibility="everyone")
 
-    as_owner = gateway.get("/artifact/list").json()
+    listing = gateway.get("/artifact/list")
+    as_owner = listing.json()
     gateway.sign_in("out")
     as_outsider = gateway.get("/artifact/list").json()
     gateway.prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
@@ -80,6 +82,7 @@ async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_th
     assert ([a["title"] for a in as_outsider["artifacts"]], as_outsider["has_more"]) == (["for everyone"], False)
     assert (as_outsider["allow_public_links"], as_outsider["allow_sharing_with_everyone"]) == (False, True)
     assert (kept_apart["artifacts"], kept_apart["allow_sharing_with_everyone"]) == ([], False)
+    assert listing.headers["cache-control"] == "private, no-store"
 
 
 @pytest.mark.asyncio
@@ -143,6 +146,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
         False,
     )
     assert opened.json()["team_id"] is None
+    assert opened.headers["cache-control"] == "private, no-store"
     assert (refused.status_code, once_links_are_off.status_code, malformed.status_code) == (404, 404, 404)
     assert lookups_while_links_are_off == 0
 
