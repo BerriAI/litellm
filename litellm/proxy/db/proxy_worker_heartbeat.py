@@ -12,7 +12,9 @@ still agree.
 
 from __future__ import annotations
 
+import importlib
 import socket
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
@@ -29,12 +31,18 @@ if TYPE_CHECKING:
 PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS: Final = 60
 
 
+_MIGRATION_NUMBER_READER_NAME: Final = "newest_migration_number"
+_MIGRATION_NUMBER: Final = TypeAdapter[int | None](int | None)
+_MIGRATION_NUMBER_READER: Final = TypeAdapter[Callable[[], object]](Callable[[], object])
+
+
 def _shipped_migration_number() -> int | None:
     try:
-        from litellm_proxy_extras.migration_numbers import newest_migration_number
+        migration_numbers: Final = importlib.import_module("litellm_proxy_extras.migration_numbers")
     except ImportError:
         return None
-    return newest_migration_number()
+    newest: Final = _MIGRATION_NUMBER_READER.validate_python(getattr(migration_numbers, _MIGRATION_NUMBER_READER_NAME))
+    return _MIGRATION_NUMBER.validate_python(newest())
 
 
 SHIPPED_MIGRATION_NUMBER: Final = _shipped_migration_number()

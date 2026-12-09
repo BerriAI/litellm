@@ -15,7 +15,9 @@ _PACKAGE_DIR: Final = Path(__file__).parent
 
 
 def unnumbered_migrations(migrations_dir: Path, manifest: Path) -> frozenset[str]:
-    numbered: Final = frozenset(line.split(maxsplit=1)[1].strip() for line in manifest.read_text().splitlines() if line.strip())
+    numbered: Final = frozenset(
+        line.split(maxsplit=1)[1].strip() for line in manifest.read_text().splitlines() if line.strip()
+    )
     shipped: Final = frozenset(path.name for path in migrations_dir.iterdir() if (path / "migration.sql").is_file())
     return shipped - numbered
 
