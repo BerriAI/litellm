@@ -7862,7 +7862,7 @@ class TestStreamingClientDisconnectLogging:
             response=mock_response,
         )
 
-        fire_spy.assert_called_with(request_data)
+        fire_spy.assert_called_once_with(request_data)
         mock_response.aclose.assert_awaited_once()
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
 

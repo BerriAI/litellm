@@ -6012,6 +6012,7 @@ class ProxyBaseLLMRequestProcessing:
         *,
         release_reservation_if_unbilled: bool = False,
         left_before_provider_output: bool = False,
+        hook_held_provider_output: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
@@ -6087,7 +6088,7 @@ class ProxyBaseLLMRequestProcessing:
             await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
             if (
                 recorded_client_disconnect
-                and not left_before_provider_output
+                and hook_held_provider_output
                 and not (logging_obj is not None and logging_obj.stream_success_refused)
             ):
                 ProxyLogging.fire_deferred_stream_logging(request_data)
@@ -6276,12 +6277,13 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
                 )
             finally:
-                left_before_provider_output: Final = (
+                left_before_delivery: Final = (
                     client_disconnected
                     and (not delivered_chunk or _recorded_no_provider_chunk(response))
                     and not withheld_provider_output(response)
-                    and not _hook_read_provider_frame(response)
                 )
+                hook_held_provider_output: Final = left_before_delivery and _hook_read_provider_frame(response)
+                left_before_provider_output: Final = left_before_delivery and not hook_held_provider_output
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,
                     request_data=request_data,
@@ -6292,6 +6294,7 @@ class ProxyBaseLLMRequestProcessing:
                     proxy_logging_obj=proxy_logging_obj,
                     release_reservation_if_unbilled=left_before_provider_output,
                     left_before_provider_output=left_before_provider_output,
+                    hook_held_provider_output=hook_held_provider_output,
                 )
 
     @staticmethod
