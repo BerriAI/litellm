@@ -317,26 +317,35 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
     );
 }
 
+fn prefilled(round: Value) -> Value {
+    let prefill = json!({"role": "assistant", "content": "Paris is"});
+    Value::Array([round.as_array().unwrap().as_slice(), &[prefill]].concat())
+}
+
 #[rstest]
-#[case::tool_turn_that_never_had_thinking(weather_round(None))]
-#[case::prefill(json!([
-    {"role": "user", "content": "What color is the sky?"},
-    {"role": "assistant", "content": "The color is"}
-]))]
+#[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
+#[case::prefill(
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}])
+)]
+#[case::prefill_after_a_stripped_hand_off(
+    prefilled(weather_round(Some(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""})))),
+    prefilled(weather_round(None))
+)]
 #[tokio::test]
 async fn a_final_turn_the_caller_sent_without_thinking_reaches_the_caller_without_a_retry(
     call: MessagesCall,
     #[case] messages: Value,
+    #[case] sent_messages: Value,
     #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
-    let host =
-        RecordingCall::<Messages>::new(route(thinking_on(call, upstream.uri(), messages.clone())));
+    let host = RecordingCall::<Messages>::new(route(thinking_on(call, upstream.uri(), messages)));
 
     let error = execute(&host).await.err().expect("the call fails");
 
     let sent = only_request(&upstream).await.json();
-    assert_eq!(sent["messages"], messages);
+    assert_eq!(sent["messages"], sent_messages);
     assert_eq!(sent["thinking"], enabled());
     assert_eq!(error.upstream_response().unwrap().0, 400);
     assert!(observed_retries(&host).is_empty());

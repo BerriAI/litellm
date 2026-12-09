@@ -309,6 +309,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
             && is_anthropic_thinking_binding_mismatch_error(error_text);
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
+            && !context.caller_prefilled_without_thinking
             && raw_unsigned_thinking_block_count(request_body.get("messages"))
                 < context.caller_unsigned_thinking_blocks;
     !caller_requested_this_error
@@ -893,7 +894,8 @@ mod tests {
 
     use super::*;
     use crate::anthropic::common_utils::{
-        ENCRYPTED_REASONING_SIGNATURE_PREFIX, unsigned_thinking_block_count,
+        ENCRYPTED_REASONING_SIGNATURE_PREFIX, prefills_without_thinking,
+        unsigned_thinking_block_count,
     };
     use crate::base_llm::messages::context::SupportedEffortTiers;
     use litellm_http::request::header_values;
@@ -1895,6 +1897,7 @@ mod tests {
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
                     caller_unsigned_thinking_blocks: 0,
+                    caller_prefilled_without_thinking: false,
                 }
             );
             return;
@@ -2632,13 +2635,15 @@ mod tests {
                 sent["messages"] = case["messages"].clone();
                 let mut body = sent.clone();
                 body["thinking"] = table["thinking"].clone();
+                let caller_messages = serde_json::from_value::<Vec<Recognized<Message>>>(
+                    case["caller_messages"].clone(),
+                )
+                .unwrap();
                 let context = MessagesTransformContext {
                     caller_unsigned_thinking_blocks: unsigned_thinking_block_count(
-                        &serde_json::from_value::<Vec<Recognized<Message>>>(
-                            case["caller_messages"].clone(),
-                        )
-                        .unwrap(),
+                        &caller_messages,
                     ),
+                    caller_prefilled_without_thinking: prefills_without_thinking(&caller_messages),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(

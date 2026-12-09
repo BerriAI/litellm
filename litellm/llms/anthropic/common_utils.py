@@ -2307,6 +2307,19 @@ def _unsigned_thinking_block_count(messages: Sequence[object]) -> int:
     return sum(map(_unsigned_thinking_blocks_in, messages))
 
 
+def _starts_with_thinking(content: object) -> bool:
+    match as_object_list(content):
+        case [{"type": "thinking" | "redacted_thinking"}, *_]:
+            return True
+        case _:
+            return False
+
+
+def prefills_without_thinking(messages: Sequence[object]) -> bool:
+    last: Final = as_str_mapping(messages[-1]) if messages else None
+    return last is not None and last.get("role") == "assistant" and not _starts_with_thinking(last.get("content"))
+
+
 def stripped_unsigned_thinking(caller_messages: Sequence[object], sent_messages: object) -> bool:
     return _unsigned_thinking_block_count(caller_messages) > _unsigned_thinking_block_count(
         as_object_list(sent_messages) or ()

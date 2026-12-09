@@ -202,6 +202,7 @@ pub struct MessagesTransformContext {
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
     pub caller_unsigned_thinking_blocks: usize,
+    pub caller_prefilled_without_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -228,6 +229,7 @@ impl MessagesTransformContext {
             claude_base_model: false,
             keeps_unsigned_thinking: false,
             caller_unsigned_thinking_blocks: 0,
+            caller_prefilled_without_thinking: false,
         }
     }
 

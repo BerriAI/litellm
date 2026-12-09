@@ -515,6 +515,122 @@
         "retried": false
       },
       {
+        "name": "prefill_after_unsigned_thinking_stripped_from_an_earlier_turn",
+        "error_text": "messages.3.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Paris is"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Paris is"
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "prefill_that_opened_with_unsigned_thinking",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky? Answer in one word."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "The sky is blue.",
+                "signature": ""
+              },
+              {
+                "type": "text",
+                "text": "The color is"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky? Answer in one word."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "The color is"
+              }
+            ]
+          }
+        ],
+        "retried": true
+      },
+      {
         "name": "tool_turn_that_never_had_thinking",
         "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
         "caller_messages": [

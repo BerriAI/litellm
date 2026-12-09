@@ -215,7 +215,8 @@ class BaseAnthropicMessagesConfig(ABC):
         A binding-mismatch 400 is not retried when the body's ``thinking.block_binding``
         asked for it, since the retry would strip the very blocks the caller pinned.
         A final turn that must open with thinking is retried only when LiteLLM stripped
-        unsigned thinking from ``caller_messages``, since otherwise the caller sent it that way.
+        unsigned thinking from ``caller_messages`` and the caller did not end on its own
+        prefill without thinking, since otherwise the caller sent it that way.
         """
         from litellm.llms.anthropic.common_utils import (
             anthropic_request_errors_on_thinking_binding_mismatch,
@@ -225,6 +226,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
+            prefills_without_thinking,
             stripped_unsigned_thinking,
             strips_thinking_from_anthropic_messages_request,
             tools_without_strict,
@@ -255,6 +257,7 @@ class BaseAnthropicMessagesConfig(ABC):
         lost_leading_thinking_to_the_strip: Final = (
             is_anthropic_missing_leading_thinking_error(error_text)
             and body is not None
+            and not prefills_without_thinking(caller_messages)
             and stripped_unsigned_thinking(caller_messages, body.get("messages"))
         )
         return (

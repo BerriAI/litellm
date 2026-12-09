@@ -740,6 +740,13 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
             ],
             id="prefill",
         ),
+        pytest.param(
+            [
+                *_weather_round({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}),
+                {"role": "assistant", "content": "Paris is"},
+            ],
+            id="prefill-after-a-stripped-hand-off",
+        ),
     ],
 )
 async def test_a_final_turn_the_caller_sent_without_thinking_gets_the_providers_400(
