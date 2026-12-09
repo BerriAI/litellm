@@ -92,7 +92,8 @@ pub struct DatabaseUrl {
     pub(crate) query: Query,
     pub(crate) tls: Requested,
     authority: Result<Authority, Error>,
-    pub(crate) tcp: Server,
+    pub(crate) server: Server,
+    pub(crate) pin_target: (String, u16),
     pub(crate) libpq_identity: bool,
     pub(crate) text: Option<UrlText>,
 }
@@ -123,22 +124,44 @@ impl DatabaseUrl {
         let query = Query::parse(raw_query);
         let (with_host, hostless) = with_a_host(authority_text);
         let parsed = Url::parse(&with_host).map_err(|_| Error::Url { setting: source });
-        let tcp = match parsed.as_ref() {
-            Ok(url) => Server::Tcp {
-                host: (!hostless)
-                    .then(|| url.host_str())
-                    .flatten()
-                    .unwrap_or_default()
-                    .trim_matches(['[', ']'])
-                    .to_lowercase(),
-                port: url.port().unwrap_or(DEFAULT_PORT),
+        let authority_host = parsed
+            .as_ref()
+            .ok()
+            .filter(|_| !hostless)
+            .and_then(Url::host_str)
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .to_lowercase();
+        let port = parsed
+            .as_ref()
+            .ok()
+            .and_then(Url::port)
+            .unwrap_or(DEFAULT_PORT);
+        let named = query.get(Key::Host).map(HostParameter::from);
+        let server = match named {
+            Some(HostParameter::Socket(path)) => Server::Socket(PathBuf::from(path)),
+            Some(HostParameter::Tcp(host)) => Server::Tcp {
+                host: host.to_owned(),
+                port,
             },
-            Err(_) => Server::Tcp {
-                host: String::new(),
-                port: DEFAULT_PORT,
+            _ => Server::Tcp {
+                host: authority_host.clone(),
+                port,
             },
         };
-        let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
+        let pin_target = match &server {
+            Server::Tcp { host, port } => (host.clone(), *port),
+            Server::Socket(_) => (authority_host, port),
+        };
+        let authority = parsed
+            .and_then(|url| Authority::read(source, &url, hostless, &query))
+            .and_then(|authority| match named {
+                Some(HostParameter::List) => Err(Error::Invalid {
+                    setting: format!("{source} ?{}", Key::Host),
+                    expected: crate::Expected::OneHost,
+                }),
+                _ => Ok(authority),
+            });
         let spelling = Spelling::of(&query);
         let libpq_identity = libpq_identity(&query, spelling);
         Self {
@@ -147,7 +170,8 @@ impl DatabaseUrl {
             tls: Requested::read(&query, libpq_identity),
             query,
             authority,
-            tcp,
+            server,
+            pin_target,
             text: Some(UrlText {
                 head: SecretValue::new(head),
                 has_query: !raw_query.is_empty(),
@@ -171,7 +195,8 @@ impl DatabaseUrl {
         let libpq_identity = libpq_identity(&query, spelling);
         Self {
             source,
-            tcp: Server::Tcp {
+            pin_target: (authority.host.clone(), authority.port),
+            server: Server::Tcp {
                 host: authority.host.clone(),
                 port: authority.port,
             },
@@ -223,14 +248,22 @@ impl DatabaseUrl {
     pub(crate) fn authority(&self) -> Result<&Authority, Error> {
         self.authority.as_ref().map_err(Clone::clone)
     }
+}
 
-    pub(crate) fn server(&self, authority: &Authority) -> Server {
-        match self.query.get(Key::Host) {
-            Some(path) => Server::Socket(PathBuf::from(path)),
-            None => Server::Tcp {
-                host: authority.host.clone(),
-                port: authority.port,
-            },
+enum HostParameter<'a> {
+    Socket(&'a str),
+    Tcp(&'a str),
+    List,
+}
+
+impl<'a> From<&'a str> for HostParameter<'a> {
+    fn from(value: &'a str) -> Self {
+        if value.contains(',') {
+            Self::List
+        } else if value.starts_with('/') {
+            Self::Socket(value)
+        } else {
+            Self::Tcp(value)
         }
     }
 }

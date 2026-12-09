@@ -62,7 +62,13 @@ impl ConnectOptions {
     }
 }
 
-pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOptions, Refusal> {
+pub struct Upstream {
+    pub tls: ConnectOptions,
+    pub host: String,
+    pub port: u16,
+}
+
+pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<Upstream, Refusal> {
     if url.query.last(Key::Sslidentity).is_some() || url.query.get(Key::Sslkey).is_some() {
         return Err(Refusal::ClientIdentity);
     }
@@ -72,7 +78,13 @@ pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOpt
         return Err(Refusal::UnsupportedMode(str_repr(mode)));
     }
     let (pool, _) = crate::resolve_endpoint(url, overlay).await?;
-    ConnectOptions::try_from(&pool)
+    Ok(Upstream {
+        tls: ConnectOptions::try_from(&pool)?,
+        host: pool
+            .socket
+            .map_or(pool.host, |dir| dir.to_string_lossy().into_owned()),
+        port: pool.port,
+    })
 }
 
 impl TryFrom<&PoolOptions> for ConnectOptions {

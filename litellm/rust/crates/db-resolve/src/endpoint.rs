@@ -122,10 +122,13 @@ pub(crate) fn endpoint(
         .chain(unsent_identity)
         .collect();
     let endpoint = ConnectOptions {
-        host: authority.host.clone(),
+        host: match &location.server {
+            Server::Tcp { host, .. } => host.clone(),
+            Server::Socket(_) => authority.host.clone(),
+        },
         port: authority.port,
-        socket: match location.server(authority) {
-            Server::Socket(path) => Some(path),
+        socket: match &location.server {
+            Server::Socket(path) => Some(path.clone()),
             Server::Tcp { .. } => None,
         },
         username: authority.username.clone(),

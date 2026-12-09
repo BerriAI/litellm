@@ -101,29 +101,33 @@ pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
 
 /// PgBouncer reads the CA at the path where its supervisor copies it.
 #[pyfunction]
-pub(crate) fn pgbouncer_tls_ini(
+pub(crate) fn pgbouncer_upstream(
     py: Python<'_>,
     url: &str,
     max_connections: u32,
     runtime_ca: &str,
-) -> PyResult<(String, Option<String>)> {
+) -> PyResult<(String, Option<String>, String, u16)> {
     let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
     let overlay = Overlay::python(max_connections, None);
-    let options = py
+    let upstream = py
         .detach(|| {
             litellm_host_python::run_isolated(litellm_db_resolve::pgbouncer::upstream(
                 &parsed, &overlay,
             ))
         })?
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let source = options
+    let source = upstream
+        .tls
         .ca_source()
         .map(|path| path.to_string_lossy().into_owned());
     Ok((
-        options
+        upstream
+            .tls
             .with_runtime_ca(std::path::Path::new(runtime_ca))
             .to_string(),
         source,
+        upstream.host,
+        upstream.port,
     ))
 }
 
