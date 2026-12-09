@@ -21,6 +21,7 @@
 #                      -> ruff over .github/linters/ruff-tests.toml + `make lint-test-quality` (test-linting.yml's
 #                         test-tree ruff and test-quality gate steps)
 #   - dashboard        -> prettier + eslint + lint budgets (test-linting.yml's ui job)
+#   - litellm/rust Rust -> `cargo fmt --all --check` (test-rust.yml's rust-lint job)
 #   - spec_pattern     -> regenerate the lazy OpenAPI snapshot and dashboard API types, fail on drift
 #                         (test-linting.yml's ui-api-types job)
 #
@@ -106,6 +107,7 @@ test_tree_pattern='^(tests/.*\.py|\.github/linters/ruff-tests\.toml|pyproject\.t
 spec_pattern='^(litellm/.*|enterprise/.*|pyproject\.toml|uv\.lock|litellm/ui/litellm-dashboard/(scripts/gen-api-types\.mjs|package\.json|package-lock\.json|src/lib/http/schema\.d\.ts))$'
 ui_prettier_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs|json|css|scss|md|mdx|yml|yaml|html)$'
 ui_eslint_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs)$'
+rust_pattern='^litellm/rust/.*\.rs$'
 
 litellm_py_files=$(scope_match "$litellm_py_pattern" | grep -Ev '^litellm/(enterprise|ui|vscode-extension|rust|proxy-extras|packaging|cli|scripts|runtime)/' || true)
 if [ -n "$(scope_match '^(litellm/proxy/mcp_server/|litellm/scripts/check_mcp_operation_boundary\.py)')" ]; then
@@ -127,6 +129,7 @@ spec_files=$({
 # split so this flags exactly what the job would.
 ui_prettier_changed=$(scope_match "$ui_prettier_pattern")
 ui_eslint_changed=$(scope_match "$ui_eslint_pattern")
+rust_files=$(scope_match "$rust_pattern")
 ui_prettier_files=$(printf '%s\n' "$ui_prettier_changed" | existing_files)
 ui_eslint_files=$(printf '%s\n' "$ui_eslint_changed" | existing_files)
 
@@ -160,6 +163,7 @@ if [ -n "$staged" ]; then
     warn_skipped "test-tree lint (.github/linters/ruff-tests.toml + test-quality gate)" "$test_tree_pattern" "$test_tree_files"
     warn_skipped "dashboard lint (prettier + eslint + lint budgets)" "$ui_prettier_pattern" "$ui_prettier_changed"
     warn_skipped "dashboard API-type sync (npm run gen:api)" "$spec_pattern" "$spec_files"
+    warn_skipped "Rust format (cargo fmt --all --check)" "$rust_pattern" "$rust_files"
 fi
 
 lint_dashboard() {
@@ -319,6 +323,17 @@ if [ -n "$test_tree_files" ] && [ -z "$litellm_py_files" ]; then
         || { echo "✗ Test-quality gate failed. Fix the errors above, then re-run make check." >&2; status=1; }
 fi
 
+if [ -n "$rust_files" ]; then
+    echo "check: checking Rust formatting (cargo fmt --all --check)"
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "✗ cargo is not on PATH; the Rust format check cannot run. Install rustup (https://rustup.rs), then re-run make check." >&2
+        status=1
+    else
+        (cd litellm/rust && cargo fmt --all --check) \
+            || { echo "✗ Unformatted Rust in scope. Fix with: (cd litellm/rust && cargo fmt --all), then re-stage." >&2; status=1; }
+    fi
+fi
+
 if [ -n "${python_pid:-}" ]; then
     wait "$python_pid" || status=1
     cat "$python_log"; rm -f "$python_log"
@@ -350,8 +365,9 @@ summary_item "test-tree lint (.github/linters/ruff-tests.toml + test-quality gat
     "no tests/ Python files or test-tree lint inputs in scope"
 summary_item "dashboard lint (prettier + eslint + lint budgets)" "$ui_prettier_changed$ui_eslint_changed" "no dashboard files in scope"
 summary_item "dashboard API-type sync (npm run gen:api)" "$spec_files" "no litellm/, enterprise/, dependency, or generator files in scope"
+summary_item "Rust format (cargo fmt --all --check)" "$rust_files" "no litellm/rust Rust files in scope"
 
-if [ -z "$litellm_py_files$e2e_types_files$test_tree_files$ui_prettier_changed$ui_eslint_changed$spec_files" ]; then
+if [ -z "$litellm_py_files$e2e_types_files$test_tree_files$ui_prettier_changed$ui_eslint_changed$spec_files$rust_files" ]; then
     echo "check: NOTE - no gating lint check matches the files in scope, so nothing ran:" >&2
     printf '%s\n' "$scope" | sed 's/^/    /' >&2
     echo "  A pass here is a no-op, not a lint verdict." >&2
