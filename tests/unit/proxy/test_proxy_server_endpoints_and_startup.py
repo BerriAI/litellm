@@ -1945,6 +1945,25 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         assert master_key == test_resolved_key
 
 
+@pytest.mark.asyncio
+async def test_proxy_startup_registers_bucket_models_without_a_worker_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    model_name: Final = "bucket-only-model"
+    config: Final = {"model_list": [{"model_name": model_name, "litellm_params": {"model": "openai/test-model"}}]}
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setattr(proxy_server_module, "get_config_from_bucket", AsyncMock(return_value=config))
+
+    async with proxy_server_module.proxy_startup_event(FastAPI()):
+        router: Final = proxy_server_module.llm_router
+        assert router is not None
+        assert model_name in router.registry().names()
+
+
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
     import yaml
 
