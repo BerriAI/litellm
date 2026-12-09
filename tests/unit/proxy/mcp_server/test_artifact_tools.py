@@ -238,25 +238,29 @@ async def _blocked_update(monkeypatch, **arguments: object) -> None:
             await dispatch_artifact_tool("publish_artifact", {"html": "<p>v2</p>", **arguments}, OWNER_KEY)
 
 
+def _page_read_fails() -> None:
+    raise OSError("the stored page is gone")
+
+
 @pytest.mark.asyncio
-async def test_a_blocked_update_over_an_unreadable_page_does_not_leave_the_blocked_page_stored(prisma, monkeypatch):
+@pytest.mark.parametrize("page_rows_are_gone", [False, True])
+async def test_a_blocked_update_over_an_unreadable_page_does_not_leave_the_blocked_page_stored(
+    prisma, monkeypatch, page_rows_are_gone
+):
     broken = await _publish()
-
-    def unreadable_page():
-        raise OSError("the stored page is gone")
-
-    prisma.db.litellm_artifacttable.before_page_read = unreadable_page
+    table = prisma.db.litellm_artifacttable
+    table.before_page_read = table.rows[broken["artifact_id"]].pages.clear if page_rows_are_gone else _page_read_fails
 
     await _blocked_update(monkeypatch, title="Replaced", artifact_id=broken["artifact_id"])
 
-    assert (prisma.db.litellm_artifacttable.rows, stored_pages(prisma)) == ({}, [])
+    assert (table.rows, stored_pages(prisma)) == ({}, [])
 
 
 @pytest.mark.asyncio
 async def test_a_blocked_update_gets_its_page_back_even_when_an_invited_user_can_no_longer_be_invited(
     prisma, monkeypatch
 ):
-    shared = await _publish(title="Kept", share_with=["guest"])
+    shared = await _publish(title="Kept", visibility="team", share_with=["guest"])
     prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
 
     await _blocked_update(monkeypatch, title="Replaced", artifact_id=shared["artifact_id"], share_with=[])
@@ -264,7 +268,7 @@ async def test_a_blocked_update_gets_its_page_back_even_when_an_invited_user_can
     (after,) = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))["artifacts"]
     assert (after["title"], after["visibility"], after["shared_with"], stored_pages(prisma)) == (
         "Kept",
-        "private",
+        "team",
         [],
         ["<p>v1</p>"],
     )

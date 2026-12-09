@@ -197,9 +197,10 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
 async def _page_to_put_back(
     artifact_id: str, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
 ) -> OpenedArtifact | None:
-    """None when the stored page cannot be read, so a publish can still repair an artifact whose page is lost."""
+    """None when the stored page cannot be read or is gone, so a publish can still repair an artifact whose page is lost."""
     try:
-        return await service.opened(prisma_client, settings, viewer, artifact_id)
+        stored: Final = await service.opened(prisma_client, settings, viewer, artifact_id)
+        return stored if stored is not None and stored.html else None
     except Exception as error:  # noqa: BLE001  # any storage failure means there is no page to put back
         verbose_proxy_logger.warning("Artifact %s has no readable page to restore: %s", artifact_id, error)
         return None
@@ -222,7 +223,7 @@ async def _published(
     """Publish, with an undo that deletes the artifact when this call created it or when the page it replaced could
     not be read, and otherwise puts back the page, the title, and the sharing this call replaced. The artifact goes
     private when the gateway no longer allows the visibility it had, and loses its invites when one of the invited
-    users can no longer be invited."""
+    users can no longer be invited, keeping as much of the old sharing as the gateway still accepts."""
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
     replaced: Final = (
@@ -244,13 +245,16 @@ async def _published(
             share_with=tuple(recipient.user_id for recipient in replaced.shared_with),
         )
         private: Final = as_it_was.model_copy(update={"visibility": ArtifactVisibility.PRIVATE})
+        attempts: Final = (
+            as_it_was,
+            as_it_was.model_copy(update={"share_with": ()}),
+            private,
+            private.model_copy(update={"share_with": ()}),
+        )
         refusals: Final = [
-            restored.reason
-            async for restored in _each_restore(
-                (as_it_was, private, private.model_copy(update={"share_with": ()})), prisma_client, settings, viewer
-            )
+            restored.reason async for restored in _each_restore(attempts, prisma_client, settings, viewer)
         ]
-        if len(refusals) == 3:
+        if len(refusals) == len(attempts):
             raise RuntimeError(f"Artifact {replaced.artifact_id} was not restored: {refusals[0]}")
 
     return GatewayNativeToolRun(_result(_listed(published).model_dump_json()), undo)
