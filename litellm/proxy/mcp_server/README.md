@@ -49,4 +49,4 @@ general_settings:
   mcp_passthrough_trust_team_header: true
 ```
 
-When enabled, LiteLLM writes the header value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
+When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` (1-255 ASCII characters; values outside this format are ignored) and writes the value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.

@@ -13136,3 +13136,25 @@ async def test_passthrough_team_header_does_not_override_authenticated_team_or_a
 
     forged: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_team_id": "forged-team"})
     assert forged.mcp_passthrough_team_id is None
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
+        ("  att.network_team-01  ", "att.network_team-01"),
+        ("a" * 255, "a" * 255),
+        ("a" * 256, None),
+        ("team:window:2026-12-08", None),
+        ("team with space", None),
+        ("-leading-dash", None),
+        (".leading-dot", None),
+        ("team/slash", None),
+        ("team\nnewline", None),
+        ("team-\u00e9", None),
+        ("", None),
+        ("   ", None),
+    ],
+)
+def test_passthrough_team_header_allowlist_and_length_bounds(raw_value: str, expected: str | None) -> None:
+    assert MCPRequestHandler.parse_trusted_passthrough_team_id({"x-litellm-team-id": raw_value}) == expected

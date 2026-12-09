@@ -1087,6 +1087,19 @@ class MCPRequestHandler:
                 return False
         return True
 
+    _PASSTHROUGH_TEAM_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
+
+    @staticmethod
+    def parse_trusted_passthrough_team_id(headers: Mapping[str, str]) -> str | None:
+        """Parse and validate x-litellm-team-id against the allowlisted format (1-255 ASCII chars)."""
+        raw_team_id: Final = team_header(headers)
+        if not raw_team_id:
+            return None
+        candidate: Final = raw_team_id.strip()
+        if not MCPRequestHandler._PASSTHROUGH_TEAM_ID_PATTERN.fullmatch(candidate):
+            return None
+        return candidate
+
     @staticmethod
     def _target_servers_are_passthrough_or_oauth_delegate(
         path: str, mcp_servers: list[str] | None, client_ip: str | None
@@ -1100,11 +1113,12 @@ class MCPRequestHandler:
         if not target_names:
             return False
 
-        for name in target_names:
-            server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or not (server.is_true_passthrough or server.is_oauth_delegate):
-                return False
-        return True
+        servers: Final = tuple(
+            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip) for name in target_names
+        )
+        return all(
+            server is not None and (server.is_true_passthrough or server.is_oauth_delegate) for server in servers
+        )
 
     @staticmethod
     def can_inherit_passthrough_team_id(path: str, mcp_servers: list[str] | None, client_ip: str | None) -> bool:
@@ -1149,9 +1163,8 @@ class MCPRequestHandler:
             )
         ):
             return auth
-        raw_team_id: Final = team_header(request.headers)
-        trusted_team_id: Final = raw_team_id.strip() if raw_team_id else ""
-        if not trusted_team_id:
+        trusted_team_id: Final = MCPRequestHandler.parse_trusted_passthrough_team_id(request.headers)
+        if trusted_team_id is None:
             return auth
         return auth.model_copy(update={"mcp_passthrough_team_id": trusted_team_id})
 

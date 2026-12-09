@@ -44,7 +44,7 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.core import TEAM_HEADER, team_header
+from litellm.proxy.auth.core import TEAM_HEADER
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
@@ -1015,9 +1015,8 @@ if MCP_AVAILABLE:
             return None
         headers: Final = StarletteRequest(scope).headers
         if TEAM_HEADER in headers:
-            raw_team_id: Final = team_header(headers)
-            trimmed: Final = raw_team_id.strip() if raw_team_id else ""
-            return _UnscopedSseTeamHeader(trimmed) if trimmed else None
+            parsed_team_id: Final = MCPRequestHandler.parse_trusted_passthrough_team_id(headers)
+            return _UnscopedSseTeamHeader(parsed_team_id) if parsed_team_id is not None else None
         return _USE_SSE_CONNECTION_TEAM
 
     def _legacy_message_billing_auth(

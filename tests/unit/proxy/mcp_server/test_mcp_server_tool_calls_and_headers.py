@@ -12716,6 +12716,10 @@ def test_legacy_sse_post_without_auth_does_not_crash(headers: tuple[tuple[bytes,
     expected: Final = gateway._UnscopedSseTeamHeader("network-team") if headers else gateway._USE_SSE_CONNECTION_TEAM
     assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") == expected
     assert gateway._sse_message_team_id(None, scope, path="/mcp/non-passthrough") is None
+    oversized_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"a" * 256)]}
+    assert gateway._sse_message_team_id(None, oversized_scope, path="/sse/messages/") is None
+    disallowed_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"team:window:1")]}
+    assert gateway._sse_message_team_id(None, disallowed_scope, path="/sse/messages/") is None
 
 
 def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> None:
