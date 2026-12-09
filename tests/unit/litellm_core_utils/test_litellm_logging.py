@@ -11533,25 +11533,25 @@ def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.Mo
     assert _resolve("vertex_ai", {}, None, None) == _resolve("vertex_ai", {}, None, "a-model-missing-from-the-cost-map")
 
 
-def test_resolve_mantle_region_for_cost(monkeypatch):
+def testresolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
-    from litellm.litellm_core_utils.litellm_logging import _resolve_mantle_region_for_cost
+    from litellm.litellm_core_utils.litellm_logging import resolve_mantle_region_for_cost
 
     for var in ("BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE", "AWS_REGION_NAME", "AWS_REGION"):
         monkeypatch.delenv(var, raising=False)
 
-    assert _resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
+    assert resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
     assert (
-        _resolve_mantle_region_for_cost(
+        resolve_mantle_region_for_cost(
             "bedrock_mantle",
             {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws/openai/v1/chat/completions"},
         )
         == "us-gov-west-1"
     )
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
+    assert resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
 
 
 @pytest.mark.parametrize(

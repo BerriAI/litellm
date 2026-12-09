@@ -726,7 +726,7 @@ def resolve_vertex_location_for_cost(
     return VertexBase.get_vertex_region(configured_location, model)
 
 
-def _resolve_mantle_region_for_cost(
+def resolve_mantle_region_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     model: str | None = None,
@@ -1114,7 +1114,7 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
-def _priced_router_model_id(litellm_params: object) -> str | None:
+def priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
         return None
@@ -1123,6 +1123,12 @@ def _priced_router_model_id(litellm_params: object) -> str | None:
     if model_id in litellm.model_cost or not isinstance(original_model_id, str):
         return model_id
     return original_model_id if original_model_id in litellm.model_cost else model_id
+
+
+def router_pricing_provider(litellm_params: object) -> str | None:
+    """The deployment's ``model_info.pricing_provider``, the provider its cost-map lookups run under."""
+    providers: Final = (info.get("pricing_provider") for info in _router_model_infos(litellm_params))
+    return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
 class Logging(LiteLLMLoggingBaseClass):
@@ -1643,7 +1649,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         if not hasattr(self, "litellm_params"):
             return None
-        return _priced_router_model_id(
+        return priced_router_model_id(
             self.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped
         )
 
@@ -1653,18 +1659,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def get_router_pricing_provider(self) -> str | None:
         """The deployment's ``model_info.pricing_provider``, the provider its cost-map lookups run under."""
-        litellm_params: Final = cast(  # cast-ok: callback metadata is caller-provided
-            Mapping[str, object] | None, getattr(self, "litellm_params", None)
-        )
-        if not litellm_params:
-            return None
-        candidates: Final = (
-            _METADATA_MAPPING.validate_python(
-                _METADATA_MAPPING.validate_python(litellm_params.get(key) or {}).get("model_info") or {}
-            ).get("pricing_provider")
-            for key in ("litellm_metadata", "metadata")
-        )
-        return next((provider for provider in candidates if isinstance(provider, str) and provider), None)
+        return router_pricing_provider(getattr(self, "litellm_params", None))
 
     def routed_deployment_model(self) -> str | None:
         litellm_params: Final = self._model_call_details_view.get("litellm_params")
@@ -3202,7 +3197,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.price_region = region
 
     def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
-        mantle_region: Final = _resolve_mantle_region_for_cost(
+        mantle_region: Final = resolve_mantle_region_for_cost(
             custom_llm_provider=custom_llm_provider,
             litellm_params=self.model_call_details.get("litellm_params"),
             model=model,
@@ -8377,7 +8372,7 @@ def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mappi
     return MappingProxyType({})
 
 
-def use_custom_pricing_for_model(litellm_params: dict | None) -> bool:
+def use_custom_pricing_for_model(litellm_params: Mapping[str, object] | None) -> bool:
     """
     Check if the model uses custom pricing
 
@@ -8387,26 +8382,12 @@ def use_custom_pricing_for_model(litellm_params: dict | None) -> bool:
     """
     if litellm_params is None:
         return False
-
-    # Check litellm_params using set intersection (only check keys that exist in both)
-    matching_keys = _CUSTOM_PRICING_KEYS & litellm_params.keys()
-    for key in matching_keys:
-        if litellm_params.get(key) is not None:
-            return True
-
-    # Check model_info from metadata or litellm_metadata (generic_api_call routes
-    # like /responses and /messages store model_info under litellm_metadata)
-    for metadata_key in ("metadata", "litellm_metadata"):
-        metadata: dict = litellm_params.get(metadata_key, {}) or {}
-        model_info: dict = metadata.get("model_info", {}) or {}
-
-        if model_info:
-            matching_keys = _MODEL_INFO_CUSTOM_PRICING_KEYS & model_info.keys()
-            for key in matching_keys:
-                if model_info.get(key) is not None:
-                    return True
-
-    return False
+    if any(litellm_params.get(key) is not None for key in _CUSTOM_PRICING_KEYS):
+        return True
+    return any(
+        any(model_info.get(key) is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS)
+        for model_info in _router_model_infos(litellm_params)
+    )
 
 
 def is_valid_sha256_hash(value: str) -> bool:
