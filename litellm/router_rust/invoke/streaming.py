@@ -447,7 +447,7 @@ def _first_usage_with_tokens(*usages: object) -> object:
 def _usage_cache_read_tokens(usage: object) -> int:
     from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
 
-    return cache_read_tokens({}, {"usage": usage})
+    return cache_read_tokens({"standard_logging_object": usage}, {"usage": usage})
 
 
 def _chat_usage(last: object) -> object:

@@ -351,7 +351,7 @@ def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
         None,
     )
     if not isinstance(total, int | float) or not isinstance(prompt_tokens, int | float) or output is None:
-        return True
+        return False
     return total >= prompt_tokens + output
 
 

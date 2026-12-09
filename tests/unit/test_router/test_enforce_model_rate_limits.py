@@ -1240,17 +1240,34 @@ async def test_cache_reads_above_the_prompt_tokens_take_nothing_off_the_tpm_of_a
 
 
 @pytest.mark.asyncio
-async def test_a_total_that_already_leaves_cache_reads_out_is_counted_whole_by_a_deployment_that_excludes_them():
+@pytest.mark.parametrize(
+    "usage_object",
+    [
+        pytest.param(
+            {
+                "prompt_tokens": 60,
+                "completion_tokens": 10,
+                "total_tokens": _CACHED_RESPONSE_TOKENS,
+                "prompt_tokens_details": {"cached_tokens": 20},
+            },
+            id="total-below-prompt-plus-output",
+        ),
+        pytest.param(
+            {
+                "total_tokens": _CACHED_RESPONSE_TOKENS,
+                "input_tokens_details": {"cached_tokens": _CACHED_RESPONSE_TOKENS},
+            },
+            id="no-prompt-or-output-count",
+        ),
+    ],
+)
+async def test_a_total_that_already_leaves_cache_reads_out_is_counted_whole_by_a_deployment_that_excludes_them(
+    usage_object: dict[str, object],
+):
     usage: Final = _memory_usage()
     check: Final = _check(usage, clock=Clock(DAY_ONE))
-    total_without_cache_reads: Final = {
-        "prompt_tokens": 60,
-        "completion_tokens": 10,
-        "total_tokens": _CACHED_RESPONSE_TOKENS,
-        "prompt_tokens_details": {"cached_tokens": 20},
-    }
 
-    await check.async_log_success_event(_cached_success_kwargs(False, total_without_cache_reads), None, None, None)
+    await check.async_log_success_event(_cached_success_kwargs(False, usage_object), None, None, None)
 
     assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS, _CACHED_RESPONSE_TOKENS)
 

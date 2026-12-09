@@ -256,3 +256,19 @@ def test_a_finished_chat_stream_reports_the_cache_reads_of_the_usage_its_hidden_
     last: Final = SimpleNamespace(usage=None, _hidden_params={"usage": hidden_usage})
 
     assert (_chat_total_tokens(last), _chat_cache_read_tokens(last)) == (50, 30)
+
+
+def test_a_drained_stream_reports_the_cache_reads_of_the_logged_payload_its_total_comes_from() -> None:
+    logged: Final = {
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 30},
+            }
+        },
+    }
+
+    assert (_usage_total_tokens(logged), _usage_cache_read_tokens(logged)) == (50, 30)
