@@ -510,6 +510,30 @@ async fn an_alias_fallback_can_reach_the_resolved_groups_own_backup() {
 
 #[rstest]
 #[tokio::test]
+async fn an_alias_fallback_can_reach_its_own_backup_after_an_earlier_sibling() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        ("context", vec![server_error(), server_error()]),
+    ]));
+    let response = router(
+        tiers(false),
+        json!({
+            "num_retries": 0,
+            "model_group_alias": {"spare": "context"},
+            "fallbacks": [{"primary": ["context", "spare"]}, {"context": []}, {"spare": ["backup"]}],
+        }),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+
+    assert_eq!(response.deployment_id, "b1");
+    assert_eq!(host.selected(), ["p1", "c1", "b1"]);
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_alias_fallback_can_reach_another_deployment_in_the_resolved_group(
     config: RouterConfig,
 ) {

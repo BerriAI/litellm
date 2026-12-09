@@ -741,10 +741,15 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let mut alias_targets = None;
                 let mut alias_excluded = None;
+                let current_group_failed = tried == failed;
+                let is_alias = matches!(
+                    &tried,
+                    Tried::Target(FallbackTarget::Name(resolved)) if resolved != &group
+                );
                 if chain.attempted.contains(&tried) {
                     if !matches!(tried, Tried::Target(FallbackTarget::Name(_)))
                         || group == target.routed.as_deref().unwrap_or(&target.group)
-                        || tried != failed
+                        || !(current_group_failed || is_alias)
                     {
                         continue;
                     }
@@ -767,7 +772,7 @@ impl<H: RouterHost> Call<'_, H> {
                         .fallback_targets(&alias_level, None, None, error)
                         .0
                         .filter(|nested| *nested != targets);
-                    if let Some(id) = failed_id {
+                    if current_group_failed && let Some(id) = failed_id {
                         let members: Vec<_> =
                             group_members(snapshot, &group, request.listing_team_id.as_deref())
                                 .into_iter()
@@ -817,6 +822,9 @@ impl<H: RouterHost> Call<'_, H> {
                         Ok(false) => continue,
                         Err(raised) => return Err(Some(raised.into())),
                     }
+                }
+                if is_alias && !matches!(tried, Tried::AliasHop(_)) {
+                    chain.attempted.push(Tried::AliasHop(group.clone()));
                 }
                 chain.attempted.push(tried);
                 if let Next::Fallback(fallback, _) = next
