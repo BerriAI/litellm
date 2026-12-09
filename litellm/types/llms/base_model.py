@@ -45,7 +45,7 @@ class LiteLLMBaseModel(BaseModel):
             model.model_rebuild(raise_errors=False)
 
 
-class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):
+class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Interactions roots are mutable public types
     model_config = ConfigDict(defer_build=DEFER_PYDANTIC_BUILD)
 
     @classmethod

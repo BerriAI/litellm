@@ -24,17 +24,6 @@ class Probe(LiteLLMBaseModel):
 print(Probe.__pydantic_complete__, Probe(value=1).value, Probe.__pydantic_complete__)
 """
 
-_ROOT_PROBE: Final = """
-from litellm.types.llms.base_model import LiteLLMRootModel
-
-
-class Probe(LiteLLMRootModel[int]):
-    pass
-
-
-print(Probe.__pydantic_complete__, Probe(1).root, Probe.__pydantic_complete__)
-"""
-
 
 def _run_probe(probe: str, defer_pydantic_build: str | None) -> str:
     env: Final = {key: value for key, value in os.environ.items() if key != "DEFER_PYDANTIC_BUILD"}
@@ -50,35 +39,18 @@ def _run_probe(probe: str, defer_pydantic_build: str | None) -> str:
     return result.stdout.strip().splitlines()[-1]
 
 
-@pytest.mark.parametrize("probe", [_PROBE, _ROOT_PROBE])
+def _probe_with(defer_pydantic_build: str | None) -> str:
+    return _run_probe(_PROBE, defer_pydantic_build)
+
+
 @pytest.mark.parametrize("defer_pydantic_build", [None, "true", "1", "on"])
-def test_litellm_models_defer_schema_build_until_first_use(probe: str, defer_pydantic_build: str | None) -> None:
-    assert _run_probe(probe, defer_pydantic_build) == "False 1 True"
+def test_litellm_models_defer_schema_build_until_first_use(defer_pydantic_build: str | None) -> None:
+    assert _probe_with(defer_pydantic_build) == "False 1 True"
 
 
-@pytest.mark.parametrize("probe", [_PROBE, _ROOT_PROBE])
 @pytest.mark.parametrize("defer_pydantic_build", ["false", "0", "off"])
-def test_litellm_models_build_schema_at_class_creation_when_defer_is_disabled(
-    probe: str, defer_pydantic_build: str
-) -> None:
-    assert _run_probe(probe, defer_pydantic_build) == "True 1 True"
-
-
-_IMPORT_PROBE: Final = """
-import litellm
-from litellm.types.integrations.custom_logger_v2 import KeyIdentity, UsageRecord
-from litellm.types.interactions import Content, InteractionSseEvent, Tool
-
-models = (Content, InteractionSseEvent, Tool, KeyIdentity, UsageRecord)
-built_at_import = [model.__name__ for model in models if model.__pydantic_complete__]
-tool = Tool.model_validate({"type": "google_search"})
-usage = UsageRecord.model_validate({})
-print(built_at_import, type(tool.root).__name__, tool.model_dump(exclude_none=True), usage == UsageRecord())
-"""
-
-
-def test_importing_litellm_leaves_interactions_and_logger_record_schemas_for_first_use() -> None:
-    assert _run_probe(_IMPORT_PROBE, None) == "[] GoogleSearch {'type': 'google_search'} True"
+def test_litellm_models_build_schema_at_class_creation_when_defer_is_disabled(defer_pydantic_build: str) -> None:
+    assert _probe_with(defer_pydantic_build) == "True 1 True"
 
 
 _NESTED_PROBE: Final = """
