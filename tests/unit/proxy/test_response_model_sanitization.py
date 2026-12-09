@@ -740,7 +740,7 @@ def test_restamp_streaming_chunk_rewrites_nested_model_in_guardrail_block_frames
     ]
 
     assert all(frame.endswith(b"\n\n") for frame in client_frames)
-    assert events[-1]["type"] == "response.completed"
+    assert events[-1]["type"] == "response.incomplete"
     assert events[-1]["response"]["output"][0]["content"][0]["text"] == "Blocked by policy."
     assert {event["response"]["model"] for event in events if "response" in event} == {"client-model"}
     assert [frame for frame, event in zip(client_frames, events) if "response" not in event] == [

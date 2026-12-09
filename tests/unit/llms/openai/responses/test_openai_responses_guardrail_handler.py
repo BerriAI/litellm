@@ -5059,7 +5059,7 @@ class TestBuildBlockSseChunks:
         payloads = self._payloads(handler.build_block_sse_chunks(self._exc(), stream_started=False))
         types = [payload["type"] for payload in payloads]
         assert types[0] == "response.created"
-        assert types[-1] == "response.completed"
+        assert types[-1] == "response.incomplete"
         completed = payloads[-1]["response"]
         assert completed["id"].startswith("resp_")
         assert completed["model"] == "gpt-5.4-mini"
@@ -5163,7 +5163,7 @@ class TestBuildBlockSseChunks:
             )
         )
 
-        assert payloads[-1]["type"] == "response.completed"
+        assert payloads[-1]["type"] == "response.incomplete"
         assert [payload.get("sequence_number") for payload in payloads] == list(range(3, 3 + len(payloads)))
 
     def test_continuation_reads_usage_from_typed_completed_event(self):
@@ -5293,7 +5293,7 @@ class TestBuildBlockSseChunks:
         assert "content" not in closed
         assert types[1] == "response.output_item.added"
         assert payloads[1]["output_index"] == 1
-        assert types[-1] == "response.completed"
+        assert types[-1] == "response.incomplete"
 
     def test_continuation_without_open_item_emits_no_closing_events(self):
         handler = OpenAIResponsesHandler()
@@ -5308,7 +5308,7 @@ class TestBuildBlockSseChunks:
         )
         types = [payload["type"] for payload in payloads]
         assert types[0] == "response.output_item.added"
-        assert types[-1] == "response.completed"
+        assert types[-1] == "response.incomplete"
         dones = [payload for payload in payloads if payload["type"] == "response.output_item.done"]
         assert len(dones) == 1
         assert dones[0]["item"]["content"][0]["text"] == "Blocked by policy."

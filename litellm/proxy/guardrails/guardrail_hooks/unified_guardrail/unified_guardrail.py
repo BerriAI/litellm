@@ -1239,7 +1239,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         background_requested: Final = bool(_streaming_setting("streaming_scan_in_background", False))
         configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
         holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
-        buffer_until_moderated: object = (
+        buffer_until_moderated: object = (  # rebind-ok: unsupported stream formats cannot replay masking rewrites
             buffer_until_moderated_default
             and not end_of_stream_only
             and not background_requested
@@ -1257,7 +1257,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         hold_tool_calls: Final = bool(_streaming_setting("streaming_hold_tool_calls", False))
 
         buffered_masking: Final = bool(
-            buffer_until_moderated and guardrail_to_apply is not None and guardrail_to_apply.mask_response_content
+            buffer_until_moderated and getattr(guardrail_to_apply, "mask_response_content", False)
         )
         if buffer_until_moderated and (not release_on_scan or buffered_masking):
             end_of_stream_only = True
@@ -1265,9 +1265,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         # Run each sampled scan as a background task so the stream keeps flowing; a failed scan ends
         # the stream before the next chunk, and the terminal frames wait for the final verdict.
         # Buffered and end-only streams already scan before releasing.
-        scan_in_background = background_requested and not (
+        scan_in_background = background_requested and not (  # rebind-ok: masking depends on the inferred stream format
             buffer_until_moderated or end_of_stream_only
-        )  # rebind-ok: masking depends on the inferred stream format
+        )
 
         if guardrail_to_apply is None:
             async for item in response:
@@ -1328,9 +1328,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         pending_end_of_stream_items: Final[list[object]] = []
         # The stream is read in whole frames: a transport read that stops inside a frame would hide its text, the
         # start of a tool call, and the end of the stream from a check that reads one item at a time.
-        holds_tool_calls = (
-            hold_tool_calls and not buffer_until_moderated
-        )  # rebind-ok: may switch to an unbuffered stream at format detection
+        holds_tool_calls = hold_tool_calls and not buffer_until_moderated  # rebind-ok: format-dependent
         frame_tail: object | None = None  # rebind-ok: the unterminated end of the newest transport read
         # Whether any real response chunk has been forwarded to the client.
         # Drives how a block terminates the stream: continue the in-progress
@@ -1386,7 +1384,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     verbose_proxy_logger.warning(
                         "UnifiedLLMGuardrails: streaming_buffer_until_moderated is disabled for %s "
                         "because this endpoint cannot deliver buffered masking rewrites.",
-                        guardrail_to_apply.guardrail_name,
+                        getattr(guardrail_to_apply, "guardrail_name", None),
                     )
                     buffer_until_moderated = False
                     end_of_stream_only = requested_end_only
