@@ -1002,10 +1002,14 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body")) or {}
             extra_metadata: Final = as_str_mapping(extra_body.get("metadata")) or {}
             completion_kwargs["extra_body"] = {
-                **extra_body,
+                **{key: value for key, value in extra_body.items() if key != "user"},
                 "metadata": {**extra_metadata, "user_id": stamp.key_hash},
             }
             completion_kwargs.pop("user", None)
+        elif stamp is not None:
+            caller_extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body"))
+            if caller_extra_body is not None and "user" in caller_extra_body:
+                completion_kwargs["extra_body"] = {**caller_extra_body, "user": stamp.key_hash}
 
         if (
             "reasoning_effort" in openai_request

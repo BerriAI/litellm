@@ -910,9 +910,9 @@ def _bridged_chat_request_fields(data: Mapping[str, object], logging_obj: LiteLL
     return bounded_call_id_fields(data)
 
 
-def _stamped_messages_responses_identity(custom_llm_provider: str) -> Mapping[str, object]:
+def _stamped_messages_responses_identity(custom_llm_provider: str, data: Mapping[str, object]) -> Mapping[str, object]:
     stamp: Final = current_messages_key_hash_stamp()
-    if stamp is None or custom_llm_provider != "openai":
+    if stamp is None or (custom_llm_provider != "openai" and "user" not in data):
         return MappingProxyType({})
     return {"user": stamp.key_hash}
 
@@ -3511,7 +3511,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
-        data.update(_stamped_messages_responses_identity(custom_llm_provider))
+        data.update(_stamped_messages_responses_identity(custom_llm_provider, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming
@@ -3761,7 +3761,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
-        data.update(_stamped_messages_responses_identity(custom_llm_provider))
+        data.update(_stamped_messages_responses_identity(custom_llm_provider, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming

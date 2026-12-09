@@ -316,13 +316,24 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
 
 
 @pytest.mark.asyncio
-async def test_stamped_messages_keep_authenticated_user_in_openai_responses_body(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "url", "provider_params"),
+    (
+        ("openai/responses/gpt-6.2-sol", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/responses/gpt-6.2-sol",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+    ),
+)
+async def test_stamped_messages_keep_authenticated_user_in_responses_body(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, provider_params: Mapping[str, str]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
     with respx.mock(assert_all_called=True) as router, messages_key_hash_stamp(stamp):
-        upstream: Final = router.post("https://api.openai.com/v1/responses").respond(
+        upstream: Final = router.post(url__startswith=url).respond(
             200,
             json={
                 "id": "resp_wire",
@@ -330,14 +341,23 @@ async def test_stamped_messages_keep_authenticated_user_in_openai_responses_body
                 "created_at": 1789788253,
                 "status": "completed",
                 "model": "gpt-6.2-sol",
-                "output": [],
+                "output": [
+                    {
+                        "id": "msg_wire",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
                 "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
             },
         )
         await litellm.anthropic.messages.acreate(
-            model="openai/responses/gpt-6.2-sol",
+            model=model,
             max_tokens=16,
             messages=[{"role": "user", "content": "hi"}],
+            **provider_params,
             metadata={"user_id": stamp.key_hash},
             api_key="<API_KEY>",
             extra_body={"user": "request-id", "store": False},

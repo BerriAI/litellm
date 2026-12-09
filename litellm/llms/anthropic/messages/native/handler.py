@@ -7,6 +7,7 @@
 
 import asyncio
 import contextvars
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -116,6 +117,9 @@ _DROP_PATHS: Final = TypeAdapter(list[object])
 _FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
 
 
+_STAMPED_IDENTITY_DROP_PATH: Final = re.compile(r"\.*metadata(?:\.+user_id)?\.*")
+
+
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
     try:
         configured: Final = _DROP_PATHS.validate_python(kwargs.get("additional_drop_params"))
@@ -124,9 +128,7 @@ def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
     paths: Final = tuple(path for path in configured if isinstance(path, str))
     if current_messages_key_hash_stamp() is None:
         return paths
-    return tuple(
-        path for path in paths if tuple(filter(None, path.split("."))) not in {("metadata",), ("metadata", "user_id")}
-    )
+    return tuple(path for path in paths if _STAMPED_IDENTITY_DROP_PATH.fullmatch(path) is None)
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:

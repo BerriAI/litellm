@@ -7978,6 +7978,25 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
     assert (outbound["user"], outbound.get("prompt_cache_key")) == (key_hash, explicit_cache_key or "caller-session")
 
 
+def test_chat_bridge_extra_body_user_cannot_replace_the_key_hash() -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            model="openai/gpt-5.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=128,
+            metadata={"user_id": "authenticated-id"},
+            extra_kwargs={"custom_llm_provider": "openai", "extra_body": {"user": "caller-id", "top_k": 3}},
+        )
+
+    assert (outbound["user"], outbound["extra_body"]) == (
+        "authenticated-id",
+        {"user": "authenticated-id", "top_k": 3},
+    )
+
+
 @pytest.mark.asyncio
 async def test_stamped_messages_keep_private_fields_out_of_proxy_request_snapshot(
     monkeypatch: pytest.MonkeyPatch,
