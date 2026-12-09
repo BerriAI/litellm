@@ -1234,8 +1234,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::off_with_no_database(false, false, StoredConfig::Unused(Some(StoredObjects::default())))]
-    #[case::off_with_a_database_the_gateway_cannot_sign_in_to(true, false, StoredConfig::Unused(None))]
+    #[case::off_with_no_database(
+        false,
+        false,
+        StoredConfig::Unused(Some(StoredObjects::default()))
+    )]
+    #[case::off_with_a_database_the_gateway_cannot_sign_in_to(
+        true,
+        false,
+        StoredConfig::Unused(None)
+    )]
     #[case::on_with_no_database(false, true, StoredConfig::Unread)]
     #[case::on_with_a_database_the_gateway_cannot_sign_in_to(true, true, StoredConfig::Unread)]
     fn without_a_pool_an_unreadable_database_counts_as_holding_what_the_proxy_loads(
