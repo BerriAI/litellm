@@ -247,7 +247,7 @@ def generate_iam_auth_token(
             aws_access_key_id=_non_empty_env("AWS_ACCESS_KEY_ID"),
             aws_secret_access_key=_non_empty_env("AWS_SECRET_ACCESS_KEY"),
             aws_session_token=_non_empty_env("AWS_SESSION_TOKEN"),
-            aws_session_name=_non_empty_env("AWS_SESSION_NAME"),
+            aws_session_name=os.getenv("AWS_SESSION_NAME"),
             aws_profile_name=_non_empty_env("AWS_PROFILE_NAME"),
             aws_role_name=_non_empty_env("AWS_ROLE_NAME", "AWS_ROLE_ARN"),
             aws_web_identity_token=_non_empty_env("AWS_WEB_IDENTITY_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE"),

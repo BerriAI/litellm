@@ -251,9 +251,7 @@ impl AwsAuthConfig {
             region_name: self
                 .region_name
                 .or_else(|| non_empty(env_lookup(AWS_REGION_NAME))),
-            session_name: self
-                .session_name
-                .or_else(|| non_empty(env_lookup(AWS_SESSION_NAME))),
+            session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
             profile_name: self
                 .profile_name
                 .or_else(|| non_empty(env_lookup(AWS_PROFILE_NAME))),
@@ -1693,6 +1691,21 @@ mod tests {
             classify_auth(AwsAuthConfig::default(), &env),
             AwsAuthFlow::DefaultChain
         );
+    }
+
+    #[test]
+    fn blank_ambient_session_name_keeps_the_web_identity_flow() {
+        let env = |key: &str| match key {
+            AWS_WEB_IDENTITY_TOKEN => Some("credential-value".to_owned()),
+            AWS_ROLE_NAME => Some("role".to_owned()),
+            AWS_SESSION_NAME => Some(String::new()),
+            _ => None,
+        };
+
+        assert!(matches!(
+            classify_auth(aws_auth_config(&AwsParams::default(), &env), &env),
+            AwsAuthFlow::WebIdentity { .. }
+        ));
     }
 
     #[test]

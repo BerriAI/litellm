@@ -118,9 +118,12 @@ def _assume_role_params(
             )
 
 
+_AWS_ENV_VARS_KEPT_WHEN_EMPTY: Final = frozenset({"AWS_SESSION_TOKEN", "AWS_SESSION_NAME"})
+
+
 def _ambient_aws_env(env_var: str) -> str | None:
     value: Final = os.getenv(env_var)
-    if env_var == "AWS_SESSION_TOKEN":
+    if env_var in _AWS_ENV_VARS_KEPT_WHEN_EMPTY:
         return value
     return value or None
 
@@ -789,19 +792,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # check env #
             litellm_aws_region_name: Final = get_secret("AWS_REGION_NAME", None)
 
-            if (
-                aws_region_name is None
-                and litellm_aws_region_name is not None
-                and isinstance(litellm_aws_region_name, str)
-            ):
+            if aws_region_name is None and litellm_aws_region_name and isinstance(litellm_aws_region_name, str):
                 aws_region_name = litellm_aws_region_name
 
             standard_aws_region_name: Final = get_secret("AWS_REGION", None)
-            if (
-                aws_region_name is None
-                and standard_aws_region_name is not None
-                and isinstance(standard_aws_region_name, str)
-            ):
+            if aws_region_name is None and standard_aws_region_name and isinstance(standard_aws_region_name, str):
                 aws_region_name = standard_aws_region_name
         if aws_region_name is None:
             try:
@@ -908,11 +903,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # check env #
             litellm_aws_region_name: Final = get_secret("AWS_REGION_NAME", None)
 
-            if litellm_aws_region_name is not None and isinstance(litellm_aws_region_name, str):
+            if litellm_aws_region_name and isinstance(litellm_aws_region_name, str):
                 aws_region_name = litellm_aws_region_name
 
             standard_aws_region_name: Final = get_secret("AWS_REGION", None)
-            if standard_aws_region_name is not None and isinstance(standard_aws_region_name, str):
+            if standard_aws_region_name and isinstance(standard_aws_region_name, str):
                 aws_region_name = standard_aws_region_name
 
             if aws_region_name is None:

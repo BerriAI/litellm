@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import boto3
 import pytest
 from botocore.awsrequest import AWSPreparedRequest, AWSResponse
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 from urllib3.response import HTTPResponse
 
 from litellm.proxy.auth.rds_iam_token import generate_iam_auth_token, init_rds_client
@@ -245,12 +245,18 @@ def test_explicit_credentials_take_precedence_over_the_default_chain(
     assert query["X-Amz-Credential"][0].split("/")[0] == ("EXPLICITKEY" if explicit_credentials else "DEFAULTKEY")
 
 
-def test_blank_environment_credentials_fall_through_to_the_credential_chain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _blank_credentials_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     credentials_file: Final = tmp_path / "credentials"
     credentials_file.write_text("[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n")
-    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ROLE_NAME", "AWS_ROLE_ARN", "AWS_SESSION_NAME", "AWS_WEB_IDENTITY_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE"):
+    for name in (
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ROLE_NAME",
+        "AWS_ROLE_ARN",
+        "AWS_SESSION_NAME",
+        "AWS_WEB_IDENTITY_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE_NAME"):
         monkeypatch.setenv(name, "")
@@ -260,7 +266,24 @@ def test_blank_environment_credentials_fall_through_to_the_credential_chain(
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
 
+
+def test_blank_environment_credentials_fall_through_to_the_credential_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _blank_credentials_environment(tmp_path, monkeypatch)
+
     token: Final = generate_iam_auth_token("db.example.com", "5432", "litellm")
     query: Final = parse_qs(urlsplit(unquote(token)).query)
 
     assert query["X-Amz-Credential"][0].split("/")[0] == "AKIASHAREDFILE"
+
+
+def test_blank_session_name_never_signs_without_the_configured_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _blank_credentials_environment(tmp_path, monkeypatch)
+    monkeypatch.setenv("AWS_ROLE_NAME", "arn:aws:iam::123456789012:role/db-login")
+    monkeypatch.setenv("AWS_SESSION_NAME", "")
+
+    with pytest.raises(ParamValidationError):
+        generate_iam_auth_token("db.example.com", "5432", "litellm")
