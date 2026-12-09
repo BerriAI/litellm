@@ -6245,8 +6245,6 @@ def completion(
         ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None,
         kwargs.get("provider_specific_header", None),
     )
-    headers = kwargs.get("headers", None) or extra_headers
-
     ensure_alternating_roles: Final = cast(  # cast-ok: read from untyped kwargs
         bool | None, kwargs.get("ensure_alternating_roles", None)
     )
@@ -6256,16 +6254,6 @@ def completion(
     assistant_continue_message: Final = cast(  # cast-ok: read from untyped kwargs
         ChatCompletionAssistantMessage | None, kwargs.get("assistant_continue_message", None)
     )
-    headers = {} if headers is None else dict(headers)
-    if extra_headers is not None:
-        headers.update(extra_headers)
-    # Inject proxy auth headers if configured
-    if litellm.proxy_auth is not None:
-        try:
-            proxy_headers: Final = _proxy_auth_headers(litellm.proxy_auth)
-            headers.update(proxy_headers)
-        except Exception as e:
-            verbose_logger.warning("Failed to get proxy auth headers: %s", e)
     num_retries: Final = kwargs.get(
         "num_retries", None
     )  ## alt. param for 'max_retries'. Use this to pass retries w/ instructor.
@@ -6382,6 +6370,17 @@ def completion(
         "web_search_options", web_search_options
     )
     user = template_settings.call_setting("user", user)  # rebind-ok: the template's settings replace the caller's
+    extra_headers = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "extra_headers", extra_headers
+    )
+    headers = {**(kwargs.get("headers", None) or extra_headers or {}), **(extra_headers or {})}
+    # Inject proxy auth headers if configured
+    if litellm.proxy_auth is not None:
+        try:
+            proxy_headers: Final = _proxy_auth_headers(litellm.proxy_auth)
+            headers.update(proxy_headers)
+        except Exception as e:
+            verbose_logger.warning("Failed to get proxy auth headers: %s", e)
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -6466,7 +6465,7 @@ def completion(
             routing_kwargs.get("metadata"), routing_kwargs.get("litellm_metadata")
         )
         chat_params: Final = drop_refused_extra_body_reasoning(
-            {**non_default_params, **template_settings.provider_specific},
+            non_default_params,
             model=model,
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
@@ -6619,7 +6618,9 @@ def completion(
             "top_p": top_p,
             "n": n,
             "stream": dispatch_stream,
-            "stream_options": None if replays_stream else stream_options,
+            "stream_options": None
+            if replays_stream
+            else template_settings.call_setting("stream_options", stream_options),
             "stop": stop,
             "max_tokens": max_tokens,
             "max_completion_tokens": max_completion_tokens,
@@ -6697,7 +6698,7 @@ def completion(
         )
         resolve_timeout: Final = partial(
             CompletionTimeout.resolve,
-            timeout,
+            template_settings.call_setting("timeout", timeout),
             kwargs,
             custom_llm_provider,
             global_timeout=get_configured_request_timeout(),
@@ -6949,7 +6950,13 @@ def completion(
         _azure_detection_model: Final = base_model or model
 
         replay_as_stream: Final = (
-            partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
+            partial(
+                _replayed_stream,
+                logging_obj=logging,
+                stream_options=template_settings.call_setting("stream_options", stream_options),
+            )
+            if replays_stream
+            else None
         )
         if responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api:
             from litellm.completion_extras import responses_api_bridge

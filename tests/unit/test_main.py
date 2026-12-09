@@ -9128,10 +9128,23 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
         ),
-        "one-sentence-with-harassment-unblocked": (
+        "one-sentence-with-a-description": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": 0.25, "description": "Answers in one sentence"}),
+        ),
+        "one-sentence-streaming-its-usage": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"stream_options": {"include_usage": True, "include_obfuscation": False}}),
+        ),
+        "one-sentence-from-a-weather-function": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType(
-                {"safety_settings": ({"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},)}
+                {
+                    "functions": [WEATHER_TOOL["function"]],
+                    "function_call": {"name": "get_weather"},
+                    "timeout": 17.0,
+                    "extra_headers": {"x-prompt-template": "weather"},
+                }
             ),
         ),
     }
@@ -9811,40 +9824,123 @@ async def test_a_chat_call_to_a_responses_model_sends_the_responses_api_fields_i
     assert sent["reasoning"] == {"effort": "low", "summary": "concise"}
 
 
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+def test_completion_leaves_out_the_keys_its_template_sets_that_are_not_request_settings(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = litellm.completion(
+        model="openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-with-a-description",
+        callbacks=[prompt_manager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("temperature"), "description" in sent) == (0.25, False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
 )
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
-async def test_a_chat_call_sends_the_provider_specific_settings_its_template_sets(
+async def test_a_chat_call_sends_the_functions_headers_and_timeout_its_template_sets(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     prompt_manager: type[CustomPromptManagement],
     asynchronous: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post(
-        "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3.8-flash:generateContent"
-    ).respond(
-        json={
-            "candidates": [{"content": {"parts": [{"text": "Blue"}], "role": "model"}, "finishReason": "STOP"}],
-            "usageMetadata": {"promptTokenCount": 28, "candidatesTokenCount": 1, "totalTokenCount": 29},
-        }
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-from-a-weather-function", prompt_manager()
+    )
+
+    request: Final = route.calls.last.request
+    sent: Final = json.loads(request.content)
+    assert sent["functions"] == [WEATHER_TOOL["function"]]
+    assert sent["function_call"] == {"name": "get_weather"}
+    assert request.headers["x-prompt-template"] == "weather"
+    assert request.extensions["timeout"]["read"] == 17.0
+
+
+class _ProxyAuthNamingTheTemplateHeader:
+    def get_auth_headers(self) -> Mapping[str, str]:
+        return {"x-prompt-template": "proxy-auth"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_the_proxy_auth_headers_win_over_the_headers_a_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "proxy_auth", _ProxyAuthNamingTheTemplateHeader())
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-from-a-weather-function", prompt_manager()
+    )
+
+    assert route.calls.last.request.headers["x-prompt-template"] == "proxy-auth"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_streamed_chat_call_sends_the_stream_options_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, content=_chat_completion_sse(), headers={"content-type": "text/event-stream"}
     )
     request: Final[Mapping[str, object]] = MappingProxyType(
         {
-            "model": "gemini/gemini-3.8-flash",
+            "model": "openai/backup",
             "messages": [SKY_QUESTION],
-            "prompt_id": "one-sentence-with-harassment-unblocked",
+            "prompt_id": "one-sentence-streaming-its-usage",
             "callbacks": [prompt_manager()],
             "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "stream": True,
         }
     )
 
-    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+    if asynchronous:
+        _ = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        _ = list(litellm.completion(**request))
 
-    sent: Final = json.loads(route.calls.last.request.content)
-    assert sent["safetySettings"] == [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}]
+    assert json.loads(route.calls.last.request.content)["stream_options"] == {
+        "include_usage": True,
+        "include_obfuscation": False,
+    }
 
 
 @pytest.mark.asyncio
