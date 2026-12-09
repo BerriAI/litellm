@@ -1959,7 +1959,6 @@ def _chat_estimates(llm_router: Router | None, model: str) -> tuple[float | None
     "backend_models",
     [
         ("replicate/meta/llama-3-70b-instruct",),
-        ("watsonx/ibm/granite-3-8b-instruct",),
         ("anthropic/claude-haiku-5-5", "replicate/meta/llama-3-70b-instruct"),
     ],
 )
@@ -1975,7 +1974,11 @@ def test_chat_max_completion_tokens_cannot_lower_the_hold_when_a_deployment_drop
 
 @pytest.mark.parametrize(
     "backend_models",
-    [("openai/gpt-5.6",), ("anthropic/claude-haiku-5-5", "openai/gpt-5.6")],
+    [
+        ("openai/gpt-5.6",),
+        ("watsonx/ibm/granite-3-8b-instruct",),
+        ("anthropic/claude-haiku-5-5", "openai/gpt-5.6"),
+    ],
 )
 def test_chat_max_completion_tokens_lowers_the_hold_when_every_deployment_supports_it(
     backend_models: tuple[str, ...],

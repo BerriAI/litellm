@@ -22,6 +22,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ProxyCredentialMintFailure,
     ReloadUserFailure,
 )
+from litellm.types.proxy.agent_identity import AgentStamp
 
 
 async def lookup_consent_teams(user_id: str) -> tuple[ConsentTeam, ...] | ReloadUserFailure:
@@ -54,6 +55,7 @@ async def mint_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -85,10 +87,9 @@ async def mint_proxy_credential(
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
+    role: Final = effective_user_role(user.user_role).value
     key: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
-        user_info=LiteLLM_UserTable(
-            user_id=user.user_id, user_role=effective_user_role(user.user_role).value, models=user.models
-        ),
+        user_info=LiteLLM_UserTable(user_id=user.user_id, user_role=role, models=user.models),
         team_id=team_id,
         team_alias=selected.team_alias,
         team_models=selected.team_models,
@@ -96,12 +97,14 @@ async def mint_proxy_credential(
         allowed_routes=allowed_routes,
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
+        agent=agent,
     )
     return MintedProxyCredential(
         key=key,
         expires_in=expires_in or CLI_JWT_EXPIRATION_HOURS * 3600,
         user_id=user.user_id,
         team_id=team_id,
+        user_role=role,
     )
 
 
