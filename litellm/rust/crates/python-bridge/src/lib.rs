@@ -90,8 +90,10 @@ mod _rust {
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
     use crate::db_repository::{
-        RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
-        RustBudgetRepository, RustBudgetScopeRepository, RustEndUserRepository,
+        RustAccessGroupRepository, RustAgentIdentityRepository, RustAppCustomerMemberRepository,
+        RustAppCustomerOrganizationRepository, RustAppRepository, RustAuditLogRepository,
+        RustBudgetRepository, RustBudgetScopeRepository, RustCustomerMemberRepository,
+        RustCustomerOrganizationRepository, RustCustomerTeamRepository, RustEndUserRepository,
         RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
         RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
         RustProjectRepository, RustSpendLogRepository, RustTagRepository,
@@ -311,6 +313,12 @@ mod tests {
                 "RustProjectRepository",
                 "RustTagRepository",
                 "RustSpendLogRepository",
+                "RustCustomerOrganizationRepository",
+                "RustCustomerTeamRepository",
+                "RustCustomerMemberRepository",
+                "RustAppRepository",
+                "RustAppCustomerOrganizationRepository",
+                "RustAppCustomerMemberRepository",
                 "trace_encode_error",
                 "bundled_model_cost_map",
                 "ModelCostMap",
