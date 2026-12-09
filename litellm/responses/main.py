@@ -101,6 +101,7 @@ from litellm.responses.utils import (
     ResponsesAPIRequestUtils,
     answered_by_the_chat_bridge,
     native_reasoning,
+    normalize_responses_input_and_extra_body,
     raise_refused_reasoning_fields,
     without_dropped_reasoning_fields,
 )
@@ -1235,6 +1236,19 @@ async def aresponses(
             # Update local_vars with detected provider (fixes #19782)
             local_vars["custom_llm_provider"] = custom_llm_provider
 
+        normalized_async_extra_body: Final = normalize_responses_input_and_extra_body(
+            input=input,
+            instructions=instructions,
+            extra_body=extra_body,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+        )
+        input, instructions, normalized_eb = normalized_async_extra_body  # rebind-ok: promote extra_body overrides
+        extra_body = dict(normalized_eb) if normalized_eb is not None else None  # rebind-ok: promote extra_body
+        local_vars["input"] = input
+        local_vars["instructions"] = instructions
+        local_vars["extra_body"] = extra_body
+
         #########################################################
         # ASYNC PROMPT MANAGEMENT
         # Run the async hook here so async-only prompt loggers are honoured.
@@ -1882,6 +1896,19 @@ def responses(
                 ),
             )
             local_vars["custom_llm_provider"] = custom_llm_provider
+
+        normalized_sync_extra_body: Final = normalize_responses_input_and_extra_body(
+            input=input,
+            instructions=instructions,
+            extra_body=extra_body,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+        )
+        input, instructions, normalized_sync_eb = normalized_sync_extra_body  # rebind-ok: promote extra_body
+        extra_body = dict(normalized_sync_eb) if normalized_sync_eb is not None else None  # rebind-ok: promote
+        local_vars["input"] = input
+        local_vars["instructions"] = instructions
+        local_vars["extra_body"] = extra_body
 
         request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: kwargs is the untyped request dict
         use_chat_completions_api = (

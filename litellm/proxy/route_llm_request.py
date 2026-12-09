@@ -365,6 +365,7 @@ class BodyParamShape:
 
 _ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
 _REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+_JSON_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
 _RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
 
@@ -372,7 +373,7 @@ BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = 
     {
         "acompletion": MappingProxyType({"messages": _ARRAY}),
         "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
-        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "extra_body": _JSON_OBJECT}),
     }
 )
 

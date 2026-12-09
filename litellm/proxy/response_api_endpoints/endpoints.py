@@ -118,7 +118,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
 )
-from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
+from litellm.proxy.route_llm_request import raise_if_body_param_mistyped, raise_if_required_body_param_missing
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
@@ -139,6 +139,7 @@ from litellm.responses.streaming_iterator import (
     spawn_logging_task,
     turn_refusal_frame,
 )
+from litellm.responses.utils import normalize_responses_request_extra_body
 from litellm.router import Router
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -2477,10 +2478,19 @@ def _responses_ws_frame_guard(
         )
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
-            await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            normalized_turn_data: Final = normalize_responses_request_extra_body(turn_data)
+            raise_if_body_param_mistyped("aresponses", normalized_turn_data)
+            await refuse_s3_media(
+                {
+                    **{key: value for key, value in frame_obj.items() if key != "extra_body"},
+                    **normalized_turn_data,
+                    "model": model,
+                },
+                user_api_key_dict,
+            )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
-                **turn_data,
+                **normalized_turn_data,
                 metadata_key: await _metadata_with_frame_guardrails(
                     bucket, selection_sources, model, metadata_key, user_api_key_dict
                 ),

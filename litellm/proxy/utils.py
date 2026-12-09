@@ -4078,6 +4078,21 @@ class ProxyLogging:
         if data is None:
             return None
 
+        if call_type == "aresponses":
+            from litellm.proxy.route_llm_request import raise_if_body_param_mistyped
+            from litellm.responses.utils import normalize_responses_request_extra_body
+
+            normalized_data: Final = (  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook data is untyped
+                normalize_responses_request_extra_body(
+                    data  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook data is untyped
+                )
+            )
+            raise_if_body_param_mistyped(
+                call_type,
+                cast("Mapping[str, object]", normalized_data),  # cast-ok: untyped request body
+            )
+            data = normalized_data  # rebind-ok: normalize Responses extra_body  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook data is untyped
+
         from litellm.proxy.guardrails.guardrail_helpers import (
             reject_unregistered_guardrails_enabled,
             reject_unregistered_request_guardrails,

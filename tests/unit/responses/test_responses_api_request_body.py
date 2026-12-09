@@ -1824,3 +1824,33 @@ async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_att
     assert refused_relay_calls == 0
     assert outcome is relay.return_value
     assert relay.call_args.kwargs["user_api_key_dict"] is None
+
+
+@pytest.mark.asyncio
+async def test_responses_normalizes_extra_body_input_and_rejects_non_object_extra_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_extra_body_norm", "gpt-4o"))
+    )
+
+    litellm.responses(
+        model="openai/gpt-4o",
+        input="benign",
+        api_key="test-key-placeholder",
+        extra_body={"input": "override-input", "instructions": "override-instructions", "store": False},
+    )
+
+    assert route.call_count == 1
+    sent_body = json.loads(route.calls[0].request.content)
+    assert sent_body["input"] == "override-input"
+    assert sent_body["instructions"] == "override-instructions"
+    assert sent_body["store"] is False
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body'"):
+        await litellm.aresponses(
+            model="openai/gpt-4o",
+            input="benign",
+            api_key="test-key-placeholder",
+            extra_body=["not", "an", "object"],  # pyright: ignore[reportArgumentType]  # invalid wire type under test
+        )

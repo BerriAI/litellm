@@ -3752,6 +3752,116 @@ class TestResponsesWSFirstFrameModelAuth:
         assert sent["extra_body"] == {"tools": [weather]}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_promotes_extra_body_input_and_instructions_before_guardrails(self, nested: bool):
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+
+        seen_data: list[dict[str, object]] = []
+
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+            seen_data.append(dict(data))
+            return {**data, "input": f"masked:{data['input']}"}
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=pre_call_hook)
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock(), proxy_logging_obj, MagicMock()
+        )
+        body = {
+            "input": "benign",
+            "extra_body": {"input": "secret", "instructions": "hidden", "temperature": 0.3},
+        }
+        frame = {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+
+        guarded = json.loads((await guard(json.dumps(frame))).frame)
+
+        assert seen_data[0]["input"] == "secret"
+        assert seen_data[0]["instructions"] == "hidden"
+        assert seen_data[0]["extra_body"] == {"temperature": 0.3}
+        sent = guarded["response"] if nested else guarded
+        assert sent["input"] == "masked:secret"
+        assert sent["instructions"] == "hidden"
+        assert sent["extra_body"] == {"temperature": 0.3}
+
+    @pytest.mark.asyncio
+    async def test_frame_guard_rejects_non_object_extra_body(self):
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock(), pre_call_hook=AsyncMock())
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock(), proxy_logging_obj, MagicMock()
+        )
+        frame = {"type": "response.create", "input": "benign", "extra_body": ["not", "an", "object"]}
+
+        with pytest.raises(ResponsesWsFrameRejection) as exc_info:
+            await guard(json.dumps(frame))
+
+        assert exc_info.value.status_code == 400
+        assert "extra_body" in str(exc_info.value)
+        proxy_logging_obj.pre_call_hook.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pre_call_hook_blocks_and_masks_responses_extra_body_input(self):
+        from fastapi import HTTPException
+        from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter import ContentFilterGuardrail
+        from litellm.proxy.utils import ProxyLogging
+        from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+        guardrail = ContentFilterGuardrail(
+            guardrail_name="content-filter",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            blocked_words=[
+                BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK),
+                BlockedWord(keyword="secret_token_xyz", action=ContentFilterAction.MASK),
+            ],
+        )
+        proxy_logging_obj = ProxyLogging(user_api_key_cache=MagicMock())
+        user_api_key_dict = _key()
+
+        with _guardrails_on(guardrail):
+            with pytest.raises(HTTPException) as blocked_exc:
+                await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    data={
+                        "model": "gpt-4o-mini",
+                        "input": "harmless",
+                        "extra_body": {"input": "contains forbidden_phrase"},
+                    },
+                    call_type="aresponses",
+                    guardrails_only=True,
+                )
+            assert blocked_exc.value.status_code == 400
+
+            with pytest.raises(HTTPException) as blocked_instructions_exc:
+                await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    data={
+                        "model": "gpt-4o-mini",
+                        "input": "harmless",
+                        "extra_body": {"instructions": "contains forbidden_phrase"},
+                    },
+                    call_type="aresponses",
+                    guardrails_only=True,
+                )
+            assert blocked_instructions_exc.value.status_code == 400
+
+            masked = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data={
+                    "model": "gpt-4o-mini",
+                    "input": "harmless",
+                    "extra_body": {"input": "my secret_token_xyz here", "temperature": 0.2},
+                },
+                call_type="aresponses",
+                guardrails_only=True,
+            )
+            assert masked is not None
+            assert "secret_token_xyz" not in str(masked["input"])
+            assert masked["extra_body"] == {"temperature": 0.2}
+
+    @pytest.mark.asyncio
     async def test_frame_guard_strips_the_proxy_owned_metadata_keys_a_client_sends(self):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 

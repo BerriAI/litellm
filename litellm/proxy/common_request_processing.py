@@ -250,6 +250,7 @@ from litellm.responses.streaming_iterator import (
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
 )
+from litellm.responses.utils import normalize_responses_request_extra_body
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
@@ -3809,6 +3810,8 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        if route_type == "aresponses":
+            self.data = normalize_responses_request_extra_body(self.data)
         raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured

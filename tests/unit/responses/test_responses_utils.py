@@ -161,9 +161,7 @@ class TestResponsesAPIRequestUtils:
         result: Final[dict[str, object]] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
             model="gpt-5",
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
-            response_api_optional_params=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
-                dict(sent)
-            ),
+            response_api_optional_params=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(sent)),
         )
 
         assert result == {
@@ -837,14 +835,17 @@ def test_responses_extra_body_reaches_the_chat_completions_request_of_the_bridge
                 "object": "chat.completion",
                 "created": 1677652288,
                 "model": "gpt-4o",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
             },
         )
     )
 
     with patch.object(
-        import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
+        import_module("litellm.responses.main").ProviderConfigManager,
+        "get_provider_responses_api_config",
         return_value=None,
     ):
         litellm.responses(
@@ -869,11 +870,13 @@ def test_responses_maps_reasoning_effort_from_litellm_params_to_reasoning():
     """
     with (
         patch.object(
-            import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
+            import_module("litellm.responses.main").ProviderConfigManager,
+            "get_provider_responses_api_config",
             return_value=None,
         ),
         patch.object(
-            import_module("litellm.responses.main").litellm_completion_transformation_handler, "response_api_handler",
+            import_module("litellm.responses.main").litellm_completion_transformation_handler,
+            "response_api_handler",
         ) as mock_handler,
     ):
         mock_handler.return_value = MagicMock()
@@ -988,16 +991,14 @@ class TestResponsesInputToChatMessages:
         assert ResponsesAPIRequestUtils.responses_input_to_chat_messages(None) == []
 
     def test_str_input_becomes_user_message(self):
-        assert ResponsesAPIRequestUtils.responses_input_to_chat_messages("hi") == [
-            {"role": "user", "content": "hi"}
-        ]
+        assert ResponsesAPIRequestUtils.responses_input_to_chat_messages("hi") == [{"role": "user", "content": "hi"}]
 
     def test_list_input_keeps_only_role_items(self):
         reasoning_item = {"type": "reasoning", "id": "rs_1", "summary": []}
         user_message = {"role": "user", "content": "hi"}
-        assert ResponsesAPIRequestUtils.responses_input_to_chat_messages(
-            [reasoning_item, user_message, "stray"]
-        ) == [user_message]
+        assert ResponsesAPIRequestUtils.responses_input_to_chat_messages([reasoning_item, user_message, "stray"]) == [
+            user_message
+        ]
 
 
 class TestMergeProviderSpecificHeaders:
@@ -1031,9 +1032,12 @@ class TestMergeProviderSpecificHeaders:
         assert merged == {"Authorization": "Bearer chatgpt-token"}
 
     def test_no_scoped_headers_returns_extra_headers_unchanged(self):
-        assert ResponsesAPIRequestUtils.merge_provider_specific_headers(
-            extra_headers=None, provider_specific_header=None, custom_llm_provider="chatgpt"
-        ) is None
+        assert (
+            ResponsesAPIRequestUtils.merge_provider_specific_headers(
+                extra_headers=None, provider_specific_header=None, custom_llm_provider="chatgpt"
+            )
+            is None
+        )
 
 
 def test_responses_object_bills_an_explicit_cache_hit_at_the_explicit_rate():
@@ -1076,6 +1080,7 @@ def test_responses_object_bills_an_explicit_cache_hit_at_the_explicit_rate():
         else:
             litellm.model_cost[model] = previous_row
         publish(litellm.model_cost)
+
 
 @pytest.mark.parametrize(
     "response_id, held",
@@ -1120,3 +1125,64 @@ def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_sto
     response_id: str, held: bool
 ) -> None:
     assert held_by_a_provider(response_id) is held
+
+
+def test_normalize_responses_request_extra_body_promotes_input_and_instructions_without_mutating_caller() -> None:
+    from litellm.responses.utils import normalize_responses_request_extra_body
+
+    extra_body = {"input": "override", "instructions": "system override", "temperature": 0.2}
+    original = {"model": "gpt-4o", "input": "benign", "extra_body": extra_body}
+
+    normalized = normalize_responses_request_extra_body(original)
+
+    assert normalized == {
+        "model": "gpt-4o",
+        "input": "override",
+        "instructions": "system override",
+        "extra_body": {"temperature": 0.2},
+    }
+    assert original == {
+        "model": "gpt-4o",
+        "input": "benign",
+        "extra_body": {"input": "override", "instructions": "system override", "temperature": 0.2},
+    }
+
+
+def test_normalize_responses_request_extra_body_drops_empty_extra_body_and_preserves_identity_on_noop() -> None:
+    from litellm.responses.utils import normalize_responses_request_extra_body
+
+    only_promoted = {"model": "gpt-4o", "input": "benign", "extra_body": {"input": "override"}}
+    assert normalize_responses_request_extra_body(only_promoted) == {"model": "gpt-4o", "input": "override"}
+
+    noop = {"model": "gpt-4o", "input": "benign", "extra_body": {"temperature": 0.2}}
+    assert normalize_responses_request_extra_body(noop) is noop
+
+
+@pytest.mark.parametrize("bad_extra_body", [["not", "an", "object"], "raw-string", 42])
+def test_normalize_responses_input_and_extra_body_rejects_non_mapping_extra_body(bad_extra_body: object) -> None:
+    from litellm.responses.utils import normalize_responses_input_and_extra_body
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body'"):
+        normalize_responses_input_and_extra_body(
+            input="benign",
+            instructions=None,
+            extra_body=bad_extra_body,
+            model="gpt-4o",
+            custom_llm_provider="openai",
+        )
+
+
+def test_normalize_responses_input_and_extra_body_promotes_fields_and_keeps_other_keys() -> None:
+    from litellm.responses.utils import normalize_responses_input_and_extra_body
+
+    effective_input, effective_instructions, remaining = normalize_responses_input_and_extra_body(
+        input="benign",
+        instructions="top",
+        extra_body={"input": "override", "instructions": "nested", "store": False},
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+
+    assert effective_input == "override"
+    assert effective_instructions == "nested"
+    assert remaining == {"store": False}
