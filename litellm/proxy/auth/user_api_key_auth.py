@@ -122,6 +122,7 @@ from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
+    enforce_request_key_ip_allowlist,
     fallback_target_model_name,
     get_end_user_id_from_request_body,
     get_model_from_request,
@@ -1605,6 +1606,7 @@ async def user_api_key_auth_websocket_for_model(
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
+        "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
     for key in ("root_path", "app_root_path"):
@@ -2879,6 +2881,9 @@ async def run_centralized_common_checks(
     # authn is enabled (JWT, OAuth2, OAuth2-proxy), authz must run.
     if not force_virtual_key_checks and is_no_auth_dev_mode(master_key, general_settings):
         return
+
+    if not sub_call:
+        enforce_request_key_ip_allowlist(user_api_key_auth_obj.allowed_ips, request)
 
     if (
         not force_virtual_key_checks
