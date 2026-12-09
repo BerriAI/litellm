@@ -1440,8 +1440,10 @@ async def test_converse_retry_drops_thinking_only_turn_and_keeps_tool_use_blocks
     retry_messages: Final = seen[1][0]["messages"]
     assert not _body_has_reasoning(seen[1][0])
     assert all(len(msg["content"]) > 0 for msg in retry_messages)
+    assert [msg["role"] for msg in retry_messages] == ["user", "assistant", "user"]
     assert any("toolUse" in block for block in retry_messages[1]["content"])
-    assert len(retry_messages) == 4
+    assert any("toolResult" in block for block in retry_messages[2]["content"])
+    assert {"text": "Summarize."} in retry_messages[2]["content"]
 
 
 @pytest.mark.asyncio

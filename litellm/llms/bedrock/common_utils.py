@@ -1886,14 +1886,40 @@ def _converse_message_without_reasoning(message: object) -> tuple[object, bool] 
     return ({**mapped, "content": kept}, True)
 
 
+def _merge_converse_message_pair(
+    accumulated: tuple[object, ...],
+    message: object,
+) -> tuple[object, ...]:
+    if not accumulated:
+        return (message,)
+    previous_map: Final = validated_object_mapping(accumulated[-1])
+    current_map: Final = validated_object_mapping(message)
+    if previous_map is None or current_map is None:
+        return (*accumulated, message)
+    previous_role: Final = previous_map.get("role")
+    if not isinstance(previous_role, str) or previous_role != current_map.get("role"):
+        return (*accumulated, message)
+    previous_content: Final = _as_object_tuple(previous_map.get("content"))
+    current_content: Final = _as_object_tuple(current_map.get("content"))
+    if previous_content is None or current_content is None:
+        return (*accumulated, message)
+    merged: Final = {**previous_map, "content": (*previous_content, *current_content)}
+    return (*accumulated[:-1], merged)
+
+
 def _converse_messages_without_reasoning(messages: object) -> tuple[tuple[object, ...], bool] | None:
     items: Final = _as_object_tuple(messages)
     if items is None:
         return None
     transformed: Final = tuple(_converse_message_without_reasoning(message) for message in items)
     kept: Final = tuple(entry[0] for entry in transformed if entry is not None)
-    changed: Final = any(entry is None or entry[1] for entry in transformed)
-    return (kept, changed) if kept else None
+    dropped: Final = any(entry is None for entry in transformed)
+    changed: Final = dropped or any(entry[1] for entry in transformed if entry is not None)
+    if not kept:
+        return None
+    initial: Final[tuple[object, ...]] = ()
+    normalized: Final = functools.reduce(_merge_converse_message_pair, kept, initial) if dropped else kept
+    return (normalized, changed)
 
 
 def _is_thinking_opt_out(thinking: object) -> bool:
