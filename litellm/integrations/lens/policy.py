@@ -106,7 +106,11 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     if auth is not None:
         return lens_policy_for_auth(auth)
     policy: Final = params.get(LENS_LOGGING_POLICY_PARAM)
-    return policy if isinstance(policy, LensLoggingPolicy) else _unowned_policy()
+    if isinstance(policy, LensLoggingPolicy):
+        return policy
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    metadata_policy: Final = metadata.get(LENS_LOGGING_POLICY_PARAM)
+    return metadata_policy if isinstance(metadata_policy, LensLoggingPolicy) else _unowned_policy()
 
 
 def _unowned_policy() -> LensLoggingPolicy:
