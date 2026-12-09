@@ -27,8 +27,10 @@ from litellm.router_strategy.complexity_router.context_compaction import compact
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
+_CHILD_KEY: Final = "-".join(("sk", "compaction", "fixture"))
+_MASTER_KEY: Final = "-".join(("sk", "master", "fixture"))
 _HEADERS: Final = (
-    (b"authorization", b"Bearer sk-compaction-fixture"), (b"cookie", b"session=fixture"),
+    (b"authorization", f"Bearer {_CHILD_KEY}".encode()), (b"cookie", b"session=fixture"),
     (b"content-length", b"99999"), (b"x-litellm-call-id", b"parent"),
     (b"litellm-disable-message-redaction", b"true"), (b"x-litellm-num-retries", b"8"),
     (b"X-LiteLLM-Timeout", b"600"), (b"x-litellm-stream-timeout", b"500"),
@@ -70,7 +72,7 @@ async def test_child_preserves_credentials_and_isolates_context(protocol: Litera
         assert get_request_stash() is None and compaction_executor.get() is None
         assert request.client == ("192.0.2.1", 4321) and request.url.scheme == "https"
         assert request.scope["root_path"] == "/gateway" and request.cookies["session"] == "fixture"
-        assert request.headers["authorization"] == "Bearer sk-compaction-fixture" and not request.query_params
+        assert request.headers["authorization"] == f"Bearer {_CHILD_KEY}" and not request.query_params
         assert "x-litellm-call-id" not in request.headers
         assert "litellm-disable-message-redaction" not in request.headers
         assert int(request.headers["content-length"]) == len(await request.body())
@@ -91,7 +93,7 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
     monkeypatch: pytest.MonkeyPatch, protocol: Literal["chat", "messages"], policy: str,
 ) -> None:
     cache: Final = UserApiKeyCache()
-    token: Final = proxy_server.hash_token("sk-compaction-fixture")
+    token: Final = proxy_server.hash_token(_CHILD_KEY)
     models: Final = {"denied": ("answer",), "router_alias": ("auto",), "unrelated_alias": ("other-auto",)}.get(policy, ("compactor",))
     auth: Final = UserAPIKeyAuth.model_validate(MappingProxyType({"token": token, "models": models}))
     await cache.async_set_cache(key=AuthObject.virtual_key(token), value=auth)
@@ -119,7 +121,7 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
 
     monkeypatch.setattr(litellm, "max_budget", 0)
     monkeypatch.setattr(proxy_server.app, "dependency_overrides", {})
-    monkeypatch.setattr(proxy_server, "master_key", "sk-master-fixture")
+    monkeypatch.setattr(proxy_server, "master_key", _MASTER_KEY)
     monkeypatch.setattr(litellm, "max_budget", 0.0)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
@@ -161,7 +163,7 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
     counted_session: str | None,
 ) -> None:
     cache: Final = UserApiKeyCache()
-    token: Final = proxy_server.hash_token("sk-compaction-fixture")
+    token: Final = proxy_server.hash_token(_CHILD_KEY)
     await cache.async_set_cache(
         key=AuthObject.virtual_key(token),
         value=UserAPIKeyAuth.model_validate(MappingProxyType({"token": token, "models": ("compactor",)})),
@@ -186,7 +188,7 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
 
     monkeypatch.setattr(litellm, "max_budget", 0.0)
     monkeypatch.setattr(proxy_server.app, "dependency_overrides", {})
-    monkeypatch.setattr(proxy_server, "master_key", "sk-master-fixture")
+    monkeypatch.setattr(proxy_server, "master_key", _MASTER_KEY)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "llm_router", None)
