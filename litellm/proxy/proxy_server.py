@@ -93,6 +93,7 @@ from litellm.constants import (
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
     LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     LITELLM_SETTINGS_SAFE_DB_OVERRIDES,
     LITELLM_UI_ALLOW_HEADERS,
     LITELLM_UI_SESSION_DURATION,
@@ -123,6 +124,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
@@ -133,6 +135,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.litellm_core_utils.token_counter import (
     UnsupportedContentTypeError,
+    chat_template_tool_choice_count,
     deployment_openai_model,
     offload_token_count,
     sends_function_tools,
@@ -402,12 +405,14 @@ from litellm.constants import (
     WEEKLY_SPEND_REPORT_JOB_ID,
     XAI_API_BASE,
 )
-from litellm.exceptions import RejectedRequestError
+from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
+from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
+from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
 from litellm.integrations.otel.runtime import background_job_span, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
@@ -551,6 +556,8 @@ from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
 from litellm.proxy.caching_routes import router as caching_router
+from litellm.proxy.chat_endpoints import CHAT_PREFIX, require_new_chat_ui
+from litellm.proxy.chat_endpoints import router as chat_router
 from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # legacy module exports
     KNOWN_PROXY_ROUTES,
     ProxyBaseLLMRequestProcessing,
@@ -645,14 +652,17 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
-    headers_with_litellm_call_id,
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    relayable_headers,
     route_failure_proxy_exception,
+    sendable_headers,
+    under_caller_headers,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -732,6 +742,8 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
+    db_write_never_sent,
+    db_write_refused,
 )
 from litellm.proxy.db.gateway_request_tracking import (
     GatewayRequestAccumulator,
@@ -1741,6 +1753,11 @@ async def _install_rust_spend_log_writer(resources: AsyncExitStack, database: da
         resources.push_async_callback(uninstall_rust_spend_log_writer, database.prisma)
 
 
+def _bind_lens_callback_loop(resources: AsyncExitStack, loop: asyncio.AbstractEventLoop) -> None:
+    app.state.lens_callback_loop = loop
+    resources.callback(delattr, app.state, "lens_callback_loop")
+
+
 def _forget_prisma_client() -> None:
     global prisma_client  # noqa: PLW0603  # routes still read this global until they move to DatabaseDep
     prisma_client = None  # rebind-ok: a closed client must not survive into the next lifespan entry
@@ -1804,6 +1821,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     init_verbose_loggers()
 
     running_loop: Final = asyncio.get_running_loop()
+    _bind_lens_callback_loop(resources, running_loop)
     if isinstance(running_loop, asyncio.BaseEventLoop) and running_loop.get_debug():
         log_slow_gc_passes(threshold_seconds=running_loop.slow_callback_duration, log=verbose_proxy_logger.warning)
 
@@ -1879,6 +1897,13 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             if decoded_worker_config is not None:
                 await initialize_from_worker_config(decoded_worker_config)
 
+    if LensController.is_lens_setup():
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
+            global_mcp_server_manager,
+        )
+
+        resources.enter_context(global_mcp_server_manager.lens_server())
+
     settings: Final = general_settings_view()
     enforce_fips_mode(settings)
     if configure_pool_budget_from_settings.get() and prisma_client is None:
@@ -1924,6 +1949,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
 
     database: Final = existing_database or await _own_database(resources, prisma_client)
+    if get_secret_bool("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", False) is not True:
+        await database_runtime.refuse_unreachable(
+            database, raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception
+        )
     await _install_rust_spend_log_writer(resources, database)
 
     await migrate_if_requested(
@@ -2596,7 +2625,7 @@ class UserAPIKeyCacheTTLEnum(enum.Enum):
 async def openai_exception_handler(request: Request, exc: ProxyException):
     # NOTE: DO NOT MODIFY THIS, its crucial to map to Openai exceptions
     log_model_access_denial(exc)
-    headers: Final = exc.headers
+    headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
     error_dict: Final = with_call_id(
@@ -2622,30 +2651,35 @@ async def aws_error_type_exception_handler(request: Request, exc: AwsErrorTypePr
     return JSONResponse(
         status_code=response.status_code,
         content={"message": exc.error.message, **JSON_OBJECT.validate_json(bytes(response.body))},
-        headers={**exc.error.headers, AWS_ERROR_TYPE_HEADER: exc.aws_error_type},
+        headers=under_caller_headers(sendable_headers(exc.error.headers), {AWS_ERROR_TYPE_HEADER: exc.aws_error_type}),
     )
 
 
 @app.exception_handler(StarletteHTTPException)
 async def otlp_http_exception_handler(connection: Request | WebSocket, exc: StarletteHTTPException) -> Response | None:
+    headers: Final = (
+        sendable_headers(exc.headers or {})
+        if isinstance(exc, ProxyHeadersHTTPException)
+        else relayable_headers(exc.headers or {})
+    )
     if isinstance(connection, WebSocket):
-        return await _websocket_http_exception_response(connection, exc)
-    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, exc.headers)
+        return await _websocket_http_exception_response(connection, exc, headers)
+    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, headers)
     if response is not None:
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(
-            proxy_exception_from_http_exception(exc, dict(exc.headers or {})), connection
-        )
-    return await http_exception_handler(connection, exc)
+        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
+    return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 
-async def _websocket_http_exception_response(websocket: WebSocket, exc: StarletteHTTPException) -> Response | None:
+async def _websocket_http_exception_response(
+    websocket: WebSocket, exc: StarletteHTTPException, headers: Mapping[str, str]
+) -> Response | None:
     state: Final = websocket.application_state
     match state:
         case WebSocketState.CONNECTING:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
         case WebSocketState.CONNECTED:
             await websocket.close(code=_websocket_close_code(exc.status_code))
             return None
@@ -3233,6 +3267,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
         ("POST", "/skill-hub/skills/upload"): 11,
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,
         ("PUT", "/skill-hub/submissions/{submission_id}/upload"): 11,
+        ("POST", "/antigravity/code-assist/v1internal:{method}"): 16,
     }
 )
 
@@ -5516,6 +5551,52 @@ def resolve_classifier_plugin(
     return resolved
 
 
+def _exception_reason(error: Exception) -> str:
+    message: Final = str(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def _db_write_not_applied(error: Exception) -> bool:
+    return db_write_never_sent(error) or db_write_refused(error)
+
+
+def _db_failure_status(error: Exception) -> int:
+    return 503 if PrismaDBExceptionHandler.is_database_outage_in_chain(error) else 500
+
+
+def _logged_db_failure(log_message: str, detail: str, error: Exception) -> HTTPException:
+    verbose_proxy_logger.exception("%s: %s", log_message, detail)
+    return HTTPException(status_code=_db_failure_status(error), detail=detail)
+
+
+def _reload_not_saved_detail(job: str, error: Exception, workers_outcome: str) -> str:
+    return (
+        f"The {job} reload was not saved to the database ({_exception_reason(error)}). "
+        f"{workers_outcome} Trying again is safe."
+    )
+
+
+def _beta_reload_not_saved_detail(error: Exception) -> str:
+    return _reload_not_saved_detail(
+        "anthropic beta headers",
+        error,
+        "The proxy worker that handled this request reloaded its beta headers configuration, and other workers and "
+        "pods keep their current one.",
+    )
+
+
+def _schedule_write_failure(job: str, action: Literal["schedule", "cancel"], error: Exception) -> HTTPException:
+    outcome: Final = "saved" if action == "schedule" else "cancelled"
+    detail: Final = (
+        f"The {job} reload schedule was not {outcome} ({_exception_reason(error)}). "
+        "Nothing changed, and trying again is safe."
+        if _db_write_not_applied(error)
+        else f"Could not confirm that the {job} reload schedule was {outcome} ({_exception_reason(error)}). "
+        "The change may still apply if the database write completes, and trying again is safe."
+    )
+    return _logged_db_failure(f"Failed to {action} {job} reload", detail, error)
+
+
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
     """
     Translate stored web search interception settings into handler kwargs.
@@ -5585,7 +5666,8 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object]) -> None:
+    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+        self.custom_guardrail_classes: Final = custom_guardrail_classes
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5599,9 +5681,14 @@ class _ConfigWithBaseline(dict[str, object]):
         self._baseline = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
 
 
+def _local_guardrail_classes(config: object) -> tuple[str, ...]:
+    return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
 _SETTINGS_MAPPING: Final = TypeAdapter(dict[str, SettingsJsonValue])
 _SETTINGS_LIST: Final = TypeAdapter(list[SettingsJsonValue])
+_GUARDRAIL_CLASS_LIST: Final = TypeAdapter(tuple[str, ...])
 _ENDPOINT_DICTS: Final = TypeAdapter(list[dict[str, object]])
 
 
@@ -5696,12 +5783,12 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
     return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
 
 
-def _reject_required_customer_headers_update(fields: Iterable[str]) -> None:
-    if REQUIRED_CUSTOMER_HEADERS_SETTING in fields:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "general_settings.required_customer_headers can only be set in the YAML config file."},
-        )
+def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
+    for name in fields:
+        if name in (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns"):
+            raise HTTPException(
+                status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
+            )
 
 
 def _bind_general_settings_store(settings: SettingsStore) -> None:
@@ -5875,6 +5962,7 @@ class ProxyConfig:
     """
 
     def __init__(self) -> None:
+        self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.config: Mapping[str, object] = MappingProxyType({})
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -5926,6 +6014,12 @@ class ProxyConfig:
         yaml_settings: Final = as_str_mapping(config.get("general_settings"))
         if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
             REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+        self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
+            (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
+        )
+
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
@@ -5965,7 +6059,7 @@ class ProxyConfig:
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
-    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict:
+    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict[str, object]:
         """
         Given a config file path, load the config from the file.
         Args:
@@ -6137,7 +6231,7 @@ class ProxyConfig:
     def reject_config_owned_writes(self, *, section_name: str, changed_keys: Mapping[str, JsonValue]) -> None:
         """Refuse a write to a setting the config file owns, rather than storing a value that never applies."""
         if section_name == "general_settings":
-            _reject_required_customer_headers_update(changed_keys)
+            _reject_yaml_only_general_settings_update(changed_keys)
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is None:
             return
@@ -6554,6 +6648,11 @@ class ProxyConfig:
 
             config = await self._get_config_from_file(config_file_path=config_file_path)
 
+        custom_guardrail_classes: Final = (
+            _GUARDRAIL_CLASS_LIST.validate_python(config.get("custom_guardrail_classes", ()))
+            if bucket_name is None
+            else ()
+        )
         self._load_yaml_settings_stores(config)
 
         ## UPDATE CONFIG WITH DB
@@ -6585,7 +6684,7 @@ class ProxyConfig:
 
         self.update_config_state(config=config)
 
-        return _ConfigWithBaseline(config)
+        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -7571,6 +7670,10 @@ class ProxyConfig:
 
         if redis_usage_cache is not None and router.health().store.redis_cache is None:
             router.apply(ChangeSet(redis_cache=redis_usage_cache))
+
+        from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+        IN_MEMORY_GUARDRAIL_HANDLER.register_mounted_classes(_local_guardrail_classes(config), config_file_path)
 
         # Guardrail settings
         guardrails_v2: list[dict] | None = None
@@ -9591,7 +9694,7 @@ class ProxyConfig:
                 guardrails_in_db: Final[list[Guardrail]] = await GuardrailRegistry.get_all_guardrails_from_db(
                     prisma_client=prisma_client
                 )
-                verbose_proxy_logger.debug("guardrails from the DB %s", str(guardrails_in_db))
+                verbose_proxy_logger.debug("Loaded %d guardrails from the DB", len(guardrails_in_db))
                 db_guardrail_ids: Final[set[str]] = set()
                 for guardrail in guardrails_in_db:
                     guardrail_id = guardrail.get("guardrail_id")
@@ -9640,6 +9743,14 @@ class ProxyConfig:
             verbose_proxy_logger.debug("Successfully synced policies and attachments from DB")
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:_init_policies_in_db - %s", e)
+
+    async def reload_guardrails_and_policies_from_db(self) -> None:
+        if prisma_client is None:
+            return
+        if self._should_load_db_object(object_type="guardrails"):
+            await self._init_guardrails_in_db(prisma_client=prisma_client)
+        if self._should_load_db_object(object_type="policies"):
+            await self._init_policies_in_db(prisma_client=prisma_client)
 
     async def _init_tool_policy_in_db(self, prisma_client: PrismaClient):
         """
@@ -10223,9 +10334,17 @@ def _restamp_streaming_chunk_model(
     model_mismatch_logged: bool,
     fallback_was_attempted: bool = False,
     fallback_model_from_metadata: str | None = None,
+    response_model_settings: Mapping[str, object] | None = None,
 ) -> tuple[object, bool]:
-    if should_return_raw_model_name(request_data):
-        return chunk, model_mismatch_logged
+    if should_return_raw_model_name(request_data, response_model_settings):
+        strips_recorded_prefix: Final = (
+            response_model_settings is not None and response_model_settings.get("return_raw_model_name") is True
+        )
+        return (
+            _without_recorded_model_prefix(chunk, request_data.get("litellm_logging_obj"))
+            if strips_recorded_prefix
+            else chunk
+        ), model_mismatch_logged
 
     target_model: Final = fallback_model_from_metadata if fallback_was_attempted else requested_model_from_client
     # Always return the client-requested model name (not provider-prefixed internal identifiers)
@@ -10296,6 +10415,25 @@ def _restamp_streaming_chunk_model(
         )
 
     return restamped_chunk, model_mismatch_logged
+
+
+def _without_recorded_model_prefix(chunk: object, logging_obj: object) -> object:
+    if not isinstance(chunk, BaseModel):
+        return chunk
+    nested_response: Final = _nested_response_of(chunk)
+    model_carrier: Final = chunk if nested_response is None else nested_response
+    prefix: Final = get_hidden_params_dict(model_carrier).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    model: Final = getattr(model_carrier, "model", None)
+    if not isinstance(prefix, str) or not isinstance(model, str) or not model.startswith(prefix):
+        return chunk
+    served_model: Final = model.removeprefix(prefix)
+    if not served_model:
+        return chunk
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.client_facing_stream_model = served_model
+    if nested_response is None:
+        return chunk.model_copy(update={"model": served_model})
+    return _restamp_nested_response_model(chunk, served_model)
 
 
 def _nested_response_of(chunk: BaseModel) -> object:
@@ -10794,6 +10932,7 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
+    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10805,7 +10944,8 @@ async def async_data_generator(
         model_mismatch_logged = False
         fallback_metadata_event_sent = False
         include_fallback_errors: Final = _should_include_fallback_errors(request_data)
-        return_raw_model_name: Final = should_return_raw_model_name(request_data)
+        response_model_settings: Final = current_general_settings()
+        return_raw_model_name: Final = should_return_raw_model_name(request_data, response_model_settings)
         # Use a running string instead of list + join to avoid O(n^2) overhead.
         # Previously "".join(str_so_far_parts) was called every chunk, re-joining
         # the entire accumulated response. String += is O(n) amortized total.
@@ -10857,6 +10997,7 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
+            provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -10896,6 +11037,7 @@ async def async_data_generator(
                 model_mismatch_logged=model_mismatch_logged,
                 fallback_was_attempted=fallback_was_attempted,
                 fallback_model_from_metadata=fallback_model_from_metadata,
+                response_model_settings=response_model_settings,
             )
 
             if strip_stream_usage and is_injected_stream_usage_artifact(chunk):
@@ -11001,11 +11143,14 @@ async def async_data_generator(
         raise
     except Exception as e:  # noqa: BLE001  # stream boundary: any failure must end the SSE body as an error event
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
-        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=request_data,
-            dispatched_call_type=dispatched_call_type,
+        replacement: Final = await ProxyLogging.shield_refused_stream_failure_report(
+            proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+                dispatched_call_type=dispatched_call_type,
+            ),
+            request_data.get("litellm_logging_obj"),
         )
         client_error: Final[Exception] = e if replacement is None else replacement
         verbose_proxy_logger.debug(
@@ -11051,6 +11196,9 @@ async def async_data_generator(
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
+            and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
+            left_before_provider_output=client_disconnected
+            and not provider_answered
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
@@ -11808,18 +11956,27 @@ class ProxyStartupEvent:
 
         if store_model_in_db is not True:
             await proxy_config.init_mcp_servers_from_db()
+            await proxy_config.reload_guardrails_and_policies_from_db()
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
             if prisma_client is not None:
-                scheduler.add_job(
-                    traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
-                    "interval",
-                    seconds=config_reload_interval_seconds,
-                    id="reload_search_tools_job",
-                    replace_existing=True,
-                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
-                )
+                for job_name, reload_job, job_id in (
+                    ("search_tools_reload", proxy_config.reload_search_tools_from_db, "reload_search_tools_job"),
+                    (
+                        "guardrails_policies_reload",
+                        proxy_config.reload_guardrails_and_policies_from_db,
+                        "reload_guardrails_and_policies_job",
+                    ),
+                ):
+                    scheduler.add_job(
+                        traced_background_job(job_name, reload_job),
+                        "interval",
+                        seconds=config_reload_interval_seconds,
+                        id=job_id,
+                        replace_existing=True,
+                        misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+                    )
                 # DB-backed MCP servers are live objects in every mode, so the registry refresh that
                 # store_model_in_db=True deployments get via the add_deployment job must run here
                 # too; without it, a server whose OAuth discovery failed at startup is rebuilt only
@@ -12503,10 +12660,6 @@ class ProxyStartupEvent:
 
             if hasattr(prisma_client, "start_db_health_watchdog_task"):
                 await prisma_client.start_db_health_watchdog_task()
-
-            # run a health check to ensure the DB is ready
-            if get_secret_bool("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", False) is not True:
-                await prisma_client.health_check()
 
             return prisma_client
         except Exception as e:
@@ -14075,7 +14228,9 @@ async def audio_speech(
             raise HTTPException(
                 status_code=e.status_code,
                 detail=e.detail,
-                headers=headers_with_litellm_call_id(e.headers, litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_headers(e.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
+                ),
             )
         raise route_failure_proxy_exception(
             e,
@@ -15437,6 +15592,7 @@ from litellm.responses.litellm_completion_transformation.count_request import (
     counted_chat_params,
     with_provider_file_ids,
 )
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 
 _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER})
 
@@ -15447,6 +15603,37 @@ def _with_client_oauth_token(
     if client_oauth_token is None or not isinstance(counter, AnthropicTokenCounter):
         return counter
     return AnthropicTokenCounter(client_oauth_token=client_oauth_token)
+
+
+def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
+    count_model: Final = settings.count_model
+    if count_model is None or not count_model.configured or count_model.litellm_provider != "xai":
+        return None
+    from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
+
+    return XAITokenCounter()
+
+
+def _counter_with_known_framing(
+    counter: BaseTokenCounter | None, settings: TokenCountSettings, model: str
+) -> BaseTokenCounter | None:
+    if counter is None and settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but no provider counts tokens for %s, so it counts with the local "
+            "estimate. Set litellm_provider in token_count_model to the provider that serves it",
+            model,
+            settings.count_model.model,
+        )
+    if counter is None or counter.includes_framing or settings.framing is not None:
+        return counter
+    if settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but its prompt overhead is unknown, so it counts with the local "
+            "estimate. Set model_info.token_count_framing to count with %s",
+            model,
+            settings.count_model.model,
+        )
+    return None
 
 
 def _get_provider_token_counter(
@@ -15692,6 +15879,10 @@ async def _try_native_responses_count(
     )
 
 
+def _bare_count_model(model: str, litellm_provider: str) -> str:
+    return model.removeprefix(f"{litellm_provider}/").removeprefix("bedrock/").removeprefix("bedrock_mantle/")
+
+
 async def _provider_token_count(
     count_with: Callable[
         [str, str | None],
@@ -15701,7 +15892,9 @@ async def _provider_token_count(
     request_model: str,
     settings: TokenCountSettings,
     local_estimate_allowed: bool,
+    added_framing: int = 0,
     forwards_request_fields: bool = False,
+    estimates_on_any_failure: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15714,15 +15907,18 @@ async def _provider_token_count(
         if count_model is None
         else count_model.model
         if count_model.litellm_provider is None
-        else f"{count_model.litellm_provider}/{count_model.model.removeprefix('bedrock/').removeprefix('bedrock_mantle/')}"
+        else f"{count_model.litellm_provider}/{_bare_count_model(count_model.model, count_model.litellm_provider)}"
     )
     counted: Final = await count_with(counting_model, None if count_model is None else count_model.region)
     if counted is None:
         return None
     if isinstance(counted, TokenCountResponse):
+        total_tokens: Final = counted.total_tokens + added_framing
         if count_model is None:
-            return counted.model_copy(update={"count_source": "provider"})
-        return counted.model_copy(update={"count_source": "token_count_model", "model_used": count_model.model})
+            return counted.model_copy(update={"total_tokens": total_tokens, "count_source": "provider"})
+        return counted.model_copy(
+            update={"total_tokens": total_tokens, "count_source": "token_count_model", "model_used": count_model.model}
+        )
     pinned_count_model: Final = None if count_model is None or count_model.region is None else count_model
     region_hint: Final = (
         None
@@ -15732,7 +15928,9 @@ async def _provider_token_count(
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
     framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
-        failure.cannot_count_model or (pinned_count_model is not None and failure.denied_in_region)
+        failure.cannot_count_model
+        or (estimates_on_any_failure and not failure.rejected_before_provider_call)
+        or (pinned_count_model is not None and failure.denied_in_region)
     )
     if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
         raise failure.to_proxy_exception()
@@ -16381,6 +16579,49 @@ def _deployment_llm_provider(
     return resolved_model, provider
 
 
+def _missing_role_on_the_bridge(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> MissingResponsesMessageRoleError | None:
+    served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return (
+        None
+        if served_by is None or _serves_native_responses(deployment, request_model, responses_request)
+        else missing_message_role(responses_request.get("input"), *served_by)
+    )
+
+
+def _bridged_input_error(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> ChatCountBridgeError | None:
+    missing_role: Final = _missing_role_on_the_bridge(deployment, request_model, responses_request)
+    return (
+        None
+        if missing_role is None
+        else ChatCountBridgeError(message=str(missing_role.message), param=missing_role.param)
+    )
+
+
+def background_responses_input_error(
+    responses_request: Mapping[str, object],
+) -> MissingResponsesMessageRoleError | None:
+    """The 400 every deployment the request can route to would answer, which a mixed group leaves to the pick."""
+    request_model: Final = str(responses_request.get("model") or "")
+    if missing_message_role(responses_request.get("input"), request_model, None) is None:
+        return None
+    deployments: Final = (
+        (_TokenCountDeployment(),)
+        if llm_router is None
+        else _deployments_the_router_resolves(request_model, responses_request)
+    )
+    refusals: Final = tuple(
+        _missing_role_on_the_bridge(
+            _TOKEN_COUNT_DEPLOYMENT.validate_python(deployment), request_model, responses_request
+        )
+        for deployment in deployments
+    )
+    return refusals[0] if refusals and all(refusal is not None for refusal in refusals) else None
+
+
 def _xai_tool_choice_off_xai(
     template_model: str, tool_section: ChatTemplateToolSection | None, served_model: str | None
 ) -> bool:
@@ -16390,6 +16631,20 @@ def _xai_tool_choice_off_xai(
         and chat_template_tool_choice_tokens(template_model, tool_section) is not None
         and chat_template_tool_choice_tokens(served_model, tool_section) is None
     )
+
+
+def _host_omits_tools(
+    tool_section: ChatTemplateToolSection | None, served_model: str | None, tool_choice: object
+) -> bool:
+    if tool_section is None or not tool_section.off_xai_omits_tools_on_tool_choice_none:
+        return False
+    if served_model is None or served_by_xai(served_model):
+        return False
+    match tool_choice:
+        case "none" | {"type": "none"}:
+            return True
+        case _:
+            return False
 
 
 def _serves_native_responses(
@@ -16464,9 +16719,14 @@ async def token_counter(
                     request=counted_request,
                     call_endpoint=call_endpoint,
                     request_litellm_params=MappingProxyType(
-                        {}
-                        if counted_request.additional_drop_params is None
-                        else {"additional_drop_params": counted_request.additional_drop_params}
+                        {
+                            name: value
+                            for name, value in (
+                                ("drop_params", counted_request.drop_params),
+                                ("additional_drop_params", counted_request.additional_drop_params),
+                            )
+                            if value is not None
+                        }
                     ),
                     litellm_call_id=call_id,
                     caller=user_api_key_dict,
@@ -16556,10 +16816,19 @@ async def _with_content_errors(
         ) from e
 
 
-def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _routable_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
+
+
+def _deployments_the_router_resolves(
+    served: str, select_request: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _routable_deployments(served, select_request)
+    except litellm.BadRequestError:
+        return ()
 
 
 async def _routed_count_deployment(
@@ -16620,7 +16889,7 @@ async def route_count(
         **_router_settings_kwargs(settings),
         **_caller_routing_kwargs(caller, request_routing),
     }
-    routable: Final = _routable_count_deployments(served, select_request)
+    routable: Final = _routable_deployments(served, select_request)
     routed: Final = await _routed_count_deployment(served, select_request, routable)
     deployment: Final = routed if isinstance(routed, Mapping) else None
     return CountRoute(
@@ -16694,7 +16963,11 @@ async def _count_request_tokens(
     if call_endpoint is True and deployment is not None:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
-        provider_counter = _with_client_oauth_token(routed_counter, client_oauth_token)
+        provider_counter = _counter_with_known_framing(
+            _with_client_oauth_token(_count_model_counter(settings) or routed_counter, client_oauth_token),
+            settings,
+            request.model,
+        )
         if _model is not None:
             model_to_use = _model
 
@@ -16764,8 +17037,13 @@ async def _count_request_tokens(
     routed_request: Final = (
         None if responses_request is None else with_provider_file_ids(responses_request, routed_deployment)
     )
+    refused_input: Final = (
+        None if routed_request is None else _bridged_input_error(deployment_view, request.model, routed_request)
+    )
     chat_count: Final = (
-        None
+        refused_input
+        if refused_input is not None
+        else None
         if routed_request is None or provider_counter is None or isinstance(provider_counter, OpenAITokenCounter)
         else await chat_count_request(
             model_to_use,
@@ -16782,6 +17060,39 @@ async def _count_request_tokens(
     )
     if isinstance(chat_count, ChatCountBridgeError):
         raise ProxyException(message=chat_count.message, type="invalid_request_error", param=chat_count.param, code=400)
+    native_responses: Final = responses_request is not None and _serves_native_responses(
+        deployment_view, request.model, responses_request
+    )
+    count_tools: Final = _COUNT_TOOLS.validate_python(tools)
+    provider_carries_tools: Final = sends_function_tools(count_tools if chat_count is None else chat_count.tools)
+    openai_model: Final = deployment_openai_model(deployment_view)
+    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    tool_section: Final = chat_template_tool_section(template_model)
+    strict_by_default: Final = (
+        native_responses
+        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
+        and tool_section is not None
+        and tool_section.renders_strict_only_when_true
+    )
+    request_tools: Final = (
+        None
+        if count_tools is None
+        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
+    )
+    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
+    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
+    sent_tool_choice: Final = (
+        host_tool_choice
+        if isinstance(host_tool_choice, (str, Mapping))
+        and not _xai_tool_choice_off_xai(
+            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
+        )
+        else None
+    )
+    host_omits_tools: Final = _host_omits_tools(
+        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
+    )
+    counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         chat_count.params
         if chat_count is not None
@@ -16822,7 +17133,13 @@ async def _count_request_tokens(
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
-                tools=tools if chat_count is None else [dict(tool) for tool in chat_count.tools or ()] or None,
+                tools=(
+                    None
+                    if host_omits_tools
+                    else request_tools
+                    if chat_count is None
+                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
                     if messages_format == "anthropic"
@@ -16840,8 +17157,15 @@ async def _count_request_tokens(
             request_model=request.model,
             settings=settings,
             local_estimate_allowed=litellm.disable_token_counter is not True and contents_estimable,
+            added_framing=(
+                0
+                if provider_counter.includes_framing
+                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+            ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
+            estimates_on_any_failure=provider_counter.estimates_on_any_failure,
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -16901,34 +17225,10 @@ async def _count_request_tokens(
     counted_messages: Final = (
         typed_messages if typed_messages is None or system_message is None else (system_message, *typed_messages)
     )
-    native_responses: Final = responses_request is not None and _serves_native_responses(
-        deployment_view, request.model, responses_request
-    )
-    sent_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
-        list[ChatCompletionToolParam] | None, tools if counted_messages is not None else None
-    )
-    openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
-    tool_section: Final = chat_template_tool_section(template_model)
-    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    counted_tool_choice: Final = (
-        request.tool_choice
-        if counted_messages is not None
-        and isinstance(request.tool_choice, (str, Mapping))
-        and "tool_choice" not in count_policy.additional_drop_params
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
-        else None
-    )
-    counted_tools: Final = (
-        cast(list[ChatCompletionToolParam], list(_with_strict_by_default(sent_tools)))  # cast-ok: strict added
-        if sent_tools is not None
-        and native_responses
-        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
-        and tool_section is not None
-        and tool_section.renders_strict_only_when_true
-        else sent_tools
+    counted_tool_choice: Final = sent_tool_choice if counted_messages is not None else None
+    counted_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
+        list[ChatCompletionToolParam] | None,
+        request_tools if counted_messages is not None and not host_omits_tools else None,
     )
     framing: Final = (
         0
@@ -19584,12 +19884,14 @@ _get_model_group_info: Final = get_model_group_info
 async def model_group_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model_group: str | None = None,
+    team_id: str | None = None,
 ):
     """
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
 
     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+    - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
 
 
 
@@ -19743,6 +20045,8 @@ async def model_group_info(
 
     from litellm.proxy.utils import get_available_models_for_user
 
+    requested_team_id: Final = team_id or None
+
     # Get available models for the user
     is_proxy_admin: Final = user_api_key_dict.user_role in (
         LitellmUserRoles.PROXY_ADMIN,
@@ -19761,7 +20065,7 @@ async def model_group_info(
                 llm_router=llm_router,
             )
         )
-        if is_proxy_admin
+        if is_proxy_admin and requested_team_id is None
         else await get_available_models_for_user(
             user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
@@ -19769,17 +20073,18 @@ async def model_group_info(
             user_model=user_model,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
-            team_id=None,
+            team_id=requested_team_id,
             include_model_access_groups=False,
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
         )
     )
+    effective_team_id: Final = requested_team_id or user_api_key_dict.team_id
     undiscoverable_group_names: Final = undiscoverable_model_names(
-        all_models_str, llm_router, user_api_key_dict, user_api_key_dict.team_id
+        all_models_str, llm_router, user_api_key_dict, effective_team_id
     )
-    caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
+    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
     requested_names: Final = (
         None
         if model_group is None
@@ -19827,7 +20132,9 @@ async def model_group_info(
                 tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
             ),
             caller_aliases,
-            _describable_model_groups(kept_entries, blocked_names, user_api_key_dict, None, verdict.kept_alias_targets),
+            _describable_model_groups(
+                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+            ),
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
@@ -19840,7 +20147,7 @@ async def model_group_info(
                     llm_router=llm_router,
                     all_models_str=lookup_ids,
                     model_group=None,
-                    team_id=user_api_key_dict.team_id,
+                    team_id=effective_team_id,
                 ),
                 strict=True,
             )
@@ -20230,7 +20537,7 @@ async def async_queue_request(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
         )
         failure: Final = _queued_call_failure(e)
-        failure.headers = {**failure.headers, LITELLM_CALL_ID_HEADER: litellm_call_id}
+        failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})
         if failure is e:
             raise
         raise failure from e
@@ -20595,6 +20902,11 @@ async def login_v3_exchange(request: Request):
         )
 
 
+def _invitation_has_expired(expires_at: datetime) -> bool:
+    expires_at_utc: Final = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+    return expires_at_utc < litellm.utils.get_utc_datetime()
+
+
 @app.get("/onboarding/get_token", include_in_schema=False)
 async def onboarding(invite_link: str, request: Request):
     """
@@ -20627,10 +20939,7 @@ async def onboarding(invite_link: str, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -20760,17 +21069,15 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
         request_type="key",
         actor=None,
         key_writer=None,
-        **{
-            "user_role": user_obj.user_role,
-            "duration": LITELLM_UI_SESSION_DURATION,
-            "key_max_budget": litellm.max_ui_session_budget,
-            "models": [],
-            "aliases": {},
-            "config": {},
-            "spend": 0,
-            "user_id": user_obj.user_id,
-            "team_id": UI_TEAM_ID,
-        },
+        user_role=user_obj.user_role,
+        duration=LITELLM_UI_SESSION_DURATION,
+        key_max_budget=litellm.max_ui_session_budget,
+        models=[],
+        aliases={},
+        config={},
+        spend=0,
+        user_id=user_obj.user_id,
+        team_id=UI_TEAM_ID,
     )
     key: Final = response["token"]
 
@@ -20826,10 +21133,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -21373,7 +21677,7 @@ async def update_config(
             await request.json()
         )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
-        _reject_required_customer_headers_update(raw_general_settings or ())
+        _reject_yaml_only_general_settings_update(raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
         if isinstance(raw_router_settings, dict):
             supported_router_settings: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS | (
@@ -21605,6 +21909,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
         "always_include_stream_usage": "Boolean",
+        "return_raw_model_name": "Boolean",
         "forward_client_headers_to_llm_api": "Boolean",
         "customer_budget_response_headers": "Boolean",
         "mcp_required_fields": "List",
@@ -21695,7 +22000,7 @@ async def update_config_general_settings(
             detail={"error": CommonProxyErrors.not_allowed_access.value},
         )
 
-    _reject_required_customer_headers_update((data.field_name,))
+    _reject_yaml_only_general_settings_update((data.field_name,))
     requested_value: Final = _requested_field_value(data)
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _persist_general_settings_ui_litellm_field(data.field_name, requested_value, user_api_key_dict)
@@ -22860,9 +23165,25 @@ async def reload_model_cost_map(
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
-        proxy_config.model_cost_map_applied_revision = await record_manual_reload(
-            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
-        )
+        try:
+            proxy_config.model_cost_map_applied_revision = await record_manual_reload(
+                prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
+            )
+        except Exception as e:
+            reload_detail: Final = (
+                _reload_not_saved_detail(
+                    "model cost map",
+                    e,
+                    "The proxy worker that handled this request now serves the new pricing data, and other workers "
+                    "and pods keep their current pricing data until a reload is saved.",
+                )
+                if _db_write_not_applied(e)
+                else "Could not confirm that the model cost map reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request now serves the new "
+                "pricing data. Other workers and pods switch to it only if the database write still completes, "
+                "otherwise they keep their current pricing data until the next successful reload."
+            )
+            raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
         verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
 
@@ -22876,8 +23197,10 @@ async def reload_model_cost_map(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload model cost map: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload model cost map: {e}")
+        verbose_proxy_logger.exception("Failed to reload model cost map: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload model cost map: {_exception_reason(e)}"
+        )
 
 
 @router.post(
@@ -22921,12 +23244,10 @@ async def schedule_model_cost_map_reload(
             "interval_hours": hours,
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule model cost map reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule model cost map reload: {e}",
-        )
+        raise _schedule_write_failure("model cost map", "schedule", e) from e
 
 
 @router.delete(
@@ -22964,9 +23285,10 @@ async def cancel_model_cost_map_reload(
             "status": "success",
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel model cost map reload: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to cancel model cost map reload: {e}")
+        raise _schedule_write_failure("model cost map", "cancel", e) from e
 
 
 @router.get(
@@ -23004,10 +23326,10 @@ async def get_model_cost_map_reload_status(
         schedule: Final = await read_reload_schedule(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME)
         return {**reload_schedule_status(schedule), **provenance}
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get model cost map reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get model cost map reload status: {_exception_reason(e)}",
         )
 
 
@@ -23103,23 +23425,41 @@ async def reload_anthropic_beta_headers(
         last_anthropic_beta_headers_reload = current_time.isoformat()
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
-        existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
-            where={"param_name": "anthropic_beta_headers_reload_config"}
+        try:
+            existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
+                where={"param_name": "anthropic_beta_headers_reload_config"}
+            )
+        except Exception as e:
+            raise _logged_db_failure(
+                "Failed to reload anthropic beta headers", _beta_reload_not_saved_detail(e), e
+            ) from e
+        existing_beta_interval: Final = (
+            existing_beta_config.param_value.get("interval_hours")
+            if existing_beta_config and existing_beta_config.param_value
+            else None
         )
-        existing_beta_interval = None
-        if existing_beta_config and existing_beta_config.param_value:
-            existing_beta_interval = existing_beta_config.param_value.get("interval_hours")
-
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "anthropic_beta_headers_reload_config"},
-            data={
-                "create": {
-                    "param_name": "anthropic_beta_headers_reload_config",
-                    "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+        try:
+            await ConfigRepository(prisma_client).table.upsert(
+                where={"param_name": "anthropic_beta_headers_reload_config"},
+                data={
+                    "create": {
+                        "param_name": "anthropic_beta_headers_reload_config",
+                        "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+                    },
+                    "update": {
+                        "param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})
+                    },
                 },
-                "update": {"param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})},
-            },
-        )
+            )
+        except Exception as e:
+            beta_detail: Final = (
+                _beta_reload_not_saved_detail(e)
+                if _db_write_not_applied(e)
+                else "Could not confirm that the anthropic beta headers reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request reloaded its beta headers "
+                "configuration, and other workers and pods may keep their current one."
+            )
+            raise _logged_db_failure("Failed to reload anthropic beta headers", beta_detail, e) from e
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
         provider_count: Final = sum(1 for k in new_config if k not in ["provider_aliases", "description"])
@@ -23133,9 +23473,13 @@ async def reload_anthropic_beta_headers(
             "providers_count": provider_count,
             "timestamp": current_time.isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload anthropic beta headers: {e}")
+        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload anthropic beta headers: {_exception_reason(e)}"
+        )
 
 
 @router.post(
@@ -23190,12 +23534,10 @@ async def schedule_anthropic_beta_headers_reload(
             "interval_hours": hours,
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "schedule", e) from e
 
 
 @router.delete(
@@ -23235,12 +23577,10 @@ async def cancel_anthropic_beta_headers_reload(
             "status": "success",
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to cancel anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "cancel", e) from e
 
 
 @router.get(
@@ -23330,10 +23670,10 @@ async def get_anthropic_beta_headers_reload_status(
             "next_run": next_run,
         }
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get anthropic beta headers reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get anthropic beta headers reload status: {_exception_reason(e)}",
         )
 
 
@@ -23427,6 +23767,7 @@ async def get_routes():
 
 
 app.include_router(router)
+app.include_router(chat_router, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)])
 app.include_router(response_router)
 app.include_router(public_endpoints_router)
 app.include_router(public_v1_router)
@@ -23477,6 +23818,8 @@ app.include_router(auto_router_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
 app.include_router(memory_router)
+app.include_router(lens_collection_router)
+app.include_router(lens_privacy_router)
 app.include_router(lens_router)
 app.include_router(lens_pages_router)
 app.include_router(plugin_router)

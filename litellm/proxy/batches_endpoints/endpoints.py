@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
 from litellm.constants import (
     BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
@@ -80,6 +81,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     managed_batch_counterpart_id,
     model_names_served_for_provider,
     prepare_data_with_credentials,
+    recorded_unmanaged_batch_cost,
     update_batch_in_database,
     validate_managed_id_requirement,
 )
@@ -239,25 +241,41 @@ def _model_encoded_batch_for_client(
     return client_batch
 
 
-async def _batch_read_accounting_flags(
+async def _batch_accounting_metadata(
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None
+) -> Mapping[str, object]:
+    poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
+        batch_id, prisma_client
+    )
+    if poller_owns_unmanaged_batch:
+        return {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
+    if unified_batch_id:
+        return {"batch_ignore_default_logging": True} if batch_cost_poller_is_active() else {}
+    return {}
+
+
+async def _batch_read_accounting(
     batch_id: str,
     unified_batch_id: str | Literal[False],
     model_from_id: str | None,
-    requested_provider: str | None,
+    accounting_provider: str | None,
+    team_id: str | None,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
-) -> Mapping[str, bool]:
-    if unified_batch_id and batch_cost_poller_is_active():
-        return MappingProxyType({"batch_ignore_default_logging": True})
-    if not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(batch_id, prisma_client):
-        return MappingProxyType(
-            {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
-        )
+) -> tuple[Mapping[str, object], RecordedBatchCost | None]:
+    accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+    if accounting_metadata:
+        return accounting_metadata, None
+    recorded_cost: Final = (
+        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
+    )
+    if recorded_cost is not None:
+        return accounting_metadata, recorded_cost
     if await _batch_cost_reported_elsewhere(
-        batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
+        batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
     ):
-        return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True})
-    return MappingProxyType({})
+        return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True}), None
+    return accounting_metadata, None
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -810,17 +828,21 @@ async def retrieve_batch(
             or get_custom_llm_provider_from_request_query(request=request)
         )
         requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
-        accounting_flags: Final = await _batch_read_accounting_flags(
+        accounting_metadata, recorded_cost = await _batch_read_accounting(
             batch_id,
             unified_batch_id,
             model_from_id,
             "bedrock" if bedrock_batch_job else requested_provider,
+            user_api_key_dict.team_id,
             llm_router,
             prisma_client,
         )
-        if accounting_flags:
-            _litellm_metadata_of(data).update(accounting_flags)
-        poller_owns_accounting: Final = accounting_flags.get("batch_ignore_default_logging") is True
+        if accounting_metadata:
+            _litellm_metadata_of(data).update(accounting_metadata)
+        if recorded_cost is not None:
+            # Set on the logging object, not in request metadata, which every logging callback receives
+            litellm_logging_obj.recorded_batch_cost = recorded_cost
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info

@@ -225,6 +225,7 @@ pub struct GeneralSettings {
     pub maximum_spend_logs_size: Option<Option<StorageSize>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
+    pub return_raw_model_name: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
     pub enable_public_model_hub: bool,
     pub dangerously_permit_weak_or_unset_master_key: Option<bool>,
@@ -316,6 +317,7 @@ impl Default for GeneralSettings {
             maximum_spend_logs_size: None,
             forward_client_headers_to_llm_api: None,
             cancel_on_disconnect: None,
+            return_raw_model_name: None,
             infer_model_from_keys: None,
             enable_public_model_hub: false,
             dangerously_permit_weak_or_unset_master_key: None,
@@ -406,6 +408,9 @@ pub struct LiteLlmSettings {
     #[serde(deserialize_with = "one_or_many")]
     #[redact(fixed = 3)]
     pub failure_callback: Option<Vec<Value>>,
+    /// As written, since Python records nothing for a lone string, which it walks letter by letter.
+    #[redact(fixed = 3)]
+    pub service_callback: Option<Value>,
     pub json_logs: Option<bool>,
     pub set_verbose: Option<bool>,
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.

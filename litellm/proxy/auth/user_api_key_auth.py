@@ -32,6 +32,7 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm.constants import (
     BODY_READ_AHEAD_NS,
+    CALLER_SESSION_ID_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
@@ -121,6 +122,7 @@ from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
+    enforce_request_key_ip_allowlist,
     fallback_target_model_name,
     get_end_user_id_from_request_body,
     get_model_from_request,
@@ -175,12 +177,14 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_rewrite_request_model,
+    get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
     read_request_body,
     read_request_path_params,
+    resolve_inference_model,
     resolve_realtime_route_model,
     rewrite_request_model,
     safe_get_request_headers,
@@ -358,6 +362,7 @@ def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm
     return routes_to_litellm(model, llm_router, team_id)
 
 
+_PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
 _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
@@ -394,7 +399,11 @@ async def budget_served_model(
     with through the caller's team, key, global and router aliases. Everywhere else it stays the requested model:
     requests built inside the proxy, a path or query `model`, a configured `completion_model` or CLI `--model`,
     and requests whose body auth has not yet passed through the router aliases."""
-    if request is None or llm_router is None or not isinstance(model, str):
+    if request is None or llm_router is None:
+        return model
+    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        return await _persistent_chat_budget_model(request_data, llm_router, valid_token)
+    if not isinstance(model, str):
         return model
     if get_request_route_template(request) not in _SERVED_MODEL_BUDGET_WAIVER_ROUTES:
         return model
@@ -415,6 +424,27 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+async def _persistent_chat_budget_model(
+    request_data: Mapping[str, object], llm_router: litellm.Router, valid_token: UserAPIKeyAuth
+) -> str | None:
+    from litellm.proxy import proxy_server as proxy
+
+    cli_model: Final[object] = proxy.user_model  # pyright: ignore[reportUnknownMemberType]  # legacy CLI global
+    body_model: Final = request_data.get("model")
+    if not isinstance(body_model, str):
+        return None
+    selected: Final = resolve_inference_model(
+        body_model, proxy.general_settings_view(), cli_model if isinstance(cli_model, str) else None
+    )
+    if not isinstance(selected, str):
+        return None
+    settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
+    )
+    alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+    return request_served_model(selected, valid_token, alias, llm_router)
 
 
 async def _resolve_router_settings_model_group_alias(
@@ -610,19 +640,27 @@ async def _resolve_latest_alias_before_jwt_auth(
 async def _first_callable_model(
     candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
 ) -> str:
+    for candidate in candidates[:-1]:
+        if await is_model_allowed_for_key(candidate, valid_token, llm_router):
+            return candidate
+    return candidates[-1]
+
+
+async def is_model_allowed_for_key(
+    model: str, user_api_key_dict: UserAPIKeyAuth, llm_router: litellm.Router | None
+) -> bool:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    for candidate in candidates[:-1]:
-        try:
-            await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
-            await can_agent_call_model(
-                candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
-            )
-            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
-        except (ProxyException, HTTPException):
-            continue
-        return candidate
-    return candidates[-1]
+    try:
+        await can_key_call_resolved_model(model, None, user_api_key_dict, llm_router)
+        await can_agent_call_model(
+            model, user_api_key_dict, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+        )
+        if llm_router is not None:
+            await _can_personal_key_owner_call_model(model, user_api_key_dict, llm_router)
+    except (HTTPException, ProxyException):
+        return False
+    return True
 
 
 async def _can_personal_key_owner_call_model(
@@ -1596,6 +1634,7 @@ async def user_api_key_auth_websocket_for_model(
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
+        "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
     for key in ("root_path", "app_root_path"):
@@ -1919,9 +1958,12 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
     set_request_parent_otel_span(parent_otel_span)
 
 
+_CHAT_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+
+
 async def _read_request_body_deferring_parse_failure(
     request: Request,
-) -> tuple[dict, ProxyException | None]:
+) -> tuple[dict[str, object], ProxyException | None]:
     """Parse the body, returning a parse failure instead of raising it.
 
     A body that fails to parse is still a request from a known caller, so auth
@@ -1938,6 +1980,11 @@ async def _read_request_body_deferring_parse_failure(
         parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
+    if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        chat_body: Final = _CHAT_AUTH_REQUEST_BODY.validate_python(parsed_body)
+        auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
+        safe_set_request_parsed_body(request, auth_body)
+        return auth_body, None
     return populate_request_with_path_params(request_data=parsed_body, request=request), None
 
 
@@ -1956,17 +2003,46 @@ def _preflight_failure_model(
         return None
 
 
+def _preflight_failure_trace_metadata(
+    request: Request, body: Mapping[str, object], chain_id: str
+) -> Mapping[str, object]:
+    from litellm.proxy.litellm_pre_call_utils import (
+        _caller_session_beside_trace_header,  # pyright: ignore[reportPrivateUsage]  # share the post-body caller session rule
+    )
+
+    caller_metadata: Final[Mapping[str, object]] = (
+        as_str_mapping(body.get("metadata")) or as_str_mapping(body.get("litellm_metadata")) or {}
+    )
+    headers: Final = {key.lower(): value for key, value in request.headers.items()}
+    caller_session: Final = (
+        _caller_session_beside_trace_header(headers, {**body, "metadata": caller_metadata}, "metadata")
+        if chain_id == headers.get("x-litellm-trace-id")
+        else None
+    )
+    return {
+        **caller_metadata,
+        "trace_id": chain_id,
+        "session_id": chain_id,
+        **({CALLER_SESSION_ID_METADATA_KEY: caller_session} if caller_session else {}),
+    }
+
+
 async def _preflight_failure_request_data(
     request: Request, route: str, cached_key: UserAPIKeyAuth
 ) -> Mapping[str, object]:
     from litellm.proxy.common_request_processing import resolve_litellm_call_id
-    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers, key_and_team_logging_fields
+    from litellm.proxy.litellm_pre_call_utils import (
+        _drop_client_session_metadata,  # pyright: ignore[reportPrivateUsage]  # share the post-body rule for proxy-set session keys
+        get_chain_id_from_headers,
+        key_and_team_logging_fields,
+    )
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
         _call_type_for_route,  # pyright: ignore[reportPrivateUsage]  # share proxy failure route classification
     )
 
     body: Final = await _small_preflight_failure_json(request)
+    _drop_client_session_metadata(body)
     chain_id: Final = get_chain_id_from_headers(dict(request.headers))
     model: Final = _preflight_failure_model(body, route, request, cached_key.team_id)
     call_type: Final = _call_type_for_route(route, method=request.method)
@@ -1975,17 +2051,7 @@ async def _preflight_failure_request_data(
     return {
         **{key: value for key, value in body.items() if key != "model"},
         **({"model": model} if model is not None else {}),
-        **(
-            {
-                "metadata": {
-                    **(metadata if isinstance(metadata := body.get("metadata"), Mapping) else {}),
-                    "trace_id": chain_id,
-                    "session_id": chain_id,
-                }
-            }
-            if chain_id
-            else {}
-        ),
+        **({"metadata": _preflight_failure_trace_metadata(request, body, chain_id)} if chain_id else {}),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
         **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
@@ -2168,7 +2234,7 @@ async def _reject_from_headers_before_reading_body(
         failure: Final = transformed if transformed is not None else rejection
         if isinstance(failure, ProxyException):
             raise failure
-        raise proxy_exception_from_http_exception(failure, dict(failure.headers or {}))
+        raise proxy_exception_from_http_exception(failure, {})
 
 
 async def run_pre_body_auth_checks(
@@ -2227,6 +2293,8 @@ async def _custom_auth(
         if isinstance(response, str):
             return response
         if not isinstance(response, UserAPIKeyAuth):
+            if hasattr(request.state, "agentcore_caller_token"):
+                del request.state.agentcore_caller_token  # rebind-ok: clear the declined credential
             return None
         return _custom_auth_token_for_this_request(response)
     if user_custom_auth is None:
@@ -2850,6 +2918,9 @@ async def run_centralized_common_checks(
     if not force_virtual_key_checks and is_no_auth_dev_mode(master_key, general_settings):
         return
 
+    if not sub_call:
+        enforce_request_key_ip_allowlist(user_api_key_auth_obj.allowed_ips, request)
+
     if (
         not force_virtual_key_checks
         and user_custom_auth is not None
@@ -3129,7 +3200,10 @@ async def run_centralized_common_checks(
     # _tag_max_budget_check inside common_checks only inspects request_data;
     # without this pre-merge, header-supplied tags bypass tag-budget
     # enforcement.
+    from litellm.proxy.litellm_pre_call_utils import strip_caller_system_tags
+
     for tag_target in LiteLLMProxyRequestSetup.pre_auth_tag_merge_targets(request, request_data):
+        strip_caller_system_tags(tag_target)
         LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=tag_target, route=route)
         LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
             request=request,
@@ -3325,9 +3399,10 @@ async def _reserve_budget_after_common_checks(
         )
 
         reservation_path_params: Final = read_request_path_params(request)
-        user_api_key_auth_obj.budget_reservation = await reserve_budget_for_request(
-            request_body=request_data,
-            route=route,
+        deferred: Final = route == _PERSISTENT_CHAT_TURN_ROUTE and request is not None
+        reserve: Final = partial(
+            reserve_budget_for_request,
+            route="/v1/chat/completions" if deferred else route,
             llm_router=llm_router,
             valid_token=user_api_key_auth_obj,
             team_object=team_object,
@@ -3342,13 +3417,56 @@ async def _reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
             ),
-            raw_body=await read_raw_json_body(request=request),
+            raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
         )
+        if deferred and request is not None:
+            tags: Final = tuple(
+                dict.fromkeys(
+                    (
+                        *get_tags_from_request_body(request_data),
+                        *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_auth_obj),
+                    )
+                )
+            )
+
+            async def reserve_chat(
+                *, request_body: Mapping[str, object]
+            ) -> dict[str, object] | None:  # mutable-ok: native settlement tracks finalization
+                return await reserve(request_body={**request_body, "tags": list(tags)} if tags else request_body)
+
+            request.state.reserve_chat_budget = reserve_chat  # rebind-ok: the turn supplies its server-owned payload
+        else:
+            native_hold: Final = await reserve(request_body=request_data)
+            user_api_key_auth_obj.budget_reservation = native_hold  # rebind-ok: stamp the native hold on auth
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation
         request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
+
+
+class _ChatBudgetReservation(Protocol):
+    async def __call__(
+        self, *, request_body: Mapping[str, object]
+    ) -> dict[str, object] | None: ...  # mutable-ok: native settlement tracks finalization in the hold
+
+
+async def reserve_chat_turn_budget(
+    request: Request,
+    auth: UserAPIKeyAuth,
+    payload: Mapping[str, object],
+    llm_router: litellm.Router | None,
+) -> None:
+    reserve: Final = cast(  # cast-ok: set by native auth
+        "_ChatBudgetReservation | None",
+        getattr(request.state, "reserve_chat_budget", None),
+    )
+    if reserve is None:
+        return
+    model: Final = await _persistent_chat_budget_model(payload, llm_router, auth) if llm_router is not None else None
+    reservation: Final = await reserve(request_body={**payload, "model": model} if model is not None else payload)
+    auth.budget_reservation = reservation  # rebind-ok: stamp the deferred hold on auth
+    request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
 
 
 async def _should_skip_budget_checks(
@@ -3826,11 +3944,7 @@ async def user_api_key_auth(
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
-        _seed_request_user_id(
-            request_auth,
-            cast(Mapping[str, object], request_data),  # cast-ok: request bodies are dynamically typed
-            request,
-        )
+        _seed_request_user_id(request_auth, request_data, request)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -3857,7 +3971,7 @@ async def user_api_key_auth(
     # span — pre-call, LLM call, guardrail, spend write — inherits team/key/user.
     seed_request_identity(
         user_api_key_auth_obj,
-        model=request_data.get("model") if isinstance(request_data, dict) else None,
+        model=request_data.get("model"),
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
     REQUEST_AUTH.set(user_api_key_auth_obj)

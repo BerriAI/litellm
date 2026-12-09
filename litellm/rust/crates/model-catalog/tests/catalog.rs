@@ -58,10 +58,12 @@ fn error_text(document: Value) -> Vec<String> {
 #[rstest]
 #[case::decisions("decisions", Mode::Decisions)]
 #[case::legacy_evaluation("evaluation", Mode::Evaluation)]
-fn parses_decision_modes(#[case] mode: &str, #[case] expected: Mode) {
+#[case::three_d_generation("3d_generation", Mode::ThreeDGeneration)]
+fn parses_modes(#[case] mode: &str, #[case] expected: Mode) {
     let catalog = catalog(json!({"Test": {"litellm_provider": "test", "mode": mode}}));
     let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
     assert_eq!(model.attributes.mode, Some(expected));
+    assert_eq!(serde_json::to_value(expected).unwrap(), json!(mode));
 }
 
 #[rstest]

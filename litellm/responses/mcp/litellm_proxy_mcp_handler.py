@@ -1,3 +1,4 @@
+import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from typing_extensions import Unpack
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
     GatewayTool,
@@ -53,6 +55,8 @@ from litellm.types.llms.openai import ToolParam as ResponsesToolParam
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     CallTypes,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
     Choices,
     ModelResponse,
     StandardLoggingMCPToolCall,
@@ -270,9 +274,8 @@ class LiteLLM_Proxy_MCP_Handler:
         user_api_key_auth: "UserAPIKeyAuth",
     ) -> "UserAPIKeyAuth":
         """Apply resolved toolset permissions to user_api_key_auth and return updated auth."""
-        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
-
         try:
+            from litellm.proxy.mcp_server.auth.auth_profile_grants import toolset_scope_permission
             from litellm.proxy.mcp_server.mcp_server_manager import (
                 global_mcp_server_manager,
             )
@@ -295,11 +298,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     }
                 )
             else:
-                updated_op = LiteLLM_ObjectPermissionTable(
-                    object_permission_id="toolset-scope",
-                    mcp_servers=all_server_ids,
-                    mcp_tool_permissions=tool_permissions,
-                )
+                updated_op = await toolset_scope_permission(user_api_key_auth, all_server_ids, tool_permissions)
             return user_api_key_auth.model_copy(
                 update={"object_permission": updated_op, "mcp_explicit_grants_only": True}
             )
@@ -807,12 +806,33 @@ class LiteLLM_Proxy_MCP_Handler:
         return next((choice for choice in choices if choice.message.tool_calls), next(iter(choices), None))
 
     @staticmethod
+    def _arguments_stop_partway(
+        tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, finish_reason: str | None
+    ) -> bool:
+        if not isinstance(tool_call, ChatCompletionMessageToolCall):
+            return False
+        arguments: Final = tool_call.function.arguments
+        if arguments == "" and finish_reason not in ("length", "content_filter"):
+            return False
+        try:
+            json.loads(arguments)
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone."""
+        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone,
+        and none from a choice where a call's arguments stop partway, whatever finish reason it reports."""
         continued_choice: Final = LiteLLM_Proxy_MCP_Handler._continued_choice(response)
         if continued_choice is None:
             return []
-        return [tool_call.model_dump() for tool_call in continued_choice.message.tool_calls or ()]
+        tool_calls: Final = continued_choice.message.tool_calls or ()
+        cut_off: Final = any(
+            LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call, continued_choice.finish_reason)
+            for tool_call in tool_calls
+        )
+        return [] if cut_off else [tool_call.model_dump() for tool_call in tool_calls]
 
     _extract_tool_calls_from_chat_response = extract_tool_calls_from_chat_response
 
@@ -1073,6 +1093,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     litellm_logging_obj.model = f"MCP: {tool_name}"
                     litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
 
+                server_guardrails = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
@@ -1094,6 +1117,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 )
 
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
                 if proxy_logging_obj:
                     result = await proxy_logging_obj.post_mcp_call_hook(
                         response=result,
@@ -1101,7 +1127,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             **(
                                 litellm_logging_obj.model_call_details
                                 if litellm_logging_obj
-                                else {"mcp_tool_name": tool_name}
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
                             ),
                             "metadata": logging_metadata,
                         },

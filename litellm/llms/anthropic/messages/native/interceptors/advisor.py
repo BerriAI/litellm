@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import litellm
 import litellm.constants as _c
+from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import strip_advisor_blocks_from_messages
 from litellm.router_api import mark_advisor_orchestration_failure
@@ -66,6 +67,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
         stream: bool | None,
         max_tokens: int,
         custom_llm_provider: str | None,
+        drop_params: object = None,
         **kwargs,
     ) -> AnthropicMessagesResponse | AsyncIterator:
         from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
@@ -94,11 +96,15 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
             (synthetic_advisor_tool if t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE else t) for t in (tools or [])
         ]
 
+        advisor_drop_params: Final[Mapping[str, object]] = (
+            {"drop_params": True} if normalize_drop_params(drop_params) is True else {}
+        )
+
         # Strip prior advisor blocks from history, preserving advice text as context.
         current_messages: list[dict[str, object]] = strip_advisor_blocks_from_messages(
             [dict(m) for m in messages],
             replace_with_text=True,
-            drop_params=kwargs.get("drop_params"),
+            drop_params=drop_params,
             model=model.removeprefix(f"{custom_llm_provider}/"),
         )
 
@@ -128,6 +134,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                     "advisor_sub_call": False,
                     "parent_request_id": parent_request_id,
                 },
+                drop_params=drop_params,
                 **kwargs,
             )
 
@@ -161,6 +168,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         stream=False,
                         max_tokens=max_tokens,
                         metadata=advisor_metadata,
+                        **advisor_drop_params,
                     )
                     if advisor_router is not None
                     else await _call_messages_handler(
@@ -173,6 +181,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         metadata=advisor_metadata,
                         api_key=advisor_api_key,
                         api_base=advisor_api_base,
+                        **advisor_drop_params,
                     )
                 )
             except Exception as advisor_sub_call_exception:

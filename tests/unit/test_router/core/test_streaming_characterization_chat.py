@@ -333,6 +333,26 @@ async def test_a_mid_stream_server_error_before_content_falls_through_order_tier
     assert headers(stream)["x-litellm-model-group"] == "a"
 
 
+async def test_a_precontent_error_and_failed_order_fallback_open_report_each_provider_error_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    host.answer("openai/a1", chat_stream(error=rate_limit(message="first failure"), leading_role_chunk=True))
+    host.answer("openai/a2", rate_limit(message="terminal failure"))
+    core = make_core(model_list=[deployment("a", "a1", order=1), deployment("a", "a2", order=2)], num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await collect_texts(await open_stream(core))
+
+    assert raised.value.status_code == 429
+    assert raised.value.message == (
+        "litellm.RateLimitError: first failure\n\n"
+        "LiteLLM: model group 'a' failed with the error above. Deployment at order 2 in model group 'a' also failed: "
+        "litellm.RateLimitError: terminal failure"
+    )
+    assert host.deployments_called() == ["a1", "a2"]
+
+
 async def open_team_stream(core: RouterCore, bucket: str) -> object:
     return await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
         model="tp", messages=MESSAGES, stream=True, **{bucket: {"user_api_key_team_id": "T1"}}
