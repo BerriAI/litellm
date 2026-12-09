@@ -1,9 +1,11 @@
 import json
+from functools import reduce
 from typing import Final, Literal
 
 import pytest
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -12,10 +14,23 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    guardrail_payloads_equal,
 )
 from litellm.proxy.guardrails.guardrail_hooks.lakera_ai_v2 import LakeraAIGuardrail
 from litellm.types.llms.openai import ResponseAPIUsage
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+
+@pytest.mark.parametrize(("rewritten", "expected"), [(1, True), (True, False)])
+def test_deep_tool_schemas_only_compare_equal_when_value_types_match(rewritten: int | bool, expected: bool) -> None:
+    def schema(value: int | bool) -> object:
+        return reduce(
+            lambda nested, _: {"type": "array", "items": nested},
+            range(DEFAULT_MAX_RECURSE_DEPTH + 1),
+            {"enum": [value]},
+        )
+
+    assert guardrail_payloads_equal(schema(1), schema(rewritten)) is expected
 
 
 @pytest.mark.asyncio

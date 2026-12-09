@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
@@ -40,11 +41,45 @@ class GuardrailPayloadResult(NamedTuple):
     changes: GenericGuardrailAPIInputs
 
 
+def _equal_beyond_patch_depth(original: object, rewritten: object) -> bool:
+    pending: Final[deque[tuple[object, object]]] = deque(  # mutable-ok: local stack avoids unbounded recursion
+        ((original, rewritten),)
+    )
+    seen: Final[set[tuple[int, int]]] = set()  # mutable-ok: local memo terminates comparisons of cyclic values
+    while pending:
+        before, after = pending.pop()
+        pair: Final = (id(before), id(after))
+        if before is after or pair in seen:
+            continue
+        seen.add(pair)
+        if (before_fields := _mapping_or_none(before)) is not None and (
+            after_fields := _mapping_or_none(after)
+        ) is not None:
+            before_by_key: Final = {(type(key), key): value for key, value in before_fields.items()}
+            after_by_key: Final = {(type(key), key): value for key, value in after_fields.items()}
+            if before_by_key.keys() != after_by_key.keys():
+                return False
+            pending.extend((value, after_by_key[key]) for key, value in before_by_key.items())
+        elif type(before) is not type(after):
+            return False
+        elif isinstance(before, BaseModel) and isinstance(after, BaseModel):
+            pending.extend(((vars(before), vars(after)), (before.model_extra, after.model_extra)))
+        elif (before_items := _list_or_tuple_or_none(before)) is not None and (
+            after_items := _list_or_tuple_or_none(after)
+        ) is not None:
+            if len(before_items) != len(after_items):
+                return False
+            pending.extend(zip(before_items, after_items, strict=True))
+        elif before != after:
+            return False
+    return True
+
+
 def _reuse_unchanged_payload(original: object, rewritten: object, depth: int = DEFAULT_MAX_RECURSE_DEPTH) -> object:
     if original is rewritten:
         return original
     if depth <= 0:
-        return rewritten
+        return original if _equal_beyond_patch_depth(original, rewritten) else rewritten
     if isinstance(original, BaseModel) and isinstance(rewritten, BaseModel):
         original_model_fields: Final = vars(original)
         original_extra: Final = original.model_extra
