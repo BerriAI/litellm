@@ -16,6 +16,7 @@ from litellm.cost.shared.utils import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
 from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
@@ -594,11 +595,6 @@ def _provider_output_file_id(output_file_id: str) -> str:
     Resolve the file id the provider actually knows: unified ids yield their embedded
     llm_output_file_id, model-encoded ids decode to the raw provider id, raw ids pass through.
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-    )
-
     unified_file_id: Final = is_base64_encoded_unified_file_id(output_file_id)
     if not unified_file_id:
         return get_original_file_id(output_file_id)
