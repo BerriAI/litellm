@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from typing import Annotated, Final, TypeAlias
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
@@ -122,4 +122,4 @@ class ClaudeCodeOTelSource:
                     except ValidationError:
                         continue
                     if request.timestamp.tzinfo is not None:
-                        yield request.timestamp.astimezone(UTC).date(), request.usage()
+                        yield request.timestamp.astimezone(timezone.utc).date(), request.usage()

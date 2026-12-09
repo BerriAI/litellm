@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Final, Literal, TypeAlias
 
 import httpx
@@ -173,7 +173,7 @@ class CursorUsageSource(UsageSource):
     base_url = "https://api.cursor.com"
 
     async def fetch_day(self, day: date) -> AsyncIterator[Usage]:
-        start: Final = datetime.combine(day, time.min, UTC)
+        start: Final = datetime.combine(day, time.min, timezone.utc)
         first_ms: Final = int(start.timestamp()) * 1000
         last_ms: Final = int((start + timedelta(days=1)).timestamp()) * 1000 - 1
         for page_number in range(1, 1001):

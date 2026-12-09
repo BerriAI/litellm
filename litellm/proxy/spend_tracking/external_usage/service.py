@@ -1,11 +1,14 @@
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.custom_httpx.http_handler import (
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared client factory has untyped params
+)
 from litellm.secret_managers.main import get_secret_str
 
 from .sources import ClaudeCodeUsageSource, CursorUsageSource, Provider, UsageSource
@@ -62,7 +65,7 @@ async def _pull_source(
         if not key:
             raise ValueError("External usage API key is unavailable")
         source: Final = adapter(http, key, config.base_url)
-        for day in pull_days(datetime.now(UTC).date(), lookback_days):
+        for day in pull_days(datetime.now(timezone.utc).date(), lookback_days):
             usage = tuple([row async for row in source.fetch_day(day)])
             rows_written += await write_daily_usage(prisma, source.provider, day, usage)
     except (httpx.HTTPError, ValidationError, ValueError) as exc:
@@ -72,10 +75,12 @@ async def _pull_source(
 
 
 async def pull_external_usage(prisma: "PrismaClient", settings: ExternalUsageSettings) -> tuple[PullResult, ...]:
-    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as http:
-        return tuple(
-            [
-                await _pull_source(prisma, http, adapter, config, settings.lookback_days)
-                for adapter, config in settings.admin_sources
-            ]
-        )
+    http: Final = get_async_httpx_client(
+        llm_provider="external_usage", params={"timeout": 30, "follow_redirects": False}
+    ).client
+    return tuple(
+        [
+            await _pull_source(prisma, http, adapter, config, settings.lookback_days)
+            for adapter, config in settings.admin_sources
+        ]
+    )

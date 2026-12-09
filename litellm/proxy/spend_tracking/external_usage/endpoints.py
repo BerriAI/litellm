@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from typing import Annotated, Final
 from zlib import MAX_WBITS, decompressobj, error
@@ -91,7 +91,7 @@ async def receive_logs(request: Request, auth: Annotated[UserAPIKeyAuth, _AUTH])
     if content_type not in (_PROTOBUF, _JSON):
         raise HTTPException(status_code=415, detail="Unsupported OTLP content type")
     protobuf: Final = content_type == _PROTOBUF
-    today: Final = datetime.now(UTC).date()
+    today: Final = datetime.now(timezone.utc).date()
     oldest: Final = today - timedelta(days=settings.lookback_days)
     try:
         body: Final = await _read_otel_body(request)
