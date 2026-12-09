@@ -1503,7 +1503,7 @@ def test_gemini_manual_vad_wraps_each_audio_turn_in_activity_start_and_end(turn_
 def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_activity_is_open(
     turn_end, starts_without_activity
 ):
-    """Outside an activity, a response.create still hands the floor to the model (turnComplete)."""
+    """Outside an activity a response.create is checked too: it may hand the floor to the model (turnComplete)."""
     config = GeminiRealtimeConfig()
     end = {"type": turn_end}
 
@@ -3857,29 +3857,26 @@ def test_gemini_line_spoken_before_a_tool_call_is_listed_by_that_response_not_th
 _USER_TEXT_ITEM: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
 
 
+_DEFERRED_ITEM: Final = {"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}
+_COMPLETED_ITEM: Final = {"type": "conversation.item.create", "item": _USER_TEXT_ITEM}
+
+
 @pytest.mark.parametrize(
-    ("earlier", "client_event", "starts_response"),
-    [
-        ([], {"type": "response.create"}, True),
-        ([{"type": "conversation.item.create", "item": _USER_TEXT_ITEM}], {"type": "response.create"}, False),
-        (
-            [{"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}],
-            {"type": "response.create"},
-            True,
-        ),
-        ([], {"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}, False),
-    ],
+    "earlier",
+    [[], [_COMPLETED_ITEM], [_DEFERRED_ITEM], [_DEFERRED_ITEM, _COMPLETED_ITEM]],
+    ids=["alone", "after_a_completed_item", "after_a_deferred_item", "after_both"],
 )
-def test_gemini_client_event_starts_response_follows_what_reaches_gemini(
-    earlier: list[Mapping[str, object]], client_event: Mapping[str, object], starts_response: bool
-) -> None:
-    """The token limit refuses the events that start a Gemini generation: a bare response.create
-    becomes turnComplete unless an item already completed the turn."""
+def test_gemini_checks_every_response_create_against_the_token_limit(earlier: list[Mapping[str, object]]) -> None:
+    """Whether a response.create generates depends on frames that may still be held for a deferred
+    setup or refused by the limit, so it is checked whatever came before: a deferred item replayed
+    after a refused completed item must not reach Gemini as an unchecked turnComplete."""
     config: Final = GeminiRealtimeConfig()
     for event in earlier:
+        assert config.client_event_starts_response(event) is (event is _COMPLETED_ITEM)
+    replayed: Final = [event for event in earlier if event is _DEFERRED_ITEM]  # the completed item was refused
+    for event in replayed:
         config.transform_realtime_request(json.dumps(event), "gemini-3.8-live", None)
 
-    assert config.client_event_starts_response(client_event) is starts_response
-    sent: Final = config.transform_realtime_request(json.dumps(client_event), "gemini-3.8-live", None)
-    if client_event["type"] == "response.create":
-        assert bool(sent) is starts_response
+    assert config.client_event_starts_response({"type": "response.create"}) is True
+    sent: Final = config.transform_realtime_request(json.dumps({"type": "response.create"}), "gemini-3.8-live", None)
+    assert [json.loads(frame) for frame in sent] == [{"clientContent": {"turnComplete": True}}]

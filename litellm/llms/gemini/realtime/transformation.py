@@ -498,16 +498,17 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         match client_event.get("type"):
             case "conversation.item.create":
                 item: Final = as_str_mapping(client_event.get("item"))
-                if item is None or item.get("type") == "function_call_output":
-                    return False
-                # turn_complete=False only appends the item: the response.create that follows answers it.
-                # Noted on arrival, the request also covers an item refused here or sent after a deferred
-                # setup: the response.create that goes with it is then not a turn of its own.
-                self._generation_requested = bool(client_event.get("turn_complete", True))
-                return self._generation_requested
+                # turn_complete=False only appends the item: the response.create that follows answers it
+                return (
+                    item is not None
+                    and item.get("type") != "function_call_output"
+                    and bool(client_event.get("turn_complete", True))
+                )
             case "response.create":
-                # a bare response.create asks Gemini for a generation unless the last frame already did
-                return self._manual_activity_open or not self._generation_requested
+                # Ends a manual activity or sends turnComplete, unless an earlier frame already asked
+                # Gemini to answer. Frames held for a deferred setup or refused by the limit make that
+                # unknowable on arrival, so every response.create is checked: a check only reads the limits.
+                return True
             case "input_audio_buffer.commit" | "input_audio_buffer.end":
                 return self._manual_activity_open
             case _:
