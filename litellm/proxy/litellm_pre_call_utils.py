@@ -1539,7 +1539,8 @@ def _validated_team_callback_settings(callback_settings: object) -> TeamCallback
     if fields is None:
         verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected an object")
         return None
-    if has_invalid_logging_callback_vars(fields):
+    callback_vars: Final = fields.get("callback_vars")
+    if callback_vars is not None and not isinstance(callback_vars, Mapping):
         verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected callback_vars to be an object")
         return None
     try:

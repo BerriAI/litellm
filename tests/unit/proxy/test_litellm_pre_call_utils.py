@@ -3187,6 +3187,31 @@ def test_malformed_team_callback_settings_are_skipped_without_logging_their_secr
     assert "sk-canary" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "callback_settings, success_callback, failure_callback",
+    [
+        pytest.param({"success_callback": ["langfuse"], "callback_vars": None}, ["langfuse"], [], id="null-callback-vars"),
+        pytest.param({"success_callback": ["langfuse"]}, ["langfuse"], [], id="missing-callback-vars"),
+        pytest.param(
+            {"success_callback": None, "failure_callback": ["langfuse"], "callbacks": None},
+            [],
+            ["langfuse"],
+            id="null-callback-lists",
+        ),
+        pytest.param({}, [], [], id="empty-object"),
+    ],
+)
+def test_team_callback_settings_with_null_or_missing_fields_keep_their_callbacks(
+    callback_settings: dict[str, object], success_callback: list[str], failure_callback: list[str]
+) -> None:
+    auth: Final = UserAPIKeyAuth(api_key="test-key", team_metadata={"callback_settings": callback_settings})
+
+    result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert (result.success_callback, result.failure_callback) == (success_callback, failure_callback)
+
+
 def test_add_team_callback_rejects_env_reference():
     with pytest.raises(PydanticValidationError) as exc_info:
         AddTeamCallback(
