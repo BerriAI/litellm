@@ -33644,7 +33644,7 @@ export interface components {
             blocked_file_extensions?: string[] | null;
             /**
              * Cancel On Disconnect
-             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure
+             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says
              */
             cancel_on_disconnect?: boolean | null;
             /**
