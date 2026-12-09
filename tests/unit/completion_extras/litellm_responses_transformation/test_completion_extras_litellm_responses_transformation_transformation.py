@@ -2397,7 +2397,11 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
-@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    "extra_body",
+    ["abc", ["x"], "", [], 0, False],
+    ids=["string", "list", "empty-string", "empty-list", "zero", "false"],
+)
 def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
     monkeypatch.setattr(litellm, "drop_params", False)
 
@@ -2412,7 +2416,11 @@ def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(e
         )
 
 
-@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    "extra_body",
+    ["abc", ["x"], "", [], 0, False],
+    ids=["string", "list", "empty-string", "empty-list", "zero", "false"],
+)
 @pytest.mark.parametrize(
     ("global_drop_params", "litellm_params"),
     [(False, {"drop_params": True}), (True, {})],
