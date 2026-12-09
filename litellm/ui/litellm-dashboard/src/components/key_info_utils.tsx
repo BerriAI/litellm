@@ -71,6 +71,10 @@ export const stripFieldManagedKeysFromMetadata = (
   if (!withoutTags || typeof withoutTags !== "object") {
     return withoutTags;
   }
-  const { [KEY_MAX_BUDGET_ALERT_EMAILS_KEY]: _maxBudgetAlertEmails, ...rest } = withoutTags;
+  const {
+    [KEY_MAX_BUDGET_ALERT_EMAILS_KEY]: _maxBudgetAlertEmails,
+    mcp_rpm_limit: _mcpRpmLimit,
+    ...rest
+  } = withoutTags;
   return { ...rest, ...budgetAlertEmailsMetadata({}, KEY_MAX_BUDGET_ALERT_EMAILS_KEY, withoutTags) };
 };

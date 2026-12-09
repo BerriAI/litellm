@@ -5,6 +5,14 @@ import { ALL_PROXY_MCP_SERVERS_SENTINEL, NO_MCP_SERVERS_SENTINEL } from "@/compo
 import { hasRateLimits, keyAccess, keyRateLimits, stringList, unsetSections } from "./keyOverviewSections";
 
 describe("keyRateLimits", () => {
+  it("shows saved MCP server limits and counts an explicit zero as configured", () => {
+    const limits = keyRateLimits({ metadata: { mcp_rpm_limit: { "docs-api": 0, search: 30 } } });
+    expect(limits.perMcp).toEqual([
+      { server: "docs-api", rpm: 0 },
+      { server: "search", rpm: 30 },
+    ]);
+    expect(hasRateLimits(limits)).toBe(true);
+  });
   it("merges per-model request and token limits into one row per model", () => {
     const limits = keyRateLimits({
       metadata: {

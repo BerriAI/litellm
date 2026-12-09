@@ -68,6 +68,7 @@ import {
   type MountedFormValues,
 } from "@/components/common_components/MountedFormField";
 import { McpFormField as MountedFormField, McpFormProvider } from "./McpFormField";
+import { ToolCallRateLimitsField } from "./ToolCallRateLimitsField";
 import { CREATE_DEFAULTS } from "./mapper";
 import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
@@ -99,6 +100,8 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
       return t("mcpServers.createMcpServer.payloadErrors.invalidStdioJson");
     case "invalid_token_validation_json":
       return t("mcpServers.createMcpServer.payloadErrors.invalidTokenValidationJson");
+    case "invalid_tool_call_rate_limits":
+      return t("mcpServers.toolCallRateLimits.invalid");
   }
 };
 
@@ -863,6 +866,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                       />
                     )}
                   </MountedFormField>
+
+                  <ToolCallRateLimitsField />
 
                   {/* Authentication - show for HTTP, SSE, and OpenAPI */}
                   {transportType !== "stdio" && transportType !== "" && (

@@ -422,6 +422,12 @@ export default function KeyInfoView({
         };
       }
 
+      delete formValues.metadata.mcp_rpm_limit;
+      const storedMcpRpmLimit = currentKeyData.metadata?.mcp_rpm_limit;
+      if (formValues.mcp_rpm_limit === undefined && storedMcpRpmLimit !== undefined) {
+        formValues.metadata.mcp_rpm_limit = storedMcpRpmLimit;
+      }
+
       // tags are merged into metadata; do not send as top-level field
       if ("tags" in formValues) {
         delete formValues.tags;

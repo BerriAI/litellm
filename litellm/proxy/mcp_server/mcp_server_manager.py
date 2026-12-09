@@ -259,6 +259,7 @@ from litellm.types.mcp_server.mcp_server_manager import (
     MCPOAuthMetadata,
     MCPServer,
     MCPServerEventsConfig,
+    MCPToolCallRateLimits,
     parse_pinned_tools,
     resolve_configured_oauth2_flow,
 )
@@ -505,6 +506,7 @@ class MCPServerConfig(TypedDict, total=False):
     timeout: float
     max_concurrent_requests: int
     rpm: ReadOnly[int | None]
+    tool_call_rate_limits: ReadOnly[Mapping[str, object] | None]
 
 
 def _mapping_value(source: Mapping[str, object], key: str, default: object) -> object:
@@ -3174,6 +3176,11 @@ class MCPServerManager:
                 timeout=server_config.get("timeout", None),
                 max_concurrent_requests=server_config.get("max_concurrent_requests", None),
                 rpm=server_config.get("rpm", None),
+                tool_call_rate_limits=(
+                    MCPToolCallRateLimits.model_validate(tool_rate_limits)
+                    if (tool_rate_limits := server_config.get("tool_call_rate_limits")) is not None
+                    else None
+                ),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
             )
@@ -3787,6 +3794,7 @@ class MCPServerManager:
             timeout=getattr(mcp_server, "timeout", None),
             max_concurrent_requests=getattr(mcp_server, "max_concurrent_requests", None),
             rpm=mcp_server.rpm,
+            tool_call_rate_limits=mcp_server.tool_call_rate_limits,
             events=_stored_events_config(getattr(mcp_server, "events", None)),
         )
         _warn_legacy_delegate_auth_if_applicable(new_server, source="database")
@@ -6851,7 +6859,7 @@ class MCPServerManager:
                 data=synthetic_llm_data,
                 call_type=CallTypes.call_mcp_tool.value,
             )
-            await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server)
+            await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server, tool_name=name)
             if modified_data:
                 # Convert response back to MCP format and apply modifications
                 modified_kwargs: Final = proxy_logging_obj.convert_mcp_hook_response_to_kwargs(
@@ -8314,6 +8322,7 @@ class MCPServerManager:
             timeout=server.timeout,
             max_concurrent_requests=server.max_concurrent_requests,
             rpm=server.rpm,
+            tool_call_rate_limits=server.tool_call_rate_limits,
             events=server.events,
         )
 
@@ -8441,6 +8450,7 @@ class MCPServerManager:
             timeout=server.timeout,
             max_concurrent_requests=server.max_concurrent_requests,
             rpm=server.rpm,
+            tool_call_rate_limits=server.tool_call_rate_limits,
             events=server.events,
         )
 

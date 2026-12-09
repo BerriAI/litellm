@@ -6,5 +6,6 @@ export const keyCreateDefaults = (teamId: string | null): MountedFormValues => (
   tpm_limit_type: null,
   rpm_limit_type: null,
   mcp_tool_permissions: {},
+  mcp_rate_limits: [],
   duration: "",
 });

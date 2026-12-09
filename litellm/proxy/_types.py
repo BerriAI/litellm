@@ -85,6 +85,7 @@ from litellm.types.mcp_server.mcp_server_manager import (
     MCPInfo,
     MCPOAuthIdentityBinding,
     MCPServerEventsConfig,
+    MCPToolCallRateLimits,
 )
 from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
@@ -1527,6 +1528,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     timeout: float | None = None
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
+    tool_call_rate_limits: MCPToolCallRateLimits | None = None
     events: MCPServerEventsConfig | None = None
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
@@ -1650,6 +1652,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     timeout: float | None = None
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
+    tool_call_rate_limits: MCPToolCallRateLimits | None = None
     events: MCPServerEventsConfig | None = None
 
     @model_validator(mode="after")
