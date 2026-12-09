@@ -2,7 +2,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import Final, Literal
 
 from litellm._logging import verbose_logger
 from litellm.types.utils import (
@@ -281,7 +281,7 @@ def deployment_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
     )
     if not pricing:
         return None
-    return cast(ModelInfo, pricing)  # cast-ok: a read-only subset of ModelInfo pricing keys, values validated above
+    return pricing  # pyright: ignore[reportReturnType]  # a read-only subset of ModelInfo pricing keys, values validated above
 
 
 def get_modality_token_cost_key(

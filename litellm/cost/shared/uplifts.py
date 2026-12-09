@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Final, SupportsFloat, SupportsIndex, cast
+from typing import Final, SupportsFloat, SupportsIndex
 
 from typing_extensions import Buffer
 
@@ -96,7 +96,7 @@ def get_vertex_regional_endpoint_uplift(model_info: Mapping[str, object], vertex
     if multiplier is None:
         return 1.0
     try:
-        return float(cast(float, multiplier))  # cast-ok: pricing multiplier is external model data
+        return float(multiplier)  # pyright: ignore[reportArgumentType]  # pricing multiplier is external model data
     except (TypeError, ValueError):
         verbose_logger.exception(
             "Invalid regional_endpoint_uplift_multiplier for model; defaulting to 1.0",
