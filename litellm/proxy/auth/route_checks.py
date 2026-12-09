@@ -146,6 +146,24 @@ def _dot_segments_resolved(subpath: str) -> str:
     return posixpath.normpath(subpath.lstrip("/"))
 
 
+def _encoded_dot_segments_resolved(subpath: str) -> str:
+    return _dot_segments_resolved(
+        "/".join(decoded if (decoded := unquote(segment)) in (".", "..") else segment for segment in subpath.split("/"))
+    )
+
+
+def _next_hop_readings(path: str) -> tuple[str, ...]:
+    separated: Final = path.replace("\\", "/")
+    return (
+        unquote(path),
+        *(
+            unquote(resolve(reading))
+            for reading in (path, separated)
+            for resolve in (_dot_segments_resolved, _encoded_dot_segments_resolved)
+        ),
+    )
+
+
 def _url_path(path: str) -> str:
     return re.split("[?#]", path, maxsplit=1)[0]
 
@@ -879,9 +897,9 @@ class RouteChecks:
     def forwarded_subpath_routes(prefix: str, subpath: str) -> tuple[str, ...]:
         """
         ``subpath`` under the pass-through ``prefix`` as it is forwarded, percent-decoded then resolved, plus
-        every further decoding of it, with or without ``..`` resolved between decodes, and every reading of
-        ``\\`` as ``/``, since each hop upstream may decode an escape, resolve ``..``, or split on a separator
-        the forwarder left in place.
+        every further decoding of it, with or without a plain or encoded ``..`` resolved between decodes, and
+        every reading of ``\\`` as ``/``, since each hop upstream may decode an escape, resolve ``..``, or split
+        on a separator the forwarder left in place.
         """
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             HttpPassThroughEndpointHelpers,
@@ -889,15 +907,11 @@ class RouteChecks:
 
         hops: Final = tuple(
             accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS - 1),
-                lambda decoded, _: tuple(
-                    dict.fromkeys(
-                        chain.from_iterable((unquote(path), unquote(_dot_segments_resolved(path))) for path in decoded)
-                    )
-                ),
-                initial=(unquote(_url_path(subpath)),),
+                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
+                lambda forwarded, _: tuple(dict.fromkeys(chain.from_iterable(map(_next_hop_readings, forwarded)))),
+                initial=(_url_path(subpath),),
             )
-        )
+        )[1:]
         if unquote(hops[-1][0]) != hops[-1][0]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
