@@ -1852,7 +1852,7 @@
       },
       "off": {
         "title": "此网关未开启制品",
-        "description": "网关管理员在代理配置的 general_settings 下添加 artifact_settings 即可开启。"
+        "description": "网关管理员在代理配置的 general_settings 下将 artifacts_enabled 设为 true 即可开启。"
       },
       "loadFailed": "无法加载制品"
     },

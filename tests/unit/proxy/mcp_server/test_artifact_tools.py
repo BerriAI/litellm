@@ -19,7 +19,7 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example")
     return database
 
@@ -45,15 +45,18 @@ async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict
 
 
 @pytest.mark.asyncio
-async def test_tools_are_listed_only_while_artifacts_are_configured(prisma, monkeypatch):
+async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(prisma, monkeypatch):
     assert [tool.name for tool in await artifact_tool_definitions(OWNER_KEY)] == [
         "publish_artifact",
         "list_artifacts",
         "delete_artifact",
     ]
 
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}
+    )
     assert await artifact_tool_definitions(OWNER_KEY) == ()
+    assert await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY) is None
 
 
 @pytest.mark.asyncio

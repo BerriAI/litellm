@@ -1884,7 +1884,7 @@
       },
       "off": {
         "title": "Artifacts are off on this gateway",
-        "description": "A gateway admin turns them on by adding artifact_settings under general_settings in the proxy config."
+        "description": "A gateway admin turns them on by setting artifacts_enabled to true under general_settings in the proxy config."
       },
       "loadFailed": "Could not load artifacts"
     },

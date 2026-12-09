@@ -1,12 +1,11 @@
+from collections.abc import Mapping
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
-from litellm.llms.base_llm.files import s3_storage_backend
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
@@ -675,14 +674,24 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
     ("general_settings", "loaded"),
     [
         ({}, None),
-        ({"artifact_settings": {}}, ArtifactSettings()),
-        ({"artifact_settings": {"storage_backend": "s3"}}, None),
-        ({"artifact_settings": {"storage_backnd": "s3"}}, None),
-        ({"artifact_settings": {"max_artifacts_per_user": 0}}, None),
-        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
+        ({"artifact_settings": {}}, None),
+        ({"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}, None),
+        ({"artifacts_enabled": "false", "artifact_settings": {}}, None),
+        ({"artifacts_enabled": True}, ArtifactSettings()),
+        ({"artifacts_enabled": True, "artifact_settings": {}}, ArtifactSettings()),
+        ({"artifacts_enabled": True, "artifact_settings": None}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"storage_backnd": "s3"}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 0}}, None),
+        (
+            {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}},
+            ArtifactSettings(allow_public_links=True),
+        ),
     ],
 )
-def test_artifacts_are_on_only_with_settings_that_validate(general_settings, loaded):
+def test_artifacts_require_explicit_enablement_and_valid_overrides(
+    general_settings: Mapping[str, object], loaded: ArtifactSettings | None
+) -> None:
     assert load_artifact_settings(general_settings) == loaded
     assert ArtifactSettings().max_artifacts_per_user == 200
 
@@ -691,7 +700,9 @@ def test_settings_that_do_not_validate_are_logged_without_the_values_an_operator
     pasted = "a-credential-pasted-into-" + "the-wrong-setting"
 
     with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
-        loaded = load_artifact_settings({"artifact_settings": {"s3_secret": pasted, "max_artifacts_per_user": pasted}})
+        loaded = load_artifact_settings(
+            {"artifacts_enabled": True, "artifact_settings": {"s3_secret": pasted, "max_artifacts_per_user": pasted}}
+        )
 
     assert loaded is None
     assert "s3_secret" in caplog.text and "max_artifacts_per_user" in caplog.text

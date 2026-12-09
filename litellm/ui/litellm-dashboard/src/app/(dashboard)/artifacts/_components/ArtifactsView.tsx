@@ -48,7 +48,6 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
   };
   const { data, error, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteQuery(listQuery);
-  // The routes answer 404 until an admin sets artifact_settings.
   const turnedOff = error instanceof ApiError && error.status === 404;
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY] }),

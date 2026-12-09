@@ -29,7 +29,7 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     prisma = fake_prisma()
     caller = {"key": KEYS["owner"]}
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = lambda: caller["key"]
@@ -124,7 +124,9 @@ async def test_only_the_owner_or_a_proxy_admin_deletes(gateway):
 async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_admin_allows_public_links(
     gateway, monkeypatch
 ):
-    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {"allow_public_links": True}})
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}}
+    )
     private = await _publish(gateway.prisma)
     public = await _publish(gateway.prisma)
     gateway.patch(f"/artifact/{public.artifact_id}", json={"visibility": "public"}).raise_for_status()
@@ -132,7 +134,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
 
     opened = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
     refused = gateway.get("/public/artifact", params={"artifact_id": private.artifact_id})
-    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     lookups_before = gateway.prisma.db.litellm_artifacttable.lookups
     once_links_are_off = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
     lookups_while_links_are_off = gateway.prisma.db.litellm_artifacttable.lookups - lookups_before
@@ -167,7 +169,15 @@ async def test_a_key_with_no_user_is_turned_away(gateway):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("off", [{}, {"artifact_settings": {"storage_backend": "s3"}}])
+@pytest.mark.parametrize(
+    "off",
+    [
+        {},
+        {"artifact_settings": {}},
+        {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
+        {"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}},
+    ],
+)
 async def test_every_route_answers_404_while_artifacts_are_off_or_misconfigured(gateway, monkeypatch, off):
     published = await _publish(gateway.prisma, visibility="everyone")
     monkeypatch.setattr(proxy_server, "general_settings", off)

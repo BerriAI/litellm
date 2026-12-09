@@ -171,11 +171,12 @@ class Sharing:
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    raw: Final = general_settings.get(ARTIFACT_SETTINGS_KEY)
-    if raw is None:
+    if general_settings.get("artifacts_enabled") is not True:
         return None
+    if ARTIFACT_SETTINGS_KEY not in general_settings:
+        return ArtifactSettings()
     try:
-        return ArtifactSettings.model_validate(raw)
+        return ArtifactSettings.model_validate(general_settings[ARTIFACT_SETTINGS_KEY])
     except ValidationError as error:
         # Without the rejected values: a credential pasted into the wrong setting must not reach the log.
         problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
