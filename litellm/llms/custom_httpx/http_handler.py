@@ -686,7 +686,9 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
 _MIN_MASKED_CREDENTIAL_LENGTH: Final = 8
 _API_KEY_HEADERS: Final = ("x-goog-api-key", "x-api-key", "api-key")
 _REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
-_KEY_PARAMETER_VALUE: Final = re.compile(rf"""(?<=key=)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+""")
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""((?<![\w-])(?:x-)?(?:api[_-]?)?key=(?:\\?["'])?)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+"""
+)
 
 
 def _written_forms(credential: str) -> tuple[str, ...]:
@@ -709,7 +711,7 @@ def mask_request_credentials_in_error_body(body: bytes, request: httpx.Request) 
         reverse=True,
     )
     return _KEY_PARAMETER_VALUE.sub(
-        _REDACTED_API_KEY,
+        lambda found: found.group(1) + _REDACTED_API_KEY,
         reduce(
             lambda text, form: text.replace(form, _REDACTED_API_KEY),
             forms,

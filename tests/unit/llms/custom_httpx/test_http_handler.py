@@ -2957,6 +2957,36 @@ async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_m
     }
 
 
+async def _streamed_error_messages(body: str) -> tuple[str, str]:
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    return (
+        json.loads(sync_streamed.value.text)["error"]["message"],
+        json.loads(async_streamed.value.text)["error"]["message"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    message: Final = f"denied key=\"{other_key}\" and api_key='{other_key}' for model x, limit: 10"
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and api_key='[REDACTED_API_KEY]' for model x, limit: 10"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana are not supported"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
+        message,
+        message,
+    )
+
+
 def _echoing_url_error_transport() -> httpx.MockTransport:
     return httpx.MockTransport(
         lambda request: httpx.Response(
