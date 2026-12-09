@@ -17,7 +17,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from itertools import accumulate, chain, count, takewhile
+from itertools import accumulate, chain, count, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1238,6 +1238,12 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment cannot run MCP tools", model=requested, llm_provider=""
         )
+    if mirrored and _configures_stateful(kwargs, data, core.shaping.default_litellm_params):
+        raise MalformedRequestFieldError(
+            message="silent model deployment cannot run background or conversation requests",
+            model=requested,
+            llm_provider="",
+        )
     ran_guardrails: Final = mirror_state.ran_guardrails if isinstance(mirror_state, _GenericMirrorState) else ()
     if mirrored and (_adds_guardrails(data, ran_guardrails) or _adds_guardrails(kwargs, ran_guardrails)):
         raise MalformedRequestFieldError(
@@ -1551,6 +1557,13 @@ def _configures_mcp(*configured: Mapping[str, object]) -> bool:
     return any(_has_mcp_config(params) or _has_mcp_config(as_dict(params.get("extra_body"))) for params in configured)
 
 
+def _configures_stateful(*configured: Mapping[str, object]) -> bool:
+    return any(
+        params.get(key) or as_dict(params.get("extra_body")).get(key)
+        for params, key in product(configured, ("background", "conversation"))
+    )
+
+
 def _nested_json_values(
     level: Sequence[JsonValue | Mapping[str, JsonValue]], _depth: int
 ) -> tuple[JsonValue | Mapping[str, JsonValue], ...]:
@@ -1574,7 +1587,9 @@ def _generic_shadow_extras(
         key: as_dict(defaults[key] if defaults.get(key) is not None else deployment.get(key))
         for key in ("extra_headers", "extra_body")
     }
-    body: Final = {**as_dict(kwargs.get("extra_body")), **configured["extra_body"]}
+    caller_body: Final = as_dict(kwargs.get("extra_body"))
+    opted_out: Final = kwargs.get("store") is False or caller_body.get("store") is False
+    body: Final = {**caller_body, **without(configured["extra_body"], *(("store",) if opted_out else ()))}
     return {
         **(
             {
@@ -1675,7 +1690,7 @@ def _start_generic_silent_experiments(
         return
     if _has_mcp_config(kwargs) or _configures_mcp(deployment_params, core.shaping.default_litellm_params):
         return
-    if kwargs.get("background") or kwargs.get("conversation"):
+    if _configures_stateful(kwargs, core.shaping.default_litellm_params):
         return
     # Caller credentials and destination overrides belong to the primary deployment.
     if any(kwargs.get(key) is not None for key in _GENERIC_MIRROR_UPSTREAM_OVERRIDES):
@@ -1699,6 +1714,7 @@ def _start_generic_silent_experiments(
         target
         for target, configured in shadow_params.items()
         if not _configures_mcp(*configured)
+        and not _configures_stateful(*configured)
         and not any(_adds_guardrails(params, ran_guardrails) for params in configured)
     )
     if not targets:

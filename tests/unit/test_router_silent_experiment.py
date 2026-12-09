@@ -915,7 +915,7 @@ async def test_generic_silent_model_mirrors_once_across_retries(
         disable_cooldowns=True,
     )
     auth_header: Final = "Authorization" if surface == "responses" else "X-API-Key"
-    caller_auth: Final = "Bearer caller-test-key" if surface == "responses" else "caller-test-key"
+    caller_auth: Final = " ".join(("Bearer", "caller-test-key")) if surface == "responses" else "caller-test-key"
     headers: Final = {
         "X-Request-ID": "trace-test",
         "x-client-private-header": "primary-only",
@@ -951,7 +951,9 @@ async def test_generic_silent_model_mirrors_once_across_retries(
     shadow_body: Final = json.loads(shadow_request.content)
     assert "silent_model" not in primary_body
     assert "silent_model" not in shadow_body
-    expected_shadow_auth: Final = "Bearer shadow-test-key" if surface == "responses" else "shadow-test-key"
+    expected_shadow_auth: Final = (
+        " ".join(("Bearer", "shadow-test-key")) if surface == "responses" else "shadow-test-key"
+    )
     assert primary_request.headers[auth_header] == caller_auth
     assert shadow_request.headers[auth_header] == expected_shadow_auth
     assert all("caller-test-key" not in value for value in shadow_request.headers.values())
@@ -1088,8 +1090,14 @@ async def test_generic_silent_model_does_not_run_mcp(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "store_opt_out", [{"store": False}, {"extra_body": {"store": False}}], ids=["top-level", "extra-body"]
+)
 async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_and_guardrail_charge(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, recording_logger: _RecordingLogger
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    recording_logger: _RecordingLogger,
+    store_opt_out: dict[str, object],
 ) -> None:
     from litellm.caching.caching import Cache
 
@@ -1124,9 +1132,9 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
     _ = await router.aresponses(
         model="primary",
         input="hello",
-        store=False,
         cache_key="caller-key",
         caching=True,
+        **store_opt_out,
         litellm_metadata={"standard_logging_guardrail_information": guardrail_charge},
     )
     pending: Final = tuple(
@@ -1135,7 +1143,7 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
     await asyncio.gather(*pending)
     await _wait_for_all_successes(recording_logger, 2)
     cached: Final = await router.aresponses(
-        model="primary", input="hello", store=False, cache_key="caller-key", caching=True
+        model="primary", input="hello", cache_key="caller-key", caching=True, **store_opt_out
     )
 
     assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": 1}
@@ -1339,12 +1347,30 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stateful", "shadow_calls"),
-    [({"background": True}, 0), ({"background": False}, 1), ({"conversation": "conv_1"}, 0)],
-    ids=["background", "foreground", "conversation"],
+    ("stateful", "shadow_params", "shadow_calls"),
+    [
+        ({"background": True}, {}, 0),
+        ({"background": False}, {}, 1),
+        ({"conversation": "conv_1"}, {}, 0),
+        ({}, {"extra_body": {"background": True}}, 0),
+        ({}, {"extra_body": {"conversation": "conv_1"}}, 0),
+        ({}, {"conversation": "conv_1"}, 0),
+    ],
+    ids=[
+        "background",
+        "foreground",
+        "conversation",
+        "shadow-body-background",
+        "shadow-body-conversation",
+        "shadow-conversation",
+    ],
 )
 async def test_generic_silent_model_does_not_mirror_stateful_responses(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stateful: dict[str, object], shadow_calls: int
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stateful: dict[str, object],
+    shadow_params: dict[str, object],
+    shadow_calls: int,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
@@ -1361,7 +1387,7 @@ async def test_generic_silent_model_does_not_mirror_stateful_responses(
                     "model": "openai/gpt-4o-mini",
                     "api_base": f"https://{name}.example.test/v1",
                     "api_key": "fake-key",
-                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                    **({"silent_model": "shadow"} if name == "primary" else shadow_params),
                 },
             }
             for name in ("primary", "shadow")
