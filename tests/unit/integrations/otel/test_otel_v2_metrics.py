@@ -32,7 +32,7 @@ import pytest
 pytest.importorskip("opentelemetry")
 
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader  # noqa: E402
+from opentelemetry.sdk.metrics.export import DataPointT, InMemoryMetricReader  # noqa: E402
 
 import litellm  # noqa: E402
 from litellm.constants import (  # noqa: E402
@@ -872,10 +872,10 @@ def test_proxy_gate_rejection_records_no_duration():
 
 # --- operator-listed caller metadata ------------------------------------------ #
 
-LISTED_TIER = "litellm.metadata.tier"
+LISTED_TIER: Final = "litellm.metadata.tier"
 
 
-def _metadata_logger(reader, metric_metadata_keys):
+def _metadata_logger(reader: InMemoryMetricReader, metric_metadata_keys: tuple[str, ...]) -> OpenTelemetryV2:
     return OpenTelemetryV2(
         config=OpenTelemetryV2Config(
             exporter="in_memory", enable_metrics=True, metric_metadata_keys=metric_metadata_keys
@@ -884,18 +884,17 @@ def _metadata_logger(reader, metric_metadata_keys):
     )
 
 
-def _drive_listed_success(reader, metric_metadata_keys):
+def _drive_listed_success(
+    reader: InMemoryMetricReader, metric_metadata_keys: tuple[str, ...]
+) -> dict[str, list[DataPointT]]:
     kwargs, response_obj, start, end = _build_call()
-    logger = _metadata_logger(reader, metric_metadata_keys)
+    logger: Final = _metadata_logger(reader, metric_metadata_keys)
     asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
     return _metrics_by_name(reader)
 
 
 def test_listed_caller_metadata_key_labels_every_success_metric():
-    """A requester_metadata key the operator lists in metric_metadata_keys lands on
-    every success datapoint as litellm.metadata.<key>. The caller's other keys
-    (``team`` here) stay off, so the operator chooses every label a caller can set."""
-    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.tier"])
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.tier",))
 
     for name in ALL_METRICS:
         assert metrics[name], f"{name} was not recorded"
@@ -905,57 +904,58 @@ def test_listed_caller_metadata_key_labels_every_success_metric():
 
 
 def test_listed_key_absent_from_the_request_adds_no_label():
-    """A request that does not carry the listed key gets no attribute for it, not an
-    empty-string label that would split the series in two."""
-    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.component"])
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.component",))
 
     for dp in metrics[OPERATION_DURATION]:
         assert not [key for key in dp.attributes if key.startswith("litellm.metadata.")]
 
 
 def test_listed_caller_metadata_key_labels_the_failure_duration():
-    """The failure duration carries the listed key too, beside error.type, so a
-    dashboard grouping by it sees failures in the same group as successes."""
-    reader = InMemoryMetricReader()
+    reader: Final = InMemoryMetricReader()
     kwargs, start, end = _build_failure(error_information={"error_class": ERROR_CLASS})
-    logger = _metadata_logger(reader, ["requester_metadata.trace"])
+    logger: Final = _metadata_logger(reader, ("requester_metadata.trace",))
     asyncio.run(logger.async_log_failure_event(kwargs, None, start, end))
 
-    attributes = _metrics_by_name(reader)[OPERATION_DURATION][0].attributes
+    attributes: Final = _metrics_by_name(reader)[OPERATION_DURATION][0].attributes
     assert attributes["litellm.metadata.trace"] == "caller-supplied-unique-value"
     assert attributes[ERROR_TYPE] == ERROR_CLASS
     assert "metadata.spend_logs_metadata" not in attributes
 
 
-def test_include_list_does_not_strip_a_listed_metadata_key(monkeypatch):
-    """metric_metadata_keys is its own opt-in: it is stamped after the include and
-    exclude filter, so narrowing the ceiling neither strips it nor fails on its name."""
+def test_include_list_does_not_strip_a_listed_metadata_key(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         litellm,
         "callback_settings",
         {"otel": {"attributes": {"include_list": [MODEL_KEY]}}},
         raising=False,
     )
-    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.tier"])
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.tier",))
 
     assert [dict(dp.attributes) for dp in metrics[OPERATION_DURATION]] == [
         {MODEL_KEY: "gpt-4o-mini", LISTED_TIER: "gold"}
     ]
 
 
-def _record_requester_metadata(recorder, requester_metadata):
+def _record_requester_metadata(recorder: GenAIMetricRecorder, requester_metadata: object) -> None:
     kwargs, response_obj, start, end = _build_call()
     kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
     recorder.record(kwargs, response_obj, start, end)
 
 
-def _listed_recorder(reader, metadata_keys):
-    meter = MeterProvider(metric_readers=[reader]).get_meter("test")
+def _listed_recorder(reader: InMemoryMetricReader, metadata_keys: tuple[str, ...]) -> GenAIMetricRecorder:
+    meter: Final = MeterProvider(metric_readers=[reader]).get_meter("test")
     return GenAIMetricRecorder(create_genai_metrics(meter), callback_name=None, metadata_keys=metadata_keys)
 
 
-def _listed_labels(reader, name):
-    return sorted(dp.attributes.get(name, "<absent>") for dp in _metrics_by_name(reader)[OPERATION_DURATION])
+def _listed_labels(reader: InMemoryMetricReader, name: str) -> list[str]:
+    return sorted(str(dp.attributes.get(name, "<absent>")) for dp in _metrics_by_name(reader)[OPERATION_DURATION])
+
+
+def _listed_pairs(reader: InMemoryMetricReader) -> dict[tuple[object, object], int]:
+    return {
+        (dp.attributes.get("litellm.metadata.a"), dp.attributes.get("litellm.metadata.b")): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
 
 
 @pytest.mark.parametrize(
@@ -970,29 +970,22 @@ def _listed_labels(reader, name):
         ("not-a-mapping", "requester_metadata.component", "<absent>"),
     ],
 )
-def test_listed_key_value_shapes(requester_metadata, key, expected):
-    """A scalar value is recorded as its string form and a nested key is read by its
-    dotted path. A list, an object, an empty string, or caller metadata that is not a
-    mapping adds no label."""
-    reader = InMemoryMetricReader()
+def test_listed_key_value_shapes(requester_metadata: object, key: str, expected: str):
+    reader: Final = InMemoryMetricReader()
     _record_requester_metadata(_listed_recorder(reader, (key,)), requester_metadata)
 
     assert _listed_labels(reader, f"litellm.metadata.{key.removeprefix('requester_metadata.')}") == [expected]
 
 
-def test_listed_key_keeps_a_bounded_number_of_values(caplog):
-    """Callers choose the values, so a worker keeps the first
-    METRIC_METADATA_COMBINATION_LIMIT distinct values and records every later new value
-    as _OTHER. A value it already keeps is still recorded as itself after the limit is
-    reached, and the limit is logged once."""
-    reader = InMemoryMetricReader()
-    recorder = _listed_recorder(reader, ("requester_metadata.component",))
+def test_listed_key_keeps_a_bounded_number_of_values(caplog: pytest.LogCaptureFixture):
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         for index in range(METRIC_METADATA_COMBINATION_LIMIT + 5):
             _record_requester_metadata(recorder, {"component": f"c{index}"})
         _record_requester_metadata(recorder, {"component": "c0"})
 
-    counts = {
+    counts: Final = {
         dp.attributes["litellm.metadata.component"]: dp.count for dp in _metrics_by_name(reader)[OPERATION_DURATION]
     }
     assert counts["_OTHER"] == 5
@@ -1005,47 +998,34 @@ def test_listed_key_keeps_a_bounded_number_of_values(caplog):
 
 
 def test_the_limit_counts_combinations_across_listed_keys():
-    """Two listed keys with 11 values each make 121 combinations, more than the limit
-    although neither key alone reaches it. Every combination past the limit records
-    both keys as _OTHER, so the keys cannot multiply past the limit together."""
-    reader = InMemoryMetricReader()
-    recorder = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
     for first in range(11):
         for second in range(11):
             _record_requester_metadata(recorder, {"a": f"a{first}", "b": f"b{second}"})
 
-    pairs = _listed_pairs(reader)
+    pairs: Final = _listed_pairs(reader)
     assert pairs[("_OTHER", "_OTHER")] == 11 * 11 - METRIC_METADATA_COMBINATION_LIMIT
     assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
 
 
 def test_past_the_limit_a_request_sending_some_listed_keys_joins_the_one_overflow_series():
-    """Past the limit, a request that sends only one of the listed keys still records
-    every listed key as _OTHER. Otherwise each subset of keys a caller chooses to send
-    would start an overflow series of its own."""
-    reader = InMemoryMetricReader()
-    recorder = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
     for index in range(METRIC_METADATA_COMBINATION_LIMIT):
         _record_requester_metadata(recorder, {"a": f"a{index}", "b": "b"})
     _record_requester_metadata(recorder, {"a": "late"})
     _record_requester_metadata(recorder, {"b": "late"})
     _record_requester_metadata(recorder, {"a": "late", "b": "late"})
 
-    pairs = _listed_pairs(reader)
+    pairs: Final = _listed_pairs(reader)
     assert pairs[("_OTHER", "_OTHER")] == 3
     assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
 
 
-def _listed_pairs(reader: InMemoryMetricReader) -> dict[tuple[object, object], int]:
-    return {
-        (dp.attributes.get("litellm.metadata.a"), dp.attributes.get("litellm.metadata.b")): dp.count
-        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
-    }
-
-
 def test_listed_key_value_over_the_length_limit_is_other():
-    reader = InMemoryMetricReader()
-    recorder = _listed_recorder(reader, ("requester_metadata.component",))
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
     _record_requester_metadata(recorder, {"component": "x" * METRIC_METADATA_VALUE_MAX_LENGTH})
     _record_requester_metadata(recorder, {"component": "x" * (METRIC_METADATA_VALUE_MAX_LENGTH + 1)})
 
@@ -1054,10 +1034,10 @@ def test_listed_key_value_over_the_length_limit_is_other():
     )
 
 
-def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(monkeypatch, caplog):
-    """v1 reads a caller metadata key from include_list; v2 ignores that name, and its
-    warning names the setting that does add the key."""
-    recorder = _recorder(monkeypatch, {"include_list": [MODEL_KEY, "metadata.requester_metadata.component"]})
+def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    recorder: Final = _recorder(monkeypatch, {"include_list": [MODEL_KEY, "metadata.requester_metadata.component"]})
     kwargs, response_obj, start, end = _build_call()
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         recorder.record(kwargs, response_obj, start, end)

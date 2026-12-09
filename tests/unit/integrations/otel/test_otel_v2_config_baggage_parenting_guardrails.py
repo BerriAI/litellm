@@ -360,13 +360,13 @@ def test_metric_metadata_keys_default_to_empty():
     assert OpenTelemetryV2Config().metric_metadata_keys == ()
 
 
-def test_metric_metadata_keys_from_env_csv(monkeypatch):
+def test_metric_metadata_keys_from_env_csv(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LITELLM_OTEL_METRIC_METADATA_KEYS", "requester_metadata.component, requester_metadata.tier")
     assert OpenTelemetryV2Config().metric_metadata_keys == ("requester_metadata.component", "requester_metadata.tier")
 
 
 def test_metric_metadata_keys_from_config_yaml_kwargs():
-    logger = OpenTelemetryV2(metric_metadata_keys=["requester_metadata.component"])
+    logger: Final = OpenTelemetryV2(metric_metadata_keys=["requester_metadata.component"])
     assert logger.config.metric_metadata_keys == ("requester_metadata.component",)
 
 
@@ -380,18 +380,18 @@ def test_metric_metadata_keys_from_config_yaml_kwargs():
         ("requester_metadata.user_api_key_custom", "would look like a proxy identity attribute"),
     ],
 )
-def test_unusable_metric_metadata_key_is_dropped_and_logged(entry, logged, caplog):
+def test_unusable_metric_metadata_key_is_dropped_and_logged(entry: str, logged: str, caplog: pytest.LogCaptureFixture):
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
-        config = OpenTelemetryV2Config(metric_metadata_keys=[entry, "requester_metadata.component"])
+        config: Final = OpenTelemetryV2Config(metric_metadata_keys=[entry, "requester_metadata.component"])
     assert config.metric_metadata_keys == ("requester_metadata.component",)
     assert any(repr(entry) in record.message and logged in record.message for record in caplog.records), [
         record.message for record in caplog.records
     ]
 
 
-def test_metric_metadata_keys_dedupe_and_cap_at_twenty(caplog):
-    keys = [f"requester_metadata.k{index}" for index in range(25)]
+def test_metric_metadata_keys_dedupe_and_cap_at_twenty(caplog: pytest.LogCaptureFixture):
+    keys: Final = [f"requester_metadata.k{index}" for index in range(25)]
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
-        config = OpenTelemetryV2Config(metric_metadata_keys=[keys[0], *keys])
+        config: Final = OpenTelemetryV2Config(metric_metadata_keys=[keys[0], *keys])
     assert config.metric_metadata_keys == tuple(keys[:20])
     assert any("at most 20" in record.message and "k20" in record.message for record in caplog.records)

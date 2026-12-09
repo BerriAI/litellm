@@ -59,6 +59,11 @@ def _resource_datapoints(resource: ResourceMetrics) -> Iterator[Datapoint]:
             yield from _metric_datapoints(metric)
 
 
+def _export_datapoints(export: ExportMetricsServiceRequest) -> Iterator[Datapoint]:
+    for resource in export.resource_metrics:
+        yield from _resource_datapoints(resource)
+
+
 class _MetricsHandler(BaseHTTPRequestHandler):
     def __init__(self, *args: object, recorded: _Recorded, **kwargs: object) -> None:
         self._recorded: Final = recorded
@@ -68,9 +73,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
         body: Final = self.rfile.read(int(self.headers.get("content-length") or 0))
         if self.path.endswith("/v1/metrics"):
             export: Final = ExportMetricsServiceRequest.FromString(body)
-            points: Final = tuple(
-                point for resource in export.resource_metrics for point in _resource_datapoints(resource)
-            )
+            points: Final = tuple(_export_datapoints(export))
             with self._recorded.lock:
                 self._recorded.datapoints.extend(points)
         self.send_response(200)
