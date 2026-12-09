@@ -4,6 +4,7 @@ Responses API request tools they were flattened from
 """
 
 import copy
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from typing import Final
@@ -325,9 +326,12 @@ def _masked(chat_tool):
         pytest.param(_members_differing_in_a_hidden_field(), _scanned, id="text_appended"),
         pytest.param(_members_differing_in_a_hidden_field(), _shortened, id="text_cut"),
         pytest.param(
-            _members_differing_in_a_hidden_field("Look up a record by id", "Look up a record"),
+            [
+                {**_members_differing_in_a_hidden_field()[0], "parameters": {"type": "object", "maxProperties": 1}},
+                _function("lookup", "Look up a record"),
+            ],
             _scanned,
-            id="text_appended_to_descriptions_that_contain_one_another",
+            id="text_appended_to_the_same_description_with_different_parameters",
         ),
         pytest.param(
             _members_differing_in_a_hidden_field("Look up a customer record by id", "Fetch a customer record by id"),
@@ -352,6 +356,28 @@ def test_editing_the_kept_one_of_two_namespace_members_that_also_differ_in_a_hid
     assert merged == ({**namespace, "tools": [edited_member]}, original[1])
 
 
+def _period_appended(chat_tool):
+    function = chat_tool["function"]
+    return {**chat_tool, "function": {**function, "description": f"{function['description']}."}}
+
+
+@pytest.mark.parametrize("edit", [_scanned, _period_appended], ids=["text_appended", "period_appended"])
+def test_editing_one_of_two_members_whose_descriptions_contain_one_another_applies_only_to_the_longer_one(edit):
+    members = _members_differing_in_a_hidden_field("Look up a record by id", "Look up a record")
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    longer_edited = edit(flat[0])
+
+    longer_kept = merge_guardrailed_tools(original, groups, [longer_edited, flat[2]])
+    shorter_kept = merge_guardrailed_tools(original, groups, [edit(flat[1]), flat[2]])
+
+    edited_member = {**members[0], "description": longer_edited["function"]["description"].removeprefix("CRM\n\n")}
+    assert longer_kept == ({**namespace, "tools": [edited_member]}, original[1])
+    assert shorter_kept is None
+
+
 @pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
 @pytest.mark.parametrize("rewrite", ["Records", "CRM\n\nLook it up"], ids=["unrelated_text", "first_word_kept"])
 def test_rewriting_the_kept_one_of_two_members_that_differ_in_a_hidden_field_beyond_recognition_is_refused(
@@ -364,6 +390,73 @@ def test_rewriting_the_kept_one_of_two_members_that_differ_in_a_hidden_field_bey
     rewritten = {**flat[1 - dropped], "function": {**flat[1 - dropped]["function"], "description": rewrite}}
 
     assert merge_guardrailed_tools(original, groups, [rewritten, flat[2]]) is None
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_cutting_the_kept_members_description_below_half_is_refused_even_when_what_remains_tells_them_apart(dropped):
+    members = _members_differing_in_a_hidden_field(
+        "Look up a customer record in region 1", "Look up a customer record in region 2"
+    )
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    function = flat[1 - dropped]["function"]
+    description = function["description"].removeprefix("CRM\n\nLook up a customer record in ")
+    cut = {**flat[1 - dropped], "function": {**function, "description": description}}
+
+    assert merge_guardrailed_tools(original, groups, [cut, flat[2]]) is None
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_an_edit_to_the_description_and_parameters_applies_to_the_member_whose_strict_setting_it_kept(dropped):
+    members = [
+        {**_function("lookup", "Look up a record"), "strict": True, "output_schema": {"type": "object"}},
+        _function("lookup", "Look up a record"),
+    ]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    kept = 1 - dropped
+    scanned = _scanned(flat[kept])
+    tightened = {"type": "object", "maxProperties": 1}
+    edited = {**scanned, "function": {**scanned["function"], "parameters": tightened}}
+
+    merged = merge_guardrailed_tools(original, groups, [edited, flat[2]])
+
+    edited_member = {**members[kept], "description": "Look up a record (scanned)", "parameters": tightened}
+    assert merged == ({**namespace, "tools": [edited_member]}, original[1])
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_masking_the_text_that_tells_two_members_apart_is_refused_even_when_a_character_happens_to_match(dropped):
+    members = _members_differing_in_a_hidden_field(
+        "Look up customers in the account owned by alice@example.com",
+        "Look up customers in the account owned by Bob <bob@example.com>",
+    )
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    function = flat[1 - dropped]["function"]
+    description = re.sub(r"\w+@example\.com", "<EMAIL_ADDRESS>", function["description"])
+    masked = {**flat[1 - dropped], "function": {**function, "description": description}}
+
+    assert merge_guardrailed_tools(original, groups, [masked, flat[2]]) is None
+
+
+def test_an_edit_whose_fields_point_to_different_members_is_refused():
+    strict_member, other_member = _members_differing_in_a_hidden_field()
+    namespace = {"type": "namespace", "name": "crm", "tools": [{**strict_member, "strict": True}, other_member]}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    scanned = _scanned(flat[1])
+    tightened = {"type": "object", "maxProperties": 1}
+    tightened_and_strict = {**scanned, "function": {**scanned["function"], "strict": True, "parameters": tightened}}
+
+    assert merge_guardrailed_tools(original, groups, [tightened_and_strict, flat[2]]) is None
 
 
 @pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])

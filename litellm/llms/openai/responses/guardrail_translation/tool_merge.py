@@ -104,13 +104,38 @@ def _one_contains_the_other(left: object, right: object) -> bool:
     return isinstance(left, str) and isinstance(right, str) and (left in right or right in left)
 
 
+def _shared_length(left: str, right: str) -> int:
+    prefix: Final = len(commonprefix((left, right)))
+    return prefix + len(commonprefix((left[prefix:][::-1], right[prefix:][::-1])))
+
+
 def _unrecognized_length(edited: object, original: object) -> int:
     if not isinstance(edited, str) or not isinstance(original, str):
         return 0
-    prefix: Final = len(commonprefix((edited, original)))
-    suffix: Final = len(commonprefix((edited[prefix:][::-1], original[prefix:][::-1])))
-    shared: Final = prefix + suffix
+    shared: Final = _shared_length(edited, original)
     return len(edited) - shared if 2 * shared > len(original) else len(edited)
+
+
+def _points_to(edited: object, nearest: object, other: object) -> bool:
+    if edited == nearest:
+        return True
+    if not isinstance(edited, str) or not isinstance(nearest, str) or not isinstance(other, str):
+        return False
+    kept_of_nearest: Final = _shared_length(edited, nearest)
+    kept_beyond_other: Final = kept_of_nearest - _shared_length(edited, other)
+    return 2 * kept_of_nearest > len(nearest) and 2 * kept_beyond_other > len(nearest) - _shared_length(nearest, other)
+
+
+def _rules_out(edited: Tool, nearest: Tool, other: Tool) -> bool:
+    edited_leaves: Final = _leaves(_comparable(edited, with_description=True))
+    nearest_leaves: Final = _leaves(_comparable(nearest, with_description=True))
+    other_leaves: Final = _leaves(_comparable(other, with_description=True))
+    telling: Final = tuple(
+        key for key in nearest_leaves.keys() | other_leaves.keys() if nearest_leaves.get(key) != other_leaves.get(key)
+    )
+    return any(
+        _points_to(edited_leaves.get(key), nearest_leaves.get(key), other_leaves.get(key)) for key in telling
+    ) and not any(_points_to(edited_leaves.get(key), other_leaves.get(key), nearest_leaves.get(key)) for key in telling)
 
 
 Difference: TypeAlias = tuple[int, int, int]
@@ -177,6 +202,7 @@ def _paired(kept: Sequence[int], candidates: Sequence[int], *, rebuilt: bool) ->
 Forward: TypeAlias = Callable[[Tool], str]
 Forwarded: TypeAlias = Callable[[int, int], str]
 LookAlike: TypeAlias = Callable[[Sequence[int]], bool]
+RulesOut: TypeAlias = Callable[[int, int, int], bool]
 
 
 def _forwarded_view(forwards: Sequence[Forward], kept_tools: Sequence[Tool], kept: int, candidate: int) -> str:
@@ -191,11 +217,18 @@ def _look_alike(originals: Sequence[Tool], candidates: Sequence[int]) -> bool:
     return len({_view(originals[candidate], with_description=True) for candidate in candidates}) == 1
 
 
+def _ruled_out_by_kept(
+    kept_tools: Sequence[Tool], originals: Sequence[Tool], kept: int, nearest: int, other: int
+) -> bool:
+    return _rules_out(kept_tools[kept], originals[nearest], originals[other])
+
+
 @dataclass(frozen=True, slots=True)
 class _Pick:
     kept: int
     candidate: int
     equally_close: tuple[int, ...]
+    rivals: tuple[int, ...]
 
 
 def _with_nearest(
@@ -208,7 +241,15 @@ def _with_nearest(
     equally_close: Final = tuple(
         candidate for candidate, (difference, _) in zip(unclaimed, distances) if difference == nearest[0]
     )
-    return (*picks, _Pick(kept=index, candidate=unclaimed[distances.index(nearest)], equally_close=equally_close))
+    return (
+        *picks,
+        _Pick(
+            kept=index,
+            candidate=unclaimed[distances.index(nearest)],
+            equally_close=equally_close,
+            rivals=tuple(candidate for candidate in unclaimed if candidate not in equally_close),
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,16 +262,29 @@ Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], _Claim]
 Certain: TypeAlias = Callable[[Sequence[int], Sequence[int]], bool]
 
 
-def _picks_forwarded_the_same(forwarded: Forwarded, picks: Sequence[_Pick]) -> bool:
-    return all(_forwarded_the_same(forwarded, pick.equally_close, pick.kept) for pick in picks)
+def _contenders(rules_out: RulesOut, pick: _Pick) -> tuple[int, ...]:
+    return (
+        *pick.equally_close,
+        *(rival for rival in pick.rivals if not rules_out(pick.kept, pick.candidate, rival)),
+    )
 
 
-def _nearest_claim(distance: Distance, forwarded: Forwarded, kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
+def _picks_forwarded_the_same(forwarded: Forwarded, rules_out: RulesOut, picks: Sequence[_Pick]) -> bool:
+    return all(_forwarded_the_same(forwarded, _contenders(rules_out, pick), pick.kept) for pick in picks)
+
+
+def _nearest_claim(
+    distance: Distance,
+    forwarded: Forwarded,
+    rules_out: RulesOut,
+    kept: Sequence[int],
+    candidates: Sequence[int],
+) -> _Claim:
     no_picks: Final[tuple[_Pick, ...]] = ()
     picks: Final = reduce(partial(_with_nearest, candidates, distance), kept, no_picks)
     return _Claim(
         candidates=tuple(sorted(pick.candidate for pick in picks)),
-        certain=partial(_picks_forwarded_the_same, forwarded, picks),
+        certain=partial(_picks_forwarded_the_same, forwarded, rules_out, picks),
     )
 
 
@@ -389,6 +443,7 @@ def _positioned_matches(
             _nearest_claim,
             partial(_kept_distance, kept_tools, originals, order_breaks),
             partial(_forwarded_view, candidate_forwards, kept_tools),
+            partial(_ruled_out_by_kept, kept_tools, originals),
         )
         if scored
         else partial(
