@@ -17,7 +17,7 @@ do. It never reaches a Python router core.
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast  # noqa: TID251  # the strategy routers are untyped
@@ -162,6 +162,29 @@ def _is_adaptive_marker(entry: Mapping[str, object]) -> bool:
     return bool(entry.get("model_name")) and isinstance(model, str) and model.startswith("auto_router/adaptive_router")
 
 
+def _registrations(registry: StrategyRegistry) -> Iterator[tuple[str, TaggedPreRoutingStrategy[Any]]]:
+    for model_name, tagged_strategies in registry.items():
+        for tagged in tagged_strategies:
+            yield model_name, tagged
+
+
+def _slots_of(
+    registrations: Iterable[tuple[str, TaggedPreRoutingStrategy[Any]]],
+) -> Iterator[tuple[str, tuple[str, ...]]]:
+    return ((model_name, tagged.tags) for model_name, tagged in registrations)
+
+
+def _first_per_slot(
+    markers: tuple[Deployment, ...], claimed: frozenset[tuple[str, tuple[str, ...]]]
+) -> tuple[Deployment, ...]:
+    slots: Final = tuple((marker.model_name, _deployment_tags(marker)) for marker in markers)
+    return tuple(
+        marker
+        for index, marker in enumerate(markers)
+        if slots[index] not in claimed and slots[index] not in slots[:index]
+    )
+
+
 def _unregister(
     registry: StrategyRegistry, model_name: str, tags: tuple[str, ...], previous: Deployment | None = None
 ) -> bool:
@@ -214,6 +237,7 @@ class PreRoutingStrategies:
         self._capability_limit: object = capability_limit
         self._pins: Final = pins
         self._affinity: object = None
+        self._standalone_adaptive: tuple[object, ...] = ()
         # The router's own `_ensure_deployment_affinity_callback` (its optional checks), when set.
         self.ensure_affinity: Callable[[], None] | None = None
 
@@ -249,7 +273,7 @@ class PreRoutingStrategies:
     # -- registry hooks (HostRegistry calls these) -----------------------------------------------
 
     def reset(self) -> None:
-        """``set_model_list`` drops the auto, complexity and quality routers, and ``finalize`` rebuilds the changed adaptive ones."""
+        """``set_model_list`` drops the auto, complexity and quality routers, and ``finalize`` replaces the adaptive ones."""
         self._hosted._core_quality_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_complexity_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_auto_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
@@ -294,45 +318,36 @@ class PreRoutingStrategies:
             )
 
     def upserted(self, deployment: Deployment, previous: Deployment | None) -> None:
-        """After an upsert's re-add: rebuild the adaptive routers when it touched one."""
-        if _participates_in_adaptive_routing(deployment.litellm_params) or (
-            previous is not None and _participates_in_adaptive_routing(previous.litellm_params)
+        """After an upsert's re-add: register the adaptive routers it left without one. ``release``
+        already dropped the replaced router, and every other router keeps serving with what it learned."""
+        if not _participates_in_adaptive_routing(deployment.litellm_params) and (
+            previous is None or not _participates_in_adaptive_routing(previous.litellm_params)
         ):
-            self.finalize()
+            return
+        for marker in self._adaptive_markers():
+            if not _has_registered_strategy(self.adaptive, marker.model_name, _deployment_tags(marker)):
+                self._register_new_adaptive_router(marker)
+        for model_name, companion in self._adaptive_companions(frozenset(_slots_of(_registrations(self.adaptive)))):
+            self.adaptive[model_name] = [*self.adaptive.get(model_name, []), companion]
+        self._sync_adaptive_router_hooks()
 
     def finalize(self) -> None:
-        """``_finalize_adaptive_router_if_configured``: an adaptive router for every adaptive marker,
-        and the adaptive companion of every complexity router configured with ``adaptive``. A router
-        is kept only while it would be built the same way, the routers change only once every one is
-        built, and each companion is taken again from its complexity router."""
-        markers: Final = tuple(
-            Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry, read as _core_get_deployment reads it
-            for entry in self._hosted._core_model_list or []  # pyright: ignore[reportPrivateUsage]  # the host registry's live list
-            if _is_adaptive_marker(entry)
+        """``_finalize_adaptive_router_if_configured`` for ``set_model_list``: an adaptive router for
+        every adaptive marker, kept while it would be built the same way, the routers registered
+        outside the model list, and the adaptive companion of every complexity router configured with
+        ``adaptive``. Every router is built before any is replaced, and the registry is swapped whole."""
+        standalone: Final = tuple(
+            (model_name, tagged) for model_name, tagged in _registrations(self.adaptive) if self._is_standalone(tagged)
         )
-        routers: Final = tuple((marker, self._adaptive_router_for(marker)) for marker in markers)
-        self._hosted._core_adaptive_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
-        for marker, router in routers:
-            if not _has_registered_strategy(self.adaptive, marker.model_name, _deployment_tags(marker)):
-                self._register(self.adaptive, marker, router, "Adaptive-router")
-        for model_name, tagged_complexity_routers in self.complexity.items():
-            for tagged in tagged_complexity_routers:
-                complexity_router = tagged.strategy
-                if not complexity_router.config.adaptive:
-                    continue
-                if _has_registered_strategy(self.adaptive, model_name, tagged.tags):
-                    continue
-                adaptive_router = complexity_router._ensure_adaptive_router()
-                if adaptive_router is not None:
-                    self.adaptive[model_name] = [
-                        *self.adaptive.get(model_name, []),
-                        TaggedPreRoutingStrategy(
-                            tags=tagged.tags,
-                            strategy=adaptive_router,
-                            definition_fingerprint=tagged.definition_fingerprint,
-                            deployment=tagged.deployment,
-                        ),
-                    ]
+        markers: Final = _first_per_slot(self._adaptive_markers(), frozenset(_slots_of(standalone)))
+        from_markers: Final = tuple((marker.model_name, self._adaptive_registration_for(marker)) for marker in markers)
+        claimed: Final = frozenset(_slots_of((*standalone, *from_markers)))
+        registrations: Final = (*standalone, *from_markers, *self._adaptive_companions(claimed))
+        self._hosted._core_adaptive_routers = {  # pyright: ignore[reportPrivateUsage]  # see above
+            model_name: [tagged for owner, tagged in registrations if owner == model_name]
+            for model_name in dict.fromkeys(owner for owner, _ in registrations)
+        }
+        self._standalone_adaptive = tuple(tagged.strategy for _, tagged in standalone)
         self._sync_adaptive_router_hooks()
 
     def retire(self) -> None:
@@ -534,30 +549,84 @@ class PreRoutingStrategies:
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
 
     def _init_adaptive_router(self, deployment: Deployment) -> None:
+        """``init_adaptive_router_deployment``: a router no model list entry describes, so
+        ``set_model_list`` keeps it."""
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
 
         router: Final = self._new_adaptive_router(deployment)
         self._register(self.adaptive, deployment, router, "Adaptive-router")
+        self._standalone_adaptive = (*self._standalone_adaptive, router)
         self._host.callbacks.add_litellm_callback(AdaptiveRouterPostCallHook(adaptive_router=router))
         _log_new_adaptive_router(router)
 
+    def _register_new_adaptive_router(self, marker: Deployment) -> None:
+        router: Final = self._new_adaptive_router(marker)
+        self._register(self.adaptive, marker, router, "Adaptive-router")
+        _log_new_adaptive_router(router)
+
+    def _is_standalone(self, tagged: TaggedPreRoutingStrategy[Any]) -> bool:
+        return any(tagged.strategy is router for router in self._standalone_adaptive)
+
+    def _adaptive_markers(self) -> tuple[Deployment, ...]:
+        return tuple(
+            Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry, read as _core_get_deployment reads it
+            for entry in self._hosted._core_model_list or []  # pyright: ignore[reportPrivateUsage]  # the host registry's live list
+            if _is_adaptive_marker(entry)
+        )
+
+    def _adaptive_companions(
+        self, claimed: frozenset[tuple[str, tuple[str, ...]]]
+    ) -> Iterator[tuple[str, TaggedPreRoutingStrategy[Any]]]:
+        for model_name, tagged in _registrations(self.complexity):
+            if not tagged.strategy.config.adaptive or (model_name, tagged.tags) in claimed:
+                continue
+            if (adaptive_router := tagged.strategy._ensure_adaptive_router()) is not None:
+                yield (
+                    model_name,
+                    TaggedPreRoutingStrategy(
+                        tags=tagged.tags,
+                        strategy=adaptive_router,
+                        definition_fingerprint=tagged.definition_fingerprint,
+                        deployment=tagged.deployment,
+                    ),
+                )
+
+    def _adaptive_registration_for(self, marker: Deployment) -> TaggedPreRoutingStrategy[Any]:
+        return TaggedPreRoutingStrategy(
+            tags=_deployment_tags(marker),
+            strategy=self._adaptive_router_for(marker),
+            definition_fingerprint=_routing_definition_fingerprint(marker),
+            deployment=marker,
+        )
+
     def _adaptive_router_for(self, marker: Deployment) -> "AdaptiveRouter":
         """The router serving ``marker`` while its marker and candidate models would build it the same
-        way, so it keeps what it learned, else a new one."""
+        way, so it keeps what it learned, else a new one. An unchanged marker whose candidate models no
+        longer build keeps its router, so a failed ``set_model_list`` can always put the old list back."""
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
 
-        rebuilt: Final = self._new_adaptive_router(marker)
         tags: Final = _deployment_tags(marker)
         serving: Final = next(
             (
-                tagged.strategy
+                tagged
                 for tagged in self.adaptive.get(marker.model_name, [])
                 if tagged.tags == tags and isinstance(tagged.strategy, AdaptiveRouter)
             ),
             None,
         )
-        if serving is not None and _built_alike(serving, rebuilt):
-            return serving
+        try:
+            rebuilt: Final = self._new_adaptive_router(marker)
+        except (TypeError, ValueError) as error:
+            if serving is None or serving.definition_fingerprint != _routing_definition_fingerprint(marker):
+                raise
+            verbose_router_logger.warning(
+                "AdaptiveRouter[%s] keeps its current model preferences and costs, since its models no longer build: %s",
+                marker.model_name,
+                error,
+            )
+            return serving.strategy
+        if serving is not None and _built_alike(serving.strategy, rebuilt):
+            return serving.strategy
         _log_new_adaptive_router(rebuilt)
         return rebuilt
 

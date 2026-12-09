@@ -539,3 +539,65 @@ def test_set_model_list_sends_adaptive_feedback_to_the_complexity_router_that_no
     routing: Final = core.registry().plugins("complexity")["smart"][0].strategy.adaptive_router
     assert routing is not None
     assert core.registry().plugins("adaptive")["smart"][0].strategy is routing
+
+
+def _two_adaptive_routers(name: str = "ar") -> list[dict[str, object]]:  # mutable-ok: a model_list
+    return [*_adaptive_list(name=name, models=("x", "y")), adaptive_marker("br", "br1", ["w"]), deployment("w", "w")]
+
+
+def _w_with_quality_tier(tier: int) -> dict[str, object]:  # mutable-ok: a model_list entry
+    return deployment("w", "w", model_info={"adaptive_router_preferences": {"quality_tier": tier}})
+
+
+@pytest.mark.asyncio
+async def test_renaming_an_adaptive_router_serves_it_when_another_routers_model_no_longer_builds(
+    make_core: MakeCore,
+) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    core.apply(ChangeSet(upsert=[Deployment(**_w_with_quality_tier(9))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("renamed", "ar1", ["x", "y"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    served: Final = await core.acompletion(model="renamed", messages=[{"role": "user", "content": "hello"}])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] in {"x", "y"}
+    assert registered_tags(core, "adaptive") == {"renamed": [()], "br": [()]}
+
+
+def test_set_model_list_keeps_an_unchanged_adaptive_router_whose_model_no_longer_builds(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    learning: Final = core.registry().plugins("adaptive")["br"][0].strategy
+    renamed_with_w_unbuildable: Final = [
+        *_adaptive_list(name="renamed", models=("x", "y")),
+        adaptive_marker("br", "br1", ["w"]),
+        _w_with_quality_tier(9),
+    ]
+
+    core.set_model_list(renamed_with_w_unbuildable)  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert registered_tags(core, "adaptive") == {"renamed": [()], "br": [()]}
+    assert core.registry().plugins("adaptive")["br"][0].strategy is learning
+
+
+def test_editing_one_adaptive_router_keeps_another_repriced_router_and_what_it_learned(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    learning: Final = core.registry().plugins("adaptive")["br"][0].strategy
+    core.apply(ChangeSet(upsert=[Deployment(**deployment("w", "w", model_info={"input_cost_per_token": 0.75}))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["y"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    registry: Final = core.registry().plugins("adaptive")
+    assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
+    assert registry["br"][0].strategy is learning
+
+
+@pytest.mark.asyncio
+async def test_a_router_from_init_adaptive_router_deployment_outlives_model_list_changes(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    core.init_adaptive_router_deployment(Deployment(**adaptive_marker("ad", "m", ["y"])))  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]  # an old public member
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["x"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+    core.set_model_list(_adaptive_list(name="renamed"))  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    served: Final = await core.acompletion(model="ad", messages=[{"role": "user", "content": "hello"}])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "y"
+    assert registered_tags(core, "adaptive") == {"ad": [()], "renamed": [()]}
