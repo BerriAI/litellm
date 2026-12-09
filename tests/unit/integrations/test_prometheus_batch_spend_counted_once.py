@@ -1,4 +1,6 @@
 import datetime
+from collections.abc import Iterator
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -22,11 +24,8 @@ def _clear_prometheus_registry() -> None:
             pass
 
 
-def _spend_samples() -> list[Sample]:
-    samples: list[Sample] = []
-    for metric in REGISTRY.collect():
-        samples.extend(metric.samples)
-    return samples
+def _spend_samples() -> Iterator[Sample]:
+    return chain.from_iterable(metric.samples for metric in REGISTRY.collect())
 
 
 def _spend_counted() -> float:
