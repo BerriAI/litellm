@@ -68,6 +68,10 @@ def lens_switch_changed(requested: Mapping[str, object] | None, stored: Mapping[
     return saved_collection() is not None and _enabled_override(requested) != _enabled_override(stored)
 
 
+def lens_switch_off(metadata: Mapping[str, object] | None) -> bool:
+    return _enabled_override(metadata) is False
+
+
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
     state: Final = collection_state()
     if state is not None and state.settings is None:
@@ -106,7 +110,18 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     if auth is not None:
         return lens_policy_for_auth(auth)
     policy: Final = params.get(LENS_LOGGING_POLICY_PARAM)
-    return policy if isinstance(policy, LensLoggingPolicy) else LensLoggingPolicy(enabled=True)
+    return policy if isinstance(policy, LensLoggingPolicy) else _unowned_policy()
+
+
+def _unowned_policy() -> LensLoggingPolicy:
+    """A call with no authenticated key, such as a health check, follows the gateway default once one is saved."""
+    state: Final = collection_state()
+    if state is not None and state.settings is None:
+        return LensLoggingPolicy(enabled=False)
+    saved: Final = saved_collection()
+    if saved is None:
+        return LensLoggingPolicy(enabled=True)
+    return LensLoggingPolicy(enabled=saved.mode == "everyone", message_content=message_capture(saved))
 
 
 _T = TypeVar("_T")

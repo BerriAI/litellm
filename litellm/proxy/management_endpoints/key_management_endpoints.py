@@ -55,6 +55,7 @@ from litellm.integrations.lens.policy import (
     LENS_ENABLED_METADATA_KEY,
     lens_logging_metadata_error,
     lens_switch_changed,
+    lens_switch_off,
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -1082,8 +1083,8 @@ def raise_on_logging_credential_change(
 async def raise_on_lens_switch_change(
     requested_metadata: object, existing_key_row: LiteLLM_VerificationToken | None, user_api_key_dict: UserAPIKeyAuth
 ) -> None:
-    """On a gateway that manages Lens collection, a key's Lens switch is changed by an administrator, or by whoever
-    may edit the key once dashboard users are allowed to choose their own Lens collection."""
+    """On a gateway that manages Lens collection, an administrator changes a key's Lens switch. Whoever else may edit
+    the key can turn it off, and only once dashboard users are allowed to opt out of Lens collection."""
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
     stored_metadata: Final = (
@@ -1091,11 +1092,16 @@ async def raise_on_lens_switch_change(
         if existing_key_row is None
         else _StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata
     )
-    if not lens_switch_changed(as_str_mapping(requested_metadata), as_str_mapping(stored_metadata)):
+    requested: Final = as_str_mapping(requested_metadata)
+    if not lens_switch_changed(requested, as_str_mapping(stored_metadata)):
         return
     from litellm.proxy.proxy_server import prisma_client
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
 
+    if not lens_switch_off(requested):
+        raise HTTPException(
+            status_code=403, detail={"error": "Only a gateway administrator can turn Lens collection on for a key."}
+        )
     if not await lens_self_opt_out_allowed(prisma_client):
         raise HTTPException(
             status_code=403, detail={"error": "Only a gateway administrator can change Lens collection for a key."}

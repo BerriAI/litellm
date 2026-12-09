@@ -304,7 +304,7 @@ async def set_collection_rule(kind: RuleScope, entity_id: str, change: RuleChang
 @router.get("/me")
 async def my_collection(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> MyCollection:
     """Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
-    may change the Lens switch on a key."""
+    may turn the Lens switch off on a key. Only an administrator turns one on."""
     from litellm.proxy.proxy_server import prisma_client
 
     owner: Final = _dashboard_owner(auth)

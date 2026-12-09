@@ -300,51 +300,63 @@ def test_a_dashboard_user_learns_whether_they_are_collected_and_whether_they_may
     assert (mine["enabled"], mine["source"], mine["gateway_default"], mine["can_change_keys"]) == expected
 
 
+_ANY_CHANGE: Final = "Only a gateway administrator can change Lens collection for a key."
+_TURNING_ON: Final = "Only a gateway administrator can turn Lens collection on for a key."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("role", "mode", "users_may_choose", "requested", "stored", "allowed"),
+    ("role", "mode", "users_may_opt_out", "requested", "stored", "refusal"),
     (
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": True}, None, False),
-        (LitellmUserRoles.INTERNAL_USER, "everyone", False, {"lens_enabled": False}, {"lens_enabled": True}, False),
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"note": "kept"}, {"lens_enabled": False}, False),
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": False}, {"lens_enabled": False}, True),
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"note": "kept"}, None, True),
-        (LitellmUserRoles.INTERNAL_USER, "selected", True, {"lens_enabled": True}, None, True),
-        (LitellmUserRoles.INTERNAL_USER, None, False, {"lens_enabled": True}, None, True),
-        (LitellmUserRoles.PROXY_ADMIN, "selected", False, {"lens_enabled": True}, None, True),
+        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": True}, None, _TURNING_ON),
+        (LitellmUserRoles.INTERNAL_USER, "everyone", False, {"lens_enabled": False}, None, _ANY_CHANGE),
+        (LitellmUserRoles.INTERNAL_USER, "everyone", True, {"lens_enabled": False}, None, None),
+        (LitellmUserRoles.INTERNAL_USER, "selected", True, {"lens_enabled": True}, None, _TURNING_ON),
+        (
+            LitellmUserRoles.INTERNAL_USER,
+            "selected",
+            True,
+            {"lens_enabled": True},
+            {"lens_enabled": False},
+            _TURNING_ON,
+        ),
+        (LitellmUserRoles.INTERNAL_USER, "selected", True, {"note": "kept"}, {"lens_enabled": False}, _TURNING_ON),
+        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": False}, {"lens_enabled": False}, None),
+        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"note": "kept"}, None, None),
+        (LitellmUserRoles.INTERNAL_USER, None, False, {"lens_enabled": True}, None, None),
+        (LitellmUserRoles.PROXY_ADMIN, "selected", False, {"lens_enabled": True}, {"lens_enabled": False}, None),
     ),
     ids=(
         "member-turns-it-on",
-        "member-turns-it-off",
-        "member-drops-the-switch",
+        "member-turns-it-off-without-permission",
+        "member-opts-out-with-permission",
+        "member-with-permission-turns-it-on",
+        "member-with-permission-reverses-an-off",
+        "member-with-permission-drops-an-off",
         "member-resends-the-same-switch",
         "member-changes-other-metadata",
-        "member-allowed-to-choose",
         "no-saved-default",
         "administrator",
     ),
 )
-async def test_on_a_managed_gateway_only_an_administrator_changes_a_keys_lens_switch_unless_users_may_choose(
+async def test_on_a_managed_gateway_a_member_can_only_turn_a_keys_lens_switch_off_and_only_when_opting_out_is_allowed(
     role: LitellmUserRoles,
     mode: CollectionMode | None,
-    users_may_choose: bool,
+    users_may_opt_out: bool,
     requested: dict[str, object],
     stored: dict[str, object] | None,
-    allowed: bool,
+    refusal: str | None,
     lens_collection: Callable[..., CollectionState],
 ) -> None:
     store: Final = _gateway(CollectionSettings(mode=mode))
-    store.self_service = users_may_choose
+    store.self_service = users_may_opt_out
     lens_collection(store=store)
     existing: Final = None if stored is None else LiteLLM_VerificationToken(token="hashed-key", metadata=stored)
     caller: Final = UserAPIKeyAuth(user_role=role, user_id="member")
 
-    if allowed:
+    if refusal is None:
         await raise_on_lens_switch_change(requested, existing, caller)
         return
     with pytest.raises(HTTPException) as refused:
         await raise_on_lens_switch_change(requested, existing, caller)
-    assert (refused.value.status_code, refused.value.detail) == (
-        403,
-        {"error": "Only a gateway administrator can change Lens collection for a key."},
-    )
+    assert (refused.value.status_code, refused.value.detail) == (403, {"error": refusal})

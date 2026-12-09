@@ -9844,7 +9844,7 @@ export interface paths {
         /**
          * My Collection
          * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
-         *     may change the Lens switch on a key.
+         *     may turn the Lens switch off on a key. Only an administrator turns one on.
          */
         get: operations["my_collection_lens_collection_me_get"];
         put?: never;
