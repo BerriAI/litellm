@@ -1178,24 +1178,6 @@ class AwsAuthParams(LiteLLMBaseModel):
 
 AWS_AUTH_PARAM_KEYS: Final[tuple[str, ...]] = tuple(AwsAuthParams.model_fields)
 
-AWS_PARAM_AMBIENT_ENV_VARS: Final[frozenset[tuple[str, str]]] = frozenset(
-    {
-        ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
-        ("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
-        ("aws_region_name", "AWS_REGION_NAME"),
-        ("aws_region_name", "AWS_REGION"),
-        ("aws_profile_name", "AWS_PROFILE_NAME"),
-        ("aws_role_name", "AWS_ROLE_NAME"),
-    }
-)
-
-
-def names_ambient_aws_env_var(param_name: str, reference: str) -> bool:
-    return (
-        reference.startswith("os.environ/")
-        and (param_name, reference.removeprefix("os.environ/")) in AWS_PARAM_AMBIENT_ENV_VARS
-    )
-
 
 class BedrockCreateBatchRequest(TypedDict, total=False):
     """

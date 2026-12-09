@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use litellm_router_types::{holds_secret_pointer, names_ambient_aws_env_var};
+use litellm_router_types::holds_secret_pointer;
 use serde::Deserialize;
 use serde_yaml_ng::Mapping;
 use veil::Redact;
@@ -71,12 +71,7 @@ impl DbModel {
                 Value::String(text)
                     if text.starts_with(ENVIRON_PREFIX) && !holds_secret_pointer(key) =>
                 {
-                    let resolved = read(text.clone()).await?;
-                    if resolved.as_str() == Some("") && names_ambient_aws_env_var(key, text) {
-                        Value::Null
-                    } else {
-                        resolved
-                    }
+                    read(text.clone()).await?
                 }
                 value => value.clone(),
             };
@@ -310,13 +305,11 @@ mod tests {
     }
 
     /// What `read` hands back for each reference, as the config-load walk reads it from a test
-    /// environment holding `LITELLM_MASTER_KEY` and `B_KEY`, with `AWS_ACCESS_KEY_ID` and
-    /// `TEAM_AWS_KEY` set but blank.
+    /// environment holding `LITELLM_MASTER_KEY` and `B_KEY`.
     async fn from_environment(reference: String) -> Result<Value, std::convert::Infallible> {
         Ok(match reference.strip_prefix(ENVIRON_PREFIX) {
             Some("LITELLM_MASTER_KEY") => Value::from("sk-master"),
             Some("B_KEY") => Value::from("b-from-env"),
-            Some("AWS_ACCESS_KEY_ID" | "TEAM_AWS_KEY") => Value::from(""),
             _ => Value::Null,
         })
     }
@@ -357,16 +350,6 @@ mod tests {
         "general_settings: {store_model_in_db: true}\n",
         vec![db_model("db-1", "b", "{model: openai/b, api_key: os.environ/B_KEY}", "{}")],
         "- model_name: b\n  litellm_params: {model: openai/b, api_key: b-from-env}\n  model_info: {id: db-1, db_model: true, blocked: false}\n"
-    )]
-    #[case::a_blank_reference_to_the_aws_variable_litellm_reads_counts_as_unset(
-        "{}",
-        vec![db_model(
-            "db-1",
-            "b",
-            "{model: bedrock/b, aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID, aws_secret_access_key: os.environ/TEAM_AWS_KEY, api_key: os.environ/AWS_ACCESS_KEY_ID}",
-            "{}",
-        )],
-        "- model_name: b\n  litellm_params: {model: bedrock/b, aws_access_key_id: null, aws_secret_access_key: '', api_key: ''}\n  model_info: {id: db-1, db_model: true, blocked: false}\n"
     )]
     #[case::db_models_follow_file_models(
         "model_list:\n- model_name: a\n  litellm_params: {model: openai/a}\n",

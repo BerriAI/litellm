@@ -1190,7 +1190,7 @@ pub fn aws_auth_config(
         access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
         secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),
         session_token: lookup_setting(params, &AwsParams::SESSION_TOKEN, env_lookup)
-            .filter(|token| !token.trim().is_empty())
+            .filter(|token| !token.is_empty())
             .map(SecretValue::new),
         region_name: setting(&AwsParams::REGION),
         session_name: setting(&AwsParams::SESSION_NAME),

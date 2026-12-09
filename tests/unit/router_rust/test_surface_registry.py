@@ -248,42 +248,29 @@ def test_an_application_profile_arn_deployment_skipped_for_this_environment_does
     assert _unpriced_warnings(caplog) == []
 
 
-def test_a_blank_reference_to_the_aws_variable_litellm_reads_counts_as_unset(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
-    monkeypatch.setenv("TEAM_AWS_SECRET_ACCESS_KEY", "")
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "claude",
-                "litellm_params": {
-                    "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                    "aws_access_key_id": "os.environ/AWS_ACCESS_KEY_ID",
-                    "aws_secret_access_key": "os.environ/TEAM_AWS_SECRET_ACCESS_KEY",
-                    "api_key": "os.environ/AWS_ACCESS_KEY_ID",
-                },
-            }
-        ]
-    )
+@pytest.mark.parametrize(
+    ("param", "env_var"),
+    [
+        ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+        ("aws_region_name", "AWS_REGION"),
+        ("aws_profile_name", "AWS_PROFILE_NAME"),
+        ("aws_session_token", "AWS_SESSION_TOKEN"),
+    ],
+)
+def test_a_blank_aws_reference_keeps_the_id_a_blank_value_gets(
+    monkeypatch: pytest.MonkeyPatch, param: str, env_var: str
+):
+    monkeypatch.setenv(env_var, "")
 
-    (deployment,) = router.get_model_list() or []
-    params: Final = deployment["litellm_params"]
-    assert params.get("aws_access_key_id") is None
-    assert params.get("aws_secret_access_key") == ""
-    assert params.get("api_key") == ""
-
-
-def test_a_blank_session_token_reference_keeps_the_id_a_blank_session_token_gets(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("AWS_SESSION_TOKEN", "")
-
-    def deployment_id(aws_session_token: str) -> str:
+    def deployment_id(value: str) -> str:
         router: Final = Router(
             model_list=[
                 {
                     "model_name": "claude",
                     "litellm_params": {
                         "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                        "aws_access_key_id": "key-id",
-                        "aws_session_token": aws_session_token,
+                        "aws_secret_access_key": "secret",
+                        param: value,
                     },
                 }
             ]
@@ -291,7 +278,7 @@ def test_a_blank_session_token_reference_keeps_the_id_a_blank_session_token_gets
         (deployment,) = router.registry().deployments("claude")
         return deployment["model_info"]["id"]
 
-    assert deployment_id("os.environ/AWS_SESSION_TOKEN") == deployment_id("")
+    assert deployment_id(f"os.environ/{env_var}") == deployment_id("")
 
 
 def test_adding_an_application_profile_arn_without_base_model_warns_once_per_deployment(

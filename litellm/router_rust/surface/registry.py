@@ -124,7 +124,6 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import classif
 from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
-from litellm.types.llms.bedrock import names_ambient_aws_env_var
 from litellm.types.router import (
     VALID_LITELLM_ENVIRONMENTS,
     CredentialLiteLLMParams,
@@ -256,13 +255,6 @@ class _Build:
             {"model_name": entry.model_name, "litellm_params": entry.litellm_params, "model_info": entry.model_info}
             for entry in self.entries.values()
         )
-
-
-def _resolved_secret(key: str, reference: str) -> object:
-    if holds_secret_pointer(key):
-        return reference
-    resolved: Final = get_secret(reference)
-    return None if resolved == "" and names_ambient_aws_env_var(key, reference) else resolved
 
 
 def _creating(model_list: Sequence[object]) -> _Build:
@@ -1387,7 +1379,10 @@ class HostRegistry(HostModelInfo):
         entry: Final = self._build_entry(build, index)
         references: Final = tuple(as_str_mapping(ref) or {} for ref in refs)
         values: Final = tuple(
-            _resolved_secret(str(reference["key"]), str(reference["name"])) for reference in references
+            str(reference["name"])
+            if holds_secret_pointer(str(reference["key"]))
+            else get_secret(str(reference["name"]))
+            for reference in references
         )
         entry.litellm_params.update(
             {str(reference["key"]): value for reference, value in zip(references, values, strict=True)}

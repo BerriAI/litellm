@@ -1188,7 +1188,6 @@ from litellm.types.llms.anthropic import (
     AnthropicResponseContentBlockText,
     AnthropicResponseUsageBlock,
 )
-from litellm.types.llms.bedrock import names_ambient_aws_env_var
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionSystemMessage,
@@ -6377,7 +6376,7 @@ class ProxyConfig:
             resolved: Final = get_secret(value)
             if resolved is None and secret_manager_would_be_consulted(value):
                 verbose_proxy_logger.warning("%s is absent from the configured secret manager", value)
-            return None if resolved == "" and names_ambient_aws_env_var(key, value) else resolved
+            return resolved
         return value
 
     def _initialize_secret_manager_from_raw_config(
@@ -8040,8 +8039,7 @@ class ProxyConfig:
             and decrypted_value.startswith("os.environ/")
             and not holds_secret_pointer(key)
         ):
-            resolved: Final = get_secret(decrypted_value)
-            return None if resolved == "" and names_ambient_aws_env_var(key, decrypted_value) else resolved
+            return get_secret(decrypted_value)
         return decrypted_value
 
     def _add_deployment(self, db_models: list) -> int:
