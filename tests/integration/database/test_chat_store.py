@@ -21,7 +21,7 @@ class TestPrismaChatStore(ChatStoreConformance):
 
         chat: Final = await store.create_chat("owner", ChatDraft(a2a_agent_id="agent"))
         query: Final = """SELECT m.seq, m.role, m.parts, m.xmin::text AS version
-            FROM "LiteLLM_ChatMessage" m WHERE conversation_id = %s ORDER BY m.seq"""
+            FROM "LiteLLM_ChatUIMessage" m WHERE conversation_id = %s ORDER BY m.seq"""
         for turn in (1, 2):
             user: Final = Message(id=f"prompt-{turn}", role="user", parts=(TextPart(text=f"Question {turn}"),))
             assistant: Final = Message(id=f"answer-{turn}", role="assistant", parts=(TextPart(text=f"Answer {turn}"),))
@@ -58,31 +58,35 @@ class TestPrismaChatStore(ChatStoreConformance):
         finally:
             await client.disconnect()
 
-    async def test_recreated_user_cannot_read_transcripts_left_by_failed_cleanup(self, client: PrismaClient) -> None:
+    async def test_deleting_a_user_deletes_their_chats_so_a_recreated_user_starts_empty(
+        self, client: PrismaClient
+    ) -> None:
         user_id: Final = uuid4().hex
         insert: Final = 'INSERT INTO "LiteLLM_UserTable" (user_id, updated_at) VALUES ($1, CURRENT_TIMESTAMP)'
         delete: Final = 'DELETE FROM "LiteLLM_UserTable" WHERE user_id = $1'
         db: Final = client.writer_db
         store: Final = PrismaChatStore(client)
+        other_owner: Final = uuid4().hex
         await db.execute_raw(insert, user_id)
         try:
             old_owner: Final = await store.user_owner(user_id)
             assert old_owner is not None
             old_chat: Final = await store.create_chat(old_owner, ChatDraft(default_model="model"))
+            other_chat: Final = await store.create_chat(other_owner, ChatDraft(default_model="model"))
             await db.execute_raw(delete, user_id)
+            await store.delete_for_principals(user_ids=(user_id,))
             await db.execute_raw(insert, user_id)
             new_owner: Final = await store.user_owner(user_id)
-            assert new_owner is not None and new_owner != old_owner
-            assert await store.load(old_owner, old_chat.id) is not None
+            assert new_owner is not None and new_owner == old_owner
             assert await store.load(new_owner, old_chat.id) is None
             assert (await store.list_chats(new_owner)).items == ()
-            new_chat: Final = await store.create_chat(new_owner, ChatDraft(default_model="model"))
-            await store.delete_for_principals(user_ids=(user_id,))
-            assert await store.load(old_owner, old_chat.id) is None
-            assert await store.load(new_owner, new_chat.id) is not None
+            assert await store.load(other_owner, other_chat.id) is not None
         finally:
             await db.execute_raw(delete, user_id)
-            await store.delete_for_principals(user_ids=(user_id,))
+            await db.execute_raw('DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = $1', other_owner)
+
+    async def test_user_owner_is_none_for_an_unknown_user(self, client: PrismaClient) -> None:
+        assert await PrismaChatStore(client).user_owner(uuid4().hex) is None
 
     async def test_rename_and_delete_do_not_deserialize_message_rows(self, client: PrismaClient) -> None:
         store: Final = PrismaChatStore(client)
@@ -91,7 +95,7 @@ class TestPrismaChatStore(ChatStoreConformance):
         db: Final = client.writer_db
         try:
             await db.execute_raw(
-                """INSERT INTO "LiteLLM_ChatMessage" (conversation_id, seq, id, role, parts, status)
+                """INSERT INTO "LiteLLM_ChatUIMessage" (conversation_id, seq, id, role, parts, status)
                    VALUES ($1, 1, 'message', 'user', '{}'::jsonb, 'complete')""",
                 chat.id,
             )
@@ -101,7 +105,7 @@ class TestPrismaChatStore(ChatStoreConformance):
             await store.delete_chat(owner, chat.id)
             assert (await store.list_chats(owner)).items == ()
         finally:
-            await db.execute_raw('DELETE FROM "LiteLLM_ChatConversation" WHERE id = $1', chat.id)
+            await db.execute_raw('DELETE FROM "LiteLLM_ChatUIConversation" WHERE id = $1', chat.id)
 
     @pytest_asyncio.fixture(loop_scope="function")
     async def store(self, client: PrismaClient) -> AsyncIterator[PrismaChatStore]:
@@ -124,7 +128,7 @@ class TestPrismaChatStore(ChatStoreConformance):
             yield IsolatedStore(client)
         finally:
             await client.writer_db.execute_raw(
-                'DELETE FROM "LiteLLM_ChatConversation" WHERE owner IN ($1, $2)',
+                'DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner IN ($1, $2)',
                 owner_prefix + "owner",
                 owner_prefix + "other",
             )

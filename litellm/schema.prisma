@@ -507,7 +507,6 @@ model LiteLLM_UserTable {
     budget_limits Json?
     verified_subjects LiteLLM_VerifiedSubject[]
 		user_id    String @id
-    chat_owner_id String? @default(dbgenerated("gen_random_uuid()")) @client.Uuid @ignore
     user_alias String? 
     team_id    String?
     sso_user_id String? @unique
@@ -2566,7 +2565,7 @@ model LiteLLM_PerformanceAlertState {
   updated_at   DateTime  @default(now()) @updatedAt
 }
 
-model LiteLLM_ChatConversation {
+model LiteLLM_ChatUIConversation {
   id             String                @id
   owner          String
   title          String
@@ -2580,12 +2579,12 @@ model LiteLLM_ChatConversation {
   active         Json?
   created_at     DateTime              @default(now())
   updated_at     DateTime              @default(now()) @updatedAt
-  messages       LiteLLM_ChatMessage[]
+  messages       LiteLLM_ChatUIMessage[]
 
   @@index([owner, id])
 }
 
-model LiteLLM_ChatMessage {
+model LiteLLM_ChatUIMessage {
   conversation_id String
   seq             Int
   id              String
@@ -2595,7 +2594,7 @@ model LiteLLM_ChatMessage {
   a2a_agent_id    String?
   status          String
   created_at      DateTime                 @default(now())
-  conversation    LiteLLM_ChatConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
+  conversation    LiteLLM_ChatUIConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
 
   @@id([conversation_id, seq])
 }

@@ -25,14 +25,14 @@ _MESSAGES: Final = TypeAdapter(tuple[Message, ...])
 _SELECT_STATE: Final = """SELECT jsonb_build_object(
         'chat', to_jsonb(c) - ARRAY['owner', 'active', 'created_at', 'updated_at'],
         'active', active
-    )::text AS state FROM "LiteLLM_ChatConversation" c WHERE owner = $1 AND id = $2"""
+    )::text AS state FROM "LiteLLM_ChatUIConversation" c WHERE owner = $1 AND id = $2"""
 _SELECT_MESSAGES: Final = """SELECT (to_jsonb(m) - ARRAY['conversation_id', 'seq', 'created_at'])::text AS message
-    FROM "LiteLLM_ChatMessage" m WHERE conversation_id = $1 ORDER BY seq"""
-_INSERT_MESSAGES: Final = """INSERT INTO "LiteLLM_ChatMessage" (conversation_id, seq, id, role, parts, model, a2a_agent_id, status)
+    FROM "LiteLLM_ChatUIMessage" m WHERE conversation_id = $1 ORDER BY seq"""
+_INSERT_MESSAGES: Final = """INSERT INTO "LiteLLM_ChatUIMessage" (conversation_id, seq, id, role, parts, model, a2a_agent_id, status)
     SELECT $1, ($2::integer + n)::integer, value->>'id', value->>'role', value->'parts',
            NULLIF(value->'model', 'null'::jsonb), value->>'a2a_agent_id', value->>'status'
     FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS items(value, n)"""
-_SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatConversation" (
+_SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatUIConversation" (
         owner, id, title, default_model, a2a_agent_id, pinned, archived, revision,
         a2a_context_id, a2a_task_id, active
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
@@ -41,13 +41,11 @@ _SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatConversation" (
         pinned = EXCLUDED.pinned, archived = EXCLUDED.archived, revision = EXCLUDED.revision,
         a2a_context_id = EXCLUDED.a2a_context_id, a2a_task_id = EXCLUDED.a2a_task_id,
         active = EXCLUDED.active, updated_at = CURRENT_TIMESTAMP
-    WHERE "LiteLLM_ChatConversation".owner = EXCLUDED.owner"""
+    WHERE "LiteLLM_ChatUIConversation".owner = EXCLUDED.owner"""
 _DELETE_OWNERS: Final = (
-    'DELETE FROM "LiteLLM_ChatConversation" WHERE owner = ANY($1::text[]) OR CASE '
+    'DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = ANY($1::text[]) OR CASE '
     """WHEN owner LIKE '["key",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) """
-    """WHEN owner LIKE '["user",%' THEN owner::jsonb->>1 = ANY($3::text[]) AND NOT EXISTS (
-        SELECT 1 FROM "LiteLLM_UserTable" u WHERE u.user_id = owner::jsonb->>1
-        AND u.chat_owner_id::text = owner::jsonb->>2) """
+    """WHEN owner LIKE '["user",%' THEN owner::jsonb->>1 = ANY($3::text[]) """
     "ELSE FALSE END"
 )
 
@@ -55,7 +53,7 @@ _DELETE_OWNERS: Final = (
 async def _load(
     db: _Queries, query: LiteralString, owner: str, chat_id: str, *, include_messages: bool = True
 ) -> _State | None:
-    async with db_span("load_chat", "LiteLLM_ChatConversation"):
+    async with db_span("load_chat", "LiteLLM_ChatUIConversation"):
         rows: Final = await db.query_raw(query, owner, chat_id)
     if not rows:
         return None
@@ -65,7 +63,7 @@ async def _load(
     state: Final = _State.model_validate_json(payload)
     if not include_messages:
         return state
-    async with db_span("load_chat_messages", "LiteLLM_ChatMessage"):
+    async with db_span("load_chat_messages", "LiteLLM_ChatUIMessage"):
         messages: Final = await db.query_raw(_SELECT_MESSAGES, chat_id)
     return _State(
         chat=state.chat.model_copy(update={"messages": tuple(_message(row) for row in messages)}),
@@ -85,28 +83,16 @@ class PrismaChatStore(_Store):
         self._client = prisma_client
 
     async def user_owner(self, user_id: str) -> str | None:
-        db: Final = self._client.writer_db
         async with db_span("chat_user_identity", "LiteLLM_UserTable"):
-            users: Final = await db.query_raw(
-                'SELECT chat_owner_id::text FROM "LiteLLM_UserTable" WHERE user_id = $1', user_id
+            users: Final = await self._client.writer_db.query_raw(
+                'SELECT 1 FROM "LiteLLM_UserTable" WHERE user_id = $1', user_id
             )
-            if not users:
-                return None
-            if isinstance(identity := users[0]["chat_owner_id"], str):
-                return json.dumps(("user", user_id, identity))
-            initialized: Final = await db.query_raw(
-                'UPDATE "LiteLLM_UserTable" SET chat_owner_id = COALESCE(chat_owner_id, gen_random_uuid()) '
-                "WHERE user_id = $1 RETURNING chat_owner_id::text",
-                user_id,
-            )
-            if initialized and isinstance(new_identity := initialized[0]["chat_owner_id"], str):
-                return json.dumps(("user", user_id, new_identity))
-        return None
+        return json.dumps(("user", user_id)) if users else None
 
     async def delete_for_principals(self, *, user_ids: Sequence[str] = (), key_hashes: Sequence[str] = ()) -> None:
         if user_ids or key_hashes:
             try:
-                async with db_span("delete_chats", "LiteLLM_ChatConversation"):
+                async with db_span("delete_chats", "LiteLLM_ChatUIConversation"):
                     await self._client.writer_db.execute_raw(
                         _DELETE_OWNERS,
                         [f"user:{user_id}" for user_id in user_ids],
@@ -131,13 +117,13 @@ class PrismaChatStore(_Store):
             )
             state: Final = mutate(previous)
             if state is None:
-                async with db_span("delete_chat", "LiteLLM_ChatConversation"):
+                async with db_span("delete_chat", "LiteLLM_ChatUIConversation"):
                     await tx.execute_raw(
-                        'DELETE FROM "LiteLLM_ChatConversation" WHERE owner = $1 AND id = $2', owner, chat_id
+                        'DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = $1 AND id = $2', owner, chat_id
                     )
             else:
                 chat: Final = state.chat
-                async with db_span("save_chat", "LiteLLM_ChatConversation"):
+                async with db_span("save_chat", "LiteLLM_ChatUIConversation"):
                     await tx.execute_raw(
                         _SAVE_STATE,
                         owner,
@@ -154,7 +140,7 @@ class PrismaChatStore(_Store):
                     )
                 offset: Final = len(previous.chat.messages) if previous else 0
                 if new_messages := chat.messages[offset:]:
-                    async with db_span("append_chat_messages", "LiteLLM_ChatMessage"):
+                    async with db_span("append_chat_messages", "LiteLLM_ChatUIMessage"):
                         await tx.execute_raw(
                             _INSERT_MESSAGES,
                             chat_id,
@@ -168,10 +154,10 @@ class PrismaChatStore(_Store):
             return await _load(tx, _SELECT_STATE + " FOR SHARE", owner, chat_id)
 
     async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
-        async with db_span("list_chats", "LiteLLM_ChatConversation"):
+        async with db_span("list_chats", "LiteLLM_ChatUIConversation"):
             rows: Final = await self._client.writer_db.query_raw(
                 "SELECT id, title, default_model, a2a_agent_id, pinned, archived "
-                'FROM "LiteLLM_ChatConversation" WHERE owner = $1 AND id > $2 ORDER BY id LIMIT $3',
+                'FROM "LiteLLM_ChatUIConversation" WHERE owner = $1 AND id > $2 ORDER BY id LIMIT $3',
                 owner,
                 cursor,
                 limit,
