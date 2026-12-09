@@ -1497,7 +1497,11 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
 
         if defers_batch_cost(kwargs, response_obj):
             return
-        if _metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) is not None:
+        batch_cost_is_already_recorded: Final = _metadata_value(
+            _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
+        )
+        if batch_cost_is_already_recorded is not None:
             verbose_proxy_logger.debug("Batch cost is already recorded, so this retrieve charges no model budget")
             return
 
