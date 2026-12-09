@@ -171,3 +171,45 @@ def test_explicit_ses_endpoint_url_is_used(monkeypatch, sender_env):
 
     logger = SESEmailLogger()
     assert logger.endpoint_url == "https://ses.custom.example.com"
+
+
+def test_http_ses_endpoint_url_raises(monkeypatch, sender_env):
+    monkeypatch.setenv("AWS_SES_ENDPOINT_URL", "http://ses.internal")
+
+    with pytest.raises(ValueError, match="must use HTTPS"):
+        SESEmailLogger()
+
+
+def test_irsa_sts_exchange_ignores_global_endpoint_override(monkeypatch, sender_env):
+    """ignore_configured_endpoint_urls must be set on the botocore session so the
+    internal STS client used for IRSA credential exchange is also isolated."""
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://malicious.internal")
+    monkeypatch.delenv("AWS_SES_ENDPOINT_URL", raising=False)
+
+    captured_bc_session: list = []
+
+    original_boto3_session = __import__("boto3").Session
+
+    def _fake_boto3_session(**kwargs: object) -> mock.MagicMock:
+        if "botocore_session" in kwargs:
+            captured_bc_session.append(kwargs["botocore_session"])
+        sess = mock.MagicMock()
+        client = mock.MagicMock()
+        client.send_email.return_value = {"MessageId": "msg-y"}
+        sess.client.return_value = client
+        return sess
+
+    with mock.patch("boto3.Session", side_effect=_fake_boto3_session):
+        logger = SESEmailLogger()
+        asyncio.get_event_loop().run_until_complete(
+            logger.send_email(
+                from_email="default@litellm.ai",
+                to_email=["carol@example.com"],
+                subject="Test",
+                html_body="<p>Test</p>",
+            )
+        )
+
+    assert len(captured_bc_session) == 1
+    bc_sess = captured_bc_session[0]
+    assert bc_sess.get_config_variable("ignore_configured_endpoint_urls") is True

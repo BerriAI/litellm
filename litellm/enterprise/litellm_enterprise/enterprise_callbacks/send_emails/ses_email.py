@@ -76,18 +76,29 @@ class SESEmailLogger(BaseEmailLogger):
         super().__init__(internal_usage_cache=internal_usage_cache, **kwargs)
         self.sender_email: Final = os.getenv("AWS_SES_SENDER_EMAIL")
         self.region: Final = os.getenv("AWS_REGION_NAME") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
-        self.endpoint_url: Final = os.getenv("AWS_SES_ENDPOINT_URL") or None
+        raw_endpoint: Final = os.getenv("AWS_SES_ENDPOINT_URL") or None
+        if raw_endpoint is not None and not raw_endpoint.lower().startswith("https://"):
+            raise ValueError(
+                f"AWS_SES_ENDPOINT_URL must use HTTPS, got: {raw_endpoint!r}"
+            )
+        self.endpoint_url: Final = raw_endpoint
         verbose_logger.debug("SES Email Logger initialized for region=%s", self.region)
 
     def _make_ses_client(self) -> object:
         try:
             import boto3
+            import botocore.session
             from botocore.config import Config
         except ImportError as exc:
             raise ImportError(
                 "boto3 is required to send email via AWS SES. Install it with: pip install boto3"
             ) from exc
-        session: Final = boto3.Session()
+        # Apply ignore_configured_endpoint_urls at the botocore session level so the
+        # setting also covers the internal STS client used for IRSA credential exchange,
+        # not just the SES client itself.
+        bc_session: Final = botocore.session.Session()
+        bc_session.set_config_variable("ignore_configured_endpoint_urls", True)
+        session: Final = boto3.Session(botocore_session=bc_session)
         return session.client(  # type: ignore[no-any-return]
             "sesv2",
             region_name=self.region,
