@@ -1381,6 +1381,7 @@ class _SqliteBackedPrismaDB:
             'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
             [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
         )
+        self.reads: list[tuple[object, ...]] = []
 
     async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
         sqlite_query: Final = (
@@ -1389,7 +1390,9 @@ class _SqliteBackedPrismaDB:
             .replace("IS NOT DISTINCT FROM", "IS")
         )
         sqlite_args: Final = tuple(json.dumps(arg) if isinstance(arg, list) else arg for arg in args)
-        return [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        rows: Final = [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        self.reads.append(tuple(row["request_id"] for row in rows))
+        return rows
 
 
 @pytest.mark.asyncio
@@ -1517,12 +1520,14 @@ async def test_the_replayed_turns_become_the_next_turns_path_to_the_root():
     assert session["previous_response_ids"] == ("root", "b2")
 
 
-async def _path_stored_by_a_turn_whose_lookup_missed(previous_response_id: str) -> Mapping[str, object]:
+async def _path_stored_by_a_turn_whose_lookup_missed(
+    previous_response_id: str, client_response_ids: tuple[str, ...] = ()
+) -> Mapping[str, object]:
     fake_prisma_client: Final = _FakePrismaClient(results=[])
     fake_prisma_client.db = _SqliteBackedPrismaDB([])
     with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
         session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
-            previous_response_id
+            previous_response_id, client_response_ids=client_response_ids
         )
     assert session["messages"] == []
     return _stored_path(*session["previous_response_ids"])
@@ -1532,7 +1537,7 @@ async def _path_stored_by_a_turn_whose_lookup_missed(previous_response_id: str) 
 async def test_follow_ups_of_turns_whose_lookups_missed_still_replay_every_ancestor_and_no_other_branch(
     instant_session_lookup_retries: None,
 ):
-    """Each miss turn was sent before the turn it continues was logged, and got a session of its own."""
+    """Each miss turn was sent before the turn it continues was logged, the first naming it by its client's id."""
     sqlite_db: Final = _SqliteBackedPrismaDB(
         [
             ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
@@ -1544,13 +1549,39 @@ async def test_follow_ups_of_turns_whose_lookups_missed_still_replay_every_ances
         metadata={
             "root": _stored_path(),
             "logged": _stored_path("root"),
-            "missed-once": await _path_stored_by_a_turn_whose_lookup_missed("logged"),
+            "missed-once": await _path_stored_by_a_turn_whose_lookup_missed("logged-as-routed", ("logged",)),
             "missed-twice": await _path_stored_by_a_turn_whose_lookup_missed("missed-once"),
             "other-branch": _stored_path("missed-twice"),
         },
     )
 
     assert await _history_request_ids(sqlite_db, "missed-twice") == ["root", "logged", "missed-once", "missed-twice"]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_of_missed_lookups_reads_each_turn_once_after_retention_deleted_the_root(
+    instant_session_lookup_retries: None,
+):
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("kept", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("missed-1", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ("missed-2", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ("missed-3", "key", "session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "kept": _stored_path("deleted-root"),
+            "missed-1": await _path_stored_by_a_turn_whose_lookup_missed("kept"),
+            "missed-2": await _path_stored_by_a_turn_whose_lookup_missed("missed-1"),
+            "missed-3": await _path_stored_by_a_turn_whose_lookup_missed("missed-2"),
+        },
+    )
+
+    replayed: Final = await _history_request_ids(sqlite_db, "missed-3")
+
+    assert replayed == ["kept", "missed-1", "missed-2", "missed-3"]
+    assert len(sqlite_db.reads) <= len(replayed) + 1
+    assert sum(map(len, sqlite_db.reads)) <= len(replayed) + 1
 
 
 @pytest.mark.asyncio

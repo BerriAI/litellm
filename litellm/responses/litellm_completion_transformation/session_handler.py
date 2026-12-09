@@ -650,16 +650,32 @@ _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 
-async def _spend_logs_back_to_the_root(
-    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...], depth: int = 0
+async def _spend_logs_along(
+    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
-    """A turn whose lookup missed stored only the turn it continued, so its path is completed from that turn's own."""
-    spend_logs: Final = _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
-    first_turns_path: Final = _stored_previous_response_ids(spend_logs[0]) if spend_logs else None
-    path_from_the_root: Final = tuple(dict.fromkeys((*(first_turns_path or ()), *path)))
-    if len(path_from_the_root) == len(path) or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+
+
+async def _with_turns_before_missed_lookups(
+    read_spend_logs: _ReadSpendLogs,
+    request_ids: Sequence[str],
+    path: tuple[str, ...],
+    spend_logs: Sequence[Mapping[str, object]],
+    depth: int = 0,
+) -> Sequence[Mapping[str, object]]:
+    """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path."""
+    read_ids: Final = frozenset(path)
+    first_turns_path: Final = (_stored_previous_response_ids(spend_logs[0]) if spend_logs else None) or ()
+    unread_path: Final = tuple(request_id for request_id in first_turns_path if request_id not in read_ids)
+    if not unread_path or depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return spend_logs
-    return await _spend_logs_back_to_the_root(read_spend_logs, request_ids, path_from_the_root, depth + 1)
+    return await _with_turns_before_missed_lookups(
+        read_spend_logs,
+        request_ids,
+        (*unread_path, *path),
+        (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+        depth + 1,
+    )
 
 
 class ResponsesSessionHandler:
@@ -1101,7 +1117,9 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                await _spend_logs_back_to_the_root(read_spend_logs, request_ids, path)
+                await _with_turns_before_missed_lookups(
+                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)
             )
