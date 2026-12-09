@@ -30,6 +30,7 @@ from litellm.types.utils import StandardBuiltInToolsParams, Usage
 from litellm.utils import ModelResponse
 
 if TYPE_CHECKING:
+    from litellm.cost.shared.cost_request import CostRequest
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
@@ -56,6 +57,37 @@ def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> 
     if reported is not None or isinstance(completion_response, ModelResponse):
         return reported
     return get_anthropic_web_search_requests_from_response(completion_response)
+
+
+def rust_priced_request_cost(request: CostRequest) -> float | None:
+    """``rust_priced_cost`` of a ``completion_cost`` request, or ``None`` when the caller or the deployment set the
+    prices or the pricing provider, which Python prices."""
+    python_priced: Final = (
+        request.pricing_provider_override,
+        request.custom_cost_per_token,
+        request.custom_cost_per_second,
+        request.model_info_override,
+    )
+    if any(setting is not None for setting in python_priced):
+        return None
+    return rust_priced_cost(
+        completion_response=request.completion_response,
+        model=request.requested_model,
+        call_type=request.call_type,
+        custom_llm_provider=request.custom_llm_provider,
+        usage=request.usage,
+        region_name=request.region_name,
+        base_model=request.base_model,
+        custom_pricing=request.custom_pricing,
+        router_model_id=request.router_model_id,
+        invoked_model_id=request.invoked_model_id,
+        service_tier=request.service_tier,
+        data_residency=request.data_residency,
+        vertex_location=request.vertex_location,
+        standard_built_in_tools_params=request.standard_built_in_tools_params,
+        litellm_logging_obj=request.litellm_logging_obj,
+        reported_cost_applies=not request.caller_set_prices,
+    )
 
 
 def rust_priced_cost(

@@ -187,6 +187,20 @@ def test_cost_per_token_duplicate_openai_prefix_matches_model_cost(monkeypatch):
     assert prompt_usd + completion_usd > 0
 
 
+def test_a_str_enum_model_with_no_repeated_provider_prefix_is_looked_up_as_the_enum_itself():
+    from enum import Enum
+
+    from litellm.cost.dispatch import _without_repeated_provider_prefix
+
+    class Deployment(str, Enum):
+        SOL = "gpt-5.6-sol"
+        REPEATED = "azure_ai/azure_ai/gpt-5.6-sol"
+
+    assert _without_repeated_provider_prefix(Deployment.SOL, "azure_ai/") is Deployment.SOL
+    deduped: Final = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
+    assert (type(deduped), deduped) == (str, "azure_ai/gpt-5.6-sol")
+
+
 def test_cost_per_token_non_string_model_does_not_hang():
     """
     The provider-prefix dedup loop must not spin forever when `model` is a
@@ -15201,6 +15215,15 @@ def test_a2a_and_mcp_calls_with_no_model_to_resolve_still_raise(call_type: str, 
 
     with pytest.raises(ValueError, match="Model is None"):
         completion_cost(completion_response=response, model=None, call_type=call_type, litellm_logging_obj=logging_obj)
+
+
+@pytest.mark.parametrize("call_type", ["asend_message", "call_mcp_tool"])
+@pytest.mark.parametrize("completion", [("ok", "then"), b"ok", {"a": 1}, 5])
+def test_a2a_and_mcp_calls_count_the_completion_as_given_and_raise_on_an_unsupported_type(
+    call_type: str, completion: object
+) -> None:
+    with pytest.raises(UnboundLocalError, match="text_to_count"):
+        completion_cost(model="gpt-4o", call_type=call_type, completion=completion)  # pyright: ignore[reportArgumentType]  # an unsupported type is the case
 
 
 @pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
