@@ -70,11 +70,14 @@ async def test_sampled_responses_function_call_reaches_the_guardrail() -> None:
                     }
                 ],
                 guardrail_to_apply=guardrail,
+                request_data={"model": "test-responses-model"},
             )
     finally:
         await endpoint.close()
     assert not sent.empty()
-    assert json.loads(sent.get_nowait())["tool_calls"] == [
+    payload: Final = json.loads(sent.get_nowait())
+    assert payload["model"] == "test-responses-model"
+    assert payload["tool_calls"] == [
         {"id": "call_note", "type": "function", "function": {"name": "save_note", "arguments": '{"note":"rain"}'}, "index": 0}
     ]
 

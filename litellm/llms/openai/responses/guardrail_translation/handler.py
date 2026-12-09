@@ -1993,6 +1993,9 @@ class OpenAIResponsesHandler(BaseTranslation):
                     inputs["texts"] = [finished_summary]
                 if tool_call is not None:
                     inputs["tool_calls"] = [tool_call]
+                requested_model: Final = request_data.get("model") if request_data is not None else None
+                if isinstance(requested_model, str) and requested_model:
+                    inputs["model"] = requested_model
                 await guardrail_to_apply.apply_guardrail(
                     inputs=inputs,
                     request_data=request_data if request_data is not None else {},
