@@ -946,6 +946,14 @@ def _v2_call(owner: "Logging | None", args: HookArgs | None) -> CallFacts | None
     return None if owner is None else owner.v2_call_facts(None if args is None else args.end_time)
 
 
+def _reads_messages_before_masking(callback: object) -> bool:
+    return isinstance(callback, CustomLogger) and callback.reads_messages_before_masking() is True
+
+
+def _log_prepare_callbacks(callbacks: Iterable[object]) -> tuple[object, ...]:
+    return tuple(sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback)))
+
+
 # include_v2=False runs only the legacy callbacks in the list. Sync handlers pass it when they also run for an async
 # request (the async handler delivers the same event) or for one chunk of a stream (the complete response is
 # delivered once at the end), so a V2 callback isn't sent the same event twice or once per chunk. Legacy callbacks
@@ -1391,6 +1399,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
+        self._held_sync_success: tuple[object, datetime.datetime, datetime.datetime, bool | None] | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
@@ -4854,7 +4863,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
             ## LOGGING HOOK ##
-            hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
+            hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks))
             include_v2: Final = not for_async_request and not (
                 bool(self.stream) and complete_streaming_response is None
             )
@@ -5313,6 +5322,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
                 )
         finally:
+            self._release_held_sync_success()
             self._restore_correlation_context()
 
     async def _async_success_handler_body(
@@ -5522,7 +5532,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
+        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks))
         include_v2: Final = self.stream is not True or delivers_final_stream_log
         prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
@@ -5543,6 +5553,7 @@ class Logging(LiteLLMLoggingBaseClass):
         result = prepared.result  # rebind-ok: logging hooks may replace the result
 
         self.mark_logging_complete(event_type="async_success")
+        self._release_held_sync_success()
 
         await _deliver_attempt_ended(
             delivery_callbacks,
@@ -6378,7 +6389,36 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         if self._should_run_sync_callbacks_for_async_calls() is False:
             return
+        if self._sync_success_waits_for_async_log_prepare():
+            self._held_sync_success = (result, start_time, end_time, cache_hit)
+            return
+        self._submit_sync_success_for_async_call(result, start_time, end_time, cache_hit)
 
+    def _sync_success_waits_for_async_log_prepare(self) -> bool:
+        async_callbacks: Final = self.get_combined_callback_list(
+            self.dynamic_async_success_callbacks,
+            litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+        )
+        return (
+            not self.stream
+            and self.model_call_details.get("has_logged_async_success") is not True
+            and any(_reads_messages_before_masking(callback) for callback in async_callbacks)
+        )
+
+    def _release_held_sync_success(self) -> None:
+        held: Final = self._held_sync_success
+        if held is None:
+            return
+        self._held_sync_success = None
+        self._submit_sync_success_for_async_call(*held)
+
+    def _submit_sync_success_for_async_call(
+        self,
+        result: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+        cache_hit: bool | None,
+    ) -> None:
         if not self.claim_sync_success_log():
             return
         executor.submit(
