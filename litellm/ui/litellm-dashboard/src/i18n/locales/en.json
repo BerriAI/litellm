@@ -5938,6 +5938,11 @@
           "label": "Enable Chat page (page will refresh)",
           "description": "If enabled, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth."
         },
+        "enableNewChat": {
+          "ariaLabel": "Use the new Chat",
+          "label": "Use the new Chat",
+          "description": "Chat in the workspace switcher opens the new standalone Chat, with conversations saved on the gateway. When off, it opens the existing Chat page."
+        },
         "enableMoyai": {
           "ariaLabel": "Enable Moyai",
           "label": "[BETA] Enable Moyai",

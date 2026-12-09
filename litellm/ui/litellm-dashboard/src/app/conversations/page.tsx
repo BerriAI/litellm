@@ -804,11 +804,12 @@ function Conversations() {
 function EnabledConversations() {
   const { data, isLoading } = useUISettings();
   const router = useRouter();
-  const enabled = Boolean(data?.values?.enable_chat_ui);
+  const chatEnabled = Boolean(data?.values?.enable_chat_ui);
+  const enabled = chatEnabled && Boolean(data?.values?.enable_new_chat_ui);
 
   useEffect(() => {
-    if (!isLoading && !enabled) router.replace(uiHref(""));
-  }, [enabled, isLoading, router]);
+    if (!isLoading && !enabled) router.replace(uiHref(chatEnabled ? "chat" : ""));
+  }, [chatEnabled, enabled, isLoading, router]);
 
   return !isLoading && enabled ? <Conversations /> : null;
 }

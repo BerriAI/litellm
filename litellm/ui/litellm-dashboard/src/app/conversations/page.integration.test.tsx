@@ -2,17 +2,21 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { uiHref } from "@/utils/uiHref";
 import ConversationsPage from "./page";
 
 const { settings, replace } = vi.hoisted(() => ({
-  settings: { enabled: true, loading: false },
+  settings: { enabled: true, newChat: true, loading: false },
   replace: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
 
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: { values: { enable_chat_ui: settings.enabled } }, isLoading: settings.loading }),
+  useUISettings: () => ({
+    data: { values: { enable_chat_ui: settings.enabled, enable_new_chat_ui: settings.newChat } },
+    isLoading: settings.loading,
+  }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -26,6 +30,7 @@ vi.mock("@/components/networking", () => ({
 
 afterEach(() => {
   settings.enabled = true;
+  settings.newChat = true;
   settings.loading = false;
   replace.mockClear();
   vi.unstubAllGlobals();
@@ -41,6 +46,20 @@ it("redirects a disabled Chat deep link without loading conversation data", asyn
     </NuqsTestingAdapter>,
   );
   await waitFor(() => expect(replace).toHaveBeenCalled());
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(fetchGateway).not.toHaveBeenCalled();
+});
+
+it("sends a deep link to the existing Chat page until the new Chat is opted into", async () => {
+  settings.newChat = false;
+  const fetchGateway = vi.fn();
+  vi.stubGlobal("fetch", fetchGateway);
+  render(
+    <NuqsTestingAdapter searchParams="?conversation=saved">
+      <ConversationsPage />
+    </NuqsTestingAdapter>,
+  );
+  await waitFor(() => expect(replace).toHaveBeenCalledWith(uiHref("chat")));
   expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   expect(fetchGateway).not.toHaveBeenCalled();
 });

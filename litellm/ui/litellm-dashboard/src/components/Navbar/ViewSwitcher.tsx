@@ -117,6 +117,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const router = useRouter();
 
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
+  const chatHref = uiHref(uiSettings?.values?.enable_new_chat_ui ? CHAT_PAGE : CHAT);
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
@@ -180,7 +181,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
         {isChatRoute && <Check className="size-4 text-info" />}
       </div>
     ),
-    onClick: chatEnabled ? () => window.location.assign(uiHref(CHAT_PAGE)) : undefined,
+    onClick: chatEnabled ? () => window.location.assign(chatHref) : undefined,
   };
 
   const customerPortalItem: ViewSwitcherItem = {

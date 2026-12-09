@@ -5905,6 +5905,11 @@
           "label": "启用聊天页面（页面将刷新）",
           "description": "启用后，在 UI 侧边栏显示聊天页面，用户可与 LLM 对话，并通过 OAuth 连接自己的 MCP 服务器凭据。"
         },
+        "enableNewChat": {
+          "ariaLabel": "使用新版聊天",
+          "label": "使用新版聊天",
+          "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
+        },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
           "label": "[BETA] 启用 Moyai",

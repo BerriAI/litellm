@@ -550,3 +550,33 @@ def test_custom_auth_model_allowlist_applies_before_chat_dispatch(monkeypatch: p
         accepted: Final = client.post(f"{prefix}/vercel-ai/chat", json={**body, "model": "allowed"})
         assert accepted.status_code == 200, accepted.text
     completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("configured", "stored", "expected"),
+    [
+        (None, {}, 404),
+        (None, {"enable_new_chat_ui": False}, 404),
+        (None, {"enable_new_chat_ui": True}, 200),
+        (False, {"enable_new_chat_ui": True}, 404),
+        (True, {}, 200),
+    ],
+)
+def test_gateway_serves_chat_only_once_the_new_chat_is_opted_into(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None, stored: dict[str, bool], expected: int
+) -> None:
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    auth: Final = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {} if configured is None else {"enable_new_chat_ui": configured}
+    )
+    monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: InMemoryChatStore())
+    anyio.run(lambda: proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=stored))
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, chat_endpoints.user_api_key_auth, lambda: auth)
+    try:
+        response: Final = TestClient(proxy_server.app).get(f"{chat_endpoints.CHAT_PREFIX}/conversations")
+    finally:
+        anyio.run(lambda: proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY))
+    assert response.status_code == expected, response.text

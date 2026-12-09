@@ -132,8 +132,18 @@ describe("ViewSwitcher", () => {
     expect(pushMock).toHaveBeenCalledWith("/ui/api-keys");
   });
 
-  it("should navigate from the gateway to enabled Chat without changing plugin mode", async () => {
+  it("should open the existing Chat page until the new Chat is opted into", async () => {
     getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true } });
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" }));
+    expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+  });
+
+  it("should navigate from the gateway to the new Chat without changing plugin mode", async () => {
+    getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true, enable_new_chat_ui: true } });
     const user = userEvent.setup();
     renderSwitcher();
 
@@ -194,7 +204,7 @@ describe("ViewSwitcher", () => {
     "should identify Moyai at %s and let users switch to Chat",
     async (pathname) => {
       state.pathname = pathname;
-      getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true } });
+      getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true, enable_new_chat_ui: true } });
       const user = userEvent.setup();
       renderSwitcher();
 

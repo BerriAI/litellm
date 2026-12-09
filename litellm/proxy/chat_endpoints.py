@@ -30,6 +30,7 @@ from litellm.proxy.auth.user_api_key_auth import reserve_chat_turn_budget, user_
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body, safe_set_request_parsed_body
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
+from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import new_chat_ui_enabled
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.utils import ModelResponseStream
 
@@ -351,6 +352,11 @@ def _backend(
 
 
 router: Final = create_chat_router(principal=_principal, backend=_backend)
+
+
+async def require_new_chat_ui() -> None:
+    if not await new_chat_ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
 
 
 @router.get("/a2a-agents")

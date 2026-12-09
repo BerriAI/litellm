@@ -556,7 +556,7 @@ from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
 from litellm.proxy.caching_routes import router as caching_router
-from litellm.proxy.chat_endpoints import CHAT_PREFIX
+from litellm.proxy.chat_endpoints import CHAT_PREFIX, require_new_chat_ui
 from litellm.proxy.chat_endpoints import router as chat_router
 from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # legacy module exports
     KNOWN_PROXY_ROUTES,
@@ -23753,7 +23753,7 @@ async def get_routes():
 
 
 app.include_router(router)
-app.include_router(chat_router, prefix=CHAT_PREFIX)
+app.include_router(chat_router, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)])
 app.include_router(response_router)
 app.include_router(public_endpoints_router)
 app.include_router(public_v1_router)
