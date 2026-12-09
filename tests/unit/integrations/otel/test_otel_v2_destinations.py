@@ -4141,9 +4141,7 @@ class TestLangfuseDestinationFields:
             return dict(capture.built[0][1].get_finished_spans()[0].attributes or {})
 
         assert [
-            limit
-            for limit in range(1, emitted + 1)
-            if any(_SECRET in str(value) for value in exported(limit).values())
+            limit for limit in range(1, emitted + 1) if any(_SECRET in str(value) for value in exported(limit).values())
         ] == []
 
 
@@ -6515,9 +6513,7 @@ class TestMixpanelGetsTheCallersId:
             return in_fresh_context(run)
 
         def seeded_from_header() -> str | None:
-            _seed_request_user_id(
-                UserAPIKeyAuth(), {}, request_with(((b"x-litellm-customer-id", b"from-header"),))
-            )
+            _seed_request_user_id(UserAPIKeyAuth(), {}, request_with(((b"x-litellm-customer-id", b"from-header"),)))
             return request_user_id()
 
         assert seeded(None, {"metadata": {"user.id": "named"}}) == "named"

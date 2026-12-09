@@ -233,7 +233,9 @@ async def test_total_latency_covers_overhead_measured_from_proxy_receive_time(cl
 
     logger._add_metrics_from_log(log=payload, kwargs=kwargs, status_code="200")
 
-    ((_, samples),) = next(s["points"] for s in logger.log_queue if s["metric"] == "litellm_proxy.request.total_latency")
+    ((_, samples),) = next(
+        s["points"] for s in logger.log_queue if s["metric"] == "litellm_proxy.request.total_latency"
+    )
     assert samples == pytest.approx([0.5])
     values = {s["metric"]: s["points"][0]["value"] for s in logger.log_queue if s["type"] == 3}
     assert values["litellm.request.total_latency"] == pytest.approx(0.5)

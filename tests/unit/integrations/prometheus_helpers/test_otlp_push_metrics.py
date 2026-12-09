@@ -272,3 +272,32 @@ def test_built_exporter_splits_a_large_push_into_bounded_requests(
         assert exporter._max_export_batch_size == otlp_push_metrics.MAX_DATA_POINTS_PER_EXPORT_REQUEST  # pyright: ignore[reportAttributeAccessIssue]  # the SDK exposes the batch size only as a private field
     finally:
         exporter.shutdown()
+
+
+@pytest.mark.parametrize("keeps_prometheus", [False, True])
+def test_removed_counter_and_histogram_series_leave_the_push_window(keeps_prometheus: bool) -> None:
+    from litellm.integrations.prometheus_helpers.otlp_push_metrics import PushedCounter, PushedHistogram
+
+    store = PushedSeriesStore()
+    suffix = "both" if keeps_prometheus else "otlp"
+    counter = PushedCounter(
+        f"evicted_counter_{suffix}", "d", ["user"], push_store=store, keeps_prometheus=keeps_prometheus
+    )
+    histogram = PushedHistogram(
+        f"evicted_histogram_{suffix}", "d", ["user"], push_store=store, keeps_prometheus=keeps_prometheus
+    )
+    try:
+        for user in ("kept", "evicted"):
+            counter.labels(user).inc()
+            histogram.labels(user).observe(0.5)
+
+        counter.remove("evicted")
+        histogram.remove("evicted")
+
+        drained = store.drain()
+        assert set(drained.counters[counter._push_name]) == {("kept",)}
+        assert set(drained.histograms[histogram._push_name]) == {("kept",)}
+    finally:
+        if keeps_prometheus:
+            REGISTRY.unregister(counter)
+            REGISTRY.unregister(histogram)

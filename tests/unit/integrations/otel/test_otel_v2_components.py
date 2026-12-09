@@ -1099,9 +1099,9 @@ def test_bad_or_sub_second_metric_export_interval_keeps_5s_with_a_warning(
     with caplog.at_level("WARNING"):
         interval: Final = metric_reader.resolve_metric_export_interval_millis()
     assert interval == 5000
-    assert [
-        r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()
-    ] == ["WARNING"]
+    assert [r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()] == [
+        "WARNING"
+    ]
 
 
 def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
@@ -1821,8 +1821,6 @@ def test_operation_exception_log_event_encodes_for_otlp():
     assert resource_attrs["service.name"] == logger_provider.resource.attributes["service.name"]
 
 
-
-
 def _isolate_v2_otlp_tls_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "SSL_VERIFY",
@@ -1907,7 +1905,6 @@ def test_v2_otlp_http_export_skips_verification_when_ssl_verify_false(
 def test_v2_otlp_http_export_rejects_untrusted_collector_by_default(
     monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink
 ) -> None:
-
 
     _isolate_v2_otlp_tls_env(monkeypatch)
     cfg = OpenTelemetryV2Config(exporter="otlp_http", endpoint=tls_sink.url)

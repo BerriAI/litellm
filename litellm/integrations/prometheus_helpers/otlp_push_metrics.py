@@ -141,6 +141,12 @@ class PushedSeriesStore:
             point.minimum = min(point.minimum, amount)
             point.maximum = max(point.maximum, amount)
 
+    def discard_windowed(self, name: str, labels: _LabelValues) -> None:
+        """Drop one counter or histogram series from the current push window, for a series evicted by a cap."""
+        with self._lock:
+            self._counters.get(name, {}).pop(labels, None)
+            self._histograms.get(name, {}).pop(labels, None)
+
     def set_gauge(self, name: str, labels: _LabelValues, value: float) -> None:
         with self._lock:
             self._gauges.setdefault(name, {})[labels] = _GaugeSeries(value, self.clock())
@@ -256,6 +262,10 @@ class PushedCounter(Counter):
             super().inc(amount, None if exemplar is None else dict(exemplar))
         self._push_store.add(self._push_name, self._labelvalues, amount)
 
+    def remove(self, *labelvalues: object) -> None:
+        self._push_store.discard_windowed(self._push_name, tuple(str(value) for value in labelvalues))
+        super().remove(*labelvalues)
+
 
 class PushedHistogram(Histogram):
     def __init__(
@@ -308,6 +318,10 @@ class PushedHistogram(Histogram):
         if self._keeps_prometheus:
             super().observe(amount, None if exemplar is None else dict(exemplar))
         self._push_store.observe(self._push_name, self._labelvalues, amount)
+
+    def remove(self, *labelvalues: object) -> None:
+        self._push_store.discard_windowed(self._push_name, tuple(str(value) for value in labelvalues))
+        super().remove(*labelvalues)
 
 
 class PushedGauge(Gauge):

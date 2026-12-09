@@ -92,7 +92,9 @@ def _anthropic_reply(body: Mapping[str, object], call_number: int, searches: boo
     }
 
 
-def _openai_chat_reply(body: Mapping[str, object], call_number: int, searches: bool, answer: str) -> Mapping[str, object]:
+def _openai_chat_reply(
+    body: Mapping[str, object], call_number: int, searches: bool, answer: str
+) -> Mapping[str, object]:
     message: Final = (
         {
             "role": "assistant",
@@ -180,7 +182,9 @@ class RecordingUpstream:
 
 
 @pytest.fixture
-def anthropic_messages_upstream(monkeypatch: pytest.MonkeyPatch, fresh_http_clients: None) -> Iterator[RecordingUpstream]:
+def anthropic_messages_upstream(
+    monkeypatch: pytest.MonkeyPatch, fresh_http_clients: None
+) -> Iterator[RecordingUpstream]:
     yield from _serve_anthropic_messages(monkeypatch, _searching_model_reply(_anthropic_reply))
 
 

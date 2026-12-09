@@ -222,3 +222,21 @@ def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monk
 
     with pytest.raises(ValueError, match="prometheus_metrics_export_mode"):
         store_export_mode_setting({"prometheus_metrics_export_mode": "push"})
+
+
+@pytest.mark.parametrize("mode", ["otlp", "both"])
+def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(monkeypatch, pushing_logger, mode):
+    monkeypatch.setattr(litellm, "prometheus_end_user_metrics_max_series_per_metric", 2)
+    logger, exporter = pushing_logger(mode)
+    name: Final = "litellm_proxy_total_requests_metric"
+
+    for index in range(50):
+        labels = _label_values(logger, name, end_user=f"end-user-{index}")
+        logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
+        logger._track_end_user_metric_series(logger.litellm_proxy_total_requests_metric, name, labels)
+    logger.otlp_metrics_pusher.push()
+
+    assert sorted(attributes["end_user"] for attributes, _ in _points(exporter.pushes[0], name)) == [
+        "end-user-48",
+        "end-user-49",
+    ]

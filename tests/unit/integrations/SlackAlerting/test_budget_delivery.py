@@ -65,6 +65,7 @@ class _Case:
     async def send(self, key: str = "same", sender: DestinationSender | None = None) -> DeliveryOutcome:
         return await self.delivery.deliver(key=key, send=sender or self.sender, ttl=60, lease=self.lease)
 
+
 @pytest.fixture
 def case() -> Iterator[_Case]:
     with travel("2026-12-01T12:00:00Z", tick=False):

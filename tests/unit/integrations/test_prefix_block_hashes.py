@@ -246,9 +246,7 @@ async def test_missing_secret_leaves_logging_kwargs_untouched(monkeypatch: pytes
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parts", (False, True), ids=("plain-text", "multipart-text"))
 @pytest.mark.parametrize("size", (PREFIX_BLOCK_HASHES_MAX_CHARS, 20 * 1024 * 1024))
-async def test_oversize_prompt_skips_hash_admission(
-    size: int, parts: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_oversize_prompt_skips_hash_admission(size: int, parts: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(prefix_block_hashes, "_ADMISSION_WAITERS", threading.BoundedSemaphore(0))
     callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=threading.BoundedSemaphore(0))
     text: Final = "x" * size
