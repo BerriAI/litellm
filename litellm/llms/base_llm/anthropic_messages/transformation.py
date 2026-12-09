@@ -203,21 +203,29 @@ class BaseAnthropicMessagesConfig(ABC):
         return 4
 
     def should_retry_anthropic_messages_on_http_error(
-        self, e: httpx.HTTPStatusError, litellm_params: Mapping[str, object], request_body: object = None
+        self,
+        e: httpx.HTTPStatusError,
+        litellm_params: Mapping[str, object],
+        request_body: object = None,
+        caller_messages: Sequence[object] = (),
     ) -> bool:
         """
         When True, async_anthropic_messages_handler will transform the request body
         and issue one more attempt (bounded by max_retry_on_anthropic_messages_http_error).
         A binding-mismatch 400 is not retried when the body's ``thinking.block_binding``
         asked for it, since the retry would strip the very blocks the caller pinned.
+        A final turn that must open with thinking is retried only when LiteLLM stripped
+        unsigned thinking from ``caller_messages``, since otherwise the caller sent it that way.
         """
         from litellm.llms.anthropic.common_utils import (
             anthropic_request_errors_on_thinking_binding_mismatch,
             is_anthropic_invalid_thinking_block_error,
+            is_anthropic_missing_leading_thinking_error,
             is_anthropic_thinking_binding_mismatch_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
+            stripped_unsigned_thinking,
             strips_thinking_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
@@ -244,9 +252,14 @@ class BaseAnthropicMessagesConfig(ABC):
         caller_asked_for_this_error: Final = anthropic_request_errors_on_thinking_binding_mismatch(
             request_body
         ) and is_anthropic_thinking_binding_mismatch_error(error_text)
+        lost_leading_thinking_to_the_strip: Final = (
+            is_anthropic_missing_leading_thinking_error(error_text)
+            and body is not None
+            and stripped_unsigned_thinking(caller_messages, body.get("messages"))
+        )
         return (
             not caller_asked_for_this_error
-            and is_anthropic_invalid_thinking_block_error(error_text)
+            and (is_anthropic_invalid_thinking_block_error(error_text) or lost_leading_thinking_to_the_strip)
             and body is not None
             and strips_thinking_from_anthropic_messages_request(body)
         )
@@ -259,6 +272,7 @@ class BaseAnthropicMessagesConfig(ABC):
         """
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_invalid_thinking_block_error,
+            is_anthropic_missing_leading_thinking_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
@@ -267,7 +281,10 @@ class BaseAnthropicMessagesConfig(ABC):
             warn_claude_strict_tools_dropped,
         )
 
-        if e.response.status_code == 400 and is_anthropic_invalid_thinking_block_error(e.response.text):
+        if e.response.status_code == 400 and (
+            is_anthropic_invalid_thinking_block_error(e.response.text)
+            or is_anthropic_missing_leading_thinking_error(e.response.text)
+        ):
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
         renamed_messages: Final = (
             messages_with_renamed_tool_use_ids(request_data.get("messages"))

@@ -12,6 +12,7 @@ import litellm
 from litellm.llms.anthropic.common_utils import (
     ToolsWithoutStrict,
     is_anthropic_invalid_thinking_block_error,
+    is_anthropic_missing_leading_thinking_error,
     is_anthropic_thinking_binding_mismatch_error,
     is_claude_strict_tools_rejection,
     tools_without_strict,
@@ -31,6 +32,11 @@ class _TextCase(TypedDict):
     expected: ReadOnly[bool]
 
 
+class _Rejection(TypedDict):
+    status: ReadOnly[int]
+    error_text: ReadOnly[str]
+
+
 class _RetryCase(TypedDict):
     name: ReadOnly[str]
     status: ReadOnly[int]
@@ -44,6 +50,21 @@ class _RetryTable(TypedDict):
     request: ReadOnly[Mapping[str, object]]
     stripped_request: ReadOnly[Mapping[str, object]]
     cases: ReadOnly[tuple[_RetryCase, ...]]
+
+
+class _LeadingThinkingRetryCase(TypedDict):
+    name: ReadOnly[str]
+    error_text: ReadOnly[str]
+    caller_messages: ReadOnly[tuple[Mapping[str, object], ...]]
+    messages: ReadOnly[tuple[Mapping[str, object], ...]]
+    retried: ReadOnly[bool]
+
+
+class _LeadingThinkingRetryTable(TypedDict):
+    request: ReadOnly[Mapping[str, object]]
+    thinking: ReadOnly[Mapping[str, object]]
+    status: ReadOnly[int]
+    cases: ReadOnly[tuple[_LeadingThinkingRetryCase, ...]]
 
 
 class _ClearThinkingRetryCase(TypedDict):
@@ -114,7 +135,9 @@ class _ToolUseIdRetryTable(TypedDict):
 class _Fixture(TypedDict):
     invalid_thinking_block_error: ReadOnly[tuple[_TextCase, ...]]
     thinking_binding_mismatch_error: ReadOnly[tuple[_TextCase, ...]]
+    missing_leading_thinking_error: ReadOnly[tuple[_TextCase, ...]]
     http_error_retry: ReadOnly[_RetryTable]
+    leading_thinking_retry: ReadOnly[_LeadingThinkingRetryTable]
     clear_thinking_retry: ReadOnly[_ClearThinkingRetryTable]
     claude_strict_tools_rejection: ReadOnly[tuple[_StrictRejectionCase, ...]]
     tools_without_strict: ReadOnly[tuple[_ToolsWithoutStrictCase, ...]]
@@ -124,6 +147,7 @@ class _Fixture(TypedDict):
 
 FIXTURE: Final = TypeAdapter(_Fixture).validate_json(FIXTURE_PATH.read_text())
 RETRY: Final = FIXTURE["http_error_retry"]
+LEADING_THINKING_RETRY: Final = FIXTURE["leading_thinking_retry"]
 CLEAR_THINKING_RETRY: Final = FIXTURE["clear_thinking_retry"]
 STRICT_RETRY: Final = FIXTURE["strict_tools_retry"]
 TOOL_USE_ID_RETRY: Final = FIXTURE["tool_use_id_retry"]
@@ -144,6 +168,13 @@ def test_binding_mismatch_errors_match_the_shared_cases(case: _TextCase) -> None
 
 
 @pytest.mark.parametrize(
+    "case", [pytest.param(case, id=case["name"]) for case in FIXTURE["missing_leading_thinking_error"]]
+)
+def test_missing_leading_thinking_errors_match_the_shared_cases(case: _TextCase) -> None:
+    assert is_anthropic_missing_leading_thinking_error(case["error_text"]) is case["expected"]
+
+
+@pytest.mark.parametrize(
     "case", [pytest.param(case, id=case["name"]) for case in FIXTURE["claude_strict_tools_rejection"]]
 )
 def test_strict_tools_rejections_match_the_shared_cases(case: _StrictRejectionCase) -> None:
@@ -161,9 +192,7 @@ def test_tools_without_strict_matches_the_shared_cases(case: _ToolsWithoutStrict
     )
 
 
-def _rejection(
-    case: _RetryCase | _StrictRetryCase | _ClearThinkingRetryTable | _ToolUseIdRetryCase,
-) -> httpx.HTTPStatusError:
+def _rejection(case: _Rejection) -> httpx.HTTPStatusError:
     request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     return httpx.HTTPStatusError(
         "rejected",
@@ -192,37 +221,29 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
     assert transformed == (RETRY["stripped_request"] if case["stripped"] else body)
 
 
-def test_a_tool_turn_that_must_open_with_thinking_is_retried_with_thinking_off() -> None:
-    rejection: Final = _rejection(
-        next(case for case in RETRY["cases"] if case["name"] == "tool_turn_must_start_with_thinking")
-    )
-    pending_tool_turn: Final = {
-        "model": "claude-opus-4-1",
-        "max_tokens": 4096,
-        "messages": [
-            {"role": "user", "content": "What is the weather in Paris?"},
-            {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
-            },
-            {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
-            },
-        ],
-    }
-    body: Final = {**copy.deepcopy(pending_tool_turn), "thinking": {"type": "enabled", "budget_tokens": 1024}}
-    config: Final = AnthropicMessagesConfig()
+@pytest.mark.parametrize(
+    "config",
+    [AnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()],
+    ids=["anthropic", "deepseek"],
+)
+@pytest.mark.parametrize("case", [pytest.param(case, id=case["name"]) for case in LEADING_THINKING_RETRY["cases"]])
+def test_a_final_turn_without_leading_thinking_is_retried_only_when_litellm_stripped_unsigned_thinking(
+    config: BaseAnthropicMessagesConfig, case: _LeadingThinkingRetryCase
+) -> None:
+    rejection: Final = _rejection({"status": LEADING_THINKING_RETRY["status"], "error_text": case["error_text"]})
+    request: Final = {**LEADING_THINKING_RETRY["request"], "messages": list(case["messages"])}
+    body: Final = {**copy.deepcopy(request), "thinking": LEADING_THINKING_RETRY["thinking"]}
 
     retried: Final = config.should_retry_anthropic_messages_on_http_error(
-        e=rejection, litellm_params={}, request_body=body
+        e=rejection, litellm_params={}, request_body=body, caller_messages=case["caller_messages"]
     )
-    transformed: Final = config.transform_anthropic_messages_request_on_http_error(
-        e=rejection, request_data=copy.deepcopy(body)
+    retried_body: Final = (
+        config.transform_anthropic_messages_request_on_http_error(e=rejection, request_data=copy.deepcopy(body))
+        if retried
+        else None
     )
 
-    assert retried is True
-    assert transformed == pending_tool_turn
+    assert retried_body == (request if case["retried"] else None)
 
 
 @pytest.mark.parametrize(

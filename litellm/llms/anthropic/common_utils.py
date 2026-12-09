@@ -2265,16 +2265,13 @@ def without_stale_tool_search_results(
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     Detect Anthropic 400 errors caused by invalid thinking blocks in replayed
-    history: a missing or invalid signature, a block with empty thinking text, or a
-    pending tool turn that no longer opens with a thinking block.
+    history: a missing or invalid signature, or a block with empty thinking text.
 
     Known error formats:
     {"message":"messages.2.content.0.thinking.signature.str: Input should be a valid string"}
     messages.N.content.M.thinking.signature.str: Input should be a valid string
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
-    messages.N.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`.
-        When `thinking` is enabled, a final `assistant` message must start with a thinking block
     """
     if not error_text:
         return False
@@ -2283,7 +2280,37 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
         return False
     if "signature" in lower and ("invalid" in lower or "valid string" in lower):
         return True
-    return "must contain thinking" in lower or "must start with a thinking block" in lower
+    return "must contain thinking" in lower
+
+
+def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
+    return "must start with a thinking block" in error_text
+
+
+def _is_unsigned_thinking_block(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature} if signature:
+            return False
+        case {"type": "thinking"}:
+            return True
+        case _:
+            return False
+
+
+def _unsigned_thinking_blocks_in(message: object) -> int:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return sum(1 for block in content or () if _is_unsigned_thinking_block(block))
+
+
+def _unsigned_thinking_block_count(messages: Sequence[object]) -> int:
+    return sum(map(_unsigned_thinking_blocks_in, messages))
+
+
+def stripped_unsigned_thinking(caller_messages: Sequence[object], sent_messages: object) -> bool:
+    return _unsigned_thinking_block_count(caller_messages) > _unsigned_thinking_block_count(
+        as_object_list(sent_messages) or ()
+    )
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(

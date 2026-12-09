@@ -241,6 +241,83 @@ async fn other_failures_reach_the_caller_without_a_retry(
     assert!(observed_retries(&host).is_empty());
 }
 
+const MUST_START_WITH_THINKING: &str = "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`.";
+
+fn weather_round(thinking: Option<Value>) -> Value {
+    let tool_use = json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}});
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": thinking.into_iter().chain([tool_use]).collect::<Vec<_>>()},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+}
+
+fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> MessagesCall {
+    MessagesCall {
+        api_key: Some("sk-ant".into()),
+        api_base: Some(api_base),
+        ..with_fields(
+            call,
+            json!({"max_tokens": 4096, "thinking": enabled(), "messages": messages}),
+        )
+    }
+}
+
+#[rstest]
+#[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
+#[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
+#[tokio::test]
+async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    #[case] unsigned: Value,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(thinking_on(
+        call,
+        upstream.uri(),
+        weather_round(Some(unsigned)),
+    ));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(first.json()["messages"], weather_round(None));
+    assert_eq!(first.json()["thinking"], enabled());
+    let mut expected = first.json();
+    expected.as_object_mut().unwrap().shift_remove("thinking");
+    assert_eq!(second.json(), expected);
+    assert_eq!(
+        observed_retries(&host),
+        vec![RetriedRequest {
+            reasons: vec![RetryReason::ThinkingSignature],
+            body: second.json(),
+        }]
+    );
+}
+
+#[rstest]
+#[case::tool_turn_that_never_had_thinking(weather_round(None))]
+#[case::prefill(json!([
+    {"role": "user", "content": "What color is the sky?"},
+    {"role": "assistant", "content": "The color is"}
+]))]
+#[tokio::test]
+async fn a_final_turn_the_caller_sent_without_thinking_reaches_the_caller_without_a_retry(
+    call: MessagesCall,
+    #[case] messages: Value,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(thinking_on(call, upstream.uri(), messages.clone()));
+
+    let error = execute(&host).await.err().expect("the call fails");
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(sent["messages"], messages);
+    assert_eq!(sent["thinking"], enabled());
+    assert_eq!(error.upstream_response().unwrap().0, 400);
+    assert!(observed_retries(&host).is_empty());
+}
+
 const STRICT_REJECTION: &str = "Too many strict tools (21). The maximum is 20.";
 
 fn strict_tools(

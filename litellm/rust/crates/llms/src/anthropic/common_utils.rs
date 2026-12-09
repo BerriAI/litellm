@@ -1437,6 +1437,32 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     })
 }
 
+pub fn unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Recognized::Known(message) => message
+                .blocks()
+                .iter()
+                .filter(|block| is_unsigned_thinking_block(block))
+                .count(),
+            Recognized::Unrecognized(message) => message
+                .get(CONTENT)
+                .and_then(Value::as_array)
+                .map_or(0, |blocks| {
+                    blocks
+                        .iter()
+                        .filter(|block| is_raw_unsigned_thinking_block(block))
+                        .count()
+                }),
+        })
+        .sum()
+}
+
+pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {
+    error_text.contains("must start with a thinking block")
+}
+
 pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     let lower = error_text.to_lowercase();
     if !lower.contains("thinking") {
@@ -1444,7 +1470,6 @@ pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     }
     (lower.contains("signature") && (lower.contains("invalid") || lower.contains("valid string")))
         || lower.contains("must contain thinking")
-        || lower.contains("must start with a thinking block")
 }
 
 static ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: LazyLock<Regex> = LazyLock::new(|| {
@@ -3666,6 +3691,10 @@ mod tests {
     #[case::thinking_binding_mismatch(
         "thinking_binding_mismatch_error",
         is_anthropic_thinking_binding_mismatch_error
+    )]
+    #[case::missing_leading_thinking(
+        "missing_leading_thinking_error",
+        is_anthropic_missing_leading_thinking_error
     )]
     fn error_texts_match_the_cases_shared_with_python(
         #[case] table: &str,

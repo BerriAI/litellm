@@ -2838,6 +2838,7 @@ class BaseLLMHTTPHandler:
         model: str,
         timeout: float | httpx.Timeout | None = None,
         rebuild_without_native_output: Callable[[], Mapping[str, object]] | None = None,
+        caller_messages: Sequence[object] = (),
     ) -> httpx.Response:
         max_attempts: Final = max(provider_config.max_retry_on_anthropic_messages_http_error, 1)
         litellm_params_dict: Final = dict(litellm_params)
@@ -2866,7 +2867,7 @@ class BaseLLMHTTPHandler:
                 )
                 hit_max_attempt = len(recovered_errors) + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body
+                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3128,6 +3129,7 @@ class BaseLLMHTTPHandler:
             model=model,
             timeout=applied_timeout,
             rebuild_without_native_output=rebuild_without_native_output,
+            caller_messages=messages,
         )
 
         # used for logging + cost tracking
