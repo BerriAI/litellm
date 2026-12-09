@@ -2,7 +2,6 @@
 Tests for MCP End User Permission Guardrail Hook
 """
 
-from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,13 +10,16 @@ import pytest
 
 from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_EndUserTable, LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.mcp_end_user_permission import (
     MCPEndUserPermissionGuardrail,
 )
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
@@ -31,29 +33,42 @@ class TestMCPEndUserPermissionGuardrail:
     """Test the MCP End User Permission Guardrail"""
 
     @pytest.mark.asyncio
-    async def test_chat_pre_call_filters_tools_for_the_authenticated_end_user(self) -> None:
+    async def test_chat_pre_call_filters_tools_for_the_authenticated_end_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         guardrail: Final = MCPEndUserPermissionGuardrail(event_hook="pre_call", default_on=True)
-        auth: Final = UserAPIKeyAuth(end_user_id="test-customer")
+        end_user_id: Final = "test-customer"
+        auth: Final = UserAPIKeyAuth(end_user_id=end_user_id)
         allowed_tool: Final = {"type": "function", "function": {"name": "allowed-search"}}
         other_tool: Final = {"type": "function", "function": {"name": "other-search"}}
         permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="perm-1", mcp_servers=["allowed"])
-        with patch.object(
-            MCPEndUserPermissionGuardrail,
-            "_fetch_end_user_object",
-            return_value=SimpleNamespace(object_permission=permission),
-        ):
-            result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
-                user_api_key_dict=auth,
-                cache=DualCache(),
-                data={
-                    "guardrail_to_apply": guardrail,
-                    "model": "chat-model",
-                    "messages": [{"role": "user", "content": "Find a document."}],
-                    "metadata": {"user_api_key_end_user_id": auth.end_user_id},
-                    "tools": [allowed_tool, other_tool],
-                },
-                call_type="acompletion",
-            )
+        auth_cache: Final = UserApiKeyCache()
+        await auth_cache.async_set_cache(
+            key=AuthObject.end_user(end_user_id),
+            value=LiteLLM_EndUserTable(
+                user_id=end_user_id,
+                blocked=False,
+                budget_id="customer-budget",
+                litellm_budget_table=LiteLLM_BudgetTable(budget_id="customer-budget"),
+                object_permission=permission,
+            ),
+            model_type=LiteLLM_EndUserTable,
+        )
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", auth_cache)
+        monkeypatch.setattr(proxy_server, "prisma_client", object())
+
+        result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=DualCache(),
+            data={
+                "guardrail_to_apply": guardrail,
+                "model": "chat-model",
+                "messages": [{"role": "user", "content": "Find a document."}],
+                "metadata": {"user_api_key_end_user_id": end_user_id},
+                "tools": [allowed_tool, other_tool],
+            },
+            call_type="acompletion",
+        )
 
         assert result["tools"] == [allowed_tool]
 
