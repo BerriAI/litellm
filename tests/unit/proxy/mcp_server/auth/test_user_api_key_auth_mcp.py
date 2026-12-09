@@ -121,7 +121,7 @@ async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
         failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
         recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
 
-    assert failed is None
+    assert failed == []
     assert recovered == ["allowed"]
     assert read.await_count == 2
 
@@ -12153,6 +12153,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})

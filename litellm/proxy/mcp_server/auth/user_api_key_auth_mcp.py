@@ -752,7 +752,10 @@ class MCPRequestHandler:
       contents (``UnloadableEntitlementError`` -> deny). A fault so early we cannot tell whether the
       principal is entitled at all leaves no ceiling, because that is the state that existed before
       the level did; denying there would refuse MCP to every caller, most of whom have no entitlement
-      configured, for the duration of a cold-cache or DB fault.
+      configured, for the duration of a cold-cache or DB fault. On the per-server tools axis
+      (``get_allowed_tools_for_server``), any unexpected error escaping resolution still fails closed
+      (``[]``) so restricted keys never collapse to allow-all (``None``); soft-degraded org ceilings
+      catch locally in ``_apply_agent_and_org_tool_ceilings`` while preserving key/team restrictions.
     """
 
     LITELLM_API_KEY_HEADER_NAME_PRIMARY = SpecialHeaders.custom_litellm_api_key.value
@@ -3451,25 +3454,14 @@ class MCPRequestHandler:
                 server_id, user_api_key_auth, keyless_source=keyless_source
             )
 
-        except Exception as e:
-            # An entitlement known to exist but unreadable denies for BOTH caller shapes, so [] rather
-            # than the None (allow-all) key auth gets for an indeterminate fault.
-            unreadable_entitlement: Final = isinstance(e, UnloadableEntitlementError)
-            if unreadable_entitlement:
+        except Exception as e:  # noqa: BLE001
+            if isinstance(e, UnloadableEntitlementError):
                 verbose_logger.warning("Denying MCP tools, entitlement unreadable: %s", e)
             else:
                 verbose_logger.warning("Failed to get allowed tools for server: %s", e)
-            # Fail CLOSED for a keyless admitted subject: ANY error must deny the server's tools ([]),
-            # not collapse to allow-all (None); key/JWT auth keeps its prior allow-all-on-error. Both
-            # keyless_source AND the marker are needed: each source resolves through an UNMARKED auth, so
-            # without keyless_source a fault under a source returns None and wins the union as allow-all.
-            deny_all: Final = (
-                unreadable_entitlement
-                or keyless_source
-                or is_mcp_admitted_user_subject(user_api_key_auth)
-                or personal_key_inherits_team_grants(user_api_key_auth)
-            )
-            return [] if deny_all else None
+            # Fail CLOSED on any unexpected error resolving tool permissions for a server:
+            # returning None would collapse restricted virtual keys/JWTs to allow-all.
+            return []
 
     @staticmethod
     async def _single_credential_tools(
