@@ -293,19 +293,29 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
     )
 
 
+@pytest.mark.parametrize("api_key", [None, BEARER_TOKEN], ids=["sigv4", "bedrock-api-key"])
 @pytest.mark.parametrize(
     "control_plane_endpoint",
-    [VPC_ENDPOINT_HOST, f"{VPC_ENDPOINT_HOST}:443", f"https://{VPC_ENDPOINT_HOST}:notaport", "https://"],
-    ids=["no-scheme", "no-scheme-with-port", "invalid-port", "no-host"],
+    [
+        VPC_ENDPOINT_HOST,
+        f"{VPC_ENDPOINT_HOST}:443",
+        f"https://{VPC_ENDPOINT_HOST}:notaport",
+        "https://",
+        f"https://xn--zz.{REGION}.amazonaws.com",
+        f"https://{VPC_ENDPOINT_HOST}/\ud800",
+    ],
+    ids=["no-scheme", "no-scheme-with-port", "invalid-port", "no-host", "invalid-punycode", "unencodable-path"],
 )
 def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_host(
-    control_plane_endpoint: str, caplog: pytest.LogCaptureFixture
+    control_plane_endpoint: str, api_key: str | None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    regional: Final = Mock(wraps=_control_plane())
+    regional: Final = Mock(wraps=_control_plane(bearer_token=api_key))
 
     with caplog.at_level("WARNING", logger="LiteLLM"):
         assert (
-            _bedrock(regional).discover_models(_deployment(control_plane_endpoint=control_plane_endpoint))
+            _bedrock(regional).discover_models(
+                _deployment(api_key=api_key, control_plane_endpoint=control_plane_endpoint)
+            )
             == EXPECTED_MODELS
         )
     assert set(_hosts(regional)) == {REGIONAL_HOST}

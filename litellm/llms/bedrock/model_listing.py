@@ -66,9 +66,10 @@ class EndpointFailureMemory(Protocol):
 def _is_absolute_http_url(url: str) -> bool:
     try:
         parsed: Final = httpx.URL(url)
-    except httpx.InvalidURL:
+        host: Final = parsed.host
+    except (httpx.InvalidURL, ValueError):
         return False
-    return parsed.scheme in ("http", "https") and bool(parsed.host)
+    return parsed.scheme in ("http", "https") and bool(host)
 
 
 class BedrockModelLister(BaseAWSLLM):
