@@ -399,6 +399,11 @@ describe("Sidebar (leftnav)", () => {
     expect(placementsOf("router-settings")).toEqual(["SETTINGS > settings"]);
   });
 
+  it("keeps Lens Settings under Settings and leaves the Lens entry to open Lens itself", () => {
+    expect(placementsOf("lens-settings")).toEqual(["SETTINGS > settings"]);
+    expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
+  });
+
   it("has no duplicate keys among all menu items and their children", () => {
     // React keys must be unique across the whole nav config, otherwise the
     // active-item highlight and group expansion collide.
@@ -740,6 +745,15 @@ describe("Sidebar (leftnav)", () => {
     expect(screen.getByRole("link", { name: "Virtual Keys" })).not.toHaveAttribute("data-active");
   });
 
+  it("exposes the full enterprise version on its release notes link", () => {
+    health.version = "1.108.23+enterprise.12";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+
+    const releaseNotes = screen.getByRole("link", { name: "v1.108.23+enterprise.12" });
+    expect(releaseNotes).toHaveAttribute("title", "v1.108.23+enterprise.12");
+    expect(releaseNotes).toHaveAttribute("href", "https://docs.litellm.ai/release_notes");
+  });
+
   it("closes the mobile drawer after following any link in it, including the page already open", async () => {
     vi.stubGlobal("innerWidth", 390);
     navState.pathname = "/ui/api-keys";
@@ -937,6 +951,11 @@ describe("getBreadcrumb", () => {
 
   it("resolves router-settings under the Settings section", () => {
     expect(getBreadcrumb("/ui/router-settings")).toEqual({ section: "Settings", title: "Router Settings" });
+  });
+
+  it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
+    expect(getBreadcrumb("/ui/lens-settings")).toEqual({ section: "Settings", title: "Lens Settings" });
+    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

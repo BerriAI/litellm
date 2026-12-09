@@ -241,6 +241,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         tpd: _,
         rpd: _,
         daily_reset_time: _,
+        tpm_counts_cached_tokens,
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
@@ -270,6 +271,10 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         (
             "api_base",
             api_base.as_deref().is_some_and(|base| !is_sendable(base)),
+        ),
+        (
+            "tpm_counts_cached_tokens",
+            *tpm_counts_cached_tokens == Some(false),
         ),
         ("timeout", is_not_positive(timeout)),
         ("stream_timeout", is_not_positive(stream_timeout)),

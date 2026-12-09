@@ -240,6 +240,7 @@ class DeploymentOptions:
     rpd: int | None = None
     tpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     kubernetes_pod_discovery: bool | None = None
     check_provider_endpoint: bool | None = None
     default_api_key_rpm_limit: int | None = None

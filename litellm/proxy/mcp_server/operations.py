@@ -77,8 +77,11 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
+    UnusableProfile,
+    raise_unusable_profile,
     resolve_effective_servers,
     resolve_usable_server,
+    unusable_profile_status,
     verify_profile_token,
 )
 from litellm.proxy.mcp_server.byok_credential_cache import (
@@ -107,6 +110,7 @@ from litellm.proxy.mcp_server.exceptions import (
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
     AggregateToolListing,
+    ServerListFault,
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
@@ -1016,11 +1020,17 @@ async def get_usable_mcp_servers(
     user_api_key_auth: UserAPIKeyAuth | None,
     mcp_servers: Sequence[str] | None,
     client_ip: str | None = None,
+    *,
+    preflight_token: bool = True,
 ) -> Sequence[MCPServer]:
     allowed: Final = await _get_allowed_mcp_servers(
         user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
     )
-    return list((await resolve_effective_servers(allowed, user_api_key_auth)).usable_or_refuse())
+    return list(
+        (
+            await resolve_effective_servers(allowed, user_api_key_auth, preflight_token=preflight_token)
+        ).usable_or_refuse()
+    )
 
 
 def _client_has_per_server_auth_header(
@@ -1231,7 +1241,7 @@ def _prepare_mcp_server_headers(
 
 
 def _merge_gateway_initialize_instructions(
-    allowed_mcp_servers: list[MCPServer],
+    allowed_mcp_servers: Sequence[MCPServer],
 ) -> str | None:
     """YAML/DB override, else upstream text (prefetch on init, or list_tools / health_check / call_tool cache)."""
     if not allowed_mcp_servers:
@@ -1243,7 +1253,7 @@ def _merge_gateway_initialize_instructions(
         if server.instructions and server.instructions.strip():
             texts.append((label, server.instructions.strip()))
             continue
-        if server.spec_path:
+        if server.spec_path or server.uses_auth_profile:
             continue
         cached = global_mcp_server_manager._upstream_initialize_instructions_by_server_id.get(server.server_id)
         if cached and cached.strip():
@@ -1286,6 +1296,19 @@ def _aggregate_server_key(server: MCPServer) -> str:
     sees on the tool names. Canonical internal server names never key a caller-readable
     surface; when the display naming deliberately hides them, the outcome keys must too."""
     return get_server_prefix(server) or "unknown"
+
+
+def unusable_profile_list_outcomes(
+    left_out: Sequence[tuple[MCPServer, UnusableProfile]],
+) -> Mapping[str, ServerOutcome]:
+    return types.MappingProxyType(
+        {
+            _aggregate_server_key(server): ServerListFault(
+                tag="internal", status_code=unusable_profile_status(unusable)
+            )
+            for server, unusable in left_out
+        }
+    )
 
 
 _proxy_tool_lookups: Final[set[asyncio.Task[MCPTool | None]]] = set()  # mutable-ok: refs until teardown ends
@@ -1492,22 +1515,24 @@ async def _get_tools_from_mcp_servers(
             litellm_logging_obj = None
 
     try:
-        authorized_mcp_servers: Final = await _get_allowed_mcp_servers(
+        all_allowed_servers: Final = await _get_allowed_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_servers=mcp_servers,
             client_ip=client_ip,
         )
-        allowed_mcp_servers: Final = list(
-            (
-                await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
-            ).usable_or_refuse()
-        )
-        if mcp_servers and not allowed_mcp_servers:
+        if mcp_servers and not all_allowed_servers:
             await raise_denied_scoped_mcp_access(
                 requested_names=mcp_servers,
                 user_api_key_auth=user_api_key_auth,
                 client_ip=client_ip,
             )
+        resolutions: Final = await resolve_effective_servers(
+            all_allowed_servers,
+            user_api_key_auth,
+            preflight_token=False,
+        )
+        allowed_mcp_servers: Final = resolutions.usable
+        left_out_outcomes: Final = unusable_profile_list_outcomes(resolutions.left_out)
 
         # Pre-fetch OAuth credentials only when at least one server uses OAuth2,
         # to avoid an unnecessary DB round-trip on requests with no OAuth2 MCP servers.
@@ -1531,10 +1556,14 @@ async def _get_tools_from_mcp_servers(
         )
 
         async def _fetch_and_filter_server_tools(server: MCPServer) -> tuple[Sequence[MCPTool], ServerOutcome]:
+            try:
+                await verify_profile_token(server, user_api_key_auth)
+            except HTTPException as error:
+                return (), classify_list_exception(error)
             page, outcome = await get_filtered_server_tools(
                 server,
                 context=context,
-                allowed_mcp_servers=authorized_mcp_servers,
+                allowed_mcp_servers=all_allowed_servers,
                 prefetched_oauth_creds=_prefetched_oauth_creds,
                 record_listing=record_listing,
                 use_tool_list_cache=use_tool_list_cache,
@@ -1561,12 +1590,13 @@ async def _get_tools_from_mcp_servers(
                 | {
                     _aggregate_server_key(server): classify_list_exception(error)
                     for server, error in server_admission.rejected_servers
-                },
+                }
+                | dict(left_out_outcomes),
             )
         else:
             from litellm.proxy.mcp_server.catalog import aggregate_gateway_tools
 
-            aggregated = await aggregate_gateway_tools(
+            raw_aggregated: Final = await aggregate_gateway_tools(
                 context,
                 params,
                 allowed_mcp_servers,
@@ -1574,6 +1604,16 @@ async def _get_tools_from_mcp_servers(
                 record_listing=record_listing,
                 enforce_rate_limits=enforce_rate_limits,
                 use_tool_list_cache=use_tool_list_cache,
+            )
+            aggregated = (
+                AggregateToolListing(
+                    tools=raw_aggregated.tools,
+                    outcomes={**raw_aggregated.outcomes, **left_out_outcomes},
+                    next_cursor=raw_aggregated.next_cursor,
+                    ttl_ms=0,
+                )
+                if left_out_outcomes
+                else raw_aggregated
             )
         all_tools: Final = aggregated.tools
         server_outcomes: Final = aggregated.outcomes
@@ -1650,7 +1690,7 @@ async def _get_prompts_from_mcp_servers(
         List[Prompt]: Combined list of prompts from filtered servers
     """
 
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+    allowed_mcp_servers: Final = await get_usable_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -1706,7 +1746,7 @@ async def _get_resources_from_mcp_servers(
 ) -> list[Resource]:
     """Fetch resources from allowed MCP servers."""
 
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+    allowed_mcp_servers: Final = await get_usable_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -1759,7 +1799,7 @@ async def _get_resource_templates_from_mcp_servers(
 ) -> list[ResourceTemplate]:
     """Fetch resource templates from allowed MCP servers."""
 
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+    allowed_mcp_servers: Final = await get_usable_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -3359,7 +3399,11 @@ async def mcp_get_prompt(
     # Extract server name from prefixed prompt name
     original_prompt_name, server_name = split_server_prefix_from_name(name)
 
-    server: Final = next((s for s in allowed_mcp_servers if s.name == server_name), None)
+    server: Final = await _caller_view_if_admitted(
+        next((s for s in allowed_mcp_servers if s.name == server_name), None),
+        allowed_mcp_servers,
+        user_api_key_auth,
+    )
     if server is None:
         raise HTTPException(
             status_code=403,
@@ -3406,11 +3450,13 @@ async def mcp_read_resource(
 ) -> ReadResourceResult | InputRequiredResult:
     """Read resource contents from upstream MCP servers."""
 
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
-        user_api_key_auth=user_api_key_auth,
-        mcp_servers=mcp_servers,
-        client_ip=client_ip,
+    authorized: Final = await _get_allowed_mcp_servers(
+        user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
     )
+    resolutions: Final = await resolve_effective_servers(authorized, user_api_key_auth, preflight_token=False)
+    allowed_mcp_servers, left_out = resolutions.usable, resolutions.left_out
+    if left_out and not allowed_mcp_servers:
+        raise_unusable_profile(left_out[0][1])
 
     if not allowed_mcp_servers:
         raise HTTPException(
@@ -3418,11 +3464,13 @@ async def mcp_read_resource(
             detail="User not allowed to read this resource.",
         )
 
+    listable_authorized: Final = tuple(server for server in authorized if not is_mcp_stdio_blocked(server.transport))
     candidates: Final = tuple(server for server in allowed_mcp_servers if not is_mcp_stdio_blocked(server.transport))
 
     async def list_candidate(candidate: MCPServer) -> tuple[MCPServer, tuple[Resource, ...] | ResourceListingFailed]:
         try:
             with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+                await verify_profile_token(candidate, user_api_key_auth)
                 candidate_auth, candidate_headers = _prepare_mcp_server_headers(
                     server=candidate,
                     mcp_server_auth_headers=mcp_server_auth_headers,
@@ -3430,19 +3478,21 @@ async def mcp_read_resource(
                     oauth2_headers=oauth2_headers,
                     raw_headers=raw_headers,
                     user_api_key_auth=user_api_key_auth,
-                    scope_servers=candidates,
+                    scope_servers=listable_authorized,
                 )
                 listing: Final = await global_mcp_server_manager.list_resources_from_server(
                     server=candidate,
                     user_api_key_auth=user_api_key_auth,
                     mcp_auth_header=candidate_auth,
-                    extra_headers=_withhold_fanned_out_caller_authorization(candidate, candidate_headers, candidates),
+                    extra_headers=_withhold_fanned_out_caller_authorization(
+                        candidate, candidate_headers, listable_authorized
+                    ),
                     add_prefix=False,
                     raw_headers=raw_headers,
                     client_ip=client_ip,
                     for_owner_lookup=True,
                 )
-        except TimeoutError as error:
+        except (TimeoutError, ProfileUnavailable) as error:
             return candidate, ResourceListingFailed(server_name=candidate.name, error=error)
         return candidate, listing
 
@@ -3467,11 +3517,16 @@ async def mcp_read_resource(
             return _ResourceOwnerAmbiguous(server_names=tuple(owner.name for owner in exact_owners))
         if failures:
             return failures[0]
+        if left_out:
+            return _ResourceOwnerMissing()
         return _resolve_resource_path_owner(listings, requested_uri) or _ResourceOwnerMissing()
 
-    if len(allowed_mcp_servers) == 1:
+    only_server: Final = len(allowed_mcp_servers) == 1 and not left_out
+    if only_server:
         await _enforce_mcp_server_rate_limit(user_api_key_auth, allowed_mcp_servers[0])
-    resolved: Final = allowed_mcp_servers[0] if len(allowed_mcp_servers) == 1 else await resolve_owner()
+    resolved: Final = allowed_mcp_servers[0] if only_server else await resolve_owner()
+    if isinstance(resolved, _ResourceOwnerMissing) and left_out:
+        raise_unusable_profile(left_out[0][1])
     if isinstance(resolved, _ResourceOwnerFailure):
         _raise_resource_owner_failure(resolved, url)
     server: Final = resolved
@@ -3483,7 +3538,7 @@ async def mcp_read_resource(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         user_api_key_auth=user_api_key_auth,
-        scope_servers=candidates,
+        scope_servers=listable_authorized,
     )
 
     return await global_mcp_server_manager.read_resource_from_server(
@@ -3491,7 +3546,7 @@ async def mcp_read_resource(
         user_api_key_auth=user_api_key_auth,
         url=url,
         mcp_auth_header=server_auth_header,
-        extra_headers=_withhold_fanned_out_caller_authorization(server, extra_headers, candidates),
+        extra_headers=_withhold_fanned_out_caller_authorization(server, extra_headers, listable_authorized),
         raw_headers=raw_headers,
         client_ip=client_ip,
         input_responses=input_responses,
@@ -4165,11 +4220,16 @@ GatewayResult: TypeAlias = (
 )
 
 
-def validate_continuation(operation: InteractionOperation, context: OperationContext) -> ContinuationState | None:
+async def validate_continuation(operation: InteractionOperation, context: OperationContext) -> ContinuationState | None:
     state: Final = open_continuation(operation, context, now=int(time.time()))
     if state is not None:
         target: Final = global_mcp_server_manager.get_mcp_server_by_id(state.target_id)
-        if target is None or target_digest(target) != state.target_digest:
+        effective: Final = (
+            await resolve_usable_server(target, context.user_api_key_auth, preflight_token=False)
+            if target is not None
+            else None
+        )
+        if effective is None or target_digest(effective) != state.target_digest:
             raise MCPError(code=-32602, message="MCP continuation target changed; start a fresh request")
         if set(operation.params.input_responses or {}) & set(state.gateway_responses or {}):
             raise MCPError(code=-32602, message="Cannot replace gateway input responses")
@@ -4225,7 +4285,7 @@ class GatewayOperations:
             if operation.params.request_state is not None or operation.params.input_responses:
                 raise MCPError(code=-32602, message="Continuations require the modern MCP protocol")
             return await self._execute(operation, context)
-        state: Final = validate_continuation(operation, context)
+        state: Final = await validate_continuation(operation, context)
         upstream: Final = operation.model_copy(
             update={
                 "params": operation.params.model_copy(
