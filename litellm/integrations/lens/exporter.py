@@ -237,7 +237,9 @@ class LensExporter(CustomLogger):
     def _log(self, kwargs: Mapping[str, object]) -> None:
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
-        if raw is None or self.closed or not policy.enabled or _awaits_a_saved_default():
+        if raw is None or self.closed or not policy.enabled:
+            return
+        if _awaits_a_saved_default():
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
