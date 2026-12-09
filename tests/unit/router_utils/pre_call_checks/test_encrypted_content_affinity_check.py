@@ -2799,6 +2799,32 @@ _ORIGIN_FAILED_THIS_REQUEST: Final = pytest.mark.parametrize(
 
 @pytest.mark.asyncio
 @_ORIGIN_FAILED_THIS_REQUEST
+async def test_ordered_fallback_does_not_repin_failed_stored_response_origin(failed_in_request: dict[str, object]):
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
+
+    deployments: Final = [
+        {**deployment, "litellm_params": {**deployment["litellm_params"], "order": 2}}
+        for deployment in (_region_deployment("region-a"), _region_deployment("region-b"))
+    ]
+    reasoning_input: Final = _reasoning_input_minted_by("region-a")
+    candidates: Final = await EncryptedContentAffinityCheck().async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=deployments,
+        messages=None,
+        request_kwargs={
+            "input": reasoning_input,
+            "previous_response_id": _previous_response_id_from("region-a"),
+            "_target_order": 2,
+            **failed_in_request,
+        },
+    )
+
+    assert candidates == [deployments[1]]
+    assert reasoning_input[0] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "scattering"}]}
+
+
+@pytest.mark.asyncio
+@_ORIGIN_FAILED_THIS_REQUEST
 @pytest.mark.parametrize("continuing", [{}, {"previous_response_id": _previous_response_id_from("region-b")}])
 async def test_affinity_strips_and_dispatches_when_origin_already_failed_this_request(
     failed_in_request: dict[str, object], continuing: dict[str, object]

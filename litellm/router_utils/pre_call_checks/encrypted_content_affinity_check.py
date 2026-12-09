@@ -583,10 +583,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
         previous_response_origin: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(
             None if previous_response_id is None else str(previous_response_id)
         )
-        previous_response_binds_origin: Final = previous_response_origin in origins
         continuation: Final = (
             self._find_deployment_by_model_id(candidates, previous_response_origin)
-            if previous_response_origin is not None and previous_response_binds_origin and target_order is None
+            if previous_response_origin is not None and previous_response_origin in origins and target_order is None
             else None
         )
         if continuation is not None and (
@@ -603,15 +602,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
                     clock=self._clock,
                 )
             return [continuation]
-        excluded_ids: Final[frozenset[str]] = (
-            frozenset()
-            if previous_response_binds_origin
-            else frozenset(as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids")))
-        )
-        retry_skipped_ids: Final[frozenset[str]] = (
-            frozenset()
-            if previous_response_binds_origin
-            else frozenset(as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids")))
+        excluded_ids: Final = frozenset(as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids")))
+        retry_skipped_ids: Final = frozenset(
+            as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids"))
         )
         eligible: Final = (
             self._priority_candidates(model, candidates, target_order) if isinstance(target_order, int) else candidates
