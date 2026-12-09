@@ -3184,6 +3184,8 @@ async def test_stored_logging_entry_with_an_invalid_langfuse_environment_is_skip
         pytest.param(7, ["langsmith"], True, id="number"),
         pytest.param(None, [], False, id="null-stays-an-empty-team-setting"),
         pytest.param({}, [], False, id="empty-object-stays-an-empty-team-setting"),
+        pytest.param("", [], False, id="empty-string-stays-an-empty-team-setting"),
+        pytest.param([], [], False, id="empty-list-stays-an-empty-team-setting"),
     ],
 )
 def test_non_object_team_callback_settings_fall_back_to_the_config_team_callbacks(
@@ -3204,7 +3206,7 @@ def test_non_object_team_callback_settings_fall_back_to_the_config_team_callback
 
     assert result is not None
     assert result.success_callback == success_callback
-    assert ("Ignoring invalid team callback_settings, expected an object" in caplog.text) is warned
+    assert ("Ignoring invalid callback_settings of team team-legacy, expected an object" in caplog.text) is warned
 
 
 @pytest.mark.asyncio
@@ -3230,79 +3232,99 @@ async def test_team_callback_settings_with_a_lone_callback_name_keep_that_callba
 
     assert updated["success_callback"] == ["langfuse"]
     assert updated["langfuse_secret_key"] == "stored-marker-value"
-    assert "Ignoring invalid team callback_settings" not in caplog.text
+    assert [record for record in caplog.records if record.levelno == logging.WARNING] == []
+
+
+_INVALID_TEAM_VARS_WARNING: Final = (
+    "Ignoring the callbacks and callback_vars of team team-legacy except turn_off_message_logging, invalid fields: "
+)
+_INVALID_TEAM_NAMES_WARNING: Final = "Ignoring invalid callback names in team team-legacy callback_settings fields: "
 
 
 @pytest.mark.parametrize(
-    "callback_settings, success_callback, callback_vars, dropped",
+    "callback_settings, success_callback, callback_vars, warning",
     [
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"}},
-            ["langfuse"],
-            {"langfuse_secret_key": "stored-marker-value"},
-            "callback_vars.bogus_var",
-            id="unknown-callback-var-beside-the-team-langfuse-key",
+            [],
+            {},
+            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.bogus_var",
+            id="unknown-callback-var-drops-the-team-langfuse-key",
+        ),
+        pytest.param(
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"langfuse_hosst": "x", "langfuse_secret_key": "stored-marker-value", "turn_off_message_logging": "true"},
+            },
+            [],
+            {"turn_off_message_logging": "true"},
+            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_hosst",
+            id="unknown-callback-var-keeps-only-the-redaction-flag",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
+            [],
+            {},
+            f"{_INVALID_TEAM_VARS_WARNING}callback_vars",
+            id="callback-vars-not-an-object",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_host": {"nested": "stored-marker-value"}}},
+            [],
+            {},
+            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_host",
+            id="callback-var-not-a-scalar",
         ),
         pytest.param(
             {"success_callback": 7, "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             [],
             {"langfuse_secret_key": "stored-marker-value"},
-            "success_callback",
+            f"{_INVALID_TEAM_NAMES_WARNING}success_callback",
             id="callback-list-is-a-number",
         ),
         pytest.param(
             {"success_callback": ["langfuse", 7], "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             ["langfuse"],
             {"langfuse_secret_key": "stored-marker-value"},
-            "success_callback",
+            f"{_INVALID_TEAM_NAMES_WARNING}success_callback",
             id="callback-list-with-a-non-string",
-        ),
-        pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
-            ["langfuse"],
-            {},
-            "callback_vars",
-            id="callback-vars-not-an-object",
-        ),
-        pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": {"nested": "stored-marker-value"}}},
-            ["langfuse"],
-            {},
-            "callback_vars.langfuse_public_key",
-            id="callback-var-not-a-scalar",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"turn_off_message_logging": ["true"]}},
             ["langfuse"],
             {"turn_off_message_logging": "True"},
-            "callback_vars.turn_off_message_logging",
+            None,
             id="redaction-flag-not-a-scalar-turns-redaction-on",
         ),
     ],
 )
-def test_team_callback_settings_keep_their_valid_parts_and_log_only_the_dropped_names(
+def test_team_callback_settings_drop_invalid_callback_names_and_keep_only_the_redaction_flag_beside_invalid_vars(
     callback_settings: dict[str, object],
     success_callback: list[str],
     callback_vars: dict[str, str],
-    dropped: str,
+    warning: str | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    auth: Final = UserAPIKeyAuth(api_key="test-key", team_metadata={"callback_settings": callback_settings})
+    auth: Final = UserAPIKeyAuth(
+        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": callback_settings}
+    )
 
     with caplog.at_level(logging.WARNING):
         result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
 
     assert result is not None
     assert (result.success_callback, result.callback_vars) == (success_callback, callback_vars)
-    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
-        f"Ignoring invalid team callback_settings fields: {dropped}"
-    ]
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == (
+        [] if warning is None else [warning]
+    )
 
 
 @pytest.mark.parametrize(
     "callback_vars",
     [
         pytest.param({"turn_off_message_logging": True}, id="json-bool"),
+        pytest.param({"turn_off_message_logging": 1}, id="json-one"),
+        pytest.param({"turn_off_message_logging": 0.5}, id="json-nonzero-float"),
         pytest.param({"turn_off_message_logging": "true", "bogus_var": "x"}, id="beside-an-unknown-var"),
         pytest.param({"turn_off_message_logging": ["true"]}, id="list-flag"),
         pytest.param({"turn_off_message_logging": {"on": True}}, id="object-flag"),
