@@ -1949,13 +1949,14 @@ class TestStripPrismaQueryParamsClientIdentity:
         ]
         key_file: Final = Path(query["sslkey"])
         assert key_file.stat().st_mode & 0o777 == 0o600
-        url_password: Final = query.get("sslpassword")
-        key: Final = load_pem_private_key(key_file.read_bytes(), None if url_password is None else url_password.encode())
+        key: Final = load_pem_private_key(key_file.read_bytes(), query["sslpassword"].encode())
         assert key.public_key() == identity.client_public_key
 
-    def test_a_password_protected_identity_never_lands_on_disk_as_a_plaintext_key(self, tmp_path: Path) -> None:
-        identity: Final = _client_identity(tmp_path, "p12-pass")
-        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}&sslpassword=p12-pass"
+    @pytest.mark.parametrize("password", ["p12-pass", None])
+    def test_the_private_key_never_lands_on_disk_in_plaintext(self, tmp_path: Path, password: str | None) -> None:
+        identity: Final = _client_identity(tmp_path, password)
+        password_param: Final = "" if password is None else f"&sslpassword={password}"
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}{password_param}"
 
         key_file: Final = Path(self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))["sslkey"])
 
@@ -1982,7 +1983,7 @@ class TestStripPrismaQueryParamsClientIdentity:
         assert query["sslrootcert"] == str(identity.ca_pem)
         assert query["sslmode"] == "verify-full"
         assert x509.load_pem_x509_certificates(Path(query["sslcert"]).read_bytes())[0] == identity.client_cert
-        key: Final = load_pem_private_key(Path(query["sslkey"]).read_bytes(), b"p12-pass")
+        key: Final = load_pem_private_key(Path(query["sslkey"]).read_bytes(), query["sslpassword"].encode())
         assert key.public_key() == identity.client_public_key
 
     def test_the_identity_replaces_a_libpq_client_certificate_pair(self, tmp_path: Path) -> None:
@@ -1994,7 +1995,7 @@ class TestStripPrismaQueryParamsClientIdentity:
 
         pairs: Final = parse_qsl(urlparse(ProxyExtrasDBManager._strip_prisma_query_params(url)).query)
 
-        assert sorted(k for k, _ in pairs) == ["sslcert", "sslkey", "sslmode"]
+        assert sorted(k for k, _ in pairs) == ["sslcert", "sslkey", "sslmode", "sslpassword"]
         assert x509.load_pem_x509_certificates(Path(dict(pairs)["sslcert"]).read_bytes())[0] == identity.client_cert
 
     @pytest.mark.parametrize(
