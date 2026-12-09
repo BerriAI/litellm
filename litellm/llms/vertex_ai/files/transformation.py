@@ -48,7 +48,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import links_remote_image_url_or_file_data
+from litellm.litellm_core_utils.prompt_templates.image_handling import links_image_url_or_file_data_starting_with
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -881,11 +881,13 @@ def _names_the_response_format_tool(tool: object) -> bool:
 
 
 _CLAUDE_MEDIA_DOWNLOADING_ROLES: Final = frozenset(("user", "tool", "function"))
+_CLAUDE_DOWNLOADED_LINK_PREFIX: Final = "http"
 
 
 def _claude_conversion_downloads_media(messages: Iterable[AllMessageValues]) -> bool:
-    return links_remote_image_url_or_file_data(
-        message for message in messages if message_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES
+    return links_image_url_or_file_data_starting_with(
+        (message for message in messages if message_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES),
+        _CLAUDE_DOWNLOADED_LINK_PREFIX,
     )
 
 
@@ -1612,17 +1614,30 @@ def _iter_numbered_openai_jsonl_lines(openai_file_content: FileTypes) -> Iterato
     raise ValueError("Unsupported file content type")
 
 
+def _openai_jsonl_entry(lineno: int, line: str) -> Mapping[str, object]:
+    entry: Final = _load_openai_jsonl_row(lineno, line)
+    if not isinstance(entry, dict):
+        raise VertexAIError(
+            status_code=400,
+            message=f"Batch input file line {lineno} is not a JSON object",
+        )
+    return _JSON_OBJECT.validate_python(entry)
+
+
 def _iter_openai_jsonl_entries(
     openai_file_content: FileTypes,
-) -> Iterator[tuple[int, dict[str, object]]]:
-    for lineno, line in _iter_numbered_openai_jsonl_lines(openai_file_content):
-        entry = _load_openai_jsonl_row(lineno, line)
-        if not isinstance(entry, dict):
-            raise VertexAIError(
-                status_code=400,
-                message=f"Batch input file line {lineno} is not a JSON object",
-            )
-        yield lineno, entry
+) -> Iterator[tuple[int, Mapping[str, object]]]:
+    return (
+        (lineno, _openai_jsonl_entry(lineno, line))
+        for lineno, line in _iter_numbered_openai_jsonl_lines(openai_file_content)
+    )
+
+
+def _lines_remain(lines: Iterator[tuple[int, str]]) -> bool:
+    try:
+        return next(lines, None) is not None
+    except VertexAIError:
+        return True
 
 
 def _load_openai_jsonl_row(lineno: int, line: str) -> object:
@@ -1858,17 +1873,21 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         return _with_cross_line_case_clashes(line, lineno, clashes) if clashes else line
 
     def _line_after_a_refused_line(
-        self, spellings: _BatchColumnSpellings, lineno: int, entry: Mapping[str, object]
+        self, spellings: _BatchColumnSpellings, lineno: int, text: str, later_lines: Iterator[tuple[int, str]]
     ) -> _VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck:
         try:
+            entry: Final = _openai_jsonl_entry(lineno, text)
             return self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=False)
         except VertexAIError as e:
-            return _StoppedBatchCheck(f"{e.message}\nBatch input file lines after line {lineno} were not checked")
+            unchecked: Final = (
+                f"\nBatch input file lines after line {lineno} were not checked" if _lines_remain(later_lines) else ""
+            )
+            return _StoppedBatchCheck(e.message + unchecked)
 
     def _iter_lines_after_a_refused_line(
-        self, spellings: _BatchColumnSpellings, entries: Iterator[tuple[int, Mapping[str, object]]]
+        self, spellings: _BatchColumnSpellings, lines: Iterator[tuple[int, str]]
     ) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
-        checked: Final = (self._line_after_a_refused_line(spellings, lineno, entry) for lineno, entry in entries)
+        checked: Final = (self._line_after_a_refused_line(spellings, lineno, text, lines) for lineno, text in lines)
         for line in checked:
             yield line
             if isinstance(line, _StoppedBatchCheck):
@@ -1876,14 +1895,15 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
 
     def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
         spellings: Final = _BatchColumnSpellings()
-        entries: Final = _iter_openai_jsonl_entries(self._openai_file_content)
+        lines: Final = _iter_numbered_openai_jsonl_lines(self._openai_file_content)
         checked: Final = (
-            self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=True) for lineno, entry in entries
+            self._checked_vertex_batch_line(spellings, lineno, _openai_jsonl_entry(lineno, text), fetch_media=True)
+            for lineno, text in lines
         )
         for line in checked:
             yield line
             if isinstance(line, _RefusedBatchLine):
-                yield from self._iter_lines_after_a_refused_line(spellings, entries)
+                yield from self._iter_lines_after_a_refused_line(spellings, lines)
                 return
 
     def _iter_vertex_rows(self) -> Iterator[Mapping[str, object]]:
