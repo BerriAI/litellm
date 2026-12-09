@@ -543,6 +543,44 @@ async fn token_auth_is_refused_by_name(#[case] flag: &'static str) {
     assert!(matches!(refused, Err(Error::TokenAuth { variable }) if variable == flag));
 }
 
+#[rstest]
+#[case::writer(
+    &[("DATABASE_URL", "postgresql://app@db.internal/proxy?sslmode=require&channel_binding=require")],
+    "DATABASE_URL"
+)]
+#[case::replica(
+    &[
+        ("DATABASE_URL", WRITER),
+        ("DATABASE_URL_READ_REPLICA", "postgresql://app@replica.internal/proxy?channel_binding=require"),
+    ],
+    "DATABASE_URL_READ_REPLICA"
+)]
+#[case::a_later_value_prisma_cannot_read(
+    &[("DATABASE_URL", "postgresql://app@db.internal/proxy?channel_binding=require&channel_binding=typo")],
+    "DATABASE_URL"
+)]
+#[tokio::test]
+async fn required_channel_binding_is_refused_by_name(
+    #[case] variables: &[(&str, &str)],
+    #[case] named: &str,
+) {
+    let refused = try_resolve("model_list: []", variables).await;
+
+    assert!(matches!(refused, Err(Error::ChannelBinding { setting }) if setting == named));
+}
+
+#[rstest]
+#[case::preferred("?channel_binding=prefer")]
+#[case::disabled("?channel_binding=disable")]
+#[case::require_overridden_by_a_later_value("?channel_binding=require&channel_binding=prefer")]
+#[case::a_later_value_prisma_cannot_read("?channel_binding=prefer&channel_binding=typo")]
+#[tokio::test]
+async fn channel_binding_short_of_require_still_resolves(#[case] query: &str) {
+    let database = resolve_url(&format!("{WRITER}{query}")).await;
+
+    assert_eq!(database.writer.host, "db.internal");
+}
+
 #[tokio::test]
 async fn an_unsupported_scheme_is_refused_without_echoing_the_url() {
     let refused = try_resolve(
