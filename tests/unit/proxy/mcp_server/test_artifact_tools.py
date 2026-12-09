@@ -183,6 +183,34 @@ async def test_a_post_mcp_call_guardrail_that_blocks_a_publish_leaves_the_artifa
 
 
 @pytest.mark.asyncio
+async def test_a_blocked_update_gets_its_page_back_even_when_its_old_visibility_is_no_longer_allowed(
+    prisma, monkeypatch
+):
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}}
+    )
+    public = await _publish(title="Public", visibility="public")
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
+
+    async def blocking_hook(response, request_data, user_api_key_dict):
+        raise HTTPException(status_code=400, detail="blocked by guardrail")
+
+    allowing_hook = proxy_server.proxy_logging_obj.post_mcp_call_hook
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
+
+    with pytest.raises(HTTPException, match="blocked by guardrail"):
+        await dispatch_artifact_tool(
+            "publish_artifact",
+            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "private", "artifact_id": public["artifact_id"]},
+            OWNER_KEY,
+        )
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", allowing_hook)
+    (after,) = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))["artifacts"]
+    assert (after["title"], after["visibility"], stored_pages(prisma)) == ("Public", "private", ["<p>v1</p>"])
+
+
+@pytest.mark.asyncio
 async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_stored(prisma, monkeypatch):
     async def blocking_hook(data, user_api_key_dict, call_type, guardrails_only=False):
         raise HTTPException(status_code=400, detail=f"blocked {data['mcp_arguments']['title']}")

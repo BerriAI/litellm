@@ -3182,7 +3182,7 @@ async def call_gateway_native_tool(
 
     ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
     large to keep. ``run`` gets the arguments as the guardrails left them. Its ``undo`` runs when a
-    ``post_mcp_call`` guardrail rejects the result, so a call the caller is told failed changes nothing.
+    ``post_mcp_call`` guardrail rejects the result, for a tool that can take its change back.
     """
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup

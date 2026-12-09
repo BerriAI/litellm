@@ -195,8 +195,9 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
 async def _published(
     call: PublishRequest, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
 ) -> "GatewayNativeToolRun":
-    """Publish, with an undo that deletes the artifact this call created or puts back the page, the title and
-    the sharing this call replaced."""
+    """Publish, with an undo that deletes the artifact this call created or puts back the page, the title, and
+    the sharing this call replaced. The visibility stays as the call left it when the gateway no longer allows
+    the one it replaced."""
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
     replaced: Final = (
@@ -210,19 +211,19 @@ async def _published(
         if replaced is None:
             _ = await service.delete(prisma_client, settings, viewer, published.artifact_id)
             return
-        restored: Final = await service.publish(
-            prisma_client,
-            settings,
-            viewer,
-            PublishRequest(
-                artifact_id=replaced.artifact_id,
-                html=replaced.html,
-                title=replaced.title,
-                visibility=replaced.visibility,
-                share_with=tuple(recipient.user_id for recipient in replaced.shared_with),
-            ),
+        content: Final = PublishRequest(
+            artifact_id=replaced.artifact_id,
+            html=replaced.html,
+            title=replaced.title,
+            share_with=tuple(recipient.user_id for recipient in replaced.shared_with),
         )
-        if isinstance(restored, Refused):
+        restored: Final = await service.publish(
+            prisma_client, settings, viewer, content.model_copy(update={"visibility": replaced.visibility})
+        )
+        # The gateway may no longer allow the old visibility, and the page and the title still go back.
+        if isinstance(restored, Refused) and isinstance(
+            await service.publish(prisma_client, settings, viewer, content), Refused
+        ):
             raise RuntimeError(f"Artifact {replaced.artifact_id} was not restored: {restored.reason}")
 
     return GatewayNativeToolRun(_result(_listed(published).model_dump_json()), undo)
