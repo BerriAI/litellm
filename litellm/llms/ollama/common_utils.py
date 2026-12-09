@@ -365,14 +365,25 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "max_output_tokens": max_tokens,
         }
 
-    def serves_unmapped_model(self, model: str) -> bool:
-        from litellm.utils import live_model_cost_rows
+    def server_fields_to_discover(self, model: str) -> frozenset[str]:
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows
 
+        keys: Final = self._cost_map_keys(model)
         rows: Final = live_model_cost_rows()
-        return all(self._registration_for_this_provider(key, rows) is not None for key in self._cost_map_keys(model))
+        if any(self._registration_for_this_provider(key, rows) is None for key in keys):
+            return frozenset()
+        registered: Final = catalog_with_runtime_registrations()
+        registrations: Final = (self._registration_for_this_provider(key, registered) for key in keys)
+        registration: Final = next((row for row in registrations if row is not None), None)
+        return _SERVER_REPORTED_FIELDS - (frozenset() if registration is None else self._set_fields(registration))
 
     async def aget_server_model_info(
-        self, model: str, api_base: str | None, headers: Mapping[str, str], client: "AsyncHTTPHandler"
+        self,
+        model: str,
+        api_base: str | None,
+        headers: Mapping[str, str],
+        client: "AsyncHTTPHandler",
+        fields: frozenset[str],
     ) -> Mapping[str, int]:
         response: Final = await client.post(
             url=join_api_base(self.get_server_api_base(api_base), "api/show"),
@@ -388,7 +399,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
             if isinstance(context_length, int) and not isinstance(context_length, bool)
             else {}
         )
-        return MappingProxyType({**window, "supports_function_calling": self._supports_function_calling(model_info)})
+        reported: Final = {**window, "supports_function_calling": self._supports_function_calling(model_info)}
+        return MappingProxyType({field: value for field, value in reported.items() if field in fields})
 
     def get_model_info(
         self,

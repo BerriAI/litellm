@@ -1693,6 +1693,57 @@ async def test_a_model_info_refresh_reads_each_unmapped_deployments_window_and_t
     )
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_through_register_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.router_api import ChangeSet
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices(
+        "ollama_chat/fully-registered-probe",
+        "ollama_chat",
+        {"max_tokens": 1000, "max_input_tokens": 1000, "max_output_tokens": 500, "supports_function_calling": False},
+    )
+    _register_prices("ollama_chat/partly-registered-probe", "ollama_chat", {"max_input_tokens": 1000})
+    declared_sibling: Final = {
+        "model_name": "declared-sibling",
+        "litellm_params": {"model": "ollama/sibling-probe", "api_base": _CALL_API_BASE},
+        "model_info": {"id": "declared-sibling", "max_input_tokens": 200},
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            _ollama_deployment("ollama_chat/fully-registered-probe"),
+            _ollama_deployment("ollama_chat/partly-registered-probe"),
+            declared_sibling,
+            _ollama_deployment("ollama/sibling-probe"),
+        ]
+    )
+
+    await router.aapply(ChangeSet(refresh_model_info=True, refresh_client=AsyncHTTPHandler()))
+
+    discovered: Final = {
+        name: (info.max_input_tokens, info.max_output_tokens, info.supports_function_calling)
+        for name in (
+            "ollama_chat/fully-registered-probe",
+            "ollama_chat/partly-registered-probe",
+            "declared-sibling",
+            "ollama/sibling-probe",
+        )
+        if (info := router.get_model_group_info(name)) is not None
+    }
+    assert discovered == {
+        "ollama_chat/fully-registered-probe": (1000, 500, False),
+        "ollama_chat/partly-registered-probe": (1000, 40960, True),
+        "declared-sibling": (200, 40960, True),
+        "ollama/sibling-probe": (40960, 40960, True),
+    }
+    assert b'{"name":"fully-registered-probe"}' not in [request.content for request, _ in show.calls]
+
 @pytest.mark.respx(assert_all_called=False)
 def test_a_registered_model_is_billed_at_its_registered_price_while_a_cost_map_reload_is_in_progress(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter

@@ -1166,7 +1166,8 @@ class HostRegistry(HostModelInfo):
         from litellm.utils import aresolve_api_key_secret_reference
 
         model_info: Final = OllamaModelInfo(provider)
-        if "*" in model or not model_info.serves_unmapped_model(model):
+        fields: Final = model_info.server_fields_to_discover(model)
+        if "*" in model or not fields:
             return None
         resolved_key: Final = await aresolve_api_key_secret_reference(
             api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
@@ -1178,6 +1179,7 @@ class HostRegistry(HostModelInfo):
                 api_base,
                 _model_info_request_headers(params, resolved_key),
                 client or get_async_httpx_client(llm_provider=LlmProviders.OLLAMA),
+                fields,
             ),
         )
 
