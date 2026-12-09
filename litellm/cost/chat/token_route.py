@@ -129,6 +129,22 @@ def token_cost(
             )
         ),
     )
+
+    def advisor_tokens_cost(advisor_usage: Usage, advisor: str | None) -> float:
+        priced: Final = (
+            request_rates
+            if advisor is None
+            else partial(request_rates, model=advisor, requested_model_info_override=None, bedrock_model_info=None)
+        )
+        return sum(
+            priced(
+                prompt_tokens=advisor_usage.prompt_tokens,
+                completion_tokens=advisor_usage.completion_tokens,
+                usage_object=advisor_usage,
+                response_time_ms=0.0,
+            )
+        )
+
     additional_costs: Final = azure_routing_fees(
         model=pricing_model,
         custom_llm_provider=custom_llm_provider,
@@ -146,19 +162,7 @@ def token_cost(
     ) + anthropic_advisor_cost(
         request.usage,
         candidate_provider,
-        lambda advisor_usage, advisor: sum(
-            request_rates(
-                prompt_tokens=advisor_usage.prompt_tokens,
-                completion_tokens=advisor_usage.completion_tokens,
-                usage_object=advisor_usage,
-                response_time_ms=0.0,
-                **(
-                    {}
-                    if advisor is None
-                    else {"model": advisor, "requested_model_info_override": None, "bedrock_model_info": None}
-                ),
-            )
-        ),
+        advisor_tokens_cost,
         custom_pricing=(
             request.custom_pricing is True
             or request.custom_cost_per_token is not None
