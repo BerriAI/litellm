@@ -314,7 +314,8 @@ class ResponsesAPIRequestUtils:
             return []
         if isinstance(input, str):
             return [{"role": "user", "content": input}]
-        return [item for item in input if isinstance(item, dict) and "role" in item]
+        items: Final = (input,) if isinstance(input, Mapping) else input
+        return [item for item in items if isinstance(item, dict) and "role" in item]
 
     @staticmethod
     def merge_prompt_management_input(
@@ -326,7 +327,7 @@ class ResponsesAPIRequestUtils:
         if isinstance(original_input, str):
             return [shape(message) for message in merged_input]
 
-        original_items: Final = tuple(original_input)
+        original_items: Final = (original_input,) if isinstance(original_input, Mapping) else tuple(original_input)
         client_item_ids: Final = frozenset(id(item) for item in client_input)
         message_positions = tuple(index for index, item in enumerate(original_items) if id(item) in client_item_ids)
 

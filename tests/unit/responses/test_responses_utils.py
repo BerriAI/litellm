@@ -1240,14 +1240,44 @@ async def test_single_object_extra_body_input_preserves_shape_and_runs_guardrail
     assert exc_info.value.status_code == 400
     assert "forbidden_phrase" in str(exc_info.value.detail)
 
+    caller_mask_object = {"role": "user", "content": "Echo secret_token"}
     masked_result = await proxy_logging_obj.pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key="test"),
         data={
             "model": "gpt-4o",
             "input": "benign",
-            "extra_body": {"input": {"role": "user", "content": "Echo secret_token"}},
+            "extra_body": {"input": caller_mask_object},
         },
         call_type="aresponses",
     )
     assert isinstance(masked_result, dict)
     assert masked_result["input"] == {"role": "user", "content": "Echo [KEYWORD_REDACTED]"}
+    assert caller_mask_object == {"role": "user", "content": "Echo secret_token"}
+
+    single_msg = {"role": "user", "content": "hello"}
+    extracted_msgs = ResponsesAPIRequestUtils.responses_input_to_chat_messages(single_msg)
+    assert extracted_msgs == [single_msg]
+    merged_prompt_input = ResponsesAPIRequestUtils.merge_prompt_management_input(
+        original_input=single_msg,
+        client_input=extracted_msgs,
+        merged_input=[{"role": "system", "content": "sys"}, single_msg],
+    )
+    assert merged_prompt_input == [{"role": "system", "content": "sys"}, single_msg]
+
+    compaction_item = {
+        "type": "compaction",
+        "encrypted_content": json.dumps({"type": "compaction", "content": "Remember secret_token"}),
+    }
+    compaction_masked = await proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        data={
+            "model": "gpt-4o",
+            "input": "benign",
+            "extra_body": {"input": compaction_item},
+        },
+        call_type="aresponses",
+    )
+    assert isinstance(compaction_masked, dict)
+    assert isinstance(compaction_masked["input"], dict)
+    assert compaction_masked["input"].get("type") == "compaction"
+    assert "[KEYWORD_REDACTED]" in str(compaction_masked["input"].get("encrypted_content"))
