@@ -6,6 +6,13 @@ from typing import TYPE_CHECKING, Final, TypeVar
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.integrations.lens.collection import (
+    CollectionDecision,
+    Subject,
+    collection_state,
+    decide,
+    saved_collection,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -20,8 +27,11 @@ LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
 
 @dataclass(frozen=True, slots=True)
 class LensLoggingPolicy:
+    """message_content is None while the deployment's own logging setting decides what a trace carries."""
+
     enabled: bool
     owner_id: str | None = None
+    message_content: bool | None = None
 
 
 class LensLoggingSettings(BaseModel):
@@ -52,7 +62,32 @@ def _enabled_override(metadata: Mapping[str, object] | None) -> bool | None:
         return None
 
 
+def lens_decision(auth: UserAPIKeyAuth) -> CollectionDecision | None:
+    """How the saved gateway settings treat this caller, or None while each key's own switch still decides."""
+    settings: Final = saved_collection()
+    if settings is None:
+        return None
+    authenticated: Final = _AuthMetadata.model_validate(auth)
+    return decide(
+        settings,
+        Subject(
+            key=auth.api_key,
+            user=auth.user_id,
+            team=auth.team_id,
+            organization=auth.org_id,
+            key_off=_enabled_override(authenticated.metadata) is False,
+            team_off=_enabled_override(authenticated.team_metadata) is False,
+        ),
+    )
+
+
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
+    state: Final = collection_state()
+    if state is not None and state.settings is None:
+        return False
+    decision: Final = lens_decision(auth)
+    if decision is not None:
+        return decision.enabled
     authenticated: Final = _AuthMetadata.model_validate(auth)
     key_override: Final = _enabled_override(authenticated.metadata)
     if key_override is not None:
@@ -73,7 +108,12 @@ def _authenticated_key(metadata: object) -> UserAPIKeyAuth | None:
 
 def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     owner: Final = auth.user_id if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
-    return LensLoggingPolicy(enabled=lens_logging_enabled(auth), owner_id=owner)
+    saved: Final = saved_collection()
+    return LensLoggingPolicy(
+        enabled=lens_logging_enabled(auth),
+        owner_id=owner,
+        message_content=saved.message_content is True if saved is not None else None,
+    )
 
 
 def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
