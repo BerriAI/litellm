@@ -31,7 +31,11 @@ from litellm.constants import (
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    attribute_or_none,
+    process_response_headers,
+    set_response_cost_in_hidden_params,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
@@ -63,7 +67,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamingResponse,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
-from litellm.types.utils import CallTypes, CostBreakdown
+from litellm.types.utils import CallTypes, CostBreakdown, Usage
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
@@ -610,11 +614,13 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
+        if isinstance(response.usage, ResponseAPIUsage):
+            set_response_cost_in_hidden_params(response, response.usage.cost)
         cost: Final = (
             0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
         )
         spend: Final = BilledRoundsSpend(
-            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
+            _billable_chat_usage(response.usage),
             cost or 0.0,
             None if self._completed_response_cache_hit else self.logging_obj.cost_breakdown,
         )
@@ -1953,6 +1959,13 @@ def _usage_as_model(usage: object) -> ResponseAPIUsage | None:
         return ResponseAPIUsage.model_validate(usage)
     except ValidationError:
         return None
+
+
+def _billable_chat_usage(usage: Mapping[str, object] | ResponseAPIUsage | None) -> Usage:
+    try:
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+    except ValidationError:
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
 
 
 _CLIENT_RUN_TOOL_CALL_ITEM_TYPES: Final = frozenset(

@@ -522,6 +522,147 @@ async def test_guardrail_rejected_native_stream_bills_one_failure_row(monkeypatc
     assert row["response_cost"] == pytest.approx(expected_cost)
 
 
+_END_OF_STREAM_REJECTION: Final = HTTPException(status_code=400, detail="blocked by end-of-stream guardrail")
+
+
+def _record_native_stream_spend(monkeypatch: pytest.MonkeyPatch) -> _NativeStreamSpendRecorder:
+    recorder: Final = _NativeStreamSpendRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    return recorder
+
+
+def _native_stream_ending_with_usage(usage: Mapping[str, object]) -> list[bytes]:
+    return [
+        _sse_event(
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_guarded",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi",
+            }
+        ),
+        _sse_event(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_guarded",
+                    "object": "response",
+                    "created_at": 1,
+                    "status": "completed",
+                    "model": "gpt-4o-mini",
+                    "output": [
+                        {
+                            "id": "msg_guarded",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                        }
+                    ],
+                    "usage": usage,
+                },
+            }
+        ),
+    ]
+
+
+async def _serve_behind_end_of_stream_guardrail(
+    usage: Mapping[str, object], rejection: HTTPException | None
+) -> tuple[tuple[str, ...], Exception | None]:
+    logging_obj: Final = _real_logging_obj()
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"aresponses": True},
+        custom_llm_provider="openai",
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user: Final = UserAPIKeyAuth(request_route="/v1/responses")
+    data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    iterator: Final = _make_iterator(
+        sse_events=_native_stream_ending_with_usage(usage),
+        logging_obj=logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
+    ProxyBaseLLMRequestProcessing(data=data)._arm_deferred_stream_dispatch(iterator, "aresponses", user, logging_obj)
+
+    async def guarded_stream():
+        async for event in iterator:
+            yield event
+        if rejection is not None:
+            raise rejection
+
+    served_types: Final[list[str]] = []
+    try:
+        async for event in proxy_logging.async_post_call_streaming_iterator_hook(guarded_stream(), user, data):
+            served_types.append(event.type)
+    except Exception as error:
+        if error is rejection:
+            await proxy_logging.post_call_failure_hook(data, error, user, route="aresponses")
+        return tuple(served_types), error
+    return tuple(served_types), None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage, billed_tokens",
+    [
+        pytest.param({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (0, 0, 0), id="malformed"),
+        pytest.param({"input_tokens": 12, "output_tokens": 6, "total_tokens": None}, (12, 6, 18), id="null-total"),
+        pytest.param(
+            {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}, (12, 6, 18), id="chat-shaped"
+        ),
+    ],
+)
+async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_tokens_its_usage_holds(
+    monkeypatch, usage: Mapping[str, object], billed_tokens: tuple[int, int, int]
+) -> None:
+    recorder: Final = _record_native_stream_spend(monkeypatch)
+
+    served: Final = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
+    await asyncio.sleep(0)
+
+    assert served == (("response.output_text.delta", "response.completed"), _END_OF_STREAM_REJECTION)
+    assert recorder.successes == ()
+    assert len(recorder.failures) == 1
+    row: Final = recorder.failures[0]
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == billed_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage, bills_reported_cost",
+    [
+        pytest.param(
+            {"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.12345}, True, id="validated"
+        ),
+        pytest.param(
+            {"input_tokens": 12, "output_tokens": 6, "total_tokens": None, "cost": 0.12345}, False, id="raw-dict"
+        ),
+    ],
+)
+async def test_guardrail_rejected_native_stream_bills_the_cost_its_success_row_bills(
+    monkeypatch, usage: Mapping[str, object], bills_reported_cost: bool
+) -> None:
+    recorder: Final = _record_native_stream_spend(monkeypatch)
+
+    rejected: Final = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
+    passed: Final = await _serve_behind_end_of_stream_guardrail(usage, None)
+    await _wait_until(lambda: len(recorder.successes) == 1)
+
+    assert rejected[1] is _END_OF_STREAM_REJECTION
+    assert passed[1] is None
+    assert len(recorder.failures) == 1
+    assert (recorder.successes[0]["response_cost"] == pytest.approx(0.12345)) is bills_reported_cost
+    assert recorder.failures[0]["response_cost"] == pytest.approx(recorder.successes[0]["response_cost"])
+
+
 class _SyncOnlyRecordingLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
