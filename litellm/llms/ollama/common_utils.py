@@ -327,6 +327,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         model: str,
         api_base: str | None,
         api_key: str | None,
+        timeout: httpx.Timeout | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
@@ -341,7 +342,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
-                timeout=_SERVER_LOOKUP_TIMEOUT,
+                timeout=timeout,
             )
             response.raise_for_status()
         except Exception:
@@ -440,7 +441,9 @@ class OllamaModelInfo(BaseLLMModelInfo):
         registrations: Final = self._registrations_to_complete(model)
         if registrations is None:
             return None
-        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        looked_up: Final = self._look_up_runtime_model_info(
+            model=model, api_base=api_base, api_key=api_key, timeout=_SERVER_LOOKUP_TIMEOUT if registrations else None
+        )
         return self._with_registration(looked_up, *registrations[0]) if registrations else looked_up
 
     def validate_environment(

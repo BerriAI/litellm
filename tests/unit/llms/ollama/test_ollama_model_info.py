@@ -1,8 +1,11 @@
+import json
 import os
 import socket
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import MappingProxyType
 from typing import Final
 
@@ -1683,6 +1686,37 @@ def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once
 
     assert (info["max_input_tokens"], info["input_cost_per_token"]) == (None, 1e-7)
     assert elapsed < 30
+
+
+class _SlowShowHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        time.sleep(6)
+        body: Final = json.dumps(_SHOW_WITH_TOOLS_AND_WINDOW).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def slow_show_api_base() -> Iterator[str]:
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _SlowShowHandler)
+    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.timeout(60)
+def test_an_unregistered_model_on_a_server_slower_than_five_seconds_still_gets_its_window(
+    slow_show_api_base: str,
+) -> None:
+    info: Final = litellm.get_model_info("ollama/slow-probe", api_base=slow_show_api_base)
+
+    assert (info["max_input_tokens"], info["supports_function_calling"]) == (40960, True)
 
 
 def _ollama_deployment(
