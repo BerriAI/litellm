@@ -6782,6 +6782,7 @@ def _bedrock_tools_pt(
     ]
     """
     from litellm.llms.bedrock.common_utils import (
+        bedrock_converse_keeps_tool_root_additional_properties,
         bedrock_converse_resolves_tool_schema_defs,
         bedrock_converse_supports_strict_tools,
         normalize_json_schema_custom_types_to_object,
@@ -6795,6 +6796,7 @@ def _bedrock_tools_pt(
     # field, even though Anthropic's native API accepts it as a top-level key.
     supports_strict_tools: Final = bool(model and bedrock_converse_supports_strict_tools(model))
     resolves_schema_defs: Final = bedrock_converse_resolves_tool_schema_defs(model)
+    keeps_additional_properties: Final = bedrock_converse_keeps_tool_root_additional_properties(model)
     tool_block_list: Final[list[BedrockToolBlock]] = []
     inlined_bytes = 0  # rebind-ok: the inlining budget is shared by every tool in the request
     for tool_idx, tool in enumerate(tools):
@@ -6862,6 +6864,7 @@ def _bedrock_tools_pt(
                 parameters=parameters,
                 strict=tool.get("function", {}).get("strict", None),
                 supports_strict_tools=supports_strict_tools,
+                keeps_additional_properties=keeps_additional_properties,
             ),
         )
         tool_block_list.append(tool_block)

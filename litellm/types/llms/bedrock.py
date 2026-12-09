@@ -326,20 +326,23 @@ class BedrockToolSpec(dict):
         parameters: dict,
         strict: bool | None,
         supports_strict_tools: bool,
+        keeps_additional_properties: bool,
     ) -> None:
+        required: Final = parameters.get("required")
         additional_properties: Final = parameters.get("additionalProperties")
         defs: Final = parameters.get("$defs")
-        strict_fields: Final[ToolJsonSchemaBlock] = (
+        required_fields: Final[ToolJsonSchemaBlock] = {"required": required} if isinstance(required, list) else {}
+        additional_properties_fields: Final[ToolJsonSchemaBlock] = (
             {"additionalProperties": additional_properties}
-            if supports_strict_tools and additional_properties is not None
+            if keeps_additional_properties and additional_properties is not None
             else {}
         )
         defs_fields: Final[ToolJsonSchemaBlock] = {"$defs": defs} if isinstance(defs, dict) else {}
         json_schema: Final[ToolJsonSchemaBlock] = {
             "type": parameters["type"],
             "properties": parameters.get("properties", {}),
-            "required": parameters.get("required", []),
-            **strict_fields,
+            **required_fields,
+            **additional_properties_fields,
             **defs_fields,
         }
 

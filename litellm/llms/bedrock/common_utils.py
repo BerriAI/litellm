@@ -1883,6 +1883,12 @@ def _is_claude_behind_any_region_prefix(model: str) -> bool:
     return _is_claude(model) or get_bedrock_base_model(model).partition(".")[2].startswith("anthropic.")
 
 
+def bedrock_converse_keeps_tool_root_additional_properties(model: str | None) -> bool:
+    """Claude signs thinking blocks over the request's tools, so a Claude tool's root schema
+    must reach Converse as it reaches the Anthropic and Vertex routes."""
+    return model is not None and _is_claude_behind_any_region_prefix(model)
+
+
 def bedrock_converse_supports_parallel_tool_use_config(model: str) -> bool:
     return any(
         (litellm.model_cost.get(candidate) or {}).get("supports_parallel_tool_use_config") is True
