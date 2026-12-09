@@ -1887,6 +1887,34 @@ def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
     )
 
 
+def test_openai_image_gen_forwards_partial_images() -> None:
+    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model="gpt-image-1", provider=litellm.LlmProviders.OPENAI
+    )
+    optional_params = get_optional_params_image_gen(
+        model="gpt-image-1",
+        custom_llm_provider="openai",
+        provider_config=provider_config,
+        drop_params=True,
+        partial_images=2,
+    )
+    assert optional_params.get("partial_images") == 2
+    assert optional_params.get("extra_body", {}).get("partial_images") is None
+
+
+def test_openai_image_edit_forwards_partial_images() -> None:
+    from litellm.images.utils import ImageEditRequestUtils
+    from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
+
+    optional_params = ImageEditRequestUtils.get_optional_params_image_edit(
+        model="gpt-image-1",
+        image_edit_provider_config=OpenAIImageEditConfig(),
+        image_edit_optional_params={"prompt": "make it blue", "partial_images": 2},
+        drop_params=False,
+    )
+    assert optional_params.get("partial_images") == 2
+
+
 def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
     model: Final = "FLUX.2-pro"
     provider_config: Final = litellm.ProviderConfigManager.get_provider_image_generation_config(
