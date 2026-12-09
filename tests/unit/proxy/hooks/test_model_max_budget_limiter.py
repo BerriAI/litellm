@@ -454,15 +454,32 @@ async def test_polls_of_a_finished_batch_charge_each_per_model_budget_once():
     assert await _spend(limiter, USER_SPEND_KEY) == pytest.approx(BATCH_COST)
 
 
+def _event_claiming_a_recorded_batch_cost(
+    call_type: str, response_cost: float, carrier: str, key_hash: str = KEY_HASH
+) -> dict[str, object]:
+    event: Final = _event(call_type, response_cost)
+    logged: Final = event["standard_logging_object"]
+    params: Final = event["litellm_params"]
+    return {
+        **event,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "user_api_key_hash": key_hash}},
+        "litellm_params": {
+            **params,
+            carrier: {
+                **params.get(carrier, {}),
+                UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"cost": response_cost},
+            },
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_charged_for_it():
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
     finished: Final = _batch("batch_first", "completed")
-    second_key_event: Final = _event("aretrieve_batch", BATCH_COST)
-    second_key_event["standard_logging_object"]["metadata"]["user_api_key_hash"] = SECOND_KEY_HASH
-    second_key_event["litellm_params"]["litellm_metadata"] = {
-        UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"cost": BATCH_COST}
-    }
+    second_key_event: Final = _event_claiming_a_recorded_batch_cost(
+        "aretrieve_batch", BATCH_COST, carrier="litellm_metadata", key_hash=SECOND_KEY_HASH
+    )
 
     await _poll(limiter, finished, response_cost=BATCH_COST)
     await _log_success(limiter, second_key_event, response_obj=finished)
@@ -475,11 +492,7 @@ async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_ch
 @pytest.mark.parametrize("carrier", ["metadata", "litellm_metadata"])
 async def test_a_chat_request_claiming_an_already_recorded_batch_cost_is_still_charged(carrier: str):
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
-    chat_event: Final = _event("acompletion", CHAT_COST)
-    chat_event["litellm_params"][carrier] = {
-        **chat_event["litellm_params"].get(carrier, {}),
-        UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"cost": CHAT_COST},
-    }
+    chat_event: Final = _event_claiming_a_recorded_batch_cost("acompletion", CHAT_COST, carrier=carrier)
 
     await _log_success(limiter, chat_event, response_obj=None)
 
