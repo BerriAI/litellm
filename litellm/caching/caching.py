@@ -778,7 +778,11 @@ class Cache:
         for param in kwargs:
             if param in scope_excluded_params:
                 continue
-            if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
+            if (
+                param in combined_kwargs
+                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
+                or ModelParamHelper.is_image_config_form_field(param)
+            ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
                     param not in _ALWAYS_KEYED_PROVIDER_PARAMS or param_value
                 ):

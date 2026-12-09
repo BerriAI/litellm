@@ -1,4 +1,81 @@
 {
+  "lensCollection": {
+    "messageContent": "Include prompts and responses",
+    "headline": "Understand where your tokens go",
+    "copy": "Find out what your company spends on tasks like code review and customer support. Use real requests to test cheaper models and build guardrails.",
+    "askAdmin": "Ask your gateway administrator to connect Lens.",
+    "check": "Check connection",
+    "unreachable": "Couldn’t reach Lens. Check the deployment and try again.",
+    "setupLink": "Set up",
+    "connection": "Check connection",
+    "default": "Gateway default",
+    "rule": "Collection rule",
+    "find": "Find an organization, team, user, or key",
+    "previous": "Previous",
+    "next": "Next",
+    "noMatch": "No matches.",
+    "noRules": "No exceptions. The gateway default applies.",
+    "chooseScope": "Add a rule",
+    "contentLocked": "Your deployment manages this setting.",
+    "contentHelp": "When enabled, people with trace access can read the messages. This covers what the gateway collects, not telemetry an app uploads itself.",
+    "contentNeedsDefault": "Choose a gateway default under Trace collection before changing this.",
+    "yourCollection": "Your collection settings",
+    "scopes": {
+      "organization": "Organization",
+      "team": "Team",
+      "user": "User",
+      "key": "Virtual key"
+    },
+    "choices": {
+      "inherit": "Inherit",
+      "on": "On",
+      "off": "Off"
+    },
+    "modes": {
+      "selected": "Selected only",
+      "everyone": "Everyone",
+      "paused": "Paused"
+    },
+    "reasons": {
+      "unconfigured": "Gateway collection not set up",
+      "gateway": "Gateway default",
+      "key": "Key rule",
+      "user": "User rule",
+      "team": "Team rule",
+      "organization": "Organization rule",
+      "paused": "Gateway paused",
+      "excluded": "Excluded by administrator",
+      "optedOut": "User opted out"
+    },
+    "ruleFor": "Collection rule for {{name}}",
+    "rules": "Collection rules",
+    "ruleHelp": "Set exceptions for organizations, teams, people, or keys.",
+    "name": "Name",
+    "scope": "Scope",
+    "effective": "Collecting",
+    "search": "Search by name",
+    "dataPrivacy": "Data and privacy",
+    "optOutHelp": "People can opt out in their account menu or here in Lens. Saved opt-outs always apply.",
+    "settings": "Lens settings",
+    "collectionTab": "Trace collection",
+    "privacyTab": "Privacy",
+    "setupDefaultHelp": "Keys and teams already excluded from Lens stay off. You can review them below. Prompts and responses are included unless you turn that off under Privacy.",
+    "defaultHelp": "Choose whose gateway requests appear in Lens.",
+    "modeHelp": {
+      "selected": "Collect only the scopes you turn on.",
+      "everyone": "Collect by default across the gateway.",
+      "paused": "Stop all new collection."
+    },
+    "yourKeys": "Your virtual keys",
+    "connectedShort": "Connected",
+    "manageHelp": "Manage which requests your gateway sends to Lens.",
+    "memberHelp": "Manage how Lens collects your gateway requests.",
+    "yourApps": "Your apps",
+    "inheritRule": "Use inherited setting",
+    "keyInherits": "Lens collection follows the gateway's Lens settings.",
+    "override": "Set Lens collection for this resource",
+    "formPaused": "Lens collection is paused for this gateway."
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "Tracing",
@@ -338,6 +415,7 @@
         "title": "Agent Identity: Okta",
         "issuer": "Authorization server:",
         "clientId": "Client ID:",
+        "workloadPrincipalId": "Workload principal ID:",
         "requiredScopes": "Required scopes:",
         "anyScope": "Any scope",
         "evidenceNote": "Recent evidence comes from a validated Okta token matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately."
@@ -402,6 +480,26 @@
         "note": "Users must first sign in through this gateway's Microsoft SSO. Subsequent delegated calls must satisfy both user and agent permissions."
       },
       "executionLabel": "Execution",
+      "okta": {
+        "issuer": {
+          "label": "Trusted Okta Authorization Server",
+          "required": "Select a trusted authorization server",
+          "autonomousRequiresCustom": "Choose a custom authorization server for autonomous execution.",
+          "placeholder": "Select the gateway's trusted authorization server",
+          "noneAvailable": "Add a trusted Okta issuer with an audience, agent_identity_provider: okta and okta_org to the gateway JWT settings.",
+          "description": "Choose a custom authorization server for agent access tokens. An org authorization server is for delegated ID-JAG redemption."
+        },
+        "clientId": {
+          "label": "Client ID",
+          "required": "Enter the Okta application client ID",
+          "description": "Enter the client ID of the Okta application you want to bind to this agent. Leave its client secret in Okta."
+        },
+        "requiredScopes": {
+          "label": "Required Scopes",
+          "description": "Scopes every agent token must carry, separated by spaces. Leave empty to accept any scope."
+        },
+        "verificationNote": "LiteLLM verifies the agent's Okta token before matching this identity. On behalf of a user, the token must name a LiteLLM user who has access to this agent."
+      },
       "verificationNote": "LiteLLM verifies the agent's Entra token before matching this identity. Saving these fields configures the binding; an authenticated request provides verification. Runtime authentication headers are configured separately."
     },
     "formKit": {
@@ -873,6 +971,7 @@
           "hint": "Optionally select a team for the Virtual Key. The agent identity and its permissions are managed separately."
         },
         "entraNotice": "This agent will authenticate with Microsoft Entra ID. You can skip Virtual Key creation.",
+        "oktaNotice": "This agent will authenticate with Okta. You can skip Virtual Key creation.",
         "createNew": {
           "title": "Create a new key for this agent",
           "description": "A dedicated key scoped to this agent.",
@@ -890,6 +989,7 @@
         },
         "skip": {
           "entra": "Use Entra JWT authentication",
+          "okta": "Use Okta JWT authentication",
           "later": "Skip for now, I’ll assign a key later"
         }
       },
@@ -897,6 +997,7 @@
         "title": "Agent Created!",
         "keyAssigned": "Key <alias/> has been assigned to this agent.",
         "entraConfigured": "Microsoft Entra ID is configured. Send an authenticated agent request to verify the connection.",
+        "oktaConfigured": "Okta is configured. Send an authenticated agent request to verify the connection.",
         "noKey": "No key assigned. You can create one from the Virtual Keys page."
       },
       "dialog": {
@@ -8822,6 +8923,7 @@
         "routerSettings": "Router Settings",
         "loggingAndAlerts": "Logging & Alerts",
         "adminSettings": "Admin Settings",
+        "lensSettings": "Lens Settings",
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
@@ -8849,6 +8951,7 @@
       "costOptimization": "Track and configure cost-saving features: prompt compression, caching, and auto routing",
       "logs": "Access request and response logs",
       "lens": "Review agent activity and investigate patterns with supporting evidence",
+      "lensSettings": "Choose whose requests appear in Lens and what they include",
       "guardrailsMonitor": "Monitor guardrail performance and view logs",
       "users": "Manage internal user accounts and permissions",
       "teams": "Create and manage teams for access control",
@@ -10003,8 +10106,13 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "Could not load tools for {{serverName}} — it will be excluded from this message.",
-      "noServers": "No MCP servers configured"
+      "accessDenied": "You don’t have access to these tools. Check with your gateway admin.",
+      "retry": "Retry",
+      "toolsUnavailable": "Couldn’t load these tools. Try again.",
+      "unreachable": "The gateway couldn’t reach {{serverName}} to load its tools. Try again.",
+      "noTools": "No tools are available to you from this integration.",
+      "loadFailed": "Couldn’t load integrations.",
+      "noServers": "No integrations available to you."
     },
     "mcpAppsPanel": {
       "connect": "Connect",
@@ -15565,6 +15673,8 @@
         "exportCapped": "Export limited to the first {{count}} logs.",
         "exportEmpty": "No matching logs to export.",
         "customRange": "Custom Range",
+        "browserLocal": "Browser local",
+        "timeZone": "Time zone",
         "rangeSeparator": "to"
       },
       "timeRange": {
@@ -16117,10 +16227,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16321,8 +16427,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17391,20 +17495,6 @@
   },
   "teams": {
     "teamInfo": {
-      "aiToolBudgets": {
-        "title": "AI tool budgets",
-        "tools": "AI tool IDs (comma-separated)",
-        "limit": "Limit (USD)",
-        "duration": "Budget duration (UTC)",
-        "perMember": "Per team member",
-        "create": "Create AI tool budget",
-        "delete": "Delete budget scope",
-        "refresh": "Refresh spend",
-        "loading": "Loading AI tool budgets…",
-        "error": "Could not load AI tool budgets.",
-        "empty": "No AI tool budgets for this team.",
-        "spend": "${{spend}} spent / ${{limit}} limit per {{duration}}"
-      },
       "tabs": {
         "overview": "Overview",
         "myUser": "My User",
@@ -17877,51 +17967,6 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
-    },
-    "aiToolBudgets": {
-      "sharedLimit": "Shared limit",
-      "remove": "Remove",
-      "removeFor": "Remove {{tool}} shared limit",
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",

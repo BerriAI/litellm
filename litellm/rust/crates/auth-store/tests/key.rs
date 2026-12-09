@@ -120,6 +120,7 @@ const TEAM_ENTRY: &str = concat!(
     r#" "mcp_access_groups": [], "mcp_tool_permissions": {"server-a": ["search"]},"#,
     r#" "vector_stores": ["store-a"], "agents": [], "agent_access_groups": [], "models": [],"#,
     r#" "mcp_toolsets": [], "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
     r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}, "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,"#,
     r#" "rotation_interval": null, "last_rotation_at": null, "key_rotation_at": null,"#,
     r#" "router_settings": null, "budget_limits": null, "team_spend": 2.25, "team_alias": "Team KV","#,
@@ -146,25 +147,29 @@ const PERMISSION_ROW: &str = concat!(
     r#"{"object_permission_id":"kv-permission","mcp_servers":["server-a"],"mcp_access_groups":[],"#,
     r#""mcp_tool_permissions":{"server-a": ["search"]},"vector_stores":["store-a"],"agents":[],"#,
     r#""agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"search_tools":[],"#,
-    r#""mcp_tool_search_enabled":null,"skills":[],"mcp_auth_profiles":{"server-a": "Build"}}"#,
+    r#""mcp_tool_search_enabled":null,"mcp_tool_search_ranking":null,"mcp_tool_search_embedding_model":null,"skills":[],"mcp_auth_profiles":{"server-a": "Build"}}"#,
 );
 const PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}"#,
 );
 const UNREADABLE_PERMISSION_ROW: &str = concat!(
     r#"{"object_permission_id":"kv-permission","mcp_servers":["server-a"],"mcp_access_groups":[],"#,
     r#""mcp_tool_permissions":{"server-a": ["search"]},"vector_stores":["store-a"],"agents":[],"#,
     r#""agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"search_tools":[],"#,
-    r#""mcp_tool_search_enabled":null,"skills":[],"mcp_auth_profiles":{"server-a": 9}}"#,
+    r#""mcp_tool_search_enabled":null,"mcp_tool_search_ranking":null,"mcp_tool_search_embedding_model":null,"skills":[],"mcp_auth_profiles":{"server-a": 9}}"#,
 );
 const UNREADABLE_PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null, "mcp_auth_profiles": "unreadable"}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": "unreadable"}"#,
 );
 const FULL_ROW: &str = concat!(
     r#"{"token":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","#,
@@ -217,7 +222,9 @@ const FULL_ENTRY: &str = concat!(
     r#" "mcp_access_groups": ["mcp-group"], "mcp_tool_permissions": {"server": ["tool"]},"#,
     r#" "vector_stores": ["store"], "agents": ["agent"], "agent_access_groups": ["agent-group"],"#,
     r#" "models": ["p-model"], "mcp_toolsets": ["toolset"], "blocked_tools": ["blocked-tool"],"#,
-    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true, "skills": ["skill"],"#,
+    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,"#,
+    r#" "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb","#,
+    r#" "skills": ["skill"],"#,
     r#" "apps": null}, "access_group_ids": ["group-a"], "rotation_count": 3, "auto_rotate": true,"#,
     r#" "rotation_interval": "90d", "last_rotation_at": "2026-05-05T05:05:05Z","#,
     r#" "key_rotation_at": "2026-08-08T08:08:08Z","#,
@@ -249,7 +256,7 @@ const FULL_PERMISSION_ROW: &str = concat!(
     r#""mcp_access_groups":["mcp-group"],"mcp_tool_permissions":{"server": ["tool"]},"#,
     r#""vector_stores":["store"],"agents":["agent"],"agent_access_groups":["agent-group"],"#,
     r#""models":["p-model"],"blocked_tools":["blocked-tool"],"mcp_toolsets":["toolset"],"#,
-    r#""search_tools":["search-tool"],"mcp_tool_search_enabled":true,"skills":["skill"],"#,
+    r#""search_tools":["search-tool"],"mcp_tool_search_enabled":true,"mcp_tool_search_ranking":"embedding","mcp_tool_search_embedding_model":"key-emb","skills":["skill"],"#,
     r#""mcp_auth_profiles":null}"#,
 );
 const FULL_PERMISSION_ENTRY: &str = concat!(
@@ -257,7 +264,9 @@ const FULL_PERMISSION_ENTRY: &str = concat!(
     r#" "mcp_access_groups": ["mcp-group"], "mcp_tool_permissions": {"server": ["tool"]},"#,
     r#" "vector_stores": ["store"], "agents": ["agent"], "agent_access_groups": ["agent-group"],"#,
     r#" "models": ["p-model"], "mcp_toolsets": ["toolset"], "blocked_tools": ["blocked-tool"],"#,
-    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true, "skills": ["skill"],"#,
+    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,"#,
+    r#" "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb","#,
+    r#" "skills": ["skill"],"#,
     r#" "apps": null}"#,
 );
 
@@ -344,10 +353,11 @@ async fn insert_full_key(pool: &PgPool) {
         pool,
         r#"INSERT INTO "LiteLLM_ObjectPermissionTable"
                (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores, agents,
-                agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools, mcp_tool_search_enabled, skills, mcp_auth_profiles)
-           VALUES ('full-team-permission', ARRAY['team-server'], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools, mcp_tool_search_enabled, skills, mcp_auth_profiles,
+                mcp_tool_search_ranking, mcp_tool_search_embedding_model)
+           VALUES ('full-team-permission', ARRAY['team-server'], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
                   ('full-key-permission', ARRAY['server'], ARRAY['mcp-group'], '{"server": ["tool"]}', ARRAY['store'], ARRAY['agent'],
-                   ARRAY['agent-group'], ARRAY['p-model'], ARRAY['blocked-tool'], ARRAY['toolset'], ARRAY['search-tool'], true, ARRAY['skill'], '{}')"#,
+                   ARRAY['agent-group'], ARRAY['p-model'], ARRAY['blocked-tool'], ARRAY['toolset'], ARRAY['search-tool'], true, ARRAY['skill'], '{}', 'embedding', 'key-emb')"#,
     )
     .await;
     execute(

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import openai
@@ -202,7 +202,7 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     set_passthrough_fallback_plan,
 )
 from litellm.proxy.utils import ProxyLogging as ProxyLoggingType
-from litellm.proxy.utils import is_known_model, normalize_route_for_root_path
+from litellm.proxy.utils import hash_token, is_known_model, normalize_route_for_root_path
 from litellm.proxy.vector_store_endpoints.endpoints import build_request_data_from_managed_vector_store
 from litellm.proxy.vector_store_endpoints.utils import (
     assert_proxy_admin_for_vector_store_index_management,
@@ -633,6 +633,7 @@ _METHOD_OVERRIDE_HEADERS: Final = ("x-http-method-override", "x-pass-x-http-meth
 
 
 _MAX_PATH_DECODE_ROUNDS: Final = 8
+_OVER_ENCODED_PATH_DETAIL: Final = "The request path is percent-encoded too many times"
 
 
 def _fully_decoded_path(path: str) -> str | None:
@@ -669,7 +670,7 @@ async def _enforce_gemini_passthrough_file_ownership(
     is_single_file_method: Final = _is_gemini_get_or_delete(request.method, request.headers)
     if decoded_path is None:
         if is_single_file_method:
-            raise HTTPException(status_code=400, detail="The request path is percent-encoded too many times")
+            raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
         return None
     file_id: Final = _gemini_passthrough_file_id(decoded_path) if is_single_file_method else None
     if file_id is not None and isinstance(hook, _ProviderFileAccessGuard):
@@ -680,22 +681,25 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
-def _is_batch_create(method: str, target_url: str) -> bool:
-    decoded_path: Final = _fully_decoded_path(httpx.URL(target_url).path)
-    return (
-        method.upper() == "POST"
-        and decoded_path is not None
-        and posixpath.normpath(decoded_path).lower().endswith("/batches")
-    )
+def _is_batch_create(method: str, path: str) -> bool | None:
+    if method.upper() != "POST":
+        return False
+    decoded_path: Final = _fully_decoded_path(re.split("[?#]", path, 1)[0])
+    if decoded_path is None:
+        return None
+    return "batches" in re.split(r"[/\\]", decoded_path.lower())
 
 
-async def _enforce_batch_input_file_ownership(
-    request: Request, target_url: str, user_api_key_dict: UserAPIKeyAuth
-) -> None:
+async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
-    if not isinstance(hook, _ProviderFileAccessGuard) or not _is_batch_create(request.method, target_url):
+    if not isinstance(hook, _ProviderFileAccessGuard):
+        return
+    is_batch_create: Final = _is_batch_create(request.method, path)
+    if is_batch_create is None:
+        raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
+    if not is_batch_create:
         return
     body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
     input_file_id: Final = body.get("input_file_id")
@@ -1876,19 +1880,23 @@ async def handle_bedrock_count_tokens(
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
-    from litellm.llms.bedrock.common_utils import BedrockError
+    from litellm.llms.bedrock.common_utils import (
+        BedrockError,
+        get_bedrock_base_model,
+        is_bedrock_mantle_model,
+        split_bedrock_region_path,
+    )
     from litellm.llms.bedrock.count_tokens.handler import (
         BedrockCountTokensHandler,
         BedrockCountTokensRequestError,
         is_caller_refusal,
     )
+    from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
+    from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
     from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
     from litellm.proxy.proxy_server import route_count
 
     try:
-        # Initialize the handler
-        handler: Final = BedrockCountTokensHandler()
-
         # Extract model from request body
         model: Final = _optional_str(request_body.get("model"))
         if not model:
@@ -1928,16 +1936,38 @@ async def _bedrock_count_tokens(
         verbose_proxy_logger.debug("Count tokens litellm_params: %s", litellm_params)
         verbose_proxy_logger.debug("Resolved model: %s", resolved_model)
 
-        return await logged_provider_token_count(
-            handler.handle_count_tokens_request(
+        mantle_count: Final = (
+            is_bedrock_mantle_model(resolved_model)
+            and is_mantle_claude_model(resolved_model)
+            and isinstance(request_body.get("messages"), list)
+            and not (litellm_params.get("api_base") or litellm_params.get("aws_bedrock_runtime_endpoint"))
+        )
+        counted_model: Final = resolved_model.removeprefix("bedrock_mantle/") if mantle_count else resolved_model
+        path_region, _ = split_bedrock_region_path(counted_model)
+        mantle_params: Final = (
+            {**litellm_params, "aws_region_name": path_region}
+            if path_region is not None and litellm_params.get("aws_region_name") is None
+            else litellm_params
+        )
+        counted: Final = (
+            BedrockMantleCountTokensHandler().handle_count_tokens_request(
+                request_data=request_body,
+                litellm_params=mantle_params,
+                resolved_model=get_bedrock_base_model(counted_model),
+            )
+            if mantle_count
+            else BedrockCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
                 litellm_params=litellm_params,
                 resolved_model=resolved_model,
-            ),
+            )
+        )
+        return await logged_provider_token_count(
+            counted,
             litellm_call_id=litellm_call_id,
             request_model=model,
             model_id=deployment_model_id(deployment),
-            model_used=partial(handler.count_tokens_model_id, resolved_model),
+            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, counted_model),
         )
 
     except BedrockError as e:
@@ -3562,7 +3592,9 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     if authenticated_key is None:
         return False
     stored_representation: Final = UserAPIKeyAuth._safe_hash_litellm_api_key(normalized)  # pyright: ignore[reportPrivateUsage]  # the exact transform auth applied when it stored api_key
-    return hmac.compare_digest(stored_representation.encode(), authenticated_key.encode())
+    return hmac.compare_digest(stored_representation.encode(), authenticated_key.encode()) or hmac.compare_digest(
+        hash_token(normalized).encode(), authenticated_key.encode()
+    )
 
 
 def caller_headers_without_litellm_secrets(
@@ -4575,7 +4607,7 @@ class BaseOpenAIPassThroughHandler:
         extra_headers: Mapping[str, str] | None = None,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
-        await _enforce_batch_input_file_ownership(request, updated_url, user_api_key_dict)
+        await _enforce_batch_input_file_ownership(request, urlsplit(updated_url).path, user_api_key_dict)
 
         ## check for streaming
         is_streaming_request = False

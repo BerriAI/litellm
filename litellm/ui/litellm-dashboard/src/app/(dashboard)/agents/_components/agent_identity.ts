@@ -3,7 +3,9 @@ import type { components } from "@/lib/http/schema";
 import type { AgentFormValues, AgentRequestPayload } from "./AgentFormKit";
 
 export type EntraAgentIdentity = components["schemas"]["EntraIdentityConfig"];
-export type OktaAgentIdentity = components["schemas"]["OktaIdentityConfig"];
+export type OktaAgentIdentity = components["schemas"]["OktaIdentityConfig"] & {
+  workload_principal_id?: string | null;
+};
 export type AgentIdentity = EntraAgentIdentity | OktaAgentIdentity;
 type AgentIdentityState = Pick<
   components["schemas"]["AgentResponse"],
@@ -13,7 +15,7 @@ type AgentIdentityState = Pick<
 export const IDENTITY_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isBoundIdentityProvider = (provider: unknown): boolean =>
   provider === "microsoft_entra" || provider === "okta";
-export const OKTA_ISSUER_PATTERN = /^https:\/\/[^/?#]+(\/oauth2\/[^/?#]+)?$/;
+export const OKTA_ISSUER_PATTERN = /^https:\/\/[^\s/?#]+(\/oauth2\/[^\s/?#]+)?$/;
 
 const stringGrants = (fallback: string[]) =>
   z
@@ -35,6 +37,7 @@ const oktaShape = {
   provider: z.literal("okta"),
   issuer: z.string().regex(OKTA_ISSUER_PATTERN),
   client_id: z.string().min(1),
+  workload_principal_id: z.string().min(1).nullable().optional(),
   required_scopes: stringGrants([]),
 };
 const identitySchema = z.discriminatedUnion("provider", [z.object(identityShape), z.object(oktaShape)]);
@@ -48,6 +51,7 @@ const oktaFormFields = (identity: OktaAgentIdentity): AgentFormValues => ({
   identity_provider: "okta",
   identity_okta_issuer: identity.issuer,
   identity_okta_client_id: identity.client_id,
+  identity_okta_workload_principal_id: identity.workload_principal_id ?? "",
   identity_okta_required_scopes: identity.required_scopes?.join(" ") ?? "",
 });
 
@@ -84,11 +88,18 @@ const splitScopes = (value: unknown): string[] => (typeof value === "string" ? v
 
 const trimmed = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 
-const buildOktaIdentity = (values: AgentFormValues): OktaAgentIdentity | null => {
+const buildOktaIdentity = (values: AgentFormValues, existingIdentity?: unknown): OktaAgentIdentity | null => {
+  const existing = readAgentIdentity(existingIdentity);
+  const existingWorkloadPrincipal = existing?.provider === "okta" ? existing.workload_principal_id ?? null : null;
+  const workloadPrincipal =
+    values.identity_okta_workload_principal_id !== undefined
+      ? trimmed(values.identity_okta_workload_principal_id) || null
+      : existingWorkloadPrincipal;
   const candidate: OktaAgentIdentity = {
     provider: "okta",
     issuer: trimmed(values.identity_okta_issuer),
     client_id: trimmed(values.identity_okta_client_id),
+    ...(workloadPrincipal ? { workload_principal_id: workloadPrincipal } : {}),
     required_scopes: splitScopes(values.identity_okta_required_scopes),
   };
   const identity = readAgentIdentity(candidate);
@@ -103,7 +114,7 @@ export const buildIdentityParams = (
 ): { identity?: AgentIdentity | null } | OktaBindingError => {
   if (values.identity_provider === undefined) return {};
   if (values.identity_provider === "okta") {
-    const identity = buildOktaIdentity(values);
+    const identity = buildOktaIdentity(values, existingIdentity);
     if (!identity) return "agents.identityFields.errors.invalidOktaBinding";
     return { identity };
   }

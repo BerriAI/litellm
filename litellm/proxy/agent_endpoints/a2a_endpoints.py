@@ -50,7 +50,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
@@ -355,7 +355,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             },
         },
         status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        headers=sendable_headers(error.headers),
     )
 
 

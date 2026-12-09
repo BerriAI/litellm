@@ -82,8 +82,14 @@ class FunctionResponsePartType(GeminiFileInspectionMetadata, total=False):
     video_metadata: ReadOnly[VideoMetadataType]
 
 
+class SpeechMetadataType(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
 class PartType(GeminiFileInspectionMetadata, total=False):
     text: str
+    speechMetadata: ReadOnly[SpeechMetadataType]
     inline_data: BlobType
     file_data: FileDataType
     function_call: FunctionCall

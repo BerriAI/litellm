@@ -69,8 +69,8 @@ def get_service_tier_from_standard_logging_payload(
     so latency and spend stay segmentable when the request said ``auto`` and the
     provider picked the concrete tier.
 
-    Streaming responses carry no served tier, so the requested tier is the
-    fallback. Values the provider itself reports are not caller-controlled and
+    The requested tier is the fallback when the provider reports no served
+    tier. Values the provider itself reports are not caller-controlled and
     stay unrestricted, so a tier a provider adds later is still labelled
     correctly.
     """
