@@ -4183,13 +4183,12 @@ dependencies = [
  "litellm-secrets",
  "percent-encoding",
  "rstest",
- "serde",
- "serde_json",
  "shlex 2.0.1",
  "strum",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "veil",
 ]
 
 [[package]]
