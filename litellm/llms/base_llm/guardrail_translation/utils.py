@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
 from types import MappingProxyType
@@ -41,6 +41,26 @@ class GuardrailPayloadResult(NamedTuple):
     changes: GenericGuardrailAPIInputs
 
 
+def _strict_payload_children(before: object, after: object) -> Iterable[tuple[object, object]] | None:
+    if (before_fields := _mapping_or_none(before)) is not None and (
+        after_fields := _mapping_or_none(after)
+    ) is not None:
+        before_by_key: Final = {(type(key), key): value for key, value in before_fields.items()}
+        after_by_key: Final = {(type(key), key): value for key, value in after_fields.items()}
+        if before_by_key.keys() != after_by_key.keys():
+            return None
+        return ((value, after_by_key[key]) for key, value in before_by_key.items())
+    if type(before) is not type(after):
+        return None
+    if isinstance(before, BaseModel) and isinstance(after, BaseModel):
+        return ((vars(before), vars(after)), (before.model_extra, after.model_extra))
+    if (before_items := _list_or_tuple_or_none(before)) is not None and (
+        after_items := _list_or_tuple_or_none(after)
+    ) is not None:
+        return zip(before_items, after_items, strict=True) if len(before_items) == len(after_items) else None
+    return () if before == after else None
+
+
 def _equal_beyond_patch_depth(original: object, rewritten: object) -> bool:
     pending: Final[deque[tuple[object, object]]] = deque(  # mutable-ok: local stack avoids unbounded recursion
         ((original, rewritten),)
@@ -48,30 +68,13 @@ def _equal_beyond_patch_depth(original: object, rewritten: object) -> bool:
     seen: Final[set[tuple[int, int]]] = set()  # mutable-ok: local memo terminates comparisons of cyclic values
     while pending:
         before, after = pending.pop()
-        pair: Final = (id(before), id(after))
+        pair = (id(before), id(after))
         if before is after or pair in seen:
             continue
         seen.add(pair)
-        if (before_fields := _mapping_or_none(before)) is not None and (
-            after_fields := _mapping_or_none(after)
-        ) is not None:
-            before_by_key: Final = {(type(key), key): value for key, value in before_fields.items()}
-            after_by_key: Final = {(type(key), key): value for key, value in after_fields.items()}
-            if before_by_key.keys() != after_by_key.keys():
-                return False
-            pending.extend((value, after_by_key[key]) for key, value in before_by_key.items())
-        elif type(before) is not type(after):
+        if (children := _strict_payload_children(before, after)) is None:
             return False
-        elif isinstance(before, BaseModel) and isinstance(after, BaseModel):
-            pending.extend(((vars(before), vars(after)), (before.model_extra, after.model_extra)))
-        elif (before_items := _list_or_tuple_or_none(before)) is not None and (
-            after_items := _list_or_tuple_or_none(after)
-        ) is not None:
-            if len(before_items) != len(after_items):
-                return False
-            pending.extend(zip(before_items, after_items, strict=True))
-        elif before != after:
-            return False
+        pending.extend(children)
     return True
 
 
