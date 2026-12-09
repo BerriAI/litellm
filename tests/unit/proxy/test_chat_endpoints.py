@@ -23,13 +23,13 @@ from litellm.proxy import chat_endpoints, proxy_server
 from litellm.proxy._types import (
     UI_TEAM_ID,
     LiteLLM_UserTable,
-    LiteLLMRoutes,
     LitellmUserRoles,
     ProxyException,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import _reserve_budget_after_common_checks
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
@@ -72,12 +72,31 @@ async def test_chat_closes_the_relay_and_upstream_when_consumption_stops() -> No
     assert closed == ["relay", "upstream"]
 
 
-def test_all_chat_routes_are_available_to_openai_route_keys() -> None:
-    assert {
-        f"{chat_endpoints.CHAT_PREFIX}{route.path}"
-        for route in chat_endpoints.router.routes
-        if isinstance(route, APIRoute)
-    } <= set(LiteLLMRoutes.openai_routes.value)
+def test_internal_user_key_can_access_all_chat_routes_but_not_create_users() -> None:
+    role: Final = LitellmUserRoles.INTERNAL_USER
+    user: Final = LiteLLM_UserTable(user_id="member", user_role=role)
+    auth: Final = UserAPIKeyAuth(user_id="member", user_role=role, via_virtual_key=True)
+
+    def check_access(method: str, path: str) -> None:
+        request: Final = Request({"type": "http", "method": method, "path": path, "headers": []})
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=user,
+            _user_role=role,
+            route=get_request_route(request),
+            request=request,
+            valid_token=auth,
+            request_data={},
+        )
+
+    for route in chat_endpoints.router.routes:
+        if isinstance(route, APIRoute):
+            path: Final = chat_endpoints.CHAT_PREFIX + route.path.replace("{chat_id}", "chat-123")
+            for method in route.methods:
+                check_access(method, path)
+
+    with pytest.raises(ProxyException, match="Only proxy admin") as denied:
+        check_access("POST", "/user/new")
+    assert denied.value.code == "401"
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
