@@ -5,8 +5,9 @@ import httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.agent_config import VariableValue, decode_agent_config
+from litellm.agent_config import AgentConfig, VariableValue, decode_agent_config
 from litellm.integrations.lens.proxy.adapter import PUBLIC_CONTRACT, Connection, Identity
+from litellm.integrations.lens.proxy.prompt_cache import configured_prompt_cache, prompt_config_id
 from litellm.integrations.lens.remote import bounded_response
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
@@ -49,7 +50,8 @@ async def apply_lens_prompt(route: str, data: dict[str, object], auth: UserAPIKe
     token = connection.identity_token(identity, int(time.time()))
     if token is None:
         raise HTTPException(403, "Lens Prompt Management requires an authenticated user or key")
-    try:
+
+    async def fetch() -> AgentConfig:
         async with connection.remote.control_client().stream(
             "GET",
             connection.remote.endpoint("/lens/agents/config"),
@@ -58,7 +60,15 @@ async def apply_lens_prompt(route: str, data: dict[str, object], auth: UserAPIKe
         ) as response:
             response.raise_for_status()
             body = await bounded_response(response, 2 * 1024 * 1024)
-        config = decode_agent_config(httpx.Response(200, content=body, request=response.request))
+        return decode_agent_config(httpx.Response(200, content=body, request=response.request))
+
+    try:
+        cache: Final = configured_prompt_cache() if auth.team_id else None
+        config = (
+            await cache.resolve(prompt_config_id(auth.team_id, name), connection.remote.url, connection.secret, fetch)
+            if cache is not None and auth.team_id
+            else await fetch()
+        )
     except httpx.HTTPStatusError as error:
         if error.response.status_code == 404:
             raise HTTPException(404, "No active production version for this Lens prompt in the key's team") from error
