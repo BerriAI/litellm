@@ -1,0 +1,330 @@
+import asyncio
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from typing import Final
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
+
+from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management_endpoints.management_v1.budget_increase_requests import get_budget_request_router
+from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
+from litellm.router import Router
+from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
+from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record, Table
+
+REQUESTS: Final = "/management/v1/budget_increase_requests"
+ENTITY_FIELDS: Final = (
+    ("user", "user_id"),
+    ("team", "team_id"),
+    ("organization", "organization_id"),
+    ("key", "token"),
+)
+_STRING: Final = TypeAdapter(str)
+
+
+class EntityTable(Table):
+    def matches(self, row: Record, where: Mapping[str, object]) -> bool:
+        models: Final = where.get("models")
+        if not isinstance(models, Mapping):
+            return super().matches(row, where)
+        equals: Final = TypeAdapter(tuple[str, ...]).validate_python(models["equals"])
+        return row.model_dump()["models"] == equals and super().matches(
+            row, {key: value for key, value in where.items() if key != "models"}
+        )
+
+
+class BudgetTable(Table):
+    async def include(self, row: Record, include: Mapping[str, object] | None) -> Record:
+        if not include:
+            return row
+        database: Final = self.database
+        return row.model_copy(
+            update={
+                name: await table.find_many(where={"budget_id": row.model_dump()["budget_id"]})
+                for name, table in (
+                    ("organization", database.litellm_organizationtable),
+                    ("keys", database.litellm_verificationtoken),
+                )
+                if name in include
+            }
+        )
+
+
+class BudgetRequestDatabase(Database):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_budgettable = BudgetTable("budget_id", self)
+        self.litellm_organizationtable = EntityTable("organization_id", self)
+        self.litellm_teamtable = EntityTable("team_id", self)
+        self.litellm_usertable = EntityTable("user_id", self)
+        self.litellm_verificationtoken = EntityTable("token", self)
+        self.litellm_budgetincreaserequest = Table("request_id", self)
+
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator["BudgetRequestDatabase"]:
+        extra: Final = (
+            self.litellm_budgetincreaserequest,
+            self.litellm_organizationtable,
+            self.litellm_teamtable,
+            self.litellm_usertable,
+        )
+        snapshots: Final = tuple(table.rows for table in extra)
+        try:
+            async with super().tx():
+                yield self
+        except BaseException:
+            for table, rows in zip(extra, snapshots, strict=True):
+                table.rows = rows
+            raise
+
+    async def query_first(self, _query: str, *_args: object) -> Mapping[str, object] | None:
+        return None
+
+    async def execute_raw(self, _query: str, *args: object) -> int:
+        source, target, maximum, actor = args
+        budget: Final = self.litellm_budgettable.rows[_STRING.validate_python(source)]
+        await self.litellm_budgettable.create(
+            data={**budget.model_dump(), "budget_id": target, "max_budget": maximum, "updated_by": actor}
+        )
+        return 1
+
+    def entity_table(self, entity_type: str) -> Table:
+        return {
+            "user": self.litellm_usertable,
+            "team": self.litellm_teamtable,
+            "organization": self.litellm_organizationtable,
+            "key": self.litellm_verificationtoken,
+        }[entity_type]
+
+
+def _entity(
+    database: BudgetRequestDatabase,
+    entity_type: str,
+    entity_id: str,
+    *,
+    models: tuple[str, ...] = ("original-model",),
+    budget_id: str | None = None,
+) -> None:
+    id_field: Final = dict(ENTITY_FIELDS)[entity_type]
+    asyncio.run(
+        database.entity_table(entity_type).create(
+            data={
+                id_field: entity_id,
+                "max_budget": 10 if budget_id is None else None,
+                "models": models,
+                "budget_id": budget_id,
+            }
+        )
+    )
+
+
+def _file(http: TestClient, entity_type: str, entity_id: str) -> httpx.Response:
+    return http.post(
+        REQUESTS,
+        json={
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "requested_max_budget": 25,
+            "justification": "Quarter close",
+            "current_max_budget": 10,
+            "current_spend": 9,
+        },
+    )
+
+
+def _request_path(response: httpx.Response) -> str:
+    assert response.status_code == 201, response.text
+    return f"{REQUESTS}/{response.json()['request_id']}"
+
+
+def _endpoint_client(
+    database: BudgetRequestDatabase, *, autorouter: Router | None = None
+) -> tuple[TestClient, FastAPI]:
+    http: Final = client(database=database)
+    assert isinstance(http.app, FastAPI)
+    http.app.dependency_overrides[get_budget_request_router] = lambda: autorouter
+    return http, http.app
+
+
+@pytest.mark.parametrize("entity_type,id_field", ENTITY_FIELDS)
+def test_submission_and_approval_raise_only_the_target_cap(entity_type: str, id_field: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    budget_id: Final = "shared" if entity_type in ("organization", "key") else None
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "shared", "max_budget": 10, "rpm_limit": 11}))
+    _entity(database, entity_type, "target", budget_id=budget_id)
+    _entity(database, entity_type, "other", budget_id=budget_id)
+
+    submitted: Final = _file(http, entity_type, "target")
+    path: Final = _request_path(submitted)
+    assert submitted.json()["status"] == "pending_review"
+    assert submitted.json()["entity_type"] == entity_type
+    assert submitted.json()["entity_id"] == "target"
+    assert submitted.json()["requested_max_budget"] == 25
+    assert submitted.json()["current_spend"] == 9
+    result: Final = http.post(f"{path}/approve")
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "approved"
+    assert result.json()["reviewed_by"] == "admin"
+    assert http.post(f"{path}/approve").status_code == 409
+
+    target: Final = database.entity_table(entity_type).rows["target"].model_dump()
+    other: Final = database.entity_table(entity_type).rows["other"].model_dump()
+    assert target[id_field] == "target"
+    if budget_id is not None:
+        assert other["budget_id"] == "shared"
+        assert database.litellm_budgettable.rows["shared"].model_dump()["max_budget"] == 10
+        assert database.litellm_budgettable.rows[target["budget_id"]].model_dump()["max_budget"] == 25
+        assert database.litellm_budgettable.rows[target["budget_id"]].model_dump()["rpm_limit"] == 11
+    else:
+        assert (target["max_budget"], other["max_budget"]) == (25, 10)
+
+
+def test_filters_and_denials_leave_budgets_unchanged() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "shared-name")
+    _entity(database, "team", "other")
+    _entity(database, "user", "shared-name")
+    denied: Final = _file(http, "team", "shared-name")
+    path: Final = _request_path(denied)
+    second: Final = _request_path(_file(http, "team", "other"))
+    third: Final = _request_path(_file(http, "user", "shared-name"))
+    result: Final = http.post(f"{path}/deny", json={"reason": "Use the current allocation"})
+    assert result.status_code == 200, result.text
+    assert result.json()["denial_reason"] == "Use the current allocation"
+    assert http.post(f"{path}/deny").status_code == 409
+    assert http.post(f"{second}/deny").status_code == 200
+    assert http.post(f"{third}/deny").status_code == 200
+    _request_path(_file(http, "team", "shared-name"))
+    filtered: Final = http.get(REQUESTS, params={"entity_type": "team", "entity_id": "shared-name", "status": "denied"})
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["data"] == [result.json()]
+    assert database.litellm_teamtable.rows["shared-name"].model_dump()["max_budget"] == 10
+
+
+@pytest.mark.parametrize("action", ("approve", "assign_autorouter", "deny"))
+def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, app = _endpoint_client(database)
+    _entity(database, "user", "requester")
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="requester",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    assert _file(http, "user", "someone-else").status_code == 403
+    path: Final = _request_path(_file(http, "user", "requester"))
+    result: Final = http.post(
+        f"{path}/{action}", json={"autorouter_model": "efficient"} if action == "assign_autorouter" else None
+    )
+    assert result.status_code == 403, result.text
+    assert http.get(REQUESTS).status_code == 403
+    assert http.get(f"{path}/insights").status_code == 403
+
+
+@pytest.mark.parametrize("entity_type", tuple(name for name, _ in ENTITY_FIELDS))
+@pytest.mark.parametrize("models", (("original-model",), (), ("efficient",)))
+def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: str, models: tuple[str, ...]) -> None:
+    database: Final = BudgetRequestDatabase()
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "efficient",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=llm_router)
+    _entity(database, entity_type, "target", models=models)
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    action: Final = f"{path}/assign_autorouter"
+    assert http.post(action, json={"autorouter_model": "missing"}).status_code == 404
+    assert http.post(action, json={"autorouter_model": "ordinary"}).status_code == 400
+    result: Final = http.post(action, json={"autorouter_model": "efficient"})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "autorouter_assigned"
+    assert result.json()["autorouter_model"] == "efficient"
+    assert http.post(action, json={"autorouter_model": "efficient"}).status_code == 409
+    target: Final = database.entity_table(entity_type).rows["target"].model_dump()
+    assert target["models"] == ((*models, "efficient") if models == ("original-model",) else models)
+    assert target["max_budget"] == 10
+
+
+def _lens_client(app: FastAPI, transport: httpx.MockTransport) -> None:
+    app.dependency_overrides[delegated_identity] = lambda: Identity(
+        user_id="admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        team_id=None,
+        org_id=None,
+        token=None,
+        models=(),
+        log_team_ids=(),
+    )
+    app.dependency_overrides[lens_http_client] = lambda: httpx.AsyncClient(transport=transport)
+
+
+@pytest.mark.parametrize(
+    "entity_type,plural", (("user", "users"), ("team", "teams"), ("organization", "organizations"), ("key", "keys"))
+)
+def test_insights_use_the_matching_lens_hierarchy_path(
+    entity_type: str,
+    plural: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, app = _endpoint_client(database)
+    entity_id: Final = "hashed-key" if entity_type == "key" else "name/with?reserved%chars"
+    encoded: Final = entity_id if entity_type == "key" else "name%2Fwith%3Freserved%25chars"
+    _entity(database, entity_type, entity_id)
+    path: Final = _request_path(_file(http, entity_type, entity_id))
+    monkeypatch.setenv("LENS_BASE_URL", "https://lens.example/prefix/")
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://other.example")
+
+    def lens(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert str(request.url) == f"https://lens.example/prefix/lens/insights/{plural}/{encoded}"
+        return httpx.Response(200, json={"summary": {"requests": 7}})
+
+    _lens_client(app, httpx.MockTransport(lens))
+    assert http.get(f"{path}/insights").json() == {"lens_connected": True, "insights": {"summary": {"requests": 7}}}
+
+
+@pytest.mark.parametrize("failure", ("unconfigured", "network", "timeout", "redirect", "status", "invalid-json"))
+def test_insights_degrade_cleanly_when_lens_is_unavailable(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, app = _endpoint_client(database)
+    _entity(database, "user", "target")
+    path: Final = _request_path(_file(http, "user", "target"))
+    monkeypatch.delenv("LENS_BASE_URL", raising=False)
+    if failure == "unconfigured":
+        monkeypatch.delenv("LITELLM_LENS_URL", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
+
+    def lens(request: httpx.Request) -> httpx.Response:
+        assert failure != "unconfigured"
+        assert str(request.url) == "https://lens.example/lens/insights/users/target"
+        if failure == "network":
+            raise httpx.ConnectError("Unavailable", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Timed out", request=request)
+        if failure == "redirect":
+            return httpx.Response(302, headers={"location": "https://other.example"})
+        if failure == "status":
+            return httpx.Response(503, json={"detail": "Unavailable"})
+        return httpx.Response(200, content=b"not JSON")
+
+    _lens_client(app, httpx.MockTransport(lens))
+    result: Final = http.get(f"{path}/insights")
+    assert result.status_code == 200, result.text
+    assert result.json() == {"lens_connected": False, "insights": None}

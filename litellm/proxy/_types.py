@@ -926,6 +926,11 @@ class LiteLLMRoutes(enum.Enum):
     own_spend_log_routes = ("/spend/logs", "/spend/logs/v2")
 
     self_managed_routes = [
+        "/management/v1/budget_increase_requests",
+        "/management/v1/budget_increase_requests/{request_id}/approve",
+        "/management/v1/budget_increase_requests/{request_id}/assign_autorouter",
+        "/management/v1/budget_increase_requests/{request_id}/deny",
+        "/management/v1/budget_increase_requests/{request_id}/insights",
         "/management/v1/customer_budget_increase_requests",
         "/management/v1/apps",
         "/management/v1/apps/definition",

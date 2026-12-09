@@ -1,0 +1,236 @@
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import check_model_access_helper
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.prisma_protocols import TableActions
+from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.router import Router
+
+EntityType: TypeAlias = Literal["user", "team", "organization", "key"]
+
+_BUDGET_RELATIONS: Final = (
+    "scopes",
+    "apps",
+    "app_groups",
+    "app_group_org_budgets",
+    "app_default_tiers",
+    "app_default_members",
+    "app_org_tiers",
+    "app_org_budgets",
+    "app_member_budgets",
+    "app_org_overrides",
+    "app_org_members",
+    "app_member_overrides",
+    "customer_organization_defaults",
+    "customer_organizations",
+    "customer_teams",
+    "customer_members",
+    "customer_member_overrides",
+    "customer_team_overrides",
+    "organization",
+    "projects",
+    "keys",
+    "end_users",
+    "tags",
+    "model_access_groups",
+    "team_membership",
+    "organization_membership",
+)
+_BUDGET_INCLUDES: Final = MappingProxyType({name: {"take": 2} for name in _BUDGET_RELATIONS})
+_REFERENCES: Final = TypeAdapter(Mapping[str, Sequence[object]])
+
+
+class _ModelOwner(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str | None = None
+
+
+class _ModelParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+
+
+class _ModelTarget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model_info: _ModelOwner = _ModelOwner()
+    litellm_params: _ModelParams
+    blocked: bool | None = None
+
+
+class EntityRow(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    models: tuple[str, ...]
+    max_budget: float | None = None
+    budget_id: str | None = None
+    team_id: str | None = None
+    team_alias: str | None = None
+    organization_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Entity:
+    type: EntityType
+    id: str
+
+    def table(self, db: "PrismaTransaction") -> tuple[TableActions[object], Mapping[str, str]]:
+        match self.type:
+            case "user":
+                return db.litellm_usertable, {"user_id": self.id}
+            case "team":
+                return db.litellm_teamtable, {"team_id": self.id}
+            case "organization":
+                return db.litellm_organizationtable, {"organization_id": self.id}
+            case "key":
+                return db.litellm_verificationtoken, {"token": self.id}
+
+    async def load(self, db: "PrismaTransaction") -> EntityRow:
+        table, where = self.table(db)
+        row: Final = await table.find_unique(where=where)
+        if row is None:
+            raise HTTPException(404, "Budget entity not found")
+        return EntityRow.model_validate(row)
+
+    def authorize_submission(self, caller: UserAPIKeyAuth) -> None:
+        if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return
+        own_id: Final = {
+            "user": caller.user_id,
+            "team": caller.team_id,
+            "organization": caller.org_id,
+            "key": caller.token,
+        }[self.type]
+        if self.id != own_id or caller.user_role in (
+            LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+        ):
+            raise HTTPException(403, "You can only request an increase for your own budget entity")
+
+    def cache_keys(self, row: EntityRow) -> tuple[str, ...]:
+        match self.type:
+            case "team":
+                return (
+                    AuthObject.team(self.id).key,
+                    *((AuthObject.team_alias(row.team_alias).key,) if row.team_alias else ()),
+                )
+            case "organization":
+                return (
+                    AuthObject.org(self.id).key,
+                    AuthObject.org_with_budget(self.id).key,
+                    AuthObject.org_with_budget_last_known(self.id).key,
+                )
+            case "key":
+                return (AuthObject.virtual_key(self.id).key,)
+            case "user":
+                return (AuthObject.user(self.id).key,)
+
+    async def approve_budget(self, db: "PrismaTransaction", row: EntityRow, maximum: float, actor: str) -> None:
+        table, where = self.table(db)
+        if row.budget_id is not None and (self.type == "organization" or row.max_budget is None):
+            budget_id: Final = await _increase_linked_budget(db, row.budget_id, maximum, actor)
+            if budget_id != row.budget_id:
+                await _update_entity(table, {**where, "budget_id": row.budget_id}, {"budget_id": budget_id})
+            return
+        _require_increase(row.max_budget, maximum)
+        await _update_entity(table, {**where, "max_budget": row.max_budget}, {"max_budget": maximum})
+
+    async def assign_autorouter(
+        self, db: "PrismaTransaction", row: EntityRow, router: "Router | None", model: str
+    ) -> None:
+        team_id: Final = row.team_id if self.type in ("team", "key") else None
+        _validate_autorouter(router, model, team_id)
+        team: Final = await Entity("team", team_id).load(db) if self.type == "key" and team_id else None
+        org_id: Final = (
+            None
+            if self.type == "organization"
+            else row.organization_id or (team.organization_id if team is not None else None)
+        )
+        org: Final = await Entity("organization", org_id).load(db) if org_id else None
+        for parent in (team, org):
+            if parent is not None and not check_model_access_helper(
+                model=model, llm_router=router, models=list(parent.models), team_id=team_id
+            ):
+                raise HTTPException(403, "Autorouter is not allowed by the entity's parent")
+        if row.models and model not in row.models:
+            table, where = self.table(db)
+            await _update_entity(table, {**where, "models": {"equals": row.models}}, {"models": (*row.models, model)})
+
+
+def _validate_autorouter(router: "Router | None", model: str, team_id: str | None) -> None:
+    if router is None:
+        raise HTTPException(404, "Autorouter deployment not found")
+    registry: Final = router.registry()
+    team_model: Final = registry.resolve(model, kind="team_model", team_id=team_id) if team_id else None
+    deployments: Final = registry.deployments(team_model or model, source="named") or ()
+    targets: Final = (_ModelTarget.model_validate(item) for item in deployments)
+    available: Final = tuple(target for target in targets if _is_available(target, team_id))
+    if not available:
+        raise HTTPException(404, "Autorouter deployment not found for this entity")
+    if not all(classify_strategy_router_model(target.litellm_params.model) for target in available):
+        raise HTTPException(400, "The model must be an Autorouter deployment")
+
+
+def _is_available(model: _ModelTarget, team_id: str | None) -> bool:
+    return model.model_info.team_id in (None, team_id) and not model.blocked
+
+
+async def _update_entity(table: TableActions[object], where: Mapping[str, object], data: Mapping[str, object]) -> None:
+    if await table.update_many(where=where, data=data) != 1:
+        raise HTTPException(409, "Budget entity changed during review")
+
+
+def _require_increase(current: float | None, maximum: float) -> None:
+    if current is not None and maximum <= current:
+        raise HTTPException(409, "Requested budget must be above the current budget")
+
+
+async def _increase_linked_budget(db: "PrismaTransaction", budget_id: str, maximum: float, actor: str) -> str:
+    await db.query_first('SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', budget_id)
+    budget: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id}, include=_BUDGET_INCLUDES)
+    if budget is None:
+        raise HTTPException(404, "Linked budget not found")
+    _require_increase(budget.max_budget, maximum)
+    references: Final = _REFERENCES.validate_python(
+        budget.model_dump(include=set(_BUDGET_RELATIONS), exclude_none=True)
+    )
+    if sum(len(rows) for rows in references.values()) > 1:
+        return await _copy_budget(db, budget_id, maximum, actor)
+    await db.litellm_budgettable.update(
+        where={"budget_id": budget_id},
+        data={"max_budget": maximum, "updated_by": actor},
+    )
+    return budget_id
+
+
+async def _copy_budget(db: "PrismaTransaction", budget_id: str, maximum: float, actor: str) -> str:
+    dedicated_id: Final = str(uuid4())
+    await db.execute_raw(
+        """
+        INSERT INTO "LiteLLM_BudgetTable"
+        SELECT (jsonb_populate_record(b, jsonb_build_object(
+            'budget_id', $2::text, 'max_budget', $3::double precision,
+            'created_by', $4::text, 'updated_by', $4::text,
+            'created_at', CURRENT_TIMESTAMP, 'updated_at', CURRENT_TIMESTAMP
+        ))).*
+        FROM "LiteLLM_BudgetTable" b WHERE budget_id = $1
+        """,
+        budget_id,
+        dedicated_id,
+        maximum,
+        actor,
+    )
+    return dedicated_id
