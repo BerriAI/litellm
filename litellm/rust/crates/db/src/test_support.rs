@@ -28,6 +28,7 @@ pub fn database_endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -52,6 +53,7 @@ pub fn local_endpoint(port: u16) -> Endpoint {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {
