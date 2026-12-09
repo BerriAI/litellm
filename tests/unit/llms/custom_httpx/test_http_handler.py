@@ -2955,6 +2955,14 @@ async def test_streamed_error_body_masks_a_long_multiline_quoted_key_parameter_w
 
 
 @pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_that_starts_with_a_space():
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": 'denied key=" other tenant key" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
 async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
     message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
     assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (message, message)
