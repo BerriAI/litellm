@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use litellm_config::{Config, GeneralSettings};
-use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db::{ConnectOptions, PoolLimits, SslMode};
 use litellm_db_resolve::{
     Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
     interpret,
@@ -323,12 +323,28 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     SslMode::VerifyFull,
     Some("/ca.pem")
 )]
+#[case::libpq_require_with_a_root_cert_checks_the_host_where_libpq_checks_only_the_chain(
+    "?sslmode=require&sslrootcert=/ca.pem",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
 #[case::prisma_strict(
     "?sslmode=require&sslaccept=strict&sslcert=/ca.pem",
     SslMode::VerifyFull,
     Some("/ca.pem")
 )]
 #[case::prisma_cert_without_strict("?sslmode=require&sslcert=/ca.pem", SslMode::Require, None)]
+#[case::pinned_accept_invalid_certs_wins_over_libpq_verification(
+    "?sslmode=verify-full&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
+    SslMode::Require,
+    None
+)]
+#[case::prisma_cert_wins_over_libpq_root_cert(
+    "?sslmode=verify-full&sslcert=/prisma.pem&sslrootcert=/libpq.pem",
+    SslMode::VerifyFull,
+    Some("/prisma.pem")
+)]
+#[case::unrecognized_mode_without_verification_prefers("?sslmode=allow", SslMode::Prefer, None)]
 #[tokio::test]
 async fn tls_settings_are_read_in_both_dialects(
     #[case] query: &str,
@@ -368,6 +384,28 @@ async fn strict_tls_under_prefer_asks_the_server_once(
     assert_eq!(
         server.await.unwrap().as_slice(),
         [8_u32.to_be_bytes(), 80_877_103_u32.to_be_bytes()].concat()
+    );
+}
+
+#[tokio::test]
+async fn an_unrecognized_mode_that_verifies_requires_tls_without_asking_the_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"N").await.unwrap();
+    });
+
+    let database = resolve_url(&format!(
+        "postgresql://app@127.0.0.1:{port}/proxy?sslmode=allow&sslrootcert=/ca.pem"
+    ))
+    .await;
+    server.abort();
+
+    assert_eq!(database.writer.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        database.writer.ssl_root_cert,
+        Some(PathBuf::from("/ca.pem"))
     );
 }
 
@@ -499,7 +537,6 @@ fn budgeted(max_connections: u32) -> Overlay {
         },
         unnamed_statements: false,
         session_timeouts: Vec::new(),
-        client_identity: None,
     }
 }
 
@@ -600,6 +637,24 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
+#[case::a_host_parameter_that_is_not_a_path_is_a_tcp_host_on_the_urls_port(
+    "postgresql://u@localhost:6543/proxy?host=db.internal",
+    ConnectOptions {
+        host: "db.internal".to_owned(),
+        port: 6543,
+        ..budgeted_endpoint()
+    }
+)]
+#[case::a_socket_verifies_as_if_the_server_offered_tls(
+    "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
+    ConnectOptions {
+        host: "localhost".to_owned(),
+        socket: Some(PathBuf::from("/run/postgresql")),
+        ssl_mode: SslMode::VerifyFull,
+        ssl_root_cert: Some(PathBuf::from("/ca.pem")),
+        ..budgeted_endpoint()
+    }
+)]
 #[tokio::test]
 async fn a_final_url_is_read_under_what_the_host_sets(
     #[case] url: &str,
@@ -609,6 +664,62 @@ async fn a_final_url_is_read_under_what_the_host_sets(
 
     assert_eq!(endpoint, expected);
     assert_eq!(ignored, Vec::new());
+}
+
+#[rstest]
+#[case::server_refuses(b'N', SslMode::Disable)]
+#[case::server_offers(b'S', SslMode::VerifyFull)]
+#[tokio::test]
+async fn strict_tls_under_prefer_asks_the_tcp_host_a_host_parameter_names(
+    #[case] reply_byte: u8,
+    #[case] ssl_mode: SslMode,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8];
+        stream.read_exact(&mut request).await.unwrap();
+        stream.write_all(&[reply_byte]).await.unwrap();
+    });
+
+    let (endpoint, _) = interpret(
+        WRITER_URL,
+        &format!("postgresql://u@db.invalid:{port}/proxy?host=127.0.0.1&sslaccept=strict"),
+        &budgeted(2),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            endpoint.host.as_str(),
+            endpoint.port,
+            endpoint.socket,
+            endpoint.ssl_mode
+        ),
+        ("127.0.0.1", port, None, ssl_mode)
+    );
+    server.await.unwrap();
+}
+
+#[rstest]
+#[case::hosts("db-a.internal,db-b.internal")]
+#[case::socket_directories("/run/a,/run/b")]
+#[tokio::test]
+async fn a_host_parameter_listing_several_hosts_is_refused_by_name(#[case] hosts: &str) {
+    let refused = interpret(
+        WRITER_URL,
+        &format!("postgresql://u@db/proxy?host={hosts}"),
+        &budgeted(2),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(&refused, Error::Invalid { setting, expected: Expected::OneHost } if setting == "DATABASE_URL ?host"),
+        "{refused:?}"
+    );
 }
 
 #[rstest]
@@ -658,30 +769,4 @@ async fn a_url_without_a_host_or_a_user_is_refused_by_name(#[case] url: &str) {
         refused.to_string(),
         "DATABASE_URL must name a host and a user"
     );
-}
-
-#[rstest]
-#[case::sent_over_tls("?sslmode=require&sslidentity=/client.p12", true)]
-#[case::dropped_without_tls("?sslmode=disable&sslidentity=/client.p12", false)]
-#[tokio::test]
-async fn a_hosts_client_identity_is_sent_only_over_tls(#[case] query: &str, #[case] sent: bool) {
-    let identity = ClientIdentity {
-        cert_pem: "cert".to_owned(),
-        key_pem: SecretValue::new("key"),
-    };
-    let overlay = Overlay {
-        client_identity: Some(identity.clone()),
-        ..budgeted(2)
-    };
-
-    let (endpoint, ignored) = interpret(
-        WRITER_URL,
-        &format!("postgresql://u@db/proxy{query}"),
-        &overlay,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(endpoint.ssl_client, sent.then_some(identity));
-    assert_eq!(ignored, Vec::new());
 }

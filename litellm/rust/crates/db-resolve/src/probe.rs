@@ -6,11 +6,24 @@ use tokio::{
     time::timeout,
 };
 
+use crate::tls::{SettledTls, Settling};
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 const REFUSED: u8 = b'N';
 
-pub(crate) async fn server_offers_tls(host: &str, port: u16) -> bool {
+pub(crate) async fn settle(settling: Settling) -> SettledTls {
+    match settling {
+        Settling::Settled(tls) => tls,
+        Settling::Ask {
+            host,
+            port,
+            pending,
+        } => pending.answer(server_offers_tls(&host, port).await),
+    }
+}
+
+async fn server_offers_tls(host: &str, port: u16) -> bool {
     timeout(TIMEOUT, tls_reply(host, port)).await.ok().flatten() != Some(REFUSED)
 }
 

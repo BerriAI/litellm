@@ -1,17 +1,19 @@
 mod endpoint;
 mod error;
+mod identity;
 mod location;
 mod probe;
 mod query;
 mod settings;
+mod tls;
 
 use litellm_config::GeneralSettings;
-use litellm_db::ConnectOptions;
+use litellm_db::{ClientIdentity, ConnectOptions};
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
-pub use error::{Error, Expected};
+pub use error::{Error, Expected, IdentityProblem};
 pub use location::{REPLICA_URL, WRITER_URL};
 
 use location::Location;
@@ -70,10 +72,12 @@ impl ConfiguredDatabase {
     }
 
     async fn resolve(&self) -> Result<Database, Error> {
-        let (writer, writer_ignored) = resolve_endpoint(&self.writer, &self.pool.writer()).await?;
+        let (writer, writer_ignored) =
+            resolve_endpoint(&self.writer, &self.pool.writer(), None).await?;
         let (reader, reader_ignored) = match &self.reader {
             Some(location) => {
-                let (endpoint, ignored) = resolve_endpoint(location, &self.pool.replica()).await?;
+                let (endpoint, ignored) =
+                    resolve_endpoint(location, &self.pool.replica(), None).await?;
                 (Some(endpoint), ignored)
             }
             None => (None, Vec::new()),
@@ -93,14 +97,16 @@ pub async fn interpret(
     url: &str,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
+    let location = Location::from_url(source, url)?;
+    let client_identity = identity::read(&location).await?;
+    resolve_endpoint(&location, overlay, client_identity).await
 }
 
 async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
+    client_identity: Option<ClientIdentity>,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let tls_offered = !endpoint::needs_tls_probe(location)
-        || probe::server_offers_tls(&location.host, location.port).await;
-    endpoint::endpoint(location, overlay, tls_offered)
+    let tls = probe::settle(location.tls.clone().settling(location.server())).await;
+    endpoint::endpoint(location, overlay, client_identity, tls)
 }

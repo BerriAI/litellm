@@ -35,7 +35,6 @@ fn host_overlay(max_connections: u32) -> Overlay {
         },
         unnamed_statements: false,
         session_timeouts: Vec::new(),
-        client_identity: None,
     }
 }
 

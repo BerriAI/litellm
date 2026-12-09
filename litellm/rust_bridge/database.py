@@ -1,12 +1,5 @@
 from typing import Protocol
 
-from typing_extensions import ReadOnly, TypedDict
-
-
-class NativeClientIdentity(TypedDict):
-    cert_pem: ReadOnly[str]
-    key_pem: ReadOnly[str]
-
 
 class NativeDatabaseEvents(Protocol):
     def record(

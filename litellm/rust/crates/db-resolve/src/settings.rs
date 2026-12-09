@@ -125,7 +125,6 @@ impl PoolSettings {
             limits,
             unnamed_statements: self.unnamed_statements,
             session_timeouts: self.session_timeouts.clone(),
-            client_identity: None,
         }
     }
 }

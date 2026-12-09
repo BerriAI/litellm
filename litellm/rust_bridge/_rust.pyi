@@ -30,7 +30,7 @@ from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.router_session_pins.keys import PinKey
-from litellm.rust_bridge.database import NativeClientIdentity, NativeDatabaseEvents
+from litellm.rust_bridge.database import NativeDatabaseEvents
 from litellm.rust_bridge.execution import Execution
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan, BudgetReservation
@@ -2307,7 +2307,6 @@ class DatabaseEndpoint:
         max_connections: int,
         *,
         replica: bool = False,
-        client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
 @final

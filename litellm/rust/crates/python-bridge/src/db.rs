@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
-use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
+use litellm_db::{Call, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
 };
@@ -80,15 +80,12 @@ pub(crate) struct DatabaseEndpoint(ConnectOptions);
 impl DatabaseEndpoint {
     /// `max_connections` is the Rust share of the connection budget, whatever the url's `connection_limit`.
     #[staticmethod]
-    #[pyo3(signature = (url, max_connections, *, replica=false, client_identity=None))]
+    #[pyo3(signature = (url, max_connections, *, replica=false))]
     fn resolve(
         py: Python<'_>,
         url: String,
         max_connections: u32,
         replica: bool,
-        #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
-            ClientIdentity,
-        >,
     ) -> PyResult<Bound<'_, PyAny>> {
         let source = if replica { REPLICA_URL } else { WRITER_URL };
         let overlay = Overlay {
@@ -101,7 +98,6 @@ impl DatabaseEndpoint {
             },
             unnamed_statements: false,
             session_timeouts: Vec::new(),
-            client_identity,
         };
         crate::execution::run_async_value(py, async move {
             let (endpoint, ignored) = litellm_db_resolve::interpret(source, &url, &overlay)
