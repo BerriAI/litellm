@@ -2015,6 +2015,30 @@ class TestStripEncryptedReasoningFromInput:
 
         assert request_input == [approval_request, approval_response]
 
+    @pytest.mark.parametrize(
+        "tool_type",
+        [
+            "web_search_call",
+            "file_search_call",
+            "code_interpreter_call",
+            "image_generation_call",
+            "computer_call",
+            "local_shell_call",
+            "mcp_call",
+        ],
+    )
+    def test_stripping_preserves_required_provider_tool_ids(self, tool_type: str):
+        tool_item = {"type": tool_type, "id": "tool_item"}
+        request_input = [
+            {"type": "reasoning", "encrypted_content": "opaque"},
+            dict(tool_item),
+            {"type": "message", "role": "assistant", "id": "msg_answer", "content": "done"},
+        ]
+
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
+
+        assert request_input == [tool_item, {"type": "message", "role": "assistant", "content": "done"}]
+
     def test_keeps_string_form_summary_when_stripping(self):
         wrapped = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-blob", "deployment-a")
         request_input = [

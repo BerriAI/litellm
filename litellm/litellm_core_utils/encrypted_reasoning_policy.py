@@ -110,18 +110,9 @@ def _is_encrypted_reasoning(item: Mapping[str, object]) -> bool:
 
 
 def _without_dependent_id(item: object, fields: Mapping[str, object]) -> object:
-    if (
-        "id" in fields
-        and not _turn_start(fields)
-        and fields.get("type")
-        not in (
-            "reasoning",
-            "item_reference",
-            "function_call_output",
-            "custom_tool_call_output",
-            "mcp_approval_request",
-        )
-    ):
+    item_type: Final = fields.get("type")
+    is_inline_message: Final = item_type in (None, "message") and fields.get("role") == "assistant"
+    if "id" in fields and (is_inline_message or item_type in ("function_call", "custom_tool_call")):
         return {key: value for key, value in fields.items() if key != "id"}
     return item
 
