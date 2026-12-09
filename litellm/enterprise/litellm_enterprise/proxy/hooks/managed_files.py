@@ -3127,7 +3127,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         MAX_MATCHES_TO_RETURN = 10
 
-        batches = await _managed_object_table(self.prisma_client).find_many(
+        # A batch created a moment ago may not have reached a lagging read replica, and it must still block the delete.
+        batch_table: Final = _writer_database(_managed_database(self.prisma_client)).litellm_managedobjecttable
+        batches = await batch_table.find_many(
             where={
                 "file_purpose": "batch",
                 "batch_processed": False,

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime, timezone
 import functools
 import json
 import logging
@@ -2864,6 +2865,42 @@ async def test_deleting_a_just_uploaded_file_removes_the_row_the_read_replica_ha
     deleted: Final = await proxy_managed_files.delete_unified_file_id(row.unified_file_id)
 
     assert (deleted, writer.rows) == (row.file_object, {})
+
+
+class _BatchesOnThePrimaryOnly:
+    def __init__(self, *batches: object) -> None:
+        self._batches: Final = list(batches)
+
+    async def find_many(self, **_query: object) -> list[object]:
+        return self._batches
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_input_of_a_just_created_batch_is_blocked_before_the_read_replica_replays_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    row: Final = _just_uploaded_batch_input_row()
+    writer: Final = _InMemoryManagedFileTable(row)
+    prisma_client: Final = _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), writer)
+    just_created_batch: Final = SimpleNamespace(
+        unified_object_id="batch-just-created",
+        status="validating",
+        created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+        file_object=json.dumps({"input_file_id": row.unified_file_id}),
+    )
+    prisma_client.db.litellm_managedobjecttable.find_many = _BatchesOnThePrimaryOnly().find_many
+    prisma_client.db.writer.litellm_managedobjecttable.find_many = _BatchesOnThePrimaryOnly(just_created_batch).find_many
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.scheduler", SimpleNamespace(get_job=lambda job_id: job_id), raising=False
+    )
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(), prisma_client=prisma_client, clock=lambda: datetime(2026, 10, 1, tzinfo=timezone.utc)
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await proxy_managed_files.afile_delete(row.unified_file_id, None, Router(model_list=[]))
+
+    assert (blocked.value.status_code, writer.rows) == (400, {row.unified_file_id: row})
 
 
 @pytest.mark.asyncio
