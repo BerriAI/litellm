@@ -3687,6 +3687,13 @@ async def test_delete_user_cleans_up_created_by_invitation_links(mocker):
 
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
+    async def clean_transcripts(*args):
+        mock_prisma_client.db.litellm_verificationtoken.delete_many.assert_awaited_once()
+        mock_prisma_client.db.litellm_usertable.delete_many.assert_awaited_once()
+        raise RuntimeError("Chat storage unavailable")
+
+    mock_prisma_client.writer_db.execute_raw.side_effect = clean_transcripts
+
     # Call delete_user
     data = DeleteUserRequest(user_ids=["admin-creator"])
     user_api_key_dict = UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN)

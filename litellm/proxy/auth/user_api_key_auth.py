@@ -1933,7 +1933,7 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
 
 
 _PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
-_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+_CHAT_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 
 
 async def _read_request_body_deferring_parse_failure(
@@ -1952,11 +1952,12 @@ async def _read_request_body_deferring_parse_failure(
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
     try:
-        parsed_body: Final = _AUTH_REQUEST_BODY.validate_python(await read_request_body(request=request))
+        parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
     if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
-        auth_body: Final = {key: value for key, value in parsed_body.items() if key != "messages"}
+        chat_body: Final = _CHAT_AUTH_REQUEST_BODY.validate_python(parsed_body)
+        auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
         safe_set_request_parsed_body(request, auth_body)
         return auth_body, None
     return populate_request_with_path_params(request_data=parsed_body, request=request), None

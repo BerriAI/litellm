@@ -6496,9 +6496,6 @@ async def delete_verification_tokens(
                 for cache_key in keys_for_token
             )
 
-            await PrismaChatStore(prisma_client).delete_for_principals(
-                key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
-            )
             if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
                 deleted_tokens = await prisma_client.delete_data(tokens=tokens)
                 if deleted_tokens is not None and len(deleted_tokens) != len(tokens):
@@ -6526,6 +6523,9 @@ async def delete_verification_tokens(
         hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.

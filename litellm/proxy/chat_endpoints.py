@@ -14,6 +14,8 @@ from litellm.chat.tools import ChatCompletionToolParam
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
+from litellm.proxy.agent_endpoints.auth.managed_authorization import prepare_agent_invocation
+from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -107,12 +109,14 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
 
     async def authorize_model(_owner: str, model: str) -> None:
         llm_router: Final = proxy.llm_router
-        if llm_router is None or not llm_router.registry().deployments(
-            model_name=admitted_model(model), team_id=auth.team_id
-        ):
+        selected: Final = admitted_model(model)
+        if llm_router is None or not llm_router.registry().deployments(model_name=selected, team_id=auth.team_id):
             raise HTTPException(403, "Select a model deployed in this Gateway")
-        if not is_turn:
-            await can_key_call_resolved_model(model, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
+        custom_policy_only: Final = auth.authenticated_by_custom_auth and not getattr(
+            request.state, "requires_key_model_check", False
+        )
+        if not is_turn or custom_policy_only:
+            await can_key_call_resolved_model(selected, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
 
     async def authorize_a2a(agent_id: str) -> None:
         RouteChecks.should_call_route(f"/a2a/{agent_id}/message/stream", auth, request)
@@ -120,6 +124,8 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             raise HTTPException(403, "A2A agent unavailable")
         if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
             raise HTTPException(403, "A2A agent unavailable")
+        if is_turn:
+            await prepare_agent_invocation(auth, agent_id, AgentIdentityStore.from_client(proxy.prisma_client))
 
     async def complete(
         conversation_id: str,

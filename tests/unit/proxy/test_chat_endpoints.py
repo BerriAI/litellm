@@ -12,7 +12,7 @@ import litellm
 from litellm.chat import Chat
 from litellm.chat.stores import InMemoryChatStore
 from litellm.proxy import chat_endpoints, proxy_server
-from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 
 
@@ -77,7 +77,8 @@ def test_team_key_cannot_read_dashboard_or_other_team_conversations(monkeypatch)
         assert client.get(f"/conversations/{team.json()['id']}").status_code == 404
 
 
-def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access(monkeypatch) -> None:
+@pytest.mark.parametrize("allow_a2a", [False, True])
+def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access(monkeypatch, allow_a2a) -> None:
     auth = UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard")
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     store = InMemoryChatStore()
@@ -86,7 +87,14 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
     monkeypatch.setattr(
         chat_endpoints, "accessible_agents", AsyncMock(return_value=[type("Agent", (), {"agent_id": "renewal"})()])
     )
-    invoke = AsyncMock()
+    prepare = AsyncMock()
+
+    async def invoke_after_preparation(*args, **kwargs):
+        assert prepare.await_args.args[:2] == (auth, "renewal")
+        return StreamingResponse(iter(("data: [DONE]\n\n",)))
+
+    monkeypatch.setattr(chat_endpoints, "prepare_agent_invocation", prepare)
+    invoke = AsyncMock(side_effect=invoke_after_preparation)
     monkeypatch.setattr(chat_endpoints, "invoke_agent_a2a", invoke)
     app = FastAPI()
     app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
@@ -95,7 +103,9 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
     with TestClient(app) as client:
         prefix = chat_endpoints.CHAT_PREFIX
         chat_id = client.post(f"{prefix}/conversations", json={"a2a_agent_id": "renewal"}).json()["id"]
-        auth.allowed_routes = [f"{prefix}/vercel-ai/chat"]
+        auth.allowed_routes = (
+            [f"{prefix}/vercel-ai/chat", "/a2a/renewal/message/stream"] if allow_a2a else [f"{prefix}/vercel-ai/chat"]
+        )
         response = client.post(
             f"{prefix}/vercel-ai/chat",
             json={
@@ -104,8 +114,13 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
             },
         )
 
-    assert response.status_code == 403, response.text
-    invoke.assert_not_awaited()
+    if allow_a2a:
+        assert response.status_code == 200, response.text
+        invoke.assert_awaited_once()
+    else:
+        assert response.status_code == 403, response.text
+        prepare.assert_not_awaited()
+        invoke.assert_not_awaited()
 
 
 def test_gateway_rejects_missing_model_before_dispatch_even_if_default_is_saved(monkeypatch) -> None:
@@ -189,3 +204,36 @@ def test_gateway_dispatch_uses_the_admitted_model_and_billing_identity(monkeypat
     [(payload, auth)] = dispatched
     assert payload["model"] == "admitted"
     assert auth is billed
+
+
+def test_custom_auth_model_allowlist_applies_before_chat_dispatch(monkeypatch) -> None:
+    auth = UserAPIKeyAuth(api_key="custom principal", models=["allowed"])
+    auth.authenticated_by_custom_auth = True
+    store = InMemoryChatStore()
+    saved = asyncio.run(
+        Chat(store=store, default_model="allowed").create_conversation(owner=chat_endpoints._principal(auth))
+    )
+    router = litellm.Router(
+        model_list=[{"model_name": name, "litellm_params": {"model": "openai/gpt-4o"}} for name in ("allowed", "other")]
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
+    completion = AsyncMock(return_value=StreamingResponse(iter(("data: [DONE]\n\n",))))
+    monkeypatch.setattr(proxy_server, "chat_completion", completion)
+    app = FastAPI()
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
+    prefix = chat_endpoints.CHAT_PREFIX
+    app.include_router(chat_endpoints.router, prefix=prefix)
+    with TestClient(app) as client:
+        body = {
+            "id": saved.id,
+            "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]},
+        }
+        rejected = client.post(f"{prefix}/vercel-ai/chat", json={**body, "model": "other"})
+        assert rejected.status_code == 403, rejected.text
+        completion.assert_not_awaited()
+        accepted = client.post(f"{prefix}/vercel-ai/chat", json={**body, "model": "allowed"})
+        assert accepted.status_code == 200, accepted.text
+        completion.assert_awaited_once()

@@ -140,11 +140,11 @@ describe("ViewSwitcher", () => {
     await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
     const chat = await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" });
     await user.click(chat);
-    expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+    expect(assignSpy).toHaveBeenCalledWith("/ui/conversations");
     expect(localStorage.getItem("litellm_plugin_mode")).toBeNull();
   });
 
-  it.each(["/ui/chat", "/ui/chat/", "/ui/chat/models"])(
+  it.each(["/ui/chat", "/ui/chat/", "/ui/chat/models", "/ui/conversations", "/ui/conversations/"])(
     "should identify Chat at %s and navigate back while settings are loading",
     async (pathname) => {
       state.pathname = pathname;
@@ -176,7 +176,7 @@ describe("ViewSwitcher", () => {
     expect(localStorage.getItem("litellm_plugin_mode")).toBe("metrics");
   });
 
-  it.each(["/chat", "/ui/chat", "/ui/chat/models"])(
+  it.each(["/chat", "/ui/chat", "/ui/chat/models", "/conversations"])(
     "should keep Chat identity and gateway navigation at the development route %s",
     async (pathname) => {
       vi.stubEnv("NODE_ENV", "development");
@@ -202,7 +202,7 @@ describe("ViewSwitcher", () => {
       expect(trigger).toHaveTextContent("Moyai");
       await user.click(trigger);
       await user.click(await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" }));
-      expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+      expect(assignSpy).toHaveBeenCalledWith("/ui/conversations");
     },
   );
 

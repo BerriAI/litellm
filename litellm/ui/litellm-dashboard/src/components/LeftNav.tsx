@@ -48,7 +48,6 @@ import {
   Folder,
   HeartPulse,
   House,
-  MessageSquare,
   KeyRound,
   LayoutGrid,
   Layers,
@@ -269,13 +268,6 @@ const menuGroups: MenuGroup[] = [
     items: [
       { key: "home", page: "home", label: "shell.nav.items.home", icon: <House {...ICON} /> },
       { key: "api-keys", page: "api-keys", label: "shell.nav.items.virtualKeys", icon: <KeyRound {...ICON} /> },
-      {
-        key: "conversations",
-        page: "conversations",
-        label: null,
-        untranslatedLabel: productNames.chat,
-        icon: <MessageSquare {...ICON} />,
-      },
       {
         key: "llm-playground",
         page: "llm-playground",

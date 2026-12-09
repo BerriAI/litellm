@@ -2566,11 +2566,35 @@ model LiteLLM_PerformanceAlertState {
 }
 
 model LiteLLM_ChatConversation {
-  owner      String
-  id         String
-  state      Json
-  created_at DateTime @default(now())
-  updated_at DateTime @default(now()) @updatedAt
+  id             String                @id
+  owner          String
+  title          String
+  default_model  String?
+  a2a_agent_id   String?
+  pinned         Boolean               @default(false)
+  archived       Boolean               @default(false)
+  revision       Int                   @default(0)
+  a2a_context_id String?
+  a2a_task_id    String?
+  active         Json?
+  created_at     DateTime              @default(now())
+  updated_at     DateTime              @default(now()) @updatedAt
+  messages       LiteLLM_ChatMessage[]
 
-  @@id([owner, id])
+  @@index([owner, id])
+}
+
+model LiteLLM_ChatMessage {
+  conversation_id String
+  seq             Int
+  id              String
+  role            String
+  parts           Json
+  model           Json?
+  a2a_agent_id    String?
+  status          String
+  created_at      DateTime                 @default(now())
+  conversation    LiteLLM_ChatConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
+
+  @@id([conversation_id, seq])
 }

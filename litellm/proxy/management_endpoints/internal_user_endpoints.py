@@ -3006,9 +3006,6 @@ async def delete_user(
         hashed_tokens=hashed_tokens_to_delete,
         prisma_client=prisma_client,
     )
-    await PrismaChatStore(prisma_client).delete_for_principals(
-        user_ids=data.user_ids, key_hashes=hashed_tokens_to_delete
-    )
     await _verification_token_table(prisma_client).delete_many(where=key_filter)
     if keys_to_delete:
         KeyManagementEventHooks.create_key_deleted_audit_logs(
@@ -3033,6 +3030,9 @@ async def delete_user(
     )
     if isinstance(deleted_users, str):
         raise HTTPException(status_code=500, detail={"error": deleted_users})
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        user_ids=data.user_ids, key_hashes=hashed_tokens_to_delete
+    )
     return deleted_users
 
 

@@ -25,7 +25,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { productNames } from "@/i18n/untranslated/productNames";
 import { createApiClient, type HttpMethod } from "@/lib/http/client";
 
 type Summary = { id: string; title: string; default_model: string | null; a2a_agent_id: string | null };
@@ -297,7 +296,7 @@ export default function ConversationsPage() {
         className="flex w-44 shrink-0 flex-col gap-2 overflow-y-auto border-r bg-sidebar p-3 md:w-64"
       >
         <div className="flex items-center justify-between gap-1">
-          <h1 className="truncate text-sm font-semibold">{productNames.chat}</h1>
+          <h1 className="truncate text-sm font-semibold">{t("shell.viewSwitcher.chat")}</h1>
           <Button
             variant="ghost"
             size="icon"

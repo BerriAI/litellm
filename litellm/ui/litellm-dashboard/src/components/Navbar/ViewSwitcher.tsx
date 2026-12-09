@@ -24,6 +24,7 @@ import { productNames } from "@/i18n/untranslated/productNames";
 const GATEWAY = "ai-gateway";
 const CUSTOMER_PORTAL = "customer-portal";
 const CHAT = "chat";
+const CHAT_PAGE = "conversations";
 const MOYAI = "moyai";
 const LENS = "lens";
 
@@ -31,8 +32,12 @@ function isWorkspaceRoute(pathname: string, workspace: string): boolean {
   return routeSegmentForPathname(pathname) === workspace;
 }
 
+function isChatWorkspace(pathname: string): boolean {
+  return isWorkspaceRoute(pathname, CHAT) || isWorkspaceRoute(pathname, CHAT_PAGE);
+}
+
 function routeWorkspaceLabel(pathname: string): string | undefined {
-  if (isWorkspaceRoute(pathname, CHAT)) return i18n.t("shell.viewSwitcher.chat");
+  if (isChatWorkspace(pathname)) return i18n.t("shell.viewSwitcher.chat");
   if (isWorkspaceRoute(pathname, MOYAI)) return productNames.moyai;
   if (isWorkspaceRoute(pathname, LENS)) return productNames.lens;
   return undefined;
@@ -115,7 +120,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
-  const isChatRoute = isWorkspaceRoute(normalizedPathname, CHAT);
+  const isChatRoute = isChatWorkspace(normalizedPathname);
   const isMoyaiRoute = isWorkspaceRoute(normalizedPathname, MOYAI);
   const isLensRoute = isWorkspaceRoute(normalizedPathname, LENS);
   const isStandaloneRoute = isChatRoute || isMoyaiRoute;
@@ -175,7 +180,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
         {isChatRoute && <Check className="size-4 text-info" />}
       </div>
     ),
-    onClick: chatEnabled ? () => window.location.assign(uiHref(CHAT)) : undefined,
+    onClick: chatEnabled ? () => window.location.assign(uiHref(CHAT_PAGE)) : undefined,
   };
 
   const customerPortalItem: ViewSwitcherItem = {
