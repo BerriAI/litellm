@@ -52,7 +52,7 @@ pub enum CacheControlInjectionPoint {
     /// A breakpoint on the last tool the provider caches.
     #[serde(rename = "tool_config")]
     ToolConfig {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "tool_control")]
         control: Option<CacheControl>,
     },
 }
@@ -66,12 +66,23 @@ fn message_control<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
+fn tool_control<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CacheControl>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    value
+        .is_object()
+        .then(|| serde_json::from_value(value).map_err(D::Error::custom))
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
+    use litellm_llms_types::{formats::messages::CacheTtl, recognized::Recognized};
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::{CacheControlInjectionPoint, CacheControlInjectionPoints};
+    use super::{CacheControl, CacheControlInjectionPoint, CacheControlInjectionPoints};
 
     fn message(role: Option<&str>, index: Option<i64>) -> CacheControlInjectionPoint {
         CacheControlInjectionPoint::Message {
@@ -90,6 +101,10 @@ mod tests {
     #[case::an_index_as_text(json!([{"location": "message", "index": "-1"}]), vec![message(None, Some(-1))])]
     #[case::an_index_int_refuses(json!([{"location": "message", "role": "user", "index": "last"}]), vec![message(Some("user"), None)])]
     #[case::a_tool_config(json!([{"location": "tool_config"}]), vec![CacheControlInjectionPoint::ToolConfig { control: None }])]
+    #[case::a_tool_config_with_false_control(json!([{"location": "tool_config", "control": false}]), vec![CacheControlInjectionPoint::ToolConfig { control: None }])]
+    #[case::a_tool_config_with_text_control(json!([{"location": "tool_config", "control": "ephemeral"}]), vec![CacheControlInjectionPoint::ToolConfig { control: None }])]
+    #[case::a_tool_config_with_list_control(json!([{"location": "tool_config", "control": []}]), vec![CacheControlInjectionPoint::ToolConfig { control: None }])]
+    #[case::a_tool_config_with_a_ttl(json!([{"location": "tool_config", "control": {"type": "ephemeral", "ttl": "1h"}}]), vec![CacheControlInjectionPoint::ToolConfig { control: Some(CacheControl { cache_type: Some(Recognized::Known("ephemeral".into())), ttl: Some(Recognized::Known(CacheTtl::OneHour)), ..CacheControl::default() }) }])]
     #[case::a_fractional_index(json!([{"location": "message", "index": 1.5}]), vec![])]
     #[case::a_control_that_is_no_object(json!([{"location": "message", "role": "system", "control": "ephemeral"}]), vec![])]
     #[case::another_location(json!([{"location": "tools"}, {"location": "tool_config"}]), vec![CacheControlInjectionPoint::ToolConfig { control: None }])]
