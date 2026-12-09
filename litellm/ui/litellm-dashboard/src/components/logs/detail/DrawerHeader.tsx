@@ -50,9 +50,9 @@ export function DrawerHeader({
     log.litellm_call_id && log.litellm_call_id !== log.request_id ? log.litellm_call_id : null;
 
   return (
-    <div className="sticky top-0 z-chrome border-b border-border bg-background px-6 py-4">
+    <div className="@container/log-header sticky top-0 z-chrome border-b border-border bg-background px-6 py-4">
       {/* Row 0: Model + Provider with Logo */}
-      <div className="mb-3 flex items-start justify-between gap-3">
+      <div className="mb-3 flex flex-col items-start justify-between gap-3 @min-[28rem]/log-header:flex-row">
         <div className="flex min-w-0 items-center gap-2">
           {showToggleWithProvider && <SidebarToggle isCollapsed onToggle={onToggleSidebar} />}
           <ModelProviderSection
@@ -111,7 +111,7 @@ function ModelProviderSection({
         <img
           src={providerLogo}
           alt={providerName || t("logs.detail.header.provider")}
-          className="size-6"
+          className="size-6 shrink-0"
           onError={(e) => {
             const target = e.target as HTMLImageElement;
             target.style.display = "none";
@@ -181,17 +181,17 @@ function NavigationSection({
   const { t } = useTranslation();
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex shrink-0 items-center gap-1 self-end">
       <Button variant="ghost" size="sm" onClick={onPrevious} aria-label={t("logs.detail.header.previous")}>
         <ChevronUp className="size-4" />
-        <span className="ml-1 rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace]">
+        <span className="ml-1 hidden rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace] @min-[28rem]/log-header:inline">
           K
         </span>
       </Button>
       <div className="h-5 w-px bg-border" />
       <Button variant="ghost" size="sm" onClick={onNext} aria-label={t("logs.detail.header.next")}>
         <ChevronDown className="size-4" />
-        <span className="ml-1 rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace]">
+        <span className="ml-1 hidden rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace] @min-[28rem]/log-header:inline">
           J
         </span>
       </Button>
