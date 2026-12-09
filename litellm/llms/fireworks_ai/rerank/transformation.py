@@ -48,7 +48,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
-_PRICE: Final = TypeAdapter(float | None)
+_PRICE: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 
 
 def _catalog_name(model: str) -> str:
