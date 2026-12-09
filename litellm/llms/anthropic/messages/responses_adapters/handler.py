@@ -726,9 +726,17 @@ def _build_responses_kwargs(
     if target_reasoning is not None and not client_effort_dropped:
         responses_kwargs["reasoning"] = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
     lifts_deployment_effort: Final = (
-        target_reasoning is None and deployment_effort == "minimal" and _sends_web_search(responses_kwargs)
+        drop_params
+        and target_reasoning is None
+        and deployment_effort == "minimal"
+        and _sends_web_search(responses_kwargs)
     )
     if lifts_deployment_effort:
+        verbose_logger.warning(
+            "Sending reasoning.effort=low instead of the deployment's minimal for %s, OpenAI refuses minimal "
+            "with web search, because drop_params is set",
+            model,
+        )
         responses_kwargs["reasoning"] = {
             **(as_str_mapping(forwarded_kwargs.get("reasoning_effort")) or {}),
             "effort": _WEB_SEARCH_EFFORT_FLOOR,

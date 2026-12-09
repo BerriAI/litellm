@@ -521,15 +521,17 @@ def test_build_responses_kwargs_sends_low_instead_of_minimal_when_searching_the_
     )
 
     assert _sent_reasoning(model, thinking, output_config, [web_search]) == expected
+    assert _sent_reasoning(model, thinking, output_config, [BASH_TOOL]) == without_search
 
 
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
 @pytest.mark.parametrize(
     "deployment_effort",
     [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
 )
 @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
-def test_build_responses_kwargs_sends_low_for_a_deployment_pinned_to_minimal_when_searching_the_web(
-    model: str, deployment_effort: str | dict[str, str]
+def test_build_responses_kwargs_lifts_a_deployment_pinned_to_minimal_to_low_when_searching_only_under_drop_params(
+    model: str, deployment_effort: str | dict[str, str], drop_params: bool
 ) -> None:
     def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
         return _build_responses_kwargs(
@@ -537,16 +539,22 @@ def test_build_responses_kwargs_sends_low_for_a_deployment_pinned_to_minimal_whe
             messages=MESSAGES,
             model=f"openai/{model}",
             tools=tools,
-            extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": deployment_effort},
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "reasoning_effort": deployment_effort,
+                "drop_params": drop_params,
+            },
         )
 
     searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
     not_searching: Final = build(None)
     pinned: Final = deployment_effort if isinstance(deployment_effort, dict) else {"effort": deployment_effort}
+    sent_as_configured: Final = (None, deployment_effort)
 
-    assert searching.get("reasoning") == {**pinned, "effort": "low"}
-    assert "reasoning_effort" not in searching
-    assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == (None, deployment_effort)
+    assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (
+        ({**pinned, "effort": "low"}, None) if drop_params else sent_as_configured
+    )
+    assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == sent_as_configured
 
 
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.1", "gpt-6-luna", "gpt-bridge-unmapped"])
