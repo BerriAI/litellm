@@ -18,6 +18,7 @@ from litellm.cost.shared.utils import (
     get_web_search_requests_from_usage,
 )
 from litellm.exceptions import ModelNotMappedError
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
@@ -61,10 +62,10 @@ def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]
     Anthropic bills an ``advisor_message`` iteration at the rates of the model the iteration names, apart from the
     executor's own tokens: https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing"""
     try:
-        iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
+        iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations") or ())
     except ValidationError:
         return ()
-    inference_geo: Final = getattr(usage, "inference_geo", None)
+    inference_geo: Final = attribute_or_none(usage, "inference_geo")
     return tuple(
         (
             advisor["model"],

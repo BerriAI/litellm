@@ -252,9 +252,7 @@ def search_cost(
     inferred from one candidate's model name carries over to the candidates after it.
     """
     configured_cost_per_query: Final = configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
-    hidden_params: Final[object] = (
-        getattr(completion_response, "_hidden_params", None) if response_carries_usage else None
-    )
+    hidden_params: Final = attribute_or_none(completion_response, "_hidden_params") if response_carries_usage else None
     provider = custom_llm_provider  # rebind-ok: a provider found for one candidate carries over to the next
     for idx, candidate in enumerate(model_candidates):
         try:
