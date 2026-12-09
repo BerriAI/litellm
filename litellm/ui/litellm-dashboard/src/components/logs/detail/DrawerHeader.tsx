@@ -145,7 +145,7 @@ function CopyableId({ value, label, muted }: { value: string; label: string; mut
         <TooltipTrigger
           render={
             <span
-              className={`block truncate [font-family:monospace] ${muted ? "text-[13px] text-muted-foreground" : "text-[13px] text-muted-foreground"}`}
+              className={`block truncate text-muted-foreground [font-family:monospace] ${muted ? "text-xs" : "text-[13px]"}`}
             />
           }
         >
