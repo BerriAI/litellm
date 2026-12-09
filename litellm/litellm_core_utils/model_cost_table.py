@@ -258,12 +258,15 @@ class VersionCached(Generic[P, R]):
     __slots__ = ("_call", "cache_clear", "cache_info")
 
     def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
+        clears: Final = _Writes()
+
         class Failed(Exception):
             def __init__(self, value: R) -> None:
                 super().__init__()
                 self.value: Final = value
 
         def at(
+            _generation: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
@@ -278,12 +281,13 @@ class VersionCached(Generic[P, R]):
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            key: Final = (version, args, tuple(sorted(kwargs.items())))
+            generation: Final = clears.count
+            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
                 return recent.value
             try:
-                return lasting(version, *args, **kwargs)
+                return lasting(generation, version, *args, **kwargs)
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic())
@@ -292,6 +296,7 @@ class VersionCached(Generic[P, R]):
                 return failed.value
 
         def cache_clear() -> None:
+            clears.record()
             lasting.cache_clear()
             failures.clear()
 

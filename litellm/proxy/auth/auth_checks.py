@@ -813,7 +813,7 @@ def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> b
     if not model or llm_router is None:
         return False
 
-    if llm_router.registry().group(model) is None:
+    if llm_router.registry().group(model, field="cached_info") is None:
         return False
 
     if _model_group_has_pricing(model=model, llm_router=llm_router):
