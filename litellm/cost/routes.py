@@ -5,12 +5,14 @@ from typing import Final, TypeAlias
 
 from litellm.cost.shared.constants import (
     A2A_CALL_TYPES,
+    AREALTIME_CALL_TYPE,
     IMAGE_CALL_TYPES,
     MCP_CALL_TYPE,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
+    VIDEO_CALL_TYPES,
 )
 
 
@@ -50,12 +52,31 @@ class ImageRoute:
 
 
 @dataclass(frozen=True, slots=True)
-class UnroutedCall:
-    """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
+class VideoRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class RealtimeRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class TokenRoute:
+    """Every call type without pricing of its own, including ones litellm has never seen, priced from token counts."""
 
 
 CostRoute: TypeAlias = (
-    A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | TranscriptionRoute | ImageRoute | UnroutedCall
+    A2ARoute
+    | McpRoute
+    | SearchRoute
+    | RerankRoute
+    | SpeechRoute
+    | TranscriptionRoute
+    | ImageRoute
+    | VideoRoute
+    | RealtimeRoute
+    | TokenRoute
 )
 
 _A2A: Final = A2ARoute()
@@ -65,7 +86,9 @@ _RERANK: Final = RerankRoute()
 _SPEECH: Final = SpeechRoute()
 _TRANSCRIPTION: Final = TranscriptionRoute()
 _IMAGE: Final = ImageRoute()
-_UNROUTED: Final = UnroutedCall()
+_VIDEO: Final = VideoRoute()
+_REALTIME: Final = RealtimeRoute()
+_TOKEN: Final = TokenRoute()
 
 
 def cost_route(call_type: str) -> CostRoute:
@@ -83,4 +106,8 @@ def cost_route(call_type: str) -> CostRoute:
         return _TRANSCRIPTION
     if call_type in IMAGE_CALL_TYPES:
         return _IMAGE
-    return _UNROUTED
+    if call_type in VIDEO_CALL_TYPES:
+        return _VIDEO
+    if call_type == AREALTIME_CALL_TYPE:
+        return _REALTIME
+    return _TOKEN
