@@ -3510,6 +3510,12 @@ async def _authorize_authenticated_request(
         from litellm.proxy.proxy_server import mcp_state_cache
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
+    from litellm.integrations.lens.proxy.prompt_runtime import apply_lens_prompt
+
+    managed_request: Final = await apply_lens_prompt(route, request_data, user_api_key_auth_obj)
+    if managed_request is not None:
+        request_data.update(managed_request)
+        safe_set_request_parsed_body(request=request, parsed_body=request_data)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
@@ -3528,7 +3534,12 @@ async def _authorize_authenticated_request(
         else user_api_key_auth_obj
     )
     recovered: Final = await _authorize_authenticated_request_checks(
-        billing_auth, request, request_data, route, api_key, force_virtual_key_checks=force_virtual_key_checks
+        billing_auth,
+        request,
+        request_data,
+        route,
+        api_key,
+        force_virtual_key_checks=force_virtual_key_checks or managed_request is not None,
     )
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
 

@@ -340,7 +340,10 @@ def allow_page(path: str, auth: UserAPIKeyAuth) -> None:
         and auth.team_id != "litellm-dashboard"
         and auth.user_role in {LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.ORG_ADMIN, LitellmUserRoles.TEAM}
         and (
-            path in {prompt_root, f"{prompt_root}/list", f"{prompt_root}/teams", f"{prompt_root}/detected"}
+            path in {
+                prompt_root, f"{prompt_root}/list", f"{prompt_root}/teams", f"{prompt_root}/detected",
+                f"{prompt_root}/pickup", f"{prompt_root}/review",
+            }
             or path.startswith(f"{prompt_root}/versions/")
         )
     ):

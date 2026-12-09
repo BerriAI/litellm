@@ -312,9 +312,13 @@ def _finish_fetch(flight_key: _FlightKey, fetch: Future[AgentConfig], result: Ag
             fetch.set_result(result)
 
 
-def _remember(key: _CacheKey, response: httpx.Response, started: float) -> AgentConfig:
+def decode_agent_config(response: httpx.Response) -> AgentConfig:
     response.raise_for_status()
-    config = _RuntimeRevision.model_validate_json(response.content).as_config()
+    return _RuntimeRevision.model_validate_json(response.content).as_config()
+
+
+def _remember(key: _CacheKey, response: httpx.Response, started: float) -> AgentConfig:
+    config = decode_agent_config(response)
     with _lock:
         entry = _cache.get(key)
         deadline = started + _TTL
