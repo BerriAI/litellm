@@ -54,14 +54,7 @@ async def acreate_3d_generation(
     **provider_kwargs: object,  # kwargs-ok: The SDK forwards provider-specific create parameters.
 ) -> Generation3D:
     """Submit an image-to-3D task and return its ID without waiting for completion."""
-    config, name = _resolve(model)
-    try:
-        file_format: Final = _FORMAT.validate_python(output_format)
-        subdivision: Final = _DETAIL.validate_python(detail)
-    except ValidationError as exc:
-        raise config.bad_request(
-            name, "Use output_format glb, obj, usd, or usdz and detail low, medium, or high"
-        ) from exc
+    config, name, file_format, subdivision = _create_arguments(model, output_format, detail)
     return await config.create(
         client or _transport(config.provider, timeout),
         name,
@@ -73,6 +66,32 @@ async def acreate_3d_generation(
         api_key,
         provider_kwargs,
     )
+
+
+def _create_arguments(
+    model: str, output_format: OutputFormat3D, detail: Detail3D
+) -> tuple[Ark3DConfig, str, OutputFormat3D, Detail3D]:
+    config, name = _resolve(model)
+    try:
+        return config, name, _FORMAT.validate_python(output_format), _DETAIL.validate_python(detail)
+    except ValidationError as exc:
+        raise config.bad_request(
+            name, "Use output_format glb, obj, usd, or usdz and detail low, medium, or high"
+        ) from exc
+
+
+def validate_3d_generation(
+    model: str,
+    *,
+    image: str | None = None,
+    prompt: str | None = None,
+    output_format: OutputFormat3D = "glb",
+    detail: Detail3D = "medium",
+    **provider_kwargs: object,  # kwargs-ok: The SDK forwards provider-specific create parameters.
+) -> None:
+    """Raise BadRequestError when the provider would refuse this create request before it is sent."""
+    config, name, file_format, subdivision = _create_arguments(model, output_format, detail)
+    _ = config.payload(name, image, prompt, file_format, subdivision, provider_kwargs)
 
 
 def create_3d_generation(

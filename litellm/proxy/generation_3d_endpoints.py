@@ -4,22 +4,35 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-import jwt
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Receive, Scope, Send
 
+from litellm.cost.generation_3d import generation_3d_output_rate
 from litellm.exceptions import BadRequestError
 from litellm.generation_3d import (
     acreate_3d_generation,
     adelete_3d_generation,
     aget_3d_generation,
     download_3d_generation,
+    validate_3d_generation,
 )
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_if_encrypted_with,
+    derive_key_from_salt_key,
+    encrypt_value_helper,
+    get_salt_key,
+)
+from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
@@ -32,7 +45,7 @@ from litellm.types.generation_3d import (
     Generation3DId,
     OutputFormat3D,
 )
-from litellm.types.router import Deployment
+from litellm.types.router import Deployment, RouterRateLimitError
 from litellm.utils import dispatch_success_logging
 
 if TYPE_CHECKING:
@@ -46,6 +59,8 @@ ProxyKey: TypeAlias = Annotated[
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
 _AUDIENCE: Final = "litellm.3d.generation"
+_TOKEN_LIMITS: Final = frozenset({"itpm", "otpm"})
+_JOB_ID_KEY_LABEL: Final = b"litellm/3d-generation/job-id/v1"
 _SPEND_ATTRIBUTION_FIELDS: Final = frozenset(
     {
         "user_api_key_user_id",
@@ -70,7 +85,27 @@ _MEDIA_TYPES: Final = MappingProxyType(
         "usdz": "model/vnd.usdz+zip",
     }
 )
+_downloading_owners: Final[set[str]] = set()  # mutable-ok: keys with a download in flight, shared by requests
+_MAX_DELIVERIES: Final = 4
 router: Final = APIRouter(prefix="/v1/3d/generations", tags=["3D generation"])
+
+
+class _ModelDownload(Response):
+    """Holds its key's download slot until the model is sent or the client disconnects."""
+
+    def __init__(self, content: bytes, output_format: OutputFormat3D, owner: str) -> None:
+        super().__init__(
+            content=content,
+            media_type=_MEDIA_TYPES[output_format],
+            headers={"Content-Disposition": f'attachment; filename="model.{output_format}"'},
+        )
+        self._owner: Final = owner
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _downloading_owners.discard(self._owner)
 
 
 class Create3DRequest(BaseModel):
@@ -87,6 +122,7 @@ class Create3DRequest(BaseModel):
 class _JobToken(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    aud: Literal["litellm.3d.generation"]
     id: str
     owner: str
     deployment: str
@@ -110,12 +146,22 @@ def _spend_attribution(auth: UserAPIKeyAuth) -> Mapping[str, object]:
 def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
     from litellm.proxy.proxy_server import master_key
 
-    if not isinstance(master_key, str) or not master_key:
+    encryption_secret: Final = get_salt_key()
+    if not isinstance(encryption_secret, str) or not all(
+        isinstance(key, str) and key.strip() for key in (master_key, encryption_secret)
+    ):
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
+    job_id_key: Final = (
+        derive_key_from_salt_key(_JOB_ID_KEY_LABEL, b"")
+        if fips_mode_active()
+        else HKDF(algorithm=SHA256(), length=32, salt=None, info=_JOB_ID_KEY_LABEL)
+        .derive(encryption_secret.encode())
+        .hex()
+    )
     owner: Final = auth.token if auth else None
     if not owner:
         raise HTTPException(status_code=403, detail="3D generation requires an authenticated proxy key")
-    return master_key, sha256(owner.encode()).hexdigest()
+    return job_id_key, sha256(owner.encode()).hexdigest()
 
 
 def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
@@ -123,20 +169,93 @@ def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
     try:
         if len(generation_id) > 8192:
             raise ValueError("Invalid ID length")
-        payload: Final = _JobToken.model_validate(
-            jwt.decode(generation_id, secret, algorithms=["HS256"], audience=_AUDIENCE)
-        )
-    except (jwt.InvalidTokenError, ValueError) as exc:
+        payload: Final = _JobToken.model_validate_json(decrypt_if_encrypted_with(generation_id, secret) or "")
+    except ValueError as exc:
         raise HTTPException(status_code=404, detail="3D generation not found") from exc
     if payload.owner != owner:
         raise HTTPException(status_code=404, detail="3D generation not found")
     return payload
 
 
+async def _healthy_deployment_ids(llm_router: "Router", job: _JobToken, data: Mapping[str, object]) -> frozenset[str]:
+    try:
+        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
+    except (BadRequestError, RouterRateLimitError):
+        return frozenset()
+    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
+    return frozenset(
+        deployment_id
+        for deployment_id in (Deployment.model_validate(candidate).model_info.id for candidate in candidates)
+        if deployment_id
+    )
+
+
+async def _serves_existing_jobs(
+    llm_router: "Router", job: _JobToken, active: Deployment, team_id: str | None, data: Mapping[str, object]
+) -> bool:
+    if job.deployment in await _healthy_deployment_ids(llm_router, job, data):
+        return True
+    open_to_team: Final = filter_reserved_deployments(
+        (active.model_dump(),), team_id, datetime.now(timezone.utc)
+    ).deployments
+    if llm_router.health().is_blocked(active) or not open_to_team:
+        return False
+    if not team_may_use_deployment(active.model_info.team_id, team_id):
+        return False
+    # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
+    return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
+
+
+def _without_token_limits(deployment: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the router's type
+    return {
+        key: {name: limit for name, limit in section.items() if name not in _TOKEN_LIMITS}
+        if (section := as_str_mapping(value)) is not None
+        else value
+        for key, value in deployment.items()
+        if key not in _TOKEN_LIMITS
+    }
+
+
 def _secret(value: str | None) -> str | None:
     if value and value.startswith("os.environ/"):
         return get_secret_str(value.removeprefix("os.environ/"))
     return value
+
+
+def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> float:
+    settings: Final = deployment.litellm_params
+    output_rate: Final = (
+        deployment.model_info.output_cost_per_token
+        if deployment.model_info.output_cost_per_token is not None
+        else settings.output_cost_per_token
+    )
+    resolved_rate: Final = generation_3d_output_rate(settings.model, output_rate)
+    if resolved_rate is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
+        )
+    if (params.extra_body or {}).keys() & {
+        "api_key",
+        "api_base",
+        "client",
+        "timeout",
+        "model",
+        "image",
+        "prompt",
+        "detail",
+        "output_format",
+    }:
+        raise HTTPException(status_code=400, detail="extra_body cannot override unified fields or provider credentials")
+    validate_3d_generation(
+        settings.model,
+        image=params.image,
+        prompt=params.prompt,
+        output_format=params.output_format,
+        detail=params.detail,
+        **(params.extra_body or {}),
+    )
+    return resolved_rate
 
 
 async def _run_3d(
@@ -164,21 +283,11 @@ async def _run_3d(
         if llm_router.health().is_blocked(deployment):
             raise HTTPException(status_code=503, detail="The 3D generation deployment is unavailable")
         settings: Final = deployment.litellm_params
-        if (params.extra_body or {}).keys() & {
-            "api_key",
-            "api_base",
-            "client",
-            "timeout",
-            "model",
-            "image",
-            "prompt",
-            "detail",
-            "output_format",
-        }:
-            raise HTTPException(
-                status_code=400, detail="extra_body cannot override unified fields or provider credentials"
-            )
+        output_rate: Final = _validated_output_rate(params, deployment)
         with llm_router.health().deployment_slot(selected, data):
+            await llm_router.async_routing_strategy_pre_call_checks(
+                deployment=_without_token_limits(selected), parent_otel_span=None
+            )
             response: Final = await acreate_3d_generation(
                 settings.model,
                 image=params.image,
@@ -192,17 +301,17 @@ async def _run_3d(
                 **(params.extra_body or {}),
             )
         job_token: Final = _JobToken(
+            aud=_AUDIENCE,
             id=response.id,
             owner=owner,
             deployment=deployment_id,
             model=params.model,
             attribution=_spend_attribution(auth),
-            output_rate=deployment.model_info.output_cost_per_token
-            if deployment.model_info.output_cost_per_token is not None
-            else settings.output_cost_per_token,
+            output_rate=output_rate,
         )
-        signed: Final = jwt.encode({**job_token.model_dump(), "aud": _AUDIENCE}, secret, algorithm="HS256")
-        return response.model_copy(update={"id": signed})
+        return response.model_copy(
+            update={"id": encrypt_value_helper(job_token.model_dump_json(), new_encryption_key=secret)}
+        )
     generation_id: Final = data.get("generation_id")
     if not isinstance(generation_id, str):
         raise HTTPException(status_code=404, detail="3D generation not found")
@@ -212,27 +321,21 @@ async def _run_3d(
     upstream: Final = Generation3DId.decode(job.id)
     if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
-    try:
-        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
-    except BadRequestError as exc:
-        raise HTTPException(status_code=404, detail="3D generation deployment not found") from exc
-    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
-    if not any(Deployment.model_validate(candidate).model_info.id == job.deployment for candidate in candidates):
+    if not await _serves_existing_jobs(llm_router, job, active, auth.team_id if auth else None, data):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
     match route:
         case "aget_3d_generation_content":
-            content: Final = await download_3d_generation(
-                job.id,
-                api_key=api_key,
-                api_base=api_base,
-                on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
-            )
-            return Response(
-                content=content,
-                media_type=_MEDIA_TYPES[upstream.output_format],
-                headers={"Content-Disposition": f'attachment; filename="model.{upstream.output_format}"'},
+            return _ModelDownload(
+                await download_3d_generation(
+                    job.id,
+                    api_key=api_key,
+                    api_base=api_base,
+                    on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+                ),
+                upstream.output_format,
+                owner,
             )
         case "aget_3d_generation":
             status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
@@ -338,7 +441,20 @@ async def get_generation(generation_id: str, request: Request, response: Respons
 @router.get("/{generation_id}/content", response_class=Response)
 async def get_generation_content(generation_id: str, request: Request, response: Response, auth: ProxyKey) -> object:
     """Download the model file of a completed 3D generation."""
-    return await _process_existing(generation_id, request, response, auth, "aget_3d_generation_content")
+    _, owner = _signature_context(auth)
+    if owner in _downloading_owners:
+        raise HTTPException(status_code=429, detail="This key already has a 3D download in progress")
+    if len(_downloading_owners) >= _MAX_DELIVERIES:
+        raise HTTPException(status_code=429, detail="Too many 3D downloads are in progress, retry shortly")
+    _downloading_owners.add(owner)
+    try:
+        download: Final = await _process_existing(generation_id, request, response, auth, "aget_3d_generation_content")
+    except BaseException:
+        _downloading_owners.discard(owner)
+        raise
+    if not isinstance(download, _ModelDownload):
+        _downloading_owners.discard(owner)
+    return download
 
 
 @router.delete("/{generation_id}", response_model=Generation3D)
