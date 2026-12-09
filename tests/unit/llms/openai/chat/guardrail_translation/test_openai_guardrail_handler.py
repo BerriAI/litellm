@@ -7,6 +7,7 @@ with guardrail transformations, including tool calls.
 
 import json
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from typing import Any, Final, Literal, Optional
 
 import pytest
@@ -1163,6 +1164,61 @@ class MockPassThroughGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         """Simply return inputs unchanged"""
         return inputs
+
+
+@pytest.mark.asyncio
+async def test_equal_guardrail_result_preserves_chat_request_payload() -> None:
+    class CopyingGuardrail(MockPassThroughGuardrail):
+        async def apply_guardrail(
+            self, inputs: GenericGuardrailAPIInputs, **kwargs: object
+        ) -> GenericGuardrailAPIInputs:
+            return deepcopy(inputs)
+
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "look up the weather", "cache_control": {"type": "ephemeral"}}],
+        }
+    ]
+    tools: Final = [
+        {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}, "strict": True}}
+    ]
+    data: Final[dict[str, object]] = {"messages": messages, "tools": tools}
+    original: Final = deepcopy(data)
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        data=data, guardrail_to_apply=CopyingGuardrail(guardrail_name="allow")
+    )
+
+    assert result is data
+    assert result["messages"] is messages
+    assert result["tools"] is tools
+    assert {key: value for key, value in result.items() if key != "metadata"} == original
+
+
+@pytest.mark.asyncio
+async def test_structured_chat_rewrite_preserves_unedited_message_and_content() -> None:
+    class RewritingGuardrail(MockPassThroughGuardrail):
+        async def apply_guardrail(
+            self, inputs: GenericGuardrailAPIInputs, **kwargs: object
+        ) -> GenericGuardrailAPIInputs:
+            rows: Final = inputs["structured_messages"]
+            rows[0] = {"role": "user", "content": "masked"}
+            return inputs
+
+    retained_content: Final = [{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}]
+    retained_message: Final = {"role": "assistant", "content": retained_content}
+    messages: Final = [{"role": "user", "content": "mask me"}, retained_message]
+    data: Final[dict[str, object]] = {"messages": messages}
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        data=data, guardrail_to_apply=RewritingGuardrail(guardrail_name="rewrite")
+    )
+
+    assert result["messages"] == [{"role": "user", "content": "masked"}, retained_message]
+    assert result["messages"][1] is retained_message
+    assert result["messages"][1]["content"] is retained_content
+    assert messages[0] == {"role": "user", "content": "mask me"}
 
 
 class TestOpenAIChatCompletionsHandlerStreamingOutput:

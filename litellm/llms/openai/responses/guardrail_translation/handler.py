@@ -71,6 +71,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    apply_guardrail_payload_patch,
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
@@ -1425,12 +1426,15 @@ class OpenAIResponsesHandler(BaseTranslation):
             return data
         if scoped_structured_messages:
             extracted.inputs["structured_messages"] = scoped_structured_messages
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=extracted.inputs,
-            request_data=data,
-            input_type="request",
-            logging_obj=litellm_logging_obj,
-        )
+        guardrailed_inputs: Final = (
+            await apply_guardrail_payload_patch(
+                guardrail_to_apply,
+                inputs=extracted.inputs,
+                request_data=data,
+                input_type="request",
+                logging_obj=litellm_logging_obj,
+            )
+        ).changes
         self._apply_guardrailed_tools_to_data(
             data,
             original_tools,
@@ -1443,17 +1447,18 @@ class OpenAIResponsesHandler(BaseTranslation):
             data,
             structured_messages or (),
             scoped_indices,
-            scoped_structured_messages,
             tuple((split, original) for split, original in split_rows if split is not original),
             guardrail_to_apply,
             guardrailed_inputs,
         )
         if written_back is not None:
-            data["input"] = list(written_back.input)
-            if written_back.instructions is None:
-                data.pop("instructions", None)
-            else:
-                data["instructions"] = written_back.instructions  # rebind-ok: data is an out-param
+            if not isinstance(input_data, list) or tuple(input_data) != written_back.input:
+                data["input"] = list(written_back.input)
+            if written_back.instructions != data.get("instructions"):
+                if written_back.instructions is None:
+                    data.pop("instructions", None)
+                else:
+                    data["instructions"] = written_back.instructions  # rebind-ok: data is an out-param
         else:
             await self._apply_guardrailed_texts(data, input_data, extracted, guardrail_to_apply, guardrailed_inputs)
             _write_back_history_tool_calls(
@@ -1550,13 +1555,12 @@ class OpenAIResponsesHandler(BaseTranslation):
         data: Mapping[str, object],
         structured_messages: Sequence[AllMessageValues],
         scoped_indices: Sequence[int],
-        scoped_structured_messages: Sequence[AllMessageValues] | None,
         split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]],
         guardrail_to_apply: "CustomGuardrail",
         guardrailed_inputs: GenericGuardrailAPIInputs,
     ) -> _RequestFields | None:
         returned: Final = guardrailed_inputs.get("structured_messages")
-        if returned is None or returned is scoped_structured_messages:
+        if returned is None:
             return None
         guardrailed: Final = _with_split_rows_restored(returned, split_rows)
         covers_full_request: Final = len(scoped_indices) == len(structured_messages) or (
@@ -1775,16 +1779,19 @@ class OpenAIResponsesHandler(BaseTranslation):
                 inputs["model"] = response_model
 
             pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=self._request_data_with_response(request_data, response, user_api_key_dict),
-                input_type="response",
-                logging_obj=litellm_logging_obj,
-            )
+            guardrailed_inputs: Final = (
+                await apply_guardrail_payload_patch(
+                    guardrail_to_apply,
+                    inputs=inputs,
+                    request_data=self._request_data_with_response(request_data, response, user_api_key_dict),
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                )
+            ).changes
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             post_guardrail_tool_calls: Final = _post_guardrail_tool_call_shapes(
-                returned_tool_calls=guardrailed_inputs.get("tool_calls"),
+                returned_tool_calls=guardrailed_inputs.get("tool_calls", tool_calls_to_check),
                 pre_guardrail_tool_calls=pre_guardrail_tool_calls,
                 guardrail_name=guardrail_to_apply.guardrail_name,
             )
@@ -2091,14 +2098,15 @@ class OpenAIResponsesHandler(BaseTranslation):
         rewrites: Final = MappingProxyType(
             dict(zip(distinct_texts, chain.from_iterable(guardrailed_batches), strict=True))
         )
-        await self._apply_guardrail_responses_to_output(
-            response=response,
-            responses=tuple(rewrites[text] for _, text in reasoning_texts),
-            task_mappings=tuple(position for position, _ in reasoning_texts),
-        )
-        return MappingProxyType(
+        changed: Final = MappingProxyType(
             {position: rewrites[text] for position, text in reasoning_texts if rewrites[text] != text}
         )
+        await self._apply_guardrail_responses_to_output(
+            response=response,
+            responses=tuple(changed.values()),
+            task_mappings=tuple(changed),
+        )
+        return changed
 
     async def _apply_guardrail_to_reasoning_outside_envelope(
         self,

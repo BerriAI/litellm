@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from itertools import chain
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Final,
     Literal,
+    NamedTuple,
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
@@ -21,9 +24,64 @@ from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUs
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 from litellm.types.responses.main import hosted_web_tool_call, web_search_call_tool_id, with_hosted_web_tool_arguments
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+if TYPE_CHECKING:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _SCANNED_HOSTED_SEARCH_TOOL_ID_PREFIXES: Final = (ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, GEMINI_SEARCH_TOOL_ID_PREFIX)
+
+
+class GuardrailPayloadResult(NamedTuple):
+    returned: GenericGuardrailAPIInputs
+    changes: GenericGuardrailAPIInputs
+
+
+def _reuse_unchanged_payload(original: object, rewritten: object) -> object:
+    if original == rewritten:
+        return original
+    original_fields: Final = _dict_or_none(original)
+    rewritten_fields: Final = _dict_or_none(rewritten)
+    if original_fields is not None and rewritten_fields is not None:
+        return {
+            key: _reuse_unchanged_payload(original_fields[key], value) if key in original_fields else value
+            for key, value in rewritten_fields.items()
+        }
+    original_items: Final = _list_or_none(original)
+    rewritten_items: Final = _list_or_none(rewritten)
+    if original_items is not None and rewritten_items is not None and len(original_items) == len(rewritten_items):
+        return [
+            _reuse_unchanged_payload(before, after)
+            for before, after in zip(original_items, rewritten_items, strict=True)
+        ]
+    return rewritten
+
+
+async def apply_guardrail_payload_patch(
+    guardrail: CustomGuardrail,
+    *,
+    inputs: GenericGuardrailAPIInputs,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its audit metadata here
+    input_type: Literal["request", "response"],
+    logging_obj: Logging | None,
+) -> GuardrailPayloadResult:
+    result: Final = await guardrail.apply_guardrail(
+        inputs=deepcopy(inputs),
+        request_data=request_data,
+        input_type=input_type,
+        logging_obj=logging_obj,
+    )
+    changes: Final = cast(  # cast-ok: a subset of an optional-key TypedDict keeps its field types
+        GenericGuardrailAPIInputs,
+        {
+            key: _reuse_unchanged_payload(inputs.get(key), value)
+            for key, value in result.items()
+            if key not in inputs or value != inputs.get(key)
+        },
+    )
+    return GuardrailPayloadResult(result, changes)
 
 
 def _dict_or_none(value: object) -> Mapping[object, object] | None:

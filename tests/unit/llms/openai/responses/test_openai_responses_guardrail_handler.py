@@ -2232,6 +2232,35 @@ class MockRecordingGuardrail(MockPassThroughGuardrail):
         return inputs
 
 
+@pytest.mark.asyncio
+async def test_equal_guardrail_result_preserves_responses_request_payload() -> None:
+    class CopyingGuardrail(MockPassThroughGuardrail):
+        async def apply_guardrail(
+            self, inputs: GenericGuardrailAPIInputs, **kwargs: object
+        ) -> GenericGuardrailAPIInputs:
+            return copy.deepcopy(inputs)
+
+    items: Final = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "look up the weather", "cache_control": {"type": "ephemeral"}}],
+        }
+    ]
+    tools: Final = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": True}]
+    data: Final[dict[str, object]] = {"input": items, "tools": tools}
+    original: Final = copy.deepcopy(data)
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(
+        data=data, guardrail_to_apply=CopyingGuardrail(guardrail_name="allow")
+    )
+
+    assert result is data
+    assert result["input"] is items
+    assert result["tools"] is tools
+    assert {key: value for key, value in result.items() if key != "metadata"} == original
+
+
 class TestOpenAIResponsesHandlerStreamingOutputProcessing:
     """Test streaming output processing functionality"""
 

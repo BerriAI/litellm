@@ -45,6 +45,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    apply_guardrail_payload_patch,
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
@@ -211,13 +212,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if model:
                 inputs["model"] = model
 
-            original_structured_messages: Final = inputs.get("structured_messages")
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
-            )
+            guardrailed_inputs: Final = (
+                await apply_guardrail_payload_patch(
+                    guardrail_to_apply,
+                    inputs=inputs,
+                    request_data=data,
+                    input_type="request",
+                    logging_obj=litellm_logging_obj,
+                )
+            ).changes
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             returned_tool_calls: Final = guardrailed_inputs.get("tool_calls")
@@ -235,10 +238,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             guardrailed_structured_messages: Final = guardrailed_inputs.get("structured_messages")
-            if (
-                guardrailed_structured_messages is not None
-                and guardrailed_structured_messages is not original_structured_messages
-            ):
+            if guardrailed_structured_messages is not None:
                 data["messages"] = (
                     guardrailed_structured_messages
                     if guardrail_to_apply.structured_messages_cover_full_request()
@@ -466,7 +466,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 if message_tool_calls is not None and isinstance(message_tool_calls, list):
                     if tool_call_idx < len(message_tool_calls):
                         # Replace the tool call with the guardrailed version
-                        message_tool_calls[tool_call_idx] = guardrailed_tool_call
+                        if message_tool_calls[tool_call_idx] != guardrailed_tool_call:
+                            message_tool_calls[tool_call_idx] = guardrailed_tool_call
 
     @staticmethod
     def _apply_guardrail_responses_to_input_server_tool_calls(
@@ -567,12 +568,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if hasattr(response, "model") and response.model:
                 inputs["model"] = response.model
 
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=request_data,
-                input_type="response",
-                logging_obj=litellm_logging_obj,
-            )
+            guardrailed_inputs: Final = (
+                await apply_guardrail_payload_patch(
+                    guardrail_to_apply,
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                )
+            ).changes
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             returned_tool_calls: Final = guardrailed_inputs.get("tool_calls")
@@ -592,7 +596,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             # Step 4: Apply guardrailed tool calls back to response
-            if guardrailed_tool_calls:
+            if guardrailed_tool_calls and guardrailed_tool_calls != tool_calls_with_server_calls:
                 await self._apply_guardrail_responses_to_output_tool_calls(
                     response=response,
                     tool_calls=guardrailed_tool_calls,

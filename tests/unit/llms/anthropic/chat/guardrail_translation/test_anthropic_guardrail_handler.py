@@ -3707,7 +3707,11 @@ class TestToolsTheGuardrailLeftAloneReachTheProviderAsSent:
         ids=["same-tools-handed-back", "equal-copy-handed-back"],
     )
     async def test_unchanged_tools_are_not_rewritten(self, guardrail: CustomGuardrail) -> None:
-        assert await self._tools_after(guardrail) == self._sent_tools_in_provider_order()
+        sent: Final = self._sent_tools()
+        original: Final = deepcopy(sent)
+        result: Final = await self._tools_after(guardrail, sent)
+        assert result is sent
+        assert result == original
 
     @pytest.mark.parametrize("in_place", [True, False], ids=["edited-in-place", "edited-on-a-copy"])
     async def test_only_the_tool_the_guardrail_changed_is_rewritten(self, in_place: bool) -> None:
