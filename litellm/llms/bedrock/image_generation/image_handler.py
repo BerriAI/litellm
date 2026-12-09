@@ -51,9 +51,7 @@ class BedrockImagePreparedRequest(LiteLLMBaseModel):
 
 
 BedrockImageConfigClass = (
-    type[AmazonTitanImageGenerationConfig]
-    | type[AmazonStability3Config]
-    | type[AmazonStabilityConfig]
+    type[AmazonTitanImageGenerationConfig] | type[AmazonStability3Config] | type[AmazonStabilityConfig]
 )
 
 
