@@ -6040,12 +6040,12 @@ class _Driver:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
             deployment, call, _ = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
-            enforce_total_timeout_scope(call.kwargs)
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
             if _total_timeout_spent():
                 return _total_timeout_error(self)
+            enforce_total_timeout_scope(call.kwargs)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
