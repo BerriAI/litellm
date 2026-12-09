@@ -199,6 +199,7 @@ class SQLiteChatStore(_Store):
     async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
         def transaction() -> _State | None:
             with closing(self._connect()) as connection, connection:
+                connection.execute("PRAGMA secure_delete = ON")
                 self._initialize(connection)
                 connection.execute("BEGIN IMMEDIATE")
                 state: Final = mutate(self._load(connection, owner, chat_id))

@@ -79,6 +79,30 @@ class TestSQLiteStore(ChatStoreConformance):
     def store(self, tmp_path: Path) -> ChatStore:
         return SQLiteChatStore(tmp_path / "chats.db")
 
+    async def test_delete_overwrites_transcript_content(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        path = tmp_path / "chats.db"
+        connect = sqlite3.connect
+
+        def connect_with_secure_delete_disabled(db: Path) -> sqlite3.Connection:
+            connection = connect(db)
+            connection.execute("PRAGMA secure_delete = OFF")
+            return connection
+
+        monkeypatch.setattr(sqlite3, "connect", connect_with_secure_delete_disabled)
+        store = SQLiteChatStore(path)
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        request = TurnRequest(message_id="prompt", text="Distinct transcript content")
+        reservation = await store.begin_turn("owner", chat.id, request=request)
+        assistant = Message(id="answer", role="assistant", parts=(TextPart(text="Hi"),))
+        await store.commit_turn(
+            "owner", chat.id, reservation=reservation, turn=StoredTurn(status="complete", assistant=assistant)
+        )
+        assert request.text.encode() in path.read_bytes()
+
+        await store.delete_chat("owner", chat.id)
+
+        assert request.text.encode() not in path.read_bytes()
+
     async def test_listing_does_not_deserialize_the_transcript(self, tmp_path: Path) -> None:
         path = tmp_path / "chats.db"
         store = SQLiteChatStore(path)
