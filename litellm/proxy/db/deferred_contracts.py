@@ -35,8 +35,7 @@ from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
-    from prisma import Prisma
-
+    from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
 
 CONTRACT_ADVISORY_LOCK_KEY: Final = 7_265_114_001
@@ -170,7 +169,7 @@ class DeferredContracts:
         return False
 
 
-async def _apply_if_settled(transaction: Prisma, step: ContractStep) -> bool:
+async def _apply_if_settled(transaction: PrismaTransaction, step: ContractStep) -> bool:
     quiet: Final = quiet_seconds()
     census: Final = _CENSUS_ROWS.validate_python(
         await transaction.query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
