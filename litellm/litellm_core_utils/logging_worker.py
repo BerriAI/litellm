@@ -10,7 +10,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Final, TypeVar
 
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -65,8 +65,8 @@ class LoggingTask(TypedDict):
 
     coroutine: Coroutine[object, None, object]
     context: contextvars.Context
-    retry: NotRequired[Callable[[], Coroutine[object, None, object]]]
-    timeouts: NotRequired[int]
+    retry: ReadOnly[NotRequired[Callable[[], Coroutine[object, None, object]]]]
+    timeouts: ReadOnly[NotRequired[int]]
 
 
 class LoggingWorker:
@@ -97,6 +97,7 @@ class LoggingWorker:
         self._overflow_tasks: set[asyncio.Task[None]] = set()  # mutable-ok: done callbacks discard refs
         self._pending_enqueues: dict[int, LoggingTask] = {}  # mutable-ok: retries and shutdown share callback ownership
         self._retry_sleep = retry_sleep
+        self._timeout_retry_timers: set[asyncio.TimerHandle] = set()  # mutable-ok: shutdown cancels waiting retries
         self._dequeued_tasks: dict[int, LoggingTask] = {}  # mutable-ok: refs so flush can rescue never-started tasks
         self._sem: asyncio.Semaphore | None = None
         self._bound_loop: asyncio.AbstractEventLoop | None = None
@@ -247,10 +248,13 @@ class LoggingWorker:
         if retry is None or timeouts > LOGGING_WORKER_MAX_TIMEOUT_RETRIES:
             return
         context: Final = task["context"]
-        asyncio.get_running_loop().call_later(
-            self.timeout * timeouts,
-            lambda: self._enqueue_task(LoggingTask(coroutine=retry(), context=context, retry=retry, timeouts=timeouts)),
-        )
+
+        def enqueue_retry() -> None:
+            self._timeout_retry_timers.discard(timer)
+            self._enqueue_task(LoggingTask(coroutine=retry(), context=context, retry=retry, timeouts=timeouts))
+
+        timer: Final = asyncio.get_running_loop().call_later(self.timeout * timeouts, enqueue_retry)
+        self._timeout_retry_timers.add(timer)
 
     def _record_callback_timeout(self, coroutine: Coroutine[object, None, object]) -> None:
         """Count a callback timeout and arm a debounced summary, so a burst of timeouts
@@ -489,11 +493,12 @@ class LoggingWorker:
         if self._queue is None:
             return
 
+        callback_task: Final = self._create_callback_task(task)
         try:
-            await asyncio.wait_for(
-                self._create_callback_task(task),
-                timeout=self.timeout,
-            )
+            await asyncio.wait_for(callback_task, timeout=self.timeout)
+        except asyncio.TimeoutError:
+            if callback_task.cancelled():
+                self._retry_timed_out(task)
         except Exception:
             # Suppress errors during processing to ensure we keep going
             pass
@@ -531,6 +536,9 @@ class LoggingWorker:
         self._emit_timeout_summary()
 
         if discard_pending:
+            for timer in self._timeout_retry_timers:
+                timer.cancel()
+            self._timeout_retry_timers.clear()
             rejected: Final = tuple(self._pending_enqueues.values())
             self._pending_enqueues.clear()
             for task in rejected:

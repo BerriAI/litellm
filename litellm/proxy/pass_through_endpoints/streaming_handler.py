@@ -492,7 +492,7 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None = None,
-    ) -> Coroutine[None, None, None]:
+    ) -> Coroutine[None, object, None]:
         """The stream's success log. An Anthropic one the LoggingWorker cancels at its timeout is logged again from
         the collected chunks, and `dispatch_success_handlers` keeps a stream to one success log."""
         log: Final = functools.partial(
@@ -514,7 +514,7 @@ class PassThroughStreamingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         passthrough_success_handler_obj: PassThroughEndpointLogging,
         url_route: str,
-        request_body: dict[str, object],
+        request_body: dict[str, object],  # mutable-ok: the per-provider handlers it is passed to take a dict
         endpoint_type: EndpointType,
         start_time: datetime,
         raw_bytes: Sequence[bytes],

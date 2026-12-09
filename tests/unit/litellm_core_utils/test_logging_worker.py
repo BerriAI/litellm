@@ -1134,6 +1134,37 @@ async def test_callback_that_always_times_out_stops_being_retried() -> None:
 
 
 @pytest.mark.asyncio
+async def test_callback_cancelled_at_the_timeout_while_a_full_queue_is_cleared_is_retried() -> None:
+    worker: Final = LoggingWorker(timeout=0.05)
+    callback: Final = _SlowAttempts(slow=1)
+    worker._ensure_queue()
+    try:
+        worker.enqueue(retry_on_timeout(callback.attempt(), callback.attempt))
+        await worker._aggressively_clear_queue_async()
+        worker.start()
+        assert worker._queue is not None
+        await asyncio.wait_for(callback.started_at_least(2), timeout=5)
+        await asyncio.wait_for(worker._queue.join(), timeout=5)
+        assert (callback.started, callback.finished) == (2, 1)
+    finally:
+        await worker.stop(discard_pending=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_that_discards_pending_work_drops_a_retry_still_waiting() -> None:
+    worker: Final = LoggingWorker(timeout=0.05)
+    callback: Final = _SlowAttempts(slow=1)
+    worker.start()
+    worker.enqueue(retry_on_timeout(callback.attempt(), callback.attempt))
+    assert worker._queue is not None
+    await asyncio.wait_for(callback.started_at_least(1), timeout=5)
+    await asyncio.wait_for(worker._queue.join(), timeout=5)
+    await worker.stop(discard_pending=True)
+    await asyncio.sleep(worker.timeout * 3)
+    assert (callback.started, worker.pending_count) == (1, 0)
+
+
+@pytest.mark.asyncio
 async def test_callback_without_a_retry_is_not_rerun_after_a_timeout() -> None:
     worker: Final = LoggingWorker(timeout=0.02)
     callback: Final = _SlowAttempts(slow=1)
