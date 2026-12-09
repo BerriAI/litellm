@@ -10,7 +10,8 @@ import { chooseSelectOption, renderWithProviders as render } from "../../../../.
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn() },
   createAgentCall: vi.fn(),
-  getProxyBaseUrl: vi.fn(() => "http://gw.test:4000/"),
+  getProxyBaseUrl: () => "http://admin.test:4000/",
+  getGatewayBaseUrl: () => "http://gw.test:4000/",
   getAgentCreateMetadata: vi.fn(),
   getAgentsList: vi.fn(),
   keyCreateForAgentCall: vi.fn(),
@@ -639,6 +640,7 @@ describe("AddAgentForm submit payload", () => {
       null,
     );
     expect(await screen.findByText("Agent Created!")).toBeInTheDocument();
+    expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
     expect(within(screen.getByText("Agent Created!").parentElement!).getByText("created-agent")).toBeInTheDocument();
   });
   it("blocks creation after clearing the existing key and assigns the reselected key", async () => {

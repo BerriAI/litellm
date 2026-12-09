@@ -212,6 +212,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
 )
+from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.tool_fields import (
     BRIDGED_TOOL_NAMES_KWARG,
@@ -252,6 +253,7 @@ from litellm.types.llms.vertex_ai import GenerateContentResponseBody, UsageMetad
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse, get_rerank_usage
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReserver
 from litellm.types.router import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -1003,6 +1005,38 @@ async def _run_callbacks(
             _ = await started
 
 
+async def _deliver_attempt_ended(
+    callbacks: Sequence[object],
+    kwargs: object,
+    binding: LegacyBinding,
+    include_v2: bool,
+    owner: "Logging",
+    args: HookArgs,
+) -> None:
+    if not settles_socket_turn():
+        await _run_callbacks(
+            Hook.attempt_ended, callbacks, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        return
+    reservers: Final = tuple(callback for callback in callbacks if isinstance(callback, ResponsesWsTurnTokenReserver))
+    try:
+        await _run_callbacks(
+            Hook.attempt_ended, reservers, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        await flush_post_call_redis_batches()
+    finally:
+        socket_turn_settled()
+    await _run_callbacks(
+        Hook.attempt_ended,
+        tuple(callback for callback in callbacks if not isinstance(callback, ResponsesWsTurnTokenReserver)),
+        kwargs,
+        binding,
+        include_v2=include_v2,
+        owner=owner,
+        args=args,
+    )
+
+
 @dataclass(slots=True, eq=False)
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
@@ -1106,6 +1140,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
@@ -2896,11 +2931,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     optional_params=self.optional_params,
                     model=model_value,
                 ),
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                    model=model_value,
-                ),
+                "region_name": self.region_for_cost(cost_custom_llm_provider, model_value),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -3082,11 +3113,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         diagnostic: Final = (
@@ -3148,11 +3175,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=custom_pricing,
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         if pricing is None:
@@ -3175,6 +3198,17 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+            model=model,
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
         if not custom_pricing:
@@ -5510,14 +5544,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self.mark_logging_complete(event_type="async_success")
 
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             delivery_callbacks,
             self.model_call_details,
             functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
-            include_v2=include_v2,
-            owner=self,
-            args=HookArgs(
+            include_v2,
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 result=result,
                 start_time=start_time,
@@ -6241,8 +6274,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self._stash_failure_logged = True
         self.mark_logging_complete(event_type="async_failure")
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             callbacks,
             self.model_call_details,
             functools.partial(
@@ -6250,9 +6282,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
             ),
-            include_v2=self.claim_v2_failure(True),
-            owner=self,
-            args=HookArgs(
+            self.claim_v2_failure(True),
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 start_time=start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time=end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper

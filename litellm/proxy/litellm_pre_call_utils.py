@@ -41,6 +41,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
@@ -100,7 +101,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -689,7 +690,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     "_agentic_loop_depth",
     "max_agentic_loops",
-    "agent_actor_chain",
+    *PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 
 
@@ -1663,10 +1664,11 @@ def _dynamically_disabled_backends(
     """The callbacks this request turned off, read the way dispatch reads them.
 
     Same sources, precedence, and premium gate ``EnterpriseCallbackControls`` applies
-    before it skips a callback: the ``x-litellm-disable-callbacks`` header wins over the
-    key's stored list, team settings are not a source, and a non-premium proxy honours
-    neither. A destination has to agree with that decision, or a backend the key turned
-    off would still be exported to, now through the fan-out instead of the callback.
+    before it skips a callback: the ``x-litellm-disable-callbacks`` header adds to the
+    key's stored list and can never re-enable what the key turned off, team settings are
+    not a source, and a non-premium proxy honours neither. A destination has to agree with
+    that decision, or a backend the key turned off would still be exported to, now through
+    the fan-out instead of the callback.
     """
     from litellm.proxy.proxy_server import premium_user
 
@@ -1675,13 +1677,14 @@ def _dynamically_disabled_backends(
     header: Final = (request_headers if request_headers is not None else _NO_REQUEST_HEADERS).get(
         X_LITELLM_DISABLE_CALLBACKS
     )
-    if header is not None:
-        return frozenset(name.strip().lower() for name in header.split(","))
+    from_header: Final = (
+        frozenset(name.strip().lower() for name in header.split(",")) if header is not None else frozenset[str]()
+    )
     metadata: Final = user_api_key_dict.metadata
     disabled: Final = metadata.get("litellm_disabled_callbacks") if metadata else None
     if not isinstance(disabled, list):
-        return frozenset()
-    return frozenset(name.lower() for name in disabled if isinstance(name, str))
+        return from_header
+    return from_header | frozenset(name.strip().lower() for name in disabled if isinstance(name, str))
 
 
 def bind_v2_request_scope(
@@ -2506,6 +2509,24 @@ class LiteLLMProxyRequestSetup:
         )
 
     @staticmethod
+    def proxy_stamped_agent_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+        managed_context: Final = user_api_key_dict.managed_agent_context
+        return MappingProxyType(
+            {
+                "actor_agent_id": user_api_key_dict.agent_id,
+                "target_agent_id": user_api_key_dict.invoked_agent_id,
+                "billing_agent_id": user_api_key_dict.agent_id or user_api_key_dict.invoked_agent_id,
+                "agent_execution_mode": managed_context.mode if managed_context else None,
+                "verified_human_user_id": managed_context.user_id if managed_context else None,
+                **(
+                    {"agent_actor_chain": ",".join(managed_context.actor_chain)}
+                    if managed_context and managed_context.actor_chain
+                    else {}
+                ),
+            }
+        )
+
+    @staticmethod
     def add_user_api_key_auth_to_request_metadata(
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2536,23 +2557,7 @@ class LiteLLMProxyRequestSetup:
         _existing_agent_id: Final = data[_metadata_variable_name].get("agent_id")
         _resolved_agent_id: Final = _key_agent_id or _existing_agent_id
         data[_metadata_variable_name]["agent_id"] = user_api_key_dict.invoked_agent_id or _resolved_agent_id
-        managed_context: Final = user_api_key_dict.managed_agent_context
-        data[_metadata_variable_name].update(
-            MappingProxyType(
-                {
-                    "actor_agent_id": user_api_key_dict.agent_id,
-                    "target_agent_id": user_api_key_dict.invoked_agent_id,
-                    "billing_agent_id": user_api_key_dict.agent_id or user_api_key_dict.invoked_agent_id,
-                    "agent_execution_mode": managed_context.mode if managed_context else None,
-                    "verified_human_user_id": managed_context.user_id if managed_context else None,
-                    **(
-                        {"agent_actor_chain": ",".join(managed_context.actor_chain)}
-                        if managed_context and managed_context.actor_chain
-                        else {}
-                    ),
-                }
-            )
-        )
+        data[_metadata_variable_name].update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))
 
         data[_metadata_variable_name]["user_api_end_user_max_budget"] = getattr(
             user_api_key_dict, "end_user_max_budget", None
@@ -2875,8 +2880,8 @@ class LiteLLMProxyRequestSetup:
             raise
         if not mapped:
             return
-        client_metadata: Final[object] = request_data.get("metadata")
         _detach_auth_metadata_from_client_body(request, request_data)
+        client_metadata: Final[object] = request_data.get("metadata")
         budgeted_tags: Final = tuple(tag for tag, require_budget in mapped if require_budget)
         unbudgeted_tag: Final = (
             await _unbudgeted_mapped_tag(budgeted_tags, prisma_client, user_api_key_cache) if budgeted_tags else None
@@ -3635,13 +3640,6 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
-    tool: Final = ai_tool_id(user_agent)
-    current_tags: Final = trusted_metadata.get("tags")
-    if tool is not None:
-        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
-            tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
-        )
 
     data.update(
         {

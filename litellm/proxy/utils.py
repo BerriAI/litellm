@@ -58,6 +58,7 @@ from typing_extensions import Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
+    CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_MODEL_CREATED_AT_TIME,
     FILE_USAGE_MAX_TRACKED_COUNTERS,
     IMAGE_CALL_TYPES,
@@ -164,6 +165,7 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
 )
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
     merged_guardrail_entries,
@@ -2201,6 +2203,7 @@ def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call
             ("trace_user_id", authenticated),
             ("trace_id", authenticated),
             ("trace_name", authenticated),
+            (CALLER_SESSION_ID_METADATA_KEY, authenticated),
             ("standard_logging_guardrail_information", past_pre_call),
         )
         if logged
@@ -3865,6 +3868,7 @@ class ProxyLogging:
         self,
         request_metadata: Mapping[str, object],
         event_type: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+        server_guardrails: tuple[str, ...] = (),
     ) -> bool:
         """
         Whether anything configured would inspect the content of a request carrying this metadata.
@@ -3877,7 +3881,9 @@ class ProxyLogging:
         hook to consult, but it judges the payload the same way, so a proxy configured only with
         one of those still has something to say about every record.
         """
-        return self.request_has_pre_call_guardrails({"metadata": dict(request_metadata)}, event_type)
+        return self.request_has_pre_call_guardrails(
+            {"metadata": dict(request_metadata), MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}, event_type
+        )
 
     def request_has_pre_call_guardrails(
         self,
