@@ -312,9 +312,6 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         self.max_tool_call_rounds: int = MAX_MCP_TOOL_CALL_ROUNDS if configured_rounds is None else configured_rounds
         self.should_auto_execute = self._should_auto_execute_tools()
 
-        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
-        self._generated_reasoning_chars = 0
-
         # Streaming state management
         self.phase = "initial_response"  # initial_response -> mcp_discovery -> (continue_initial_response <-> tool_execution) -> finished
         self.finished = False
@@ -487,6 +484,10 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         round_billing: Final[object] = getattr(self, "_round_billing", None)
         if isinstance(round_billing, StreamedRoundBilling):
             round_billing.release_abandoned()
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
+            self.base_iterator.record_relayed_reasoning(reasoning)
 
     def _bill_rounds_on_one_row(self) -> StreamedRoundBilling | None:
         if not self.should_auto_execute:

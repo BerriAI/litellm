@@ -10,11 +10,12 @@ import json
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Annotated, Final, Literal
+from unittest.mock import Mock
 
 import anyio
 import httpx
@@ -39,6 +40,7 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
+from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
 from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
 
 
@@ -1535,15 +1537,30 @@ class _ProviderStreamThatHangsAfterAWholeReasoningItem(httpx.AsyncByteStream):
         await asyncio.Event().wait()
 
 
+async def _relayed(stream: ResponsesAPIStreamingIterator) -> AsyncGenerator[object, None]:
+    async for event in stream:
+        yield event
+
+
+@pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
 @pytest.mark.asyncio
-async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_client_received() -> None:
-    upstream: Final = ResponsesAPIStreamingIterator(
+async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_client_received(
+    model_has_router_fallbacks: bool,
+) -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
         response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
         model="gpt-5.4-nano",
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
         logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
         request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
         custom_llm_provider="openai",
+    )
+    upstream: Final = (
+        FallbackResponsesStreamWrapper(
+            async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
+        )
+        if model_has_router_fallbacks
+        else provider_stream
     )
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
     await _read_until_blocks_close(sse, 1)

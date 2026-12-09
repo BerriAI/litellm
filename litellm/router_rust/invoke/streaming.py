@@ -2260,8 +2260,6 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._failure_handled = False
         self._yielded_first_chunk = False
         self._generated_content = ""
-        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
-        self._generated_reasoning_chars = 0
         self._completed_response_cached = False
         self._completed_response_logged = False
         self._completed_response_cache_hit = None
@@ -2279,6 +2277,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._hidden_params = {**prepared[0], "additional_headers": prepared[1]}
         self.fallback_headers_adopted = True
         return prepared
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_reasoning(reasoning)
 
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
