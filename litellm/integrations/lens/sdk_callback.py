@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.integrations.lens.collection import message_capture, saved_collection
+from litellm.integrations.lens.collection import message_capture, saved_collection, without_quoted_content
 from litellm.integrations.lens.policy import (
     LensLoggingPolicy,
     lens_export_allowed,
@@ -29,11 +29,15 @@ from litellm.integrations.otel.model.metadata import caller_session_id, caller_t
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.utils import LLMResponseTypes
+from litellm.types.utils import LLMResponseTypes, StandardLoggingPayloadErrorInformation
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
     from opentelemetry.trace import Span
+
+    from litellm.integrations.opentelemetry import (
+        _FailureKwargsView,  # pyright: ignore[reportPrivateUsage]  # the override names the base parameter type
+    )
 
 
 _IDENTITY: Final = MappingProxyType(
@@ -102,6 +106,20 @@ class LensLogger(OpenTelemetry):
             return super()._resolve_capture_mode()
         return CAPTURE_MODE_SPAN_AND_EVENT if capture else CAPTURE_MODE_NO_CONTENT
 
+    def _record_exception_on_span(self, span: Span, kwargs: _FailureKwargsView) -> str | None:
+        """With message capture off a gateway trace keeps an error's class, status code, and provider, and leaves out
+        the text that can quote the request: the message, the stack trace, and the exception itself."""
+        if not self.sends_as_gateway or self._resolve_capture_mode() != CAPTURE_MODE_NO_CONTENT:
+            return super()._record_exception_on_span(span, kwargs)
+        payload: Final = kwargs.get("standard_logging_object") or {}
+        information: Final = payload.get("error_information") or {}
+        named: Final = StandardLoggingPayloadErrorInformation(
+            error_code=information.get("error_code"),
+            error_class=information.get("error_class"),
+            llm_provider=information.get("llm_provider"),
+        )
+        return super()._record_exception_on_span(span, {"standard_logging_object": {"error_information": named}})
+
     def _maybe_log_raw_request(
         self,
         kwargs: Mapping[str, object],
@@ -124,11 +142,18 @@ class LensLogger(OpenTelemetry):
             super()._create_guardrail_span(kwargs, context)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
 
     def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
-        super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
-        if not self.sends_as_gateway or litellm.redact_user_api_key_info:
-            return
+        """With message capture off a gateway trace also leaves out the request metadata that quotes the conversation."""
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
         metadata: Final = as_str_mapping(payload.get("metadata")) or {}
+        unquoted: Final = self.sends_as_gateway and self._resolve_capture_mode() == CAPTURE_MODE_NO_CONTENT
+        shown: Final = (
+            {**kwargs, "standard_logging_object": {**payload, "metadata": without_quoted_content(metadata)}}
+            if unquoted and payload
+            else kwargs
+        )
+        super().set_attributes(span, shown, response_obj)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
+        if not self.sends_as_gateway or litellm.redact_user_api_key_info:
+            return
         for attribute, field in _IDENTITY.items():
             if isinstance(value := metadata.get(field), str) and value:
                 span.set_attribute(attribute, value)

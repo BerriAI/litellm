@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cache
 from io import BytesIO
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -18,6 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload, SpendLogRecord
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.collection import quotes_content, without_quoted_content
 from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
 
 if TYPE_CHECKING:
@@ -31,12 +31,6 @@ SHUTDOWN_SECONDS: Final = 3.0
 _PAYLOAD: Final = TypeAdapter(SpendLogPayload)
 _EXPORTED_FIELDS: Final = frozenset(SpendLogPayload.__annotations__) - {"messages", "response"}
 _METADATA: Final = TypeAdapter(dict[str, object])
-_CONTENT_METADATA: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {
-        "mcp_tool_call_metadata": frozenset(("arguments", "result")),
-        "vector_store_request_metadata": frozenset(("query", "vector_store_search_response")),
-    }
-)
 
 
 class ExportFailure(Enum):
@@ -115,26 +109,13 @@ def _record(raw: object, kwargs: Mapping[str, object]) -> SpendLogRecord | Expor
     return spend_log_row_from_payload(payload, kwargs)
 
 
-def _without_fields(value: object, fields: frozenset[str]) -> object:
-    return {key: item for key, item in value.items() if key not in fields} if _is_mapping(value) else value
-
-
-def _entries_without_fields(value: object, fields: frozenset[str]) -> object:
-    if _is_sequence(value):
-        return [_without_fields(entry, fields) for entry in value]
-    return _without_fields(value, fields)
-
-
 def _without_content(row: Mapping[str, object]) -> Mapping[str, object]:
-    """The same record without what can quote the conversation: the provider's error text and the arguments, results,
-    and searches of tool calls."""
+    """The same record without what can quote the conversation: the provider's error text, prompt template inputs,
+    and the arguments, results, and searches of tool calls."""
     metadata: Final = row.get("metadata")
-    if not isinstance(metadata, str) or not any(name in metadata for name in _CONTENT_METADATA):
+    if not isinstance(metadata, str) or not quotes_content(metadata):
         return {**row, "error_str": ""}
-    kept: Final = {
-        key: _entries_without_fields(value, _CONTENT_METADATA[key]) if key in _CONTENT_METADATA else value
-        for key, value in _METADATA.validate_json(metadata).items()
-    }
+    kept: Final = without_quoted_content(_METADATA.validate_json(metadata))
     return {**row, "error_str": "", "metadata": json.dumps(kept)}
 
 

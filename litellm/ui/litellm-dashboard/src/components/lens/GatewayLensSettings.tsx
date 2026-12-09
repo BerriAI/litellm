@@ -165,7 +165,7 @@ function AdminSettings({ userId, accessToken }: { userId: string; accessToken: s
               ))}
             </RadioGroup>
           </section>
-          <CollectionRules />
+          <CollectionRules managed={settings.mode != null} />
         </div>
       </PageTabsContent>
       <PageTabsContent value="privacy">

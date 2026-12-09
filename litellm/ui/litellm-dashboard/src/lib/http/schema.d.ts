@@ -9804,7 +9804,7 @@ export interface paths {
         get: operations["read_collection_lens_collection_get"];
         /**
          * Set Collection
-         * @description Choose who is collected by default: everyone, only the scopes with a rule turned on, or nobody.
+         * @description Choose who is collected by default: everyone, only the scopes turned on, or nobody.
          */
         put: operations["set_collection_lens_collection_put"];
         post?: never;
@@ -9843,7 +9843,8 @@ export interface paths {
         };
         /**
          * My Collection
-         * @description Whether the signed-in dashboard user's own requests are collected, and which setting decides it.
+         * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
+         *     may change the Lens switch on a key.
          */
         get: operations["my_collection_lens_collection_me_get"];
         put?: never;
@@ -9863,8 +9864,8 @@ export interface paths {
         };
         /**
          * Collection Rules
-         * @description An administrator sees every saved rule, or one key, user, team, or organization by id. Anyone else sees their
-         *     own virtual keys.
+         * @description An administrator sees every key, team, user, and organization that has its own setting, or one of them by
+         *     kind and id. Anyone else sees their own virtual keys, or one of them by id.
          */
         get: operations["collection_rules_lens_collection_rules_get"];
         put?: never;
@@ -9885,7 +9886,8 @@ export interface paths {
         get?: never;
         /**
          * Set Collection Rule
-         * @description Turn collection on or off for one key, user, team, or organization. A null value removes the rule.
+         * @description Turn collection on or off for one user or organization. A null value removes the rule. A key or team is
+         *     switched with lens_enabled on the key or team itself.
          */
         put: operations["set_collection_rule_lens_collection_rules__kind___entity_id__put"];
         post?: never;
@@ -43770,6 +43772,17 @@ export interface components {
              */
             type: "mutualTLS";
         };
+        /** MyCollection */
+        MyCollection: {
+            /** Can Change Keys */
+            can_change_keys: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Gateway Default */
+            gateway_default: ("selected" | "everyone" | "paused") | null;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
         /**
          * NamespaceTool
          * @description Groups function/custom tools under a shared namespace.
@@ -72478,7 +72491,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EffectiveCollection"];
+                    "application/json": components["schemas"]["MyCollection"];
                 };
             };
         };
@@ -72522,7 +72535,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                kind: "key" | "user" | "team" | "organization";
+                kind: "user" | "organization";
                 entity_id: string;
             };
             cookie?: never;

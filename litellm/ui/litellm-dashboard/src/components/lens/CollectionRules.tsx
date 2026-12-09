@@ -2,28 +2,49 @@
 
 import { useState } from "react";
 import { useQueryStates, parseAsStringLiteral, parseAsString } from "nuqs";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Plus } from "lucide-react";
-import { useInfiniteKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
+import { invalidateKeyQueries, useInfiniteKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
+import { invalidateTeamQueries } from "@/app/(dashboard)/hooks/teams/useTeams";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import OrganizationDropdown from "@/components/common_components/OrganizationDropdown";
 import TeamDropdown from "@/components/common_components/team_dropdown";
 import UserDropdown from "@/components/common_components/UserDropdown";
 import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect";
+import { keyUpdateCall } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableHeader, TableHead, TableBody, TableRow, TableCell } from "@/components/ui/table";
-import { $api } from "@/lib/http/api";
+import { $api, fetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 
 export const scopes = ["organization", "team", "user", "key"] as const;
 export const rulePath = "/lens/collection/rules" as const;
 type Rule = components["schemas"]["EntityRule"];
+type Scope = (typeof scopes)[number];
 const choices = ["inherit", "on", "off"] as const;
+
+/** A key or team carries its own Lens switch. A user or organization has a rule saved with the gateway default. */
+async function saveSetting(accessToken: string, kind: Scope, id: string, enabled: boolean | null): Promise<void> {
+  if (kind === "key") {
+    await keyUpdateCall(accessToken, { key: id, lens_enabled: enabled });
+  } else if (kind === "team") {
+    await fetchClient.PATCH("/team/{team_id}", {
+      params: { path: { team_id: id } },
+      body: { metadata: { lens_enabled: enabled } },
+    });
+  } else {
+    await fetchClient.PUT("/lens/collection/rules/{kind}/{entity_id}", {
+      params: { path: { kind, entity_id: id } },
+      body: { enabled },
+    });
+  }
+}
 
 export function RuleValue({
   rule,
@@ -146,11 +167,12 @@ function KeyPicker({ onChange }: { onChange: (token: string | null) => void }) {
   );
 }
 
-function ScopePicker({ onChoose }: { onChoose: (kind: (typeof scopes)[number], id: string) => void }) {
+function ScopePicker({ managed, onChoose }: { managed: boolean; onChoose: (kind: Scope, id: string) => void }) {
   const { t } = useTranslation();
-  const [kind, setKind] = useState<(typeof scopes)[number]>("team");
+  const [kind, setKind] = useState<Scope>("team");
   const organizations = useOrganizations();
-  const items = scopes.map((value) => ({ value, label: t(`lensCollection.scopes.${value}`) }));
+  const offered = scopes.filter((scope) => managed || scope === "team" || scope === "key");
+  const items = offered.map((value) => ({ value, label: t(`lensCollection.scopes.${value}`) }));
   const choose = (id: string | null) => {
     if (id) onChoose(kind, id);
   };
@@ -191,24 +213,28 @@ function ScopePicker({ onChoose }: { onChoose: (kind: (typeof scopes)[number], i
 
 const pageSize = 25;
 
-export function CollectionRules() {
+export function CollectionRules({ managed }: { managed: boolean }) {
   const { t } = useTranslation();
   const cache = useQueryClient();
+  const { accessToken } = useAuthorized();
   const [{ kind, id }, setScope] = useQueryStates({ kind: parseAsStringLiteral(scopes), id: parseAsString });
   const [picking, setPicking] = useState(false);
   const [page, setPage] = useState(0);
-  const rules = $api.useQuery("get", rulePath);
+  const rules = $api.useQuery("get", rulePath, { params: { query: { offset: page, limit: pageSize + 1 } } });
   const scopeQuery = kind && id ? { kind, entity_id: id } : undefined;
   const pickerOpen = picking || Boolean(scopeQuery);
   const picked = $api.useQuery("get", rulePath, { params: { query: scopeQuery } }, { enabled: Boolean(scopeQuery) });
-  const save = $api.useMutation("put", "/lens/collection/rules/{kind}/{entity_id}", {
+  const save = useMutation({
+    mutationFn: (change: { rule: Rule; enabled: boolean | null }) =>
+      saveSetting(accessToken ?? "", change.rule.kind, change.rule.id, change.enabled),
     onError: (e) => toast.fromError(e),
-    onSuccess: async () => {
-      await Promise.all(
-        [rulePath, "/lens/collection", "/lens/collection/me"].map((p) =>
-          cache.invalidateQueries({ queryKey: ["get", p] }),
-        ),
-      );
+    onSuccess: async (_saved, change) => {
+      if (change.enabled === null && table.length === 1 && page > 0) setPage(page - pageSize);
+      await Promise.all([
+        ...[rulePath, "/lens/collection/me"].map((p) => cache.invalidateQueries({ queryKey: ["get", p] })),
+        invalidateKeyQueries(cache),
+        invalidateTeamQueries(cache),
+      ]);
       close();
     },
   });
@@ -216,11 +242,10 @@ export function CollectionRules() {
     setPicking(false);
     void setScope({ kind: null, id: null });
   }
-  const change = (rule: Rule, v: boolean | null) =>
-    save.mutate({ params: { path: { kind: rule.kind, entity_id: rule.id } }, body: { enabled: v } });
+  const change = (rule: Rule, enabled: boolean | null) => save.mutate({ rule, enabled });
   const emptyMessage = rules.isPending ? t("lensControls.loading") : t("lensCollection.noRules");
-  const all = rules.data ?? [];
-  const table = all.slice(page, page + pageSize);
+  const fetched = rules.data ?? [];
+  const table = fetched.slice(0, pageSize);
   const selected = scopeQuery ? picked.data?.[0] : undefined;
   return (
     <section className="space-y-4">
@@ -242,7 +267,7 @@ export function CollectionRules() {
         change={change}
         emptyMessage={emptyMessage}
       />
-      {all.length > pageSize && (
+      {(page > 0 || fetched.length > pageSize) && (
         <div className="flex justify-end gap-1 py-1">
           <Button size="sm" variant="ghost" disabled={!page} onClick={() => setPage(page - pageSize)}>
             {t("lensCollection.previous")}
@@ -250,7 +275,7 @@ export function CollectionRules() {
           <Button
             size="sm"
             variant="ghost"
-            disabled={page + pageSize >= all.length}
+            disabled={fetched.length <= pageSize}
             onClick={() => setPage(page + pageSize)}
           >
             {t("lensCollection.next")}
@@ -279,7 +304,9 @@ export function CollectionRules() {
           {scopeQuery && !selected && (
             <p>{picked.isPending ? t("lensControls.loading") : t("lensCollection.noMatch")}</p>
           )}
-          {!scopeQuery && <ScopePicker onChoose={(scope, entity) => void setScope({ kind: scope, id: entity })} />}
+          {!scopeQuery && (
+            <ScopePicker managed={managed} onChoose={(scope, entity) => void setScope({ kind: scope, id: entity })} />
+          )}
           {picked.isError && (
             <Button variant="outline" onClick={() => void picked.refetch()}>
               {t("lensWorkspace.retry")}

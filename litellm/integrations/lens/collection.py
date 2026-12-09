@@ -1,15 +1,17 @@
 import asyncio
 import os
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter
 
 import litellm
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 CONFIG_NAME: Final = "lens_gateway_collection"
 REFRESH_SECONDS: Final = 5.0
@@ -18,6 +20,7 @@ MAX_RULES: Final = 2000
 
 CollectionMode: TypeAlias = Literal["selected", "everyone", "paused"]
 Scope: TypeAlias = Literal["key", "user", "team", "organization"]
+RuleScope: TypeAlias = Literal["user", "organization"]
 DecisionSource: TypeAlias = Literal["gateway", "key", "user", "team", "organization", "paused"]
 
 
@@ -26,7 +29,8 @@ class Writer(Protocol):
 
 
 class CollectionSettings(BaseModel):
-    """What an administrator saved for the whole gateway. Rules are keyed "<scope>:<id>"."""
+    """What an administrator saved for the whole gateway. Rules cover users and organizations, keyed "<scope>:<id>".
+    A key or team carries its own switch."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -34,20 +38,22 @@ class CollectionSettings(BaseModel):
     message_content: StrictBool | None = None
     rules: Mapping[str, StrictBool] = Field(default_factory=dict)
 
-    def rule(self, scope: Scope, entity_id: str | None) -> bool | None:
+    def rule(self, scope: RuleScope, entity_id: str | None) -> bool | None:
         return self.rules.get(f"{scope}:{entity_id}") if entity_id else None
+
+
+UNMANAGED: Final = CollectionSettings(mode="everyone")
+"""How a gateway with no saved default behaves: a key or team follows its own switch and the rest is collected."""
 
 
 @dataclass(frozen=True, slots=True)
 class Subject:
-    """Who a request belongs to. key_off and team_off carry a switch set before collection was managed here."""
+    """Who a request belongs to. key_rule and team_rule are the Lens switch on the key and on its team."""
 
-    key: str | None = None
+    key_rule: bool | None = None
     user: str | None = None
-    team: str | None = None
+    team_rule: bool | None = None
     organization: str | None = None
-    key_off: bool = False
-    team_off: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,23 +62,15 @@ class CollectionDecision:
     source: DecisionSource
 
 
-def _rule(settings: CollectionSettings, scope: Scope, entity_id: str | None, switched_off: bool) -> bool | None:
-    saved: Final = settings.rule(scope, entity_id)
-    return False if saved is None and switched_off else saved
-
-
 def decide(settings: CollectionSettings, subject: Subject) -> CollectionDecision:
-    """The most specific rule wins: key, then user, then team, then organization, then the gateway default."""
+    """The most specific setting wins: key, then user, then team, then organization, then the gateway default."""
     if settings.mode == "paused":
         return CollectionDecision(enabled=False, source="paused")
-    scopes: Final[tuple[tuple[Scope, str | None, bool], ...]] = (
-        ("key", subject.key, subject.key_off),
-        ("user", subject.user, False),
-        ("team", subject.team, subject.team_off),
-        ("organization", subject.organization, False),
-    )
-    rules: Final[Iterator[tuple[Scope, bool | None]]] = (
-        (scope, _rule(settings, scope, entity_id, off)) for scope, entity_id, off in scopes
+    rules: Final[tuple[tuple[Scope, bool | None], ...]] = (
+        ("key", subject.key_rule),
+        ("user", settings.rule("user", subject.user)),
+        ("team", subject.team_rule),
+        ("organization", settings.rule("organization", subject.organization)),
     )
     return next(
         (CollectionDecision(enabled=rule, source=scope) for scope, rule in rules if rule is not None),
@@ -110,7 +108,9 @@ async def save_settings(writer: Writer, change: CollectionSettings) -> Collectio
     return saved or CollectionSettings()
 
 
-async def save_rule(writer: Writer, scope: Scope, entity_id: str, enabled: bool | None) -> CollectionSettings | None:
+async def save_rule(
+    writer: Writer, scope: RuleScope, entity_id: str, enabled: bool | None
+) -> CollectionSettings | None:
     """Set or clear one rule in a single statement. None means the settings already hold MAX_RULES other rules."""
     name: Final = f"{scope}:{entity_id}"
     if enabled is None:
@@ -178,6 +178,9 @@ def saved_collection() -> CollectionSettings | None:
     return settings if settings is not None and settings.mode is not None else None
 
 
+_NO_CONTENT: Final = frozenset(("FALSE", "0", "NO_CONTENT"))
+
+
 def lens_callback_settings() -> Mapping[str, object]:
     return (litellm.callback_settings or {}).get("lens") or {}
 
@@ -192,5 +195,43 @@ def capture_locked() -> bool:
 
 
 def message_capture(saved: CollectionSettings) -> bool | None:
-    """Whether traces and cost records carry message content, or None when the deployment's configuration decides."""
-    return None if capture_locked() else saved.message_content is True
+    """Whether traces and cost records carry message content. A deployment that turns message logging off decides
+    it for both. None leaves a trace to the capture mode the deployment set in its environment."""
+    if litellm.turn_off_message_logging or lens_callback_settings().get("turn_off_message_logging") is True:
+        return False
+    explicit: Final = os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
+    if explicit:
+        return False if explicit.upper() in _NO_CONTENT else None
+    return saved.message_content is True
+
+
+_QUOTED_METADATA: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "mcp_tool_call_metadata": frozenset(("arguments", "result")),
+        "prompt_management_metadata": frozenset(("prompt_variables",)),
+        "vector_store_request_metadata": frozenset(("query", "vector_store_search_response")),
+    }
+)
+
+
+def _without_fields(value: object, fields: frozenset[str]) -> object:
+    entry: Final = as_str_mapping(value)
+    return value if entry is None else {key: item for key, item in entry.items() if key not in fields}
+
+
+def _unquoted(value: object, fields: frozenset[str]) -> object:
+    entries: Final = as_object_list(value)
+    return _without_fields(value, fields) if entries is None else [_without_fields(entry, fields) for entry in entries]
+
+
+def quotes_content(metadata: str) -> bool:
+    return any(name in metadata for name in _QUOTED_METADATA)
+
+
+def without_quoted_content(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    """Request metadata without what can quote the conversation: prompt template inputs and the arguments, results,
+    and searches of tool calls. Names and ids stay."""
+    return {
+        key: _unquoted(value, _QUOTED_METADATA[key]) if key in _QUOTED_METADATA else value
+        for key, value in metadata.items()
+    }

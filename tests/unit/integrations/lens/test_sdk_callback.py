@@ -472,3 +472,97 @@ def test_a_configured_callback_stops_exporting_once_the_gateway_manages_collecti
     assert configured._tracer_provider.force_flush()
     assert gateway._tracer_provider.force_flush()
     assert (configured_endpoint.call_count, gateway_endpoint.call_count) == (1, 1)
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_a_failed_request_keeps_its_error_class_and_code_but_not_its_error_text_while_capture_is_off(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+    failure: Final = {
+        **request,
+        "exception": ValueError("provider rejected: lens-private-error-text"),
+        "standard_logging_object": {
+            **request["standard_logging_object"],
+            "error_information": {
+                "error_code": "400",
+                "error_class": "BadRequestError",
+                "llm_provider": "openai",
+                "error_message": "provider rejected: lens-private-error-text",
+                "traceback": "Traceback: lens-private-stack-text",
+            },
+        },
+    }
+
+    logger.log_failure_event(failure, None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert b"BadRequestError" in body and b"openai" in body
+    assert (b"lens-private-error-text" in body, b"lens-private-stack-text" in body) == (captures, captures)
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_a_gateway_trace_names_tool_calls_but_quotes_them_only_while_capture_is_on(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+    quoted: Final = (
+        b"lens-private-tool-argument",
+        b"lens-private-tool-result",
+        b"lens-private-template-input",
+        b"lens-private-search-query",
+        b"lens-private-search-result",
+    )
+
+    logger.log_success_event(
+        {
+            **request,
+            "standard_logging_object": {
+                **request["standard_logging_object"],
+                "metadata": {
+                    **request["standard_logging_object"]["metadata"],
+                    "mcp_tool_call_metadata": {
+                        "name": "ticket-search",
+                        "arguments": {"query": "lens-private-tool-argument"},
+                        "result": "lens-private-tool-result",
+                    },
+                    "prompt_management_metadata": {
+                        "prompt_id": "support-reply",
+                        "prompt_variables": {"customer_message": "lens-private-template-input"},
+                        "prompt_integration": "dotprompt",
+                    },
+                    "vector_store_request_metadata": [
+                        {
+                            "vector_store_id": "handbook-store",
+                            "query": "lens-private-search-query",
+                            "vector_store_search_response": {"data": ["lens-private-search-result"]},
+                        }
+                    ],
+                },
+            },
+        },
+        None,
+        _START,
+        _END,
+    )
+
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert b"ticket-search" in body and b"support-reply" in body and b"handbook-store" in body
+    assert tuple(text in body for text in quoted) == (captures,) * len(quoted)
+    assert b"hashed-key" in body

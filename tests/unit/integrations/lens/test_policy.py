@@ -183,8 +183,8 @@ async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_tt
 def test_a_gateway_with_no_saved_default_keeps_each_keys_own_switch(
     key_metadata: dict[str, object], expected: bool, lens_collection: Callable[..., CollectionState]
 ) -> None:
-    lens_collection(CollectionSettings(message_content=True, rules={"key:hashed-key": True}))
-    policy: Final = lens_policy_for_auth(UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata))
+    lens_collection(CollectionSettings(message_content=True, rules={"user:user-1": False}))
+    policy: Final = lens_policy_for_auth(UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", metadata=key_metadata))
     assert (policy.enabled, policy.message_content) == (expected, None)
 
 
@@ -205,12 +205,12 @@ def test_nothing_is_collected_until_a_worker_has_read_the_saved_settings(
             (False, True),
         ),
         (
-            CollectionSettings(mode="selected", rules={"team:team-1": True}),
-            UserAPIKeyAuth(api_key="hashed-key", team_id="team-1"),
+            CollectionSettings(mode="selected"),
+            UserAPIKeyAuth(api_key="hashed-key", team_id="team-1", team_metadata={"lens_enabled": True}),
             (True, False),
         ),
         (
-            CollectionSettings(mode="selected", rules={"team:team-1": True}),
+            CollectionSettings(mode="selected"),
             UserAPIKeyAuth(api_key="hashed-key", team_id="team-2"),
             (False, False),
         ),
@@ -220,17 +220,23 @@ def test_nothing_is_collected_until_a_worker_has_read_the_saved_settings(
             (False, False),
         ),
         (
-            CollectionSettings(mode="paused", rules={"key:hashed-key": True}),
-            UserAPIKeyAuth(api_key="hashed-key"),
+            CollectionSettings(mode="selected", rules={"user:user-1": False}),
+            UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", metadata={"lens_enabled": True}),
+            (True, False),
+        ),
+        (
+            CollectionSettings(mode="paused"),
+            UserAPIKeyAuth(api_key="hashed-key", metadata={"lens_enabled": True}),
             (False, False),
         ),
     ),
     ids=(
         "everyone",
-        "a-key-switched-off-earlier-stays-off",
-        "selected-team",
-        "another-team",
+        "key-switched-off",
+        "team-switched-on",
+        "team-without-a-switch",
         "user-rule-beats-organization-rule",
+        "key-switch-beats-user-rule",
         "paused",
     ),
 )
