@@ -641,7 +641,6 @@ def test_schema_shapes_at_the_edges_of_the_walk(
         assert _schema_sent_through(gateway, wire, "chat", model, _openai_tool(_TOOL, schema)) == {
             "type": "object",
             "properties": {"labels": dict(expected)},
-            "required": [],
         }
 
 
@@ -710,7 +709,6 @@ def test_odd_pattern_values_are_forwarded_unless_they_are_a_lookaround_string(
         assert _schema_sent_through(gateway, wire, "chat", model, _openai_tool(_TOOL, schema)) == {
             "type": "object",
             "properties": {"collection": dict(expected_property), "doc_id": dict(expected_property)},
-            "required": [],
         }
 
 
