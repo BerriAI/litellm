@@ -987,6 +987,19 @@ def _messages_in_cache_order(
     )
 
 
+def _messages_route_forwards_top_level_cache_control(model: str | None, provider: str | None) -> bool:
+    """Bedrock Invoke strips the top-level ``cache_control``, so it marks nothing there."""
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    served: Final = provider or (_served_provider_for_model(model) if model is not None else None)
+    if model is None or served not in LlmProviders._value2member_map_:
+        return True
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    allowed: Final[object] = getattr(config, "BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS", None)
+    return not isinstance(allowed, frozenset) or "cache_control" in allowed
+
+
 def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
     if (provider or _served_provider_for_model(model)) != "bedrock":
         return False
@@ -2174,7 +2187,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             external_breakpoints=AnthropicCacheControlHook.count_external_cache_breakpoints_on_messages_route(
                 tools, cache_control, kwargs
             ),
-            trailing_one_hour=_attribute_or_key(cache_control, "ttl") == "1h",
+            trailing_one_hour=_attribute_or_key(cache_control, "ttl") == "1h"
+            and _messages_route_forwards_top_level_cache_control(model, custom_llm_provider),
         )
         breakpoints_added: Final = (
             AnthropicCacheControlHook.count_request_cache_breakpoints(messages, system) - breakpoints_before

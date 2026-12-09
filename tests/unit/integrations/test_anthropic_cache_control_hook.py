@@ -3364,6 +3364,19 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
         assert system == [{"type": "text", "text": "sys", "cache_control": one_hour}]
         assert params["cache_control"] == one_hour
 
+    def test_injected_point_keeps_its_ttl_when_bedrock_invoke_drops_the_automatic_breakpoint(self) -> None:
+        one_hour: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
+        params: Final = {"cache_control_injection_points": self.CONFIGURED, "cache_control": one_hour}
+        _, system = AnthropicCacheControlHook.maybe_inject_cache_control(
+            self.V1_MESSAGES,
+            "sys",
+            params,
+            model="invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            custom_llm_provider="bedrock",
+        )
+
+        assert system == [{"type": "text", "text": "sys", "cache_control": self.EPHEMERAL}]
+
     def test_chat_tail_point_applies_when_client_marked_the_system_block(self):
         messages: list[AllMessageValues] = [
             {"role": "system", "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]},
