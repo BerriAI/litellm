@@ -18,7 +18,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
-from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
@@ -412,6 +411,10 @@ def _web_search_call(item: object) -> ResponseFunctionWebSearch | None:
 def _web_search_result_block(
     call: ResponseFunctionWebSearch, search: ActionSearch, tool_use_id: str
 ) -> dict[str, object]:  # mutable-ok: API payload
+    from litellm.integrations.websearch_interception.transformation import (  # noqa: PLC0415  # circular import at module load
+        WebSearchTransformation,
+    )
+
     match call.status:
         case "completed":
             return WebSearchTransformation.build_web_search_tool_result_block(
