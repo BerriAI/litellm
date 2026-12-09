@@ -1693,7 +1693,6 @@ async def _update_database_and_spend_counters(
     write and their increments leave in a single pipeline."""
     from litellm.proxy.proxy_server import customer_accounting_counters, spend_counter_store
     from litellm.proxy.spend_tracking.budget_reservation import get_reserved_counter_keys
-    from litellm.proxy.spend_tracking.budget_scopes import scope_accounting_counters
 
     request_fields: Final = _OBJECT_MAPPING.validate_python(kwargs)
     customer_counters: Final = (
@@ -1705,13 +1704,12 @@ async def _update_database_and_spend_counters(
         if response_cost
         else ()
     )
-    accounting_counters: Final = (*customer_counters, *scope_accounting_counters(request_fields))
     if budget_reservation is not None:
         await _reconcile_budget_reservation_before_db_update(
             budget_reservation=budget_reservation, response_cost=response_cost
         )
     counter_keys: Final = (
-        frozenset(counter.counter_key for counter in accounting_counters)
+        frozenset(counter.counter_key for counter in customer_counters)
         | frozenset(get_reserved_counter_keys(budget_reservation=budget_reservation))
         | post_call_counter_keys(
             token=user_api_key,
@@ -1744,7 +1742,7 @@ async def _update_database_and_spend_counters(
             model_access_groups=model_access_groups,
             project_id=project_id,
             committed_spend_scope=committed_spend_scope,
-            customer_counters=accounting_counters,
+            customer_counters=customer_counters,
         )
 
 
