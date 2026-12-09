@@ -4,7 +4,6 @@ from typing import Annotated, Final, Literal, TypeAlias
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter
 
-import litellm
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.lens.collection import (
     MAX_RULES,
@@ -26,7 +25,6 @@ from litellm.integrations.lens.collection import (
     save_rule,
     save_settings,
 )
-from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.repositories.user_repository import UserRepository
@@ -175,14 +173,10 @@ def _saved(stored: CollectionSettings, state: CollectionState) -> GatewayCollect
     return _status(stored)
 
 
-def _callback_captures_messages() -> bool:
-    """Whether a lens callback this deployment already configured sends message text, so turning collection on here
-    keeps what its traces carry."""
-    configured: Final = any(
-        callback == "lens" or (isinstance(callback, LensLogger) and not callback.sends_as_gateway)
-        for callback in litellm.callbacks
-    )
-    return configured and lens_callback_settings().get("message_logging") is not False
+def _captures_by_default() -> bool:
+    """Prompts and responses are included from the first saved default, unless this deployment's lens callback
+    settings already turned message logging off."""
+    return lens_callback_settings().get("message_logging") is not False
 
 
 def _effective(settings: CollectionSettings, subject: Subject) -> EffectiveCollection:
@@ -238,7 +232,7 @@ async def set_collection(change: ModeChange) -> GatewayCollection:
     first: Final = stored.mode is None and stored.message_content is None
     saved: Final = await save_settings(
         state.writer,
-        CollectionSettings(mode=change.mode, message_content=_callback_captures_messages())
+        CollectionSettings(mode=change.mode, message_content=_captures_by_default())
         if first
         else CollectionSettings(mode=change.mode),
     )
