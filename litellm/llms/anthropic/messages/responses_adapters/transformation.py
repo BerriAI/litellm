@@ -139,6 +139,13 @@ def _web_search_tool(tool: Mapping[str, object]) -> dict[str, object]:  # mutabl
     return {"type": "web_search_preview", **location}
 
 
+def _forced_tool_choice(name: str, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    web_search: Final = next((tool for tool in tools if tool.get("name") == name and _is_web_search_tool(tool)), None)
+    if web_search is None:
+        return {"type": "function", "name": name}
+    return {"type": _web_search_tool(web_search)["type"]}
+
+
 def _allowed_callers_unsupported(tool: Mapping[str, object]) -> tuple[str, ...]:
     callers: Final = tool.get("allowed_callers")
     if callers is None or callers == ["direct"]:
@@ -1039,13 +1046,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     @staticmethod
     def translate_tool_choice_to_responses_api(
         tool_choice: AnthropicMessagesToolChoice,
-    ) -> str | dict[str, object]:
+        tools: Sequence[Mapping[str, object]] = (),
+    ) -> str | Mapping[str, object]:
         """Convert Anthropic tool_choice to Responses API tool_choice."""
         tc_type: Final = tool_choice.get("type")
         if tc_type == "any":
             return "required"
         elif tc_type == "tool":
-            return {"type": "function", "name": tool_choice.get("name", "")}
+            return _forced_tool_choice(tool_choice.get("name", ""), tools)
         elif tc_type == "none":
             return "none"
         return "auto"
@@ -1295,7 +1303,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         tool_choice: Final = anthropic_request.get("tool_choice")
         if tool_choice:
             responses_kwargs["tool_choice"] = self.translate_tool_choice_to_responses_api(
-                cast(AnthropicMessagesToolChoice, tool_choice)
+                cast(AnthropicMessagesToolChoice, tool_choice), request_tools
             )
 
         translations: Final = (

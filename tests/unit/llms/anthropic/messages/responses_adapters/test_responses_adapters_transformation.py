@@ -246,10 +246,19 @@ class TestOutputConfigStructuredOutput:
     _NOT_JSON: Final = {"type": "object", "properties": {"size": {"enum": ("s", "m")}}}
     _WITH_MAP: Final = {
         "type": "object",
-        "properties": {"name": {"type": "string"}, "tags": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "properties": {
+            "name": {"type": "string"},
+            "tags": {"type": "object", "additionalProperties": {"type": "string"}},
+        },
     }
-    _WITH_FREE_FORM: Final = {"type": "object", "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}}}
-    _OPEN_UNDER_ITEMS: Final = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object"}}}}
+    _WITH_FREE_FORM: Final = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}},
+    }
+    _OPEN_UNDER_ITEMS: Final = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": {"type": "object"}}},
+    }
     _OPEN_UNDER_DEFS: Final = {
         "type": "object",
         "properties": {"row": {"$ref": "#/$defs/Row"}},
@@ -1459,9 +1468,7 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
         pytest.param(
             _LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "high"}, id="enabled-stronger-effort-wins"
         ),
-        pytest.param(
-            _MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"
-        ),
+        pytest.param(_MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"),
         pytest.param(
             _MEDIUM_BUDGET,
             cast(AnthropicOutputConfig, {"effort": "turbo"}),
@@ -1532,7 +1539,10 @@ def test_translate_thinking_to_reasoning_asks_for_the_summary_the_client_shows(
 ) -> None:
     _set_auto_summary(monkeypatch, auto_summary)
 
-    assert _ADAPTER.translate_thinking_to_reasoning(thinking, output_config, auto_summary_level="concise", model=_MODEL) == reasoning
+    assert (
+        _ADAPTER.translate_thinking_to_reasoning(thinking, output_config, auto_summary_level="concise", model=_MODEL)
+        == reasoning
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3144,9 +3154,7 @@ def test_web_search_keeps_its_domain_filters_and_user_location(web_search: Dict[
         pytest.param({}, {}, id="no-cap"),
     ],
 )
-def test_web_search_max_uses_caps_tool_calls_next_to_function_tools(
-    max_uses: Dict[str, int], expected: Dict[str, int]
-):
+def test_web_search_max_uses_caps_tool_calls_next_to_function_tools(max_uses: Dict[str, int], expected: Dict[str, int]):
     kwargs: Final = _translate(
         False, tools=[LOOKUP_TOOL, {"type": "web_search_20250305", "name": "web_search", **max_uses}]
     )
@@ -3166,6 +3174,26 @@ def test_drop_params_drops_a_web_search_max_uses_it_cannot_map():
     )
     assert kwargs["tools"] == [{"type": "web_search_preview"}, DOCS_MCP_TOOL]
     assert "max_tool_calls" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "web_search",
+    [
+        pytest.param({"type": "web_search_20250305", "name": "web_search", "max_uses": 8}, id="claude-code-web-search"),
+        pytest.param(
+            {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["docs.python.org"]},
+            id="domain-filtered-web-search",
+        ),
+    ],
+)
+def test_forcing_web_search_forces_the_hosted_search_tool_it_is_sent_as(web_search: Dict[str, object]):
+    tools: Final = [LOOKUP_TOOL, web_search]
+    forced_search: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": "web_search"})
+    forced_lookup: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": "lookup"})
+    sent_search: Final = cast(List[Dict[str, object]], forced_search["tools"])[1]
+    assert sent_search["type"] in ("web_search", "web_search_preview")
+    assert forced_search["tool_choice"] == {"type": sent_search["type"]}
+    assert forced_lookup["tool_choice"] == {"type": "function", "name": "lookup"}
 
 
 @pytest.mark.parametrize("allowed_callers", [["code_execution_20250825"], ["direct", "code_execution_20250825"]])
@@ -3544,7 +3572,9 @@ class TestNativeDeferredTools:
             return [
                 {
                     "role": "assistant",
-                    "content": [{"type": "tool_use", "id": call_id, "name": "ToolSearch", "input": {"query": "weather"}}],
+                    "content": [
+                        {"type": "tool_use", "id": call_id, "name": "ToolSearch", "input": {"query": "weather"}}
+                    ],
                 },
                 {
                     "role": "user",
@@ -3590,7 +3620,10 @@ class TestNativeDeferredTools:
     def test_a_search_result_keeps_its_text_as_quoted_tool_output_and_its_error_state(
         self, result_fields: Mapping[str, object], status: str, texts: Sequence[str]
     ):
-        result: Final = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_search", **result_fields}]}
+        result: Final = {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_search", **result_fields}],
+        }
 
         request: Final = _translated(
             [*_AFTER_LOAD[:2], result], _claude_code_tools("mcp__weather__get_forecast"), "native"
@@ -3614,7 +3647,9 @@ class TestNativeDeferredTools:
         assert after_load["input"][: len(before_load["input"])] == before_load["input"]
 
     def test_without_the_search_tool_deferred_tools_load_up_front(self):
-        tools: Final = [tool for tool in _claude_code_tools("mcp__weather__get_forecast") if tool["name"] != "ToolSearch"]
+        tools: Final = [
+            tool for tool in _claude_code_tools("mcp__weather__get_forecast") if tool["name"] != "ToolSearch"
+        ]
 
         request: Final = _translated(_FIRST_TURN, tools, "native")
 
