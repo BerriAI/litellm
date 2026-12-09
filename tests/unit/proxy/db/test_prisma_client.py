@@ -1,16 +1,30 @@
+import asyncio
+import importlib.resources
 import json
+import logging
 import os
 import signal
 import sys
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+import time_machine
 from fastapi.testclient import TestClient
 
 
 
-from litellm.proxy.db.prisma_client import PrismaManager, PrismaWrapper, should_update_prisma_schema
+from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db.prisma_client import (
+    PrismaManager,
+    PrismaWrapper,
+    _PrismaDrainTracker,
+    _TrackedPrismaEngine,
+    should_update_prisma_schema,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -194,6 +208,19 @@ async def test_recreate_prisma_client_recovers_from_disconnected_client(
 
 
 DB_PUSH_ARGV = ["db", "push", "--accept-data-loss", "--skip-generate"]
+ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
+    "db",
+    "execute",
+    "--schema",
+    "schema.prisma",
+    "--file",
+    str(
+        importlib.resources.files("litellm_proxy_extras")
+        / "migrations"
+        / "20261015120000_add_environment_variables_revision_trigger"
+        / "migration.sql"
+    ),
+]
 
 
 def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
@@ -213,7 +240,7 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
     assert applied == [True]
 
 
@@ -246,7 +273,7 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     )
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -345,6 +372,303 @@ def test_token_refresh_keeps_the_reader_url_params_separate_from_the_writer(azur
     assert os.environ["DATABASE_URL"].endswith("?max_idle_connection_lifetime=45")
 
 
+@pytest.fixture
+def frozen_clock() -> Iterator[time_machine.Coordinates]:
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False) as traveller:
+        yield traveller
+
+
+def _db_url_with_token(token: str, query: str = "") -> str:
+    return f"postgresql://u:{urllib.parse.quote(token, safe='')}@pg.postgres.database.azure.com:5432/litellm_db{query}"
+
+
+def _entra_minted_db_url(token: str, query: str = "") -> str:
+    return (
+        f"postgresql://litellm%40contoso.onmicrosoft.com:{urllib.parse.quote(token, safe='')}"
+        f"@pg.postgres.database.azure.com:5432/litellm_db{query}"
+    )
+
+
+def _record_db_url_at_connect(wrapper: PrismaWrapper) -> list[str | None]:
+    seen: Final[list[str | None]] = []
+
+    async def _connect() -> None:
+        seen.append(os.environ.get("DATABASE_URL"))
+
+    wrapper._original_prisma.connect = _connect
+    return seen
+
+
+@contextmanager
+def _capturing_proxy_logs(caplog: pytest.LogCaptureFixture, level: int) -> Iterator[None]:
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(level, logger=verbose_proxy_logger.name):
+            yield
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+async def test_respawned_worker_connects_with_a_fresh_token_instead_of_the_inherited_one(
+    azure_env: None, frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """uvicorn respawns workers from the parent process, whose env still holds the URL
+    the CLI minted at container start. Once that token expires the new worker's first
+    connect is refused with P1010 (issue #49963)."""
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60), "?connection_limit=10"))
+    new_token: Final = _entra_jwt(3600)
+    wrapper: Final = _azure_wrapper(new_token)
+    seen: Final = _record_db_url_at_connect(wrapper)
+
+    await wrapper.connect()
+
+    assert seen == [_entra_minted_db_url(new_token, "?connection_limit=10")], (
+        f"connected with {seen}, not a fresh token carrying the inherited URL's params"
+    )
+
+
+@pytest.mark.asyncio
+async def test_respawned_worker_connecting_logs_no_expired_token_warning(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.utils import PrismaClient
+
+    client: Final = PrismaClient(
+        database_url="postgresql://user:pass@localhost:5432/db",
+        proxy_logging_obj=MagicMock(failure_handler=AsyncMock()),
+    )
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    wrapper: Final = _azure_wrapper(_entra_jwt(3600))
+    wrapper._original_prisma.is_connected = Mock(return_value=False)
+    _record_db_url_at_connect(wrapper)
+    client.db = wrapper
+
+    with _capturing_proxy_logs(caplog, logging.WARNING):
+        await client.connect()
+        await asyncio.sleep(0)
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [], warnings
+
+
+async def _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary: MagicMock) -> PrismaWrapper:
+    """POST /global/spend/refresh connects a second client inside a running worker. When the main
+    client's own mint has been failing, that connect writes a fresh token into DATABASE_URL while
+    the main engine still holds the expired one."""
+    from litellm.proxy.db.token_auth import AzureEntraTokenAuth
+
+    mint_attempts: Final[list[str]] = []
+
+    def _entra_recovers_after_one_failure() -> str:
+        mint_attempts.append("mint")
+        if len(mint_attempts) == 1:
+            raise RuntimeError("IMDS unreachable")
+        return _entra_jwt(3600)
+
+    main: Final = PrismaWrapper(
+        original_prisma=MagicMock(), token_auth=AzureEntraTokenAuth(token_provider=_entra_recovers_after_one_failure)
+    )
+    _record_db_url_at_connect(main)
+    await main.connect()
+    second: Final = _azure_wrapper(_entra_jwt(3600))
+    _record_db_url_at_connect(second)
+    await second.connect()
+    mock_prisma_binary.Prisma.return_value = MagicMock(connect=AsyncMock())
+    return main
+
+
+@pytest.mark.asyncio
+async def test_refresh_loop_still_replaces_the_main_engine_after_a_second_client_minted(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    main: Final = await _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary)
+    sleeps: Final[list[float]] = []
+
+    async def _record_sleep_then_stop(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) > 1:
+            raise asyncio.CancelledError
+
+    with patch("asyncio.sleep", _record_sleep_then_stop):
+        await main._token_refresh_loop()
+
+    assert sleeps == [
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS,
+    ], f"expected a short retry and then a sleep off the new token, slept {sleeps}"
+    assert main._original_prisma is mock_prisma_binary.Prisma.return_value, "the main engine kept its expired token"
+
+
+@pytest.mark.asyncio
+async def test_query_on_the_main_client_still_refreshes_its_engine_after_a_second_client_minted(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
+    main: Final = await _main_client_left_on_a_stale_token_by_a_second_client(mock_prisma_binary)
+
+    _ = main.litellm_usertable
+    refreshes: Final = [
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", "") == "PrismaWrapper._safe_refresh_token"
+    ]
+    await asyncio.gather(*refreshes)
+
+    assert main._original_prisma is mock_prisma_binary.Prisma.return_value, "the main engine kept its expired token"
+
+
+async def _wrapper_connected_on_a_token_that_then_nears_expiry(
+    frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch, mock_prisma_binary: MagicMock
+) -> PrismaWrapper:
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(3600)))
+    wrapper: Final = _azure_wrapper(_entra_jwt(3500 + 3600))
+    _record_db_url_at_connect(wrapper)
+    await wrapper.connect()
+    mock_prisma_binary.Prisma.return_value = MagicMock(connect=AsyncMock())
+    frozen_clock.shift(3500)
+    return wrapper
+
+
+@pytest.mark.asyncio
+async def test_a_refreshed_engine_schedules_its_next_refresh_off_its_new_token(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    """Scheduling off the old engine's URL would replace the engine every 30 seconds."""
+    wrapper: Final = await _wrapper_connected_on_a_token_that_then_nears_expiry(
+        frozen_clock, monkeypatch, mock_prisma_binary
+    )
+
+    await wrapper._safe_refresh_token()
+
+    next_refresh: Final = wrapper._calculate_seconds_until_refresh()
+    assert next_refresh == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS, (
+        f"next refresh in {next_refresh}s, scheduled off the replaced engine's token"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_engine_schedules_its_next_refresh_off_the_url_it_reconnected_with(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    wrapper: Final = await _wrapper_connected_on_a_token_that_then_nears_expiry(
+        frozen_clock, monkeypatch, mock_prisma_binary
+    )
+    fresh_url: Final = _db_url_with_token(_entra_jwt(3600))
+    monkeypatch.setenv("DATABASE_URL", fresh_url)
+
+    await wrapper.recreate_prisma_client(fresh_url)
+
+    next_refresh: Final = wrapper._calculate_seconds_until_refresh()
+    assert next_refresh == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS, (
+        f"next refresh in {next_refresh}s, scheduled off the replaced engine's token"
+    )
+
+
+@pytest.mark.asyncio
+async def test_connect_keeps_a_token_with_runway_left(
+    azure_env: None, frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inherited: Final = _db_url_with_token(_entra_jwt(3600))
+    monkeypatch.setenv("DATABASE_URL", inherited)
+    wrapper: Final = _azure_wrapper(_entra_jwt(7200))
+    seen: Final = _record_db_url_at_connect(wrapper)
+
+    await wrapper.connect()
+
+    assert seen == [inherited], seen
+
+
+@pytest.mark.asyncio
+async def test_connect_mints_a_new_token_when_the_inherited_one_is_about_to_expire(
+    azure_env: None, frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(60)))
+    new_token: Final = _entra_jwt(3600)
+    wrapper: Final = _azure_wrapper(new_token)
+    seen: Final = _record_db_url_at_connect(wrapper)
+
+    await wrapper.connect()
+
+    assert seen == [_entra_minted_db_url(new_token)], f"connected with {seen}, not the fresh token"
+
+
+@pytest.mark.asyncio
+async def test_connect_still_tries_the_inherited_url_when_the_mint_fails(
+    azure_env: None, frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.db.token_auth import AzureEntraTokenAuth
+
+    inherited: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL", inherited)
+
+    def _entra_is_down() -> str:
+        raise RuntimeError("IMDS unreachable")
+
+    wrapper: Final = PrismaWrapper(
+        original_prisma=MagicMock(), token_auth=AzureEntraTokenAuth(token_provider=_entra_is_down)
+    )
+    seen: Final = _record_db_url_at_connect(wrapper)
+
+    await wrapper.connect()
+
+    assert seen == [inherited], seen
+
+
+@pytest.mark.asyncio
+async def test_connect_leaves_the_reader_url_to_its_own_mint(
+    azure_env: None, frozen_clock: time_machine.Coordinates, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.db.token_auth import IAMEndpoint
+
+    pinned: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", pinned)
+    reader: Final = _azure_wrapper(
+        _entra_jwt(3600),
+        db_url_env_var="DATABASE_URL_READ_REPLICA",
+        iam_endpoint=IAMEndpoint(host="replica", port="5432", user="r", name="litellm_db", schema=None),
+        recreate_uses_datasource=True,
+    )
+    _record_db_url_at_connect(reader)
+
+    await reader.connect()
+
+    assert os.environ["DATABASE_URL_READ_REPLICA"] == pinned, "the writer's pre-connect mint rewrote the reader URL"
+
+
+@pytest.mark.asyncio
+async def test_connect_leaves_a_password_database_url_alone_and_logs_no_token_mint(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    password_url: Final = "postgresql://u:hunter2@pg:5432/litellm_db"
+    monkeypatch.setenv("DATABASE_URL", password_url)
+    wrapper: Final = PrismaWrapper(original_prisma=MagicMock())
+    seen: Final = _record_db_url_at_connect(wrapper)
+
+    with _capturing_proxy_logs(caplog, logging.INFO):
+        await wrapper.connect()
+
+    assert seen == [password_url], seen
+    logged: Final = [r.getMessage() for r in caplog.records]
+    assert logged == [], f"a password connect mints no token, yet logged {logged}"
+
+
 def test_azure_entra_refresh_is_scheduled_off_the_jwt_expiry(azure_env):
     """Without reading `exp` this falls back to a fixed 600s interval, which silently
     outlives a token and breaks every reconnect after it lapses (issue #29661)."""
@@ -439,7 +763,7 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 
@@ -470,3 +794,113 @@ def test_without_proxy_extras_the_index_build_reports_failure_instead_of_raising
     monkeypatch.setitem(sys.modules, "litellm_proxy_extras.utils", None)
 
     assert run() is outcome
+
+
+class _SlowEngine:
+    """Engine double whose requests only answer once the test lets them, recording what the engine saw."""
+
+    def __init__(self) -> None:
+        self.gates: dict[str, asyncio.Event] = {}  # mutable-ok: one gate per request the test lets through
+        self.queries_finished = 0
+        self.requests_cancelled = 0
+        self.rolled_back: list[str] = []  # mutable-ok: test records
+        self.process = object()
+
+    def gate(self, request: str) -> asyncio.Event:
+        return self.gates.setdefault(request, asyncio.Event())
+
+    async def _answer_once_released(self, request: str) -> None:
+        try:
+            await self.gate(request).wait()
+        except asyncio.CancelledError:
+            self.requests_cancelled += 1
+            raise
+
+    async def query(self, content: str, *, tx_id: str | None) -> object:
+        await self._answer_once_released(content)
+        self.queries_finished += 1
+        return {"content": content, "tx_id": tx_id}
+
+    async def start_transaction(self, *, content: str) -> str:
+        await self._answer_once_released("start")
+        return "tx-opened-after-caller-left"
+
+    async def commit_transaction(self, tx_id: str) -> None:
+        raise AssertionError(f"unexpected commit of {tx_id}")
+
+    async def rollback_transaction(self, tx_id: str) -> None:
+        self.rolled_back.append(tx_id)
+
+
+def _tracked(engine: _SlowEngine) -> tuple[_TrackedPrismaEngine, _PrismaDrainTracker]:
+    tracker: Final = _PrismaDrainTracker()
+    return _TrackedPrismaEngine(cast(Any, engine), tracker), tracker
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_query_caller_lets_the_engine_finish_the_statement() -> None:
+    engine: Final = _SlowEngine()
+    tracked, tracker = _tracked(engine)
+    caller: Final = asyncio.create_task(tracked.query("x", tx_id=None))
+    await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    drained: Final = asyncio.create_task(tracker.wait_until_drained())
+    await asyncio.sleep(0)
+    assert engine.requests_cancelled == 0
+    assert not drained.done()
+    engine.gate("x").set()
+    await asyncio.wait_for(drained, timeout=1)
+    assert engine.queries_finished == 1
+
+
+@pytest.mark.asyncio
+async def test_transaction_opened_after_its_caller_was_cancelled_is_rolled_back() -> None:
+    engine: Final = _SlowEngine()
+    tracked, tracker = _tracked(engine)
+    caller: Final = asyncio.create_task(tracked.start_transaction(content="{}"))
+    await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    engine.gate("start").set()
+    await asyncio.wait_for(tracker.wait_until_drained(), timeout=1)
+    assert engine.requests_cancelled == 0
+    assert engine.rolled_back == ["tx-opened-after-caller-left"]
+
+
+@pytest.mark.asyncio
+async def test_a_query_issued_while_the_last_one_finishes_keeps_the_engine_drain_open() -> None:
+    engine: Final = _SlowEngine()
+    tracked, tracker = _tracked(engine)
+    first: Final = asyncio.create_task(tracked.query("first", tx_id=None))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    drained: Final = asyncio.create_task(tracker.wait_until_drained())
+    await asyncio.sleep(0)
+    second: Final = asyncio.create_task(tracked.query("second", tx_id=None))
+    engine.gate("first").set()
+    await first
+    await asyncio.sleep(0)
+    assert not drained.done()
+    engine.gate("second").set()
+    await second
+    await asyncio.wait_for(drained, timeout=1)
+    assert engine.queries_finished == 2
+
+
+def test_migration_dry_run_summary_without_migrations_has_nothing_to_dry_run(unset_database_url):
+    """`prisma db push` applies no migration files, so the dry run reports that instead of connecting."""
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    assert PrismaManager.migration_dry_run_summary(use_migrate=False) == (
+        True,
+        "The schema is pushed rather than migrated, there is nothing to dry-run.",
+    )
+
+
+def test_migration_dry_run_summary_needs_database_url(unset_database_url):
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    assert PrismaManager.migration_dry_run_summary(use_migrate=True) == (False, "DATABASE_URL is not set.")

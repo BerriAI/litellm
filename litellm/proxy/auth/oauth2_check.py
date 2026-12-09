@@ -3,6 +3,7 @@ import os
 from typing import Final, cast
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.custom_httpx.http_handler import (
@@ -10,6 +11,14 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.utils import hash_token
+
+_TOKEN_INFO_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
+
+
+class OAuth2TokenValidationError(ValueError):
+    """The token-info or introspection endpoint did not vouch for the token: it rejected it, reported it
+    inactive, or could not be reached."""
 
 
 class Oauth2Handler:
@@ -179,13 +188,9 @@ class Oauth2Handler:
             response.raise_for_status()
 
             # If we get here, the request was successful
-            data = response.json()
+            data = _TOKEN_INFO_RESPONSE.validate_python(response.json())
 
-            verbose_proxy_logger.debug(
-                "Oauth2 token validation for token=%s, response from endpoint=%s",
-                token,
-                data,
-            )
+            verbose_proxy_logger.debug("OAuth2 token info endpoint returned a response")
 
             # For introspection endpoints, check if token is active
             if is_introspection_endpoint and not data.get("active", True):
@@ -199,15 +204,17 @@ class Oauth2Handler:
                 user_team_id_field_name=user_team_id_field_name,
             )
 
-            return UserAPIKeyAuth(
-                api_key=token,
+            auth: Final = UserAPIKeyAuth(
+                api_key=hash_token(token),
                 team_id=user_team_id,
                 user_id=user_id,
                 user_role=cast(LitellmUserRoles, user_role),
             )
+            auth.via_oauth2_introspection = True
         except httpx.HTTPStatusError as e:
             # This will catch any 4xx or 5xx errors
-            raise ValueError(f"Oauth 2.0 Token validation failed: {e}")
+            raise OAuth2TokenValidationError(f"Oauth 2.0 Token validation failed: {e}")
         except Exception as e:
             # This will catch any other errors (like network issues)
-            raise ValueError(f"An error occurred during token validation: {e}")
+            raise OAuth2TokenValidationError(f"An error occurred during token validation: {e}")
+        return auth

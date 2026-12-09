@@ -1,11 +1,13 @@
 import asyncio
 import copy
+import itertools
 import json
 import time
-from collections.abc import Awaitable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from importlib import import_module
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
 from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, PrismaError
 
@@ -21,20 +23,25 @@ import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
 from litellm.litellm_core_utils.health_check_helpers import TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.deps.database import get_database
 from litellm.proxy.health_endpoints._health_endpoints import (
     _db_health_readiness_check,
     _show_no_redis_warning,
     get_callback_identifier,
     health_license_endpoint,
+    health_readiness,
     health_services_endpoint,
 )
 from litellm.proxy.health_endpoints._health_endpoints import (
     test_model_connection as health_test_model_connection,
 )
+from litellm.repositories.database import Database
 from litellm.router import Router
-from litellm.types.utils import oauth_token_exchange_litellm_params
+from litellm.rust_bridge._rust import RustDatabaseFailure
+from litellm.types.router import RouterModelGroupAliasItem
+from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -60,8 +67,7 @@ async def test_db_health_cache_hit_returns_cached():
         "last_updated": datetime.now(),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "connected"
     mock_prisma.health_check.assert_not_called()
@@ -81,49 +87,25 @@ async def test_db_health_cache_expired_calls_health_check():
         "last_updated": datetime.now() - timedelta(seconds=20),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "connected"
     mock_prisma.health_check.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_db_health_non_connected_ignores_cache_ttl():
-    """
-    When cache status is not 'connected' (e.g. 'disconnected', 'unknown'),
-    always call health_check regardless of how fresh the cache is.
-    """
-    mock_prisma = MagicMock()
-    mock_prisma.health_check = AsyncMock()
+async def test_db_health_checks_when_no_result_is_cached() -> None:
+    mock_prisma: Final = _connected_prisma()
 
     _health_endpoints_module.db_health_cache = {
-        "status": "disconnected",
+        "status": "unknown",
         "last_updated": datetime.now(),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "connected"
     mock_prisma.health_check.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_db_health_prisma_client_none():
-    """
-    When prisma_client is None, return 'disconnected' without attempting
-    a health_check call.
-    """
-    _health_endpoints_module.db_health_cache = {
-        "status": "unknown",
-        "last_updated": datetime.now() - timedelta(minutes=5),
-    }
-
-    with patch("litellm.proxy.proxy_server.prisma_client", None):
-        result = await _db_health_readiness_check()
-
-    assert result["status"] == "disconnected"
 
 
 @pytest.mark.asyncio
@@ -154,12 +136,11 @@ async def test_db_health_transport_error_never_raises(transport_error):
         "last_updated": datetime.now() - timedelta(seconds=20),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "disconnected"
     mock_prisma.attempt_db_reconnect.assert_called_once_with(
-        reason="health_readiness_check",
+        reason="database_health_check",
         timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
         lock_timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
     )
@@ -188,12 +169,11 @@ async def test_db_health_transport_error_reconnect_succeeds(transport_error):
         "last_updated": datetime.now() - timedelta(seconds=20),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "connected"
     mock_prisma.attempt_db_reconnect.assert_called_once_with(
-        reason="health_readiness_check",
+        reason="database_health_check",
         timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
         lock_timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
     )
@@ -223,8 +203,7 @@ async def test_db_health_transport_error_reconnect_fails(transport_error):
         "last_updated": datetime.now() - timedelta(seconds=20),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "disconnected"
 
@@ -246,8 +225,7 @@ async def test_db_health_non_transport_error_returns_disconnected():
         "last_updated": datetime.now() - timedelta(seconds=20),
     }
 
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await _db_health_readiness_check()
+    result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "disconnected"
     mock_prisma.attempt_db_reconnect.assert_not_called()
@@ -377,7 +355,7 @@ async def test_test_model_connection_loads_config_from_router():
         },
         "model_info": {},
     }
-    mock_router.get_model_list.return_value = [mock_deployment]
+    mock_router.registry.return_value.deployments.return_value = [mock_deployment]
 
     # Mock ModelManagementAuthChecks - patch at the source module since it's imported inside the function
     mock_can_user_make_model_call = AsyncMock()
@@ -393,7 +371,7 @@ async def test_test_model_connection_loads_config_from_router():
     mock_run_with_timeout = AsyncMock(return_value=mock_health_check_result)
 
     # Mock _update_litellm_params_for_health_check
-    def mock_update_params(model_info, litellm_params):
+    def mock_update_params(model_info, litellm_params, deployment_model: str | None = None):
         # Just return params with messages added
         params = litellm_params.copy()
         params["messages"] = [{"role": "user", "content": "test"}]
@@ -446,8 +424,8 @@ async def test_test_model_connection_loads_config_from_router():
             user_api_key_dict=mock_user_api_key_dict,
         )
 
-        # Verify router.get_model_list was called with the model name
-        mock_router.get_model_list.assert_called_once_with(model_name="gpt-4o")
+        # Verify the registry was asked for the model name's deployments
+        mock_router.registry.return_value.deployments.assert_called_once_with("gpt-4o")
 
         # Verify that run_with_timeout was called (which wraps ahealth_check)
         assert mock_run_with_timeout.called
@@ -518,9 +496,9 @@ async def test_test_model_connection_uses_model_info_id_to_disambiguate_duplicat
     }
 
     mock_router = MagicMock()
-    mock_router.get_model_list.return_value = [deployment_a, deployment_b]
+    mock_router.registry.return_value.deployments.return_value = [deployment_a, deployment_b]
 
-    # Backend uses get_deployment(model_id=...) for O(1) lookup by id.
+    # Backend uses registry().deployment(id) for O(1) lookup by id.
     def _get_deployment_by_id(model_id):
         if model_id == "deployment-A-id":
             return Deployment(
@@ -536,7 +514,7 @@ async def test_test_model_connection_uses_model_info_id_to_disambiguate_duplicat
             )
         return None
 
-    mock_router.get_deployment.side_effect = _get_deployment_by_id
+    mock_router.registry.return_value.deployment.side_effect = _get_deployment_by_id
 
     mock_can_user_make_model_call = AsyncMock()
 
@@ -544,7 +522,7 @@ async def test_test_model_connection_uses_model_info_id_to_disambiguate_duplicat
     mock_ahealth_check = AsyncMock(return_value=mock_health_check_result)
     mock_run_with_timeout = AsyncMock(return_value=mock_health_check_result)
 
-    def mock_update_params(model_info, litellm_params):
+    def mock_update_params(model_info, litellm_params, deployment_model: str | None = None):
         params = litellm_params.copy()
         params["messages"] = [{"role": "user", "content": "test"}]
         return params
@@ -648,14 +626,14 @@ async def test_test_model_connection_falls_back_to_deployments_zero_without_id()
     }
 
     mock_router = MagicMock()
-    mock_router.get_model_list.return_value = [deployment_a, deployment_b]
+    mock_router.registry.return_value.deployments.return_value = [deployment_a, deployment_b]
 
     mock_can_user_make_model_call = AsyncMock()
     mock_health_check_result = {"status": "healthy"}
     mock_ahealth_check = AsyncMock(return_value=mock_health_check_result)
     mock_run_with_timeout = AsyncMock(return_value=mock_health_check_result)
 
-    def mock_update_params(model_info, litellm_params):
+    def mock_update_params(model_info, litellm_params, deployment_model: str | None = None):
         params = litellm_params.copy()
         params["messages"] = [{"role": "user", "content": "test"}]
         return params
@@ -713,7 +691,7 @@ def _test_connection_probe(
         return {"status": "healthy"}
 
     router: Final = MagicMock()
-    router.get_deployment.side_effect = lambda model_id: (
+    router.registry.return_value.deployment.side_effect = lambda model_id: (
         Deployment(
             model_name=str(deployment["model_name"]),
             litellm_params=LiteLLM_Params(**deployment["litellm_params"]),  # pyright: ignore[reportArgumentType]  # test fixture dict
@@ -738,6 +716,73 @@ def _test_connection_probe(
         ),
     ):
         yield ahealth_check
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_api_key", "request_params"),
+    [
+        ("oidc/file/{token}", {"model": "mistral/devstral-latest"}),
+        ("sk-stale", {"model": "mistral/devstral-latest", "api_key": "oidc/file/{token}"}),
+    ],
+    ids=["stored on the deployment", "typed into the probe by an admin"],
+)
+async def test_test_model_connection_sends_the_token_behind_an_admin_oidc_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_api_key: str,
+    request_params: Mapping[str, str],
+) -> None:
+    monkeypatch.setenv("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", str(tmp_path))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    token: Final = tmp_path / "token"
+    token.write_text("mistral-sa-token")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "devstral",
+                "litellm_params": {
+                    "model": "mistral/devstral-latest",
+                    "api_key": deployment_api_key.format(token=token),
+                },
+                "model_info": {"id": "devstral-id"},
+            }
+        ]
+    )
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+            patch("litellm.proxy.proxy_server.premium_user", False),
+            respx.mock(assert_all_called=True) as upstream,
+        ):
+            upstream.post("https://api.mistral.ai/v1/chat/completions").respond(
+                200,
+                json={
+                    "id": "chatcmpl-probe",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "devstral-latest",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+            result: Final = await health_test_model_connection(
+                request=MagicMock(),
+                mode="chat",
+                litellm_params={key: value.format(token=token) for key, value in request_params.items()},
+                model_info={"id": "devstral-id"},
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, token="admin-token"),
+            )
+            sent: Final = upstream.calls.last.request.headers["Authorization"]
+    finally:
+        router.discard()
+
+    assert result["status"] == "success"
+    assert sent == "Bearer mistral-sa-token"
 
 
 MANTLE_CLAUDE_DEPLOYMENT: Final = MappingProxyType(
@@ -832,6 +877,84 @@ async def test_test_model_connection_overridden_model_probe_params_follow_the_pr
 
     assert ahealth_check.call_args.kwargs["mode"] == "embedding"
     assert "max_tokens" not in ahealth_check.call_args.kwargs["model_params"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_probe_is_priced_by_the_deployment_not_the_request():
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "priced-claude",
+            "litellm_params": {
+                "model": "anthropic/claude-haiku-4-5",
+                "api_key": "fake-anthropic-key",
+                "input_cost_per_token": 1e-6,
+            },
+            "model_info": {"id": "priced-claude-id"},
+        }
+    )
+    with _test_connection_probe(deployment) as ahealth_check:
+        result: Final = await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={
+                "model": "anthropic/claude-haiku-4-5",
+                "input_cost_per_token": 5.0,
+                "output_cost_per_token": 5.0,
+            },
+            model_info={"id": "priced-claude-id"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
+        )
+
+    probe_params: Final = ahealth_check.call_args.kwargs["model_params"]
+    assert result["status"] == "success"
+    assert probe_params["api_key"] == "fake-anthropic-key"
+    assert probe_params["input_cost_per_token"] == 1e-6
+    assert "output_cost_per_token" not in probe_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "deployment_model_info"),
+    [
+        ({"model": "azure/my-audio-deployment"}, {"id": "audio-id", "base_model": "azure/gpt-audio-1.5"}),
+        ({"model": "azure/my-audio-deployment", "base_model": "azure/gpt-audio-1.5"}, {"id": "audio-id"}),
+    ],
+    ids=["model_info.base_model", "litellm_params.base_model"],
+)
+@pytest.mark.parametrize(
+    ("request_params", "expects_audio_probe"),
+    [({}, True), ({"model": "azure/my-text-deployment"}, False)],
+    ids=["own model", "swapped model"],
+)
+async def test_test_model_connection_stored_audio_base_model_follows_the_stored_model(
+    deployment_params: Mapping[str, str],
+    deployment_model_info: Mapping[str, str],
+    request_params: Mapping[str, str],
+    expects_audio_probe: bool,
+):
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "custom-name-audio",
+            "litellm_params": {
+                **deployment_params,
+                "api_key": "fake-azure-key",
+                "api_base": "https://x.openai.azure.com",
+            },
+            "model_info": deployment_model_info,
+        }
+    )
+    with _test_connection_probe(deployment) as ahealth_check:
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode=None,
+            litellm_params=dict(request_params),
+            model_info={"id": "audio-id"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
+        )
+
+    probe_params: Final = ahealth_check.call_args.kwargs["model_params"]
+    assert ("modalities" in probe_params) is expects_audio_probe
+    assert probe_params.get("base_model") == deployment_params.get("base_model")
 
 
 @pytest.mark.asyncio
@@ -946,7 +1069,7 @@ async def test_test_model_connection_uses_loaded_deployment_team_id():
     )
 
     mock_router = MagicMock()
-    mock_router.get_deployment.return_value = other_team_deployment
+    mock_router.registry.return_value.deployment.return_value = other_team_deployment
 
     async def fake_find_unique(*, where):
         team_id = where["team_id"]
@@ -1055,7 +1178,7 @@ async def test_test_model_connection_uses_loaded_deployment_team_id_via_model_na
     }
 
     mock_router = MagicMock()
-    mock_router.get_model_list.return_value = [other_team_deployment_dict]
+    mock_router.registry.return_value.deployments.return_value = [other_team_deployment_dict]
 
     async def fake_find_unique(*, where):
         return SimpleNamespace(
@@ -1132,7 +1255,7 @@ async def _probe_federated_deployment_as_team_admin(litellm_params):
     from litellm.proxy._types import LiteLLM_TeamTable
 
     mock_router = MagicMock()
-    mock_router.get_deployment.return_value = _federated_deployment()
+    mock_router.registry.return_value.deployment.return_value = _federated_deployment()
 
     async def fake_find_unique(*, where):
         if where["team_id"] != FEDERATED_DEPLOYMENT_TEAM_ID:
@@ -1303,7 +1426,7 @@ async def test_test_model_connection_authorized_team_admin_passes_real_auth():
     )
 
     mock_router = MagicMock()
-    mock_router.get_deployment.return_value = owned_deployment
+    mock_router.registry.return_value.deployment.return_value = owned_deployment
 
     async def fake_find_unique(*, where):
         if where["team_id"] == owner_team_id:
@@ -1427,6 +1550,208 @@ async def test_health_services_endpoint_datadog_llm_observability():
     # Should not raise HTTPException(400) and should return success
     assert result["status"] == "success"
     assert "datadog_llm_observability" in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service", ["zerobus", "langsmith", "otel", "langfuse_otel", "datadog_llm_observability", "signoz"]
+)
+async def test_health_services_endpoint_tests_any_known_callback_configured_via_callbacks(service: str):
+    """A logger without its own health check, wired through litellm_settings.callbacks, gets the mock request."""
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.callbacks", [service]),
+        patch("litellm.acompletion", acompletion),
+    ):
+        result = await health_services_endpoint(service=service)
+
+    assert result == {"status": "success", "message": f"Mock LLM request made - check {service}."}
+    acompletion.assert_awaited_once()
+    assert acompletion.await_args.kwargs["user"] == "litellm:/health/services"
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_tests_logger_configured_only_via_failure_callback():
+    """litellm_settings.failure_callback: [langsmith] is configured too, so Test sends the mock request."""
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.callbacks", []),
+        patch("litellm.failure_callback", ["langsmith"]),
+        patch("litellm.acompletion", acompletion),
+    ):
+        result = await health_services_endpoint(service="langsmith")
+
+    assert result == {"status": "success", "message": "Mock LLM request made - check langsmith."}
+    acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_matches_otel_instance_loaded_from_callbacks():
+    """The proxy swaps the "otel" string for an OpenTelemetry instance without a callback_name, it still counts."""
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    otel_logger: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter="console", skip_set_global=True))
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.callbacks", [otel_logger]),
+        patch("litellm.acompletion", acompletion),
+    ):
+        result = await health_services_endpoint(service="otel")
+
+    assert result == {"status": "success", "message": "Mock LLM request made - check otel."}
+    acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_matches_unregistered_nameless_instance_by_package():
+    """compression_interception is swapped for a logger outside CustomLoggerRegistry at startup, it still counts."""
+    from litellm.integrations.compression_interception.handler import CompressionInterceptionLogger
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.callbacks", [CompressionInterceptionLogger()]),
+        patch("litellm.acompletion", acompletion),
+    ):
+        result = await health_services_endpoint(service="compression_interception")
+
+    assert result == {"status": "success", "message": "Mock LLM request made - check compression_interception."}
+    acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_otel_instance_does_not_claim_arize_dedicated_check():
+    """A nameless OpenTelemetry logger shares arize's class, Test on arize must still run the Arize check."""
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    otel_logger: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter="console", skip_set_global=True))
+    with (
+        patch("litellm.success_callback", [otel_logger]),
+        patch("litellm.callbacks", [otel_logger]),
+        patch("litellm.acompletion", acompletion),
+        patch("litellm.integrations.arize.arize.ArizeLogger") as MockArizeLogger,
+    ):
+        mock_instance = MagicMock()
+        mock_instance.async_health_check = AsyncMock(return_value={"status": "healthy", "error_message": ""})
+        MockArizeLogger.return_value = mock_instance
+        result = await health_services_endpoint(service="arize")
+
+    assert result == {"status": "healthy", "message": "Arize is healthy"}
+    acompletion.assert_not_awaited()
+    mock_instance.async_health_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_matches_otel_v2_instance_loaded_from_callbacks():
+    """The proxy swaps "otel" for an OpenTelemetryV2 instance, which has no registry entry, it still counts."""
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.model.config import OpenTelemetryV2Config
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.failure_callback", []),
+        patch("litellm.callbacks", []),
+        patch("litellm.service_callback", []),
+        patch("litellm.input_callback", []),
+        patch("litellm._async_success_callback", []),
+        patch("litellm._async_failure_callback", []),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", MagicMock()),
+        patch("litellm.acompletion", acompletion),
+    ):
+        otel_v2_logger: Final = OpenTelemetryV2(
+            config=OpenTelemetryV2Config(exporter="in_memory"),
+            tracer_provider=TracerProvider(),
+        )
+        litellm.callbacks.append(otel_v2_logger)
+        result = await health_services_endpoint(service="otel")
+
+    assert result == {"status": "success", "message": "Mock LLM request made - check otel."}
+    acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_rejects_otel_when_only_a_named_otel_v2_preset_is_configured():
+    """An arize-named OpenTelemetryV2 preset is not the plain otel callback, service=otel stays a 400."""
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.model.config import OpenTelemetryV2Config
+    from litellm.proxy._types import ProxyException
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.failure_callback", []),
+        patch("litellm.callbacks", []),
+        patch("litellm.service_callback", []),
+        patch("litellm.input_callback", []),
+        patch("litellm._async_success_callback", []),
+        patch("litellm._async_failure_callback", []),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", MagicMock()),
+        patch("litellm.acompletion", acompletion),
+    ):
+        arize_v2_logger: Final = OpenTelemetryV2(
+            config=OpenTelemetryV2Config(exporter="in_memory"),
+            callback_name="arize",
+            tracer_provider=TracerProvider(),
+        )
+        litellm.callbacks.append(arize_v2_logger)
+        with pytest.raises(ProxyException) as exc:
+            await health_services_endpoint(service="otel")
+
+    assert exc.value.code == "400"
+    assert "not configured as a callback" in str(exc.value.message)
+    acompletion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", ["sqs", "aws_sqs"])
+async def test_health_services_endpoint_keeps_dedicated_check_for_logger_configured_via_callbacks(service: str):
+    """callbacks: [aws_sqs] becomes a nameless SQSLogger at startup, Test on sqs or aws_sqs still runs its check."""
+    from litellm.integrations.sqs import SQSLogger
+
+    acompletion: Final = AsyncMock(return_value=MagicMock())
+    configured_logger: Final = SQSLogger()
+    with (
+        patch("litellm.success_callback", [configured_logger]),
+        patch("litellm.callbacks", [configured_logger]),
+        patch("litellm.acompletion", acompletion),
+        patch("litellm.integrations.sqs.SQSLogger") as MockSQSLogger,
+    ):
+        mock_instance = MagicMock()
+        mock_instance.async_health_check = AsyncMock(return_value={"status": "healthy", "error_message": ""})
+        MockSQSLogger.return_value = mock_instance
+        result = await health_services_endpoint(service=service)
+
+    assert result == {"status": "healthy", "message": ""}
+    acompletion.assert_not_awaited()
+    mock_instance.async_health_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_rejects_known_but_unconfigured_callback():
+    """zerobus is a known logger, but with nothing configured the test is a 400, not an empty 200."""
+    from litellm.proxy._types import ProxyException
+
+    with (
+        patch("litellm.success_callback", []),
+        patch("litellm.failure_callback", []),
+        patch("litellm.callbacks", []),
+        patch("litellm._async_success_callback", []),
+        patch("litellm._async_failure_callback", []),
+        pytest.raises(ProxyException) as exc,
+    ):
+        await health_services_endpoint(service="zerobus")
+
+    assert exc.value.code == "400"
+    assert "not configured as a callback" in str(exc.value.message)
 
 
 @pytest.mark.asyncio
@@ -1637,7 +1962,6 @@ def test_health_liveness_endpoint(proxy_client):
     assert duration_ms < 100, f"Health check took {duration_ms:.2f}ms, expected < 100ms for a simple endpoint"
 
 
-
 def test_proxy_client_serves_full_proxy_routes_after_gateway_import(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.proxy_server import app
 
@@ -1698,16 +2022,15 @@ def test_health_readiness(proxy_client):
     assert response_data["db"] in {"connected", "disconnected", "Not connected"}
 
 
-def test_health_readiness_details_returns_diagnostic_fields(monkeypatch):
+def test_health_readiness_details_returns_diagnostic_fields():
     """
     Detailed readiness diagnostics stay available behind the auth dependency.
     """
     app = FastAPI()
     app.include_router(_health_endpoints_module.router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    app.dependency_overrides[get_database] = lambda: None
     client = TestClient(app)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
 
     response = client.get("/health/readiness/details")
 
@@ -1735,9 +2058,8 @@ def test_health_readiness_details_reports_env_credential_login_warning(monkeypat
     app = FastAPI()
     app.include_router(_health_endpoints_module.router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    app.dependency_overrides[get_database] = lambda: None
     client = TestClient(app)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
 
     response = client.get("/health/readiness/details")
@@ -1752,9 +2074,9 @@ def test_health_readiness_allows_explicit_legacy_public_details(monkeypatch):
     """
     app = FastAPI()
     app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[get_database] = lambda: None
     client = TestClient(app)
 
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.general_settings",
         {"allow_public_health_readiness_details": True},
@@ -2161,6 +2483,7 @@ def _proxy_health_globals(
     llm_router: object,
     use_background_health_checks: bool = False,
     health_check_results: Mapping[str, object] | None = None,
+    prisma_client: object = None,
 ) -> Iterator[None]:
     with (
         patch(  # test-quality-ok: proxy module global, no injection seam
@@ -2170,7 +2493,7 @@ def _proxy_health_globals(
             "litellm.proxy.proxy_server.llm_router", llm_router
         ),
         patch(  # test-quality-ok: proxy module global, no injection seam
-            "litellm.proxy.proxy_server.prisma_client", None
+            "litellm.proxy.proxy_server.prisma_client", prisma_client
         ),
         patch(  # test-quality-ok: proxy module global, no injection seam
             "litellm.proxy.proxy_server.use_background_health_checks", use_background_health_checks
@@ -3072,8 +3395,7 @@ async def test_health_readiness_returns_503_when_db_disconnected():
     }
 
     response = Response()
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await health_readiness(response=response)
+    result = await health_readiness(response=response, database=_database(mock_prisma))
 
     assert response.status_code == 503
     assert result == {"status": "healthy", "db": "disconnected"}
@@ -3104,15 +3426,12 @@ async def test_health_readiness_returns_200_when_db_down_and_allow_requests_on_d
 
     response = Response()
     with (
-        patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", mock_prisma
-        ),
         patch.dict(  # test-quality-ok: the fail-open flag lives in the proxy-global general_settings; no injection seam
             "litellm.proxy.proxy_server.general_settings",
             {"allow_requests_on_db_unavailable": True},
-        ),
+        )
     ):
-        result = await health_readiness(response=response)
+        result = await health_readiness(response=response, database=_database(mock_prisma))
 
     assert response.status_code == 200
     assert result == {"status": "healthy", "db": "disconnected"}
@@ -3142,15 +3461,12 @@ async def test_health_readiness_details_returns_200_when_db_down_and_allow_reque
 
     response = Response()
     with (
-        patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", mock_prisma
-        ),
         patch.dict(  # test-quality-ok: the fail-open flag lives in the proxy-global general_settings; no injection seam
             "litellm.proxy.proxy_server.general_settings",
             {"allow_requests_on_db_unavailable": True},
-        ),
+        )
     ):
-        result = await _get_health_readiness_details(response=response)
+        result = await _get_health_readiness_details(_database(mock_prisma), response=response)
 
     assert response.status_code == 200
     assert result["db"] == "disconnected"
@@ -3178,6 +3494,133 @@ def _forget_db_health_cache() -> None:
     }
 
 
+@pytest.fixture
+def _rust_pool_ping() -> AsyncMock:
+    return AsyncMock()
+
+
+def _database(prisma: MagicMock, rust_pool_ping: AsyncMock | None = None) -> Database:
+    return Database(prisma=prisma, native=None if rust_pool_ping is None else MagicMock(health_check=rust_pool_ping))
+
+
+@pytest.mark.asyncio
+async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachable(_rust_pool_ping: AsyncMock) -> None:
+    """Key reads run on the Rust pool, so a pod whose Prisma client answers while that pool cannot connect
+    fails every authenticated request and must leave rotation."""
+    prisma: Final = _connected_prisma()
+    prisma.attempt_db_reconnect = AsyncMock(return_value=True)
+    _forget_db_health_cache()
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+
+    response: Final = Response()
+    result: Final = await health_readiness(response=response, database=_database(prisma, _rust_pool_ping))
+
+    assert (response.status_code, result) == (503, {"status": "healthy", "db": "disconnected"})
+    prisma.attempt_db_reconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout(
+    _rust_pool_ping: AsyncMock,
+) -> None:
+    prisma: Final = _connected_prisma()
+    _forget_db_health_cache()
+    _rust_pool_ping.side_effect = TimeoutError
+
+    result: Final = await _db_health_readiness_check(_database(prisma, _rust_pool_ping))
+
+    assert result["status"] == "disconnected"
+    _rust_pool_ping.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_pool_is_unreachable(
+    _rust_pool_ping: AsyncMock,
+) -> None:
+    prisma: Final = MagicMock()
+    prisma.health_check = AsyncMock(side_effect=[httpx.ConnectError("All connection attempts failed"), None])
+    prisma.attempt_db_reconnect = AsyncMock(return_value=True)
+    _forget_db_health_cache()
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+
+    result: Final = await _db_health_readiness_check(_database(prisma, _rust_pool_ping))
+
+    assert result["status"] == "disconnected"
+    assert prisma.health_check.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", (False, True))
+@pytest.mark.usefixtures("_clear_db_lookup_stall")
+async def test_overlapping_readiness_checks_share_one_rust_pool_ping(
+    _rust_pool_ping: AsyncMock, cancel_first: bool
+) -> None:
+    started, finish, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def ping() -> None:
+        started.set()
+        await finish.wait()
+
+    database: Final = _database(_connected_prisma(), _rust_pool_ping)
+
+    async def next_probe() -> object:
+        joined.set()
+        return await health_readiness(Response(), database)
+
+    _rust_pool_ping.side_effect = ping
+    _forget_db_health_cache()
+
+    first: Final = asyncio.create_task(health_readiness(Response(), database))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    second: Final = asyncio.create_task(next_probe())
+    await joined.wait()
+    if cancel_first:
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    finish.set()
+    assert await second == {"status": "healthy", "db": "connected"}
+    if not cancel_first:
+        assert await first == {"status": "healthy", "db": "connected"}
+
+    _rust_pool_ping.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clear_db_lookup_stall")
+async def test_readiness_reuses_a_failed_rust_ping_briefly_then_checks_recovery(
+    _rust_pool_ping: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 1, 1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return now
+
+    monkeypatch.setattr(_health_endpoints_module, "datetime", Clock)
+    monkeypatch.setattr(_health_endpoints_module, "db_health_cache", {"status": "unknown", "last_updated": now})
+    _rust_pool_ping.side_effect = (RustDatabaseFailure("connection refused"), None)
+
+    database: Final = _database(_connected_prisma(), _rust_pool_ping)
+    failed, cached, recovered = Response(), Response(), Response()
+    first: Final = await health_readiness(failed, database)
+    now += timedelta(seconds=1)
+    second: Final = await health_readiness(cached, database)
+    now += timedelta(seconds=1)
+    third: Final = await health_readiness(recovered, database)
+
+    assert (failed.status_code, first["db"], cached.status_code, second["db"], recovered.status_code, third["db"]) == (
+        503,
+        "disconnected",
+        503,
+        "disconnected",
+        200,
+        "connected",
+    )
+    assert _rust_pool_ping.await_count == 2
+
+
 @pytest.mark.asyncio
 async def test_health_readiness_returns_503_stalled_after_a_db_lookup_deadline_hit(_clear_db_lookup_stall):
     """The incident's readiness stayed green while every request sat parked on the
@@ -3192,10 +3635,7 @@ async def test_health_readiness_returns_503_stalled_after_a_db_lookup_deadline_h
     db_lookup_stall_tracker.record_hit()
 
     response = Response()
-    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-        "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
-    ):
-        result = await health_readiness(response=response)
+    result = await health_readiness(response=response, database=_database(_connected_prisma()))
 
     assert response.status_code == 503
     assert result == {"status": "healthy", "db": "stalled"}
@@ -3212,10 +3652,7 @@ async def test_health_readiness_details_returns_503_stalled_after_a_db_lookup_de
     db_lookup_stall_tracker.record_hit()
 
     response = Response()
-    with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-        "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
-    ):
-        result = await _get_health_readiness_details(response=response)
+    result = await _get_health_readiness_details(_database(_connected_prisma()), response=response)
 
     assert response.status_code == 503
     assert result["db"] == "stalled"
@@ -3238,15 +3675,12 @@ async def test_health_readiness_stays_200_with_stalled_body_when_requests_are_al
 
     response = Response()
     with (
-        patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
-        ),
         patch.dict(  # test-quality-ok: the fail-open flag lives in the proxy-global general_settings; no injection seam
             "litellm.proxy.proxy_server.general_settings",
             {"allow_requests_on_db_unavailable": True},
-        ),
+        )
     ):
-        result = await health_readiness(response=response)
+        result = await health_readiness(response=response, database=_database(_connected_prisma()))
 
     assert response.status_code == 200
     assert result == {"status": "healthy", "db": "stalled"}
@@ -3269,16 +3703,11 @@ async def test_health_readiness_reports_connected_without_a_stall_inside_the_win
         db_lookup_stall_tracker.record_hit()
 
     response = Response()
-    with (
-        patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", _connected_prisma()
-        ),
-        patch(  # test-quality-ok: lowers the module-level stall window to its opt-out value for the recorded-hit case
-            "litellm.proxy.health_endpoints._health_endpoints.PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS",
-            0.0 if hit_recorded else 30.0,
-        ),
+    with patch(  # test-quality-ok: lowers the module-level stall window to its opt-out value for the recorded-hit case
+        "litellm.proxy.health_endpoints._health_endpoints.PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS",
+        0.0 if hit_recorded else 30.0,
     ):
-        result = await health_readiness(response=response)
+        result = await health_readiness(response=response, database=_database(_connected_prisma()))
 
     assert response.status_code == 200
     assert result == {"status": "healthy", "db": "connected"}
@@ -3312,10 +3741,7 @@ async def test_db_health_readiness_check_bounds_hung_health_check():
         0.05,
     ):
         start = time.monotonic()
-        with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", mock_prisma
-        ):
-            result = await _db_health_readiness_check()
+        result = await _db_health_readiness_check(_database(mock_prisma))
         elapsed = time.monotonic() - start
 
     assert result["status"] == "disconnected"
@@ -3350,10 +3776,7 @@ async def test_db_health_readiness_check_overall_deadline_bounds_hung_reconnect(
         0.05,
     ):
         start = time.monotonic()
-        with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
-            "litellm.proxy.proxy_server.prisma_client", mock_prisma
-        ):
-            result = await _db_health_readiness_check()
+        result = await _db_health_readiness_check(_database(mock_prisma))
         elapsed = time.monotonic() - start
 
     assert result["status"] == "disconnected"
@@ -3376,8 +3799,7 @@ async def test_health_readiness_returns_200_when_db_connected():
     }
 
     response = Response()
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        result = await health_readiness(response=response)
+    result = await health_readiness(response=response, database=_database(mock_prisma))
 
     assert response.status_code == 200
     assert result == {"status": "healthy", "db": "connected"}
@@ -3395,8 +3817,7 @@ async def test_health_readiness_returns_200_when_no_db_configured():
     from litellm.proxy.health_endpoints._health_endpoints import health_readiness
 
     response = Response()
-    with patch("litellm.proxy.proxy_server.prisma_client", None):
-        result = await health_readiness(response=response)
+    result = await health_readiness(response=response, database=None)
 
     assert response.status_code == 200
     assert result == {"status": "healthy", "db": "Not connected"}
@@ -3472,6 +3893,8 @@ def test_clean_endpoint_data_strips_extra_headers_and_aws_session_token():
         "anthropic_keycloak_client_secret_ref",
         "anthropic_identity_token_file",
         "openai_identity_token_file",
+        "github_copilot_app_private_key",
+        "github_copilot_app_private_key_ref",
         "vertex_credentials",
         "vertex_ai_credentials",
         "extra_headers",
@@ -3501,7 +3924,11 @@ def test_clean_endpoint_data_never_displays_credential_fields(credential_field, 
 
 
 async def _live_probed_model_ids(
-    model_list: Sequence[Mapping[str, object]], user_api_key_dict: UserAPIKeyAuth, model: str | None = None
+    model_list: Sequence[Mapping[str, object]],
+    user_api_key_dict: UserAPIKeyAuth,
+    model: str | None = None,
+    llm_router: Router | None = None,
+    prisma_client: object = None,
 ) -> set[str]:
     from fastapi import Response
 
@@ -3514,7 +3941,7 @@ async def _live_probed_model_ids(
         return {"healthy_endpoints": [], "unhealthy_endpoints": [], "healthy_count": 0, "unhealthy_count": 0}
 
     with (
-        _proxy_health_globals(model_list, _router_for(model_list)),
+        _proxy_health_globals(model_list, llm_router or _router_for(model_list), prisma_client=prisma_client),
         patch(  # test-quality-ok: the model list handed to the probe is the assertion; no injection seam
             "litellm.proxy.health_endpoints._health_endpoints._perform_health_check_and_save",
             side_effect=fake_perform,
@@ -3809,6 +4236,7 @@ async def _live_narrowed_model_ids(
     user_api_key_dict: UserAPIKeyAuth,
     model: str | None = None,
     model_id: str | None = None,
+    llm_router: Router | None = None,
 ) -> set[str]:
     from fastapi import Response
 
@@ -3819,7 +4247,7 @@ async def _live_narrowed_model_ids(
         return probed, [], {}
 
     with (
-        _proxy_health_globals(model_list, _router_for(model_list)),
+        _proxy_health_globals(model_list, llm_router or _router_for(model_list)),
         patch(  # test-quality-ok: the probe is the provider edge; which deployments reach it is the assertion
             "litellm.proxy.health_check._perform_health_check", side_effect=fake_probe
         ),
@@ -3976,6 +4404,702 @@ async def test_health_endpoint_keeps_a_team_only_public_name_off_a_team_less_key
     assert refused.value.status_code == 403
     assert "bedrock-nova" in str(refused.value.detail)
     probe.assert_not_awaited()
+
+
+_PROVIDER_PREFIXED_MODEL_LIST: Final = [
+    {
+        "model_name": "openai/gpt-5.4-nano",
+        "litellm_params": {"model": "openai/gpt-5.4-nano"},
+        "model_info": {"id": "id-prefixed-nano"},
+    },
+    {
+        "model_name": "gpt-5.4-mini",
+        "litellm_params": {"model": "openai/gpt-5.4-mini"},
+        "model_info": {"id": "id-mini"},
+    },
+    {
+        "model_name": "claude-haiku-5-5",
+        "litellm_params": {"model": "anthropic/claude-haiku-5-5"},
+        "model_info": {"id": "id-haiku"},
+    },
+]
+_PROVIDER_PREFIXED_CACHED_RESULTS: Final = {
+    "healthy_endpoints": [
+        {"model": "openai/gpt-5.4-nano", "model_id": "id-prefixed-nano"},
+        {"model": "openai/gpt-5.4-mini", "model_id": "id-mini"},
+        {"model": "anthropic/claude-haiku-5-5", "model_id": "id-haiku"},
+    ],
+    "unhealthy_endpoints": [],
+    "healthy_count": 3,
+    "unhealthy_count": 0,
+}
+_PROVIDER_WILDCARD_KEY: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=["openai/*"])
+_RESTRICTED_TEAM_KEY: Final = UserAPIKeyAuth(
+    api_key="hashed-test-key", models=[], team_id="team-a", team_models=["gpt-5.4-mini"]
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_ids"),
+    [(_PROVIDER_WILDCARD_KEY, {"id-prefixed-nano", "id-mini"}), (_RESTRICTED_TEAM_KEY, {"id-mini"})],
+)
+async def test_health_endpoint_probes_the_deployments_auth_lets_the_key_request(
+    caller: UserAPIKeyAuth, expected_ids: set[str]
+):
+    probed: Final = await _live_probed_model_ids(_PROVIDER_PREFIXED_MODEL_LIST, caller)
+
+    assert probed == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_ids"),
+    [(_PROVIDER_WILDCARD_KEY, ["id-prefixed-nano", "id-mini"]), (_RESTRICTED_TEAM_KEY, ["id-mini"])],
+)
+async def test_health_endpoint_returns_the_deployments_auth_lets_the_key_request_on_background_cache_path(
+    caller: UserAPIKeyAuth, expected_ids: list[str]
+):
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with _proxy_health_globals(
+        _PROVIDER_PREFIXED_MODEL_LIST,
+        _router_for(_PROVIDER_PREFIXED_MODEL_LIST),
+        use_background_health_checks=True,
+        health_check_results=_PROVIDER_PREFIXED_CACHED_RESULTS,
+    ):
+        result: Final = await health_endpoint(response=Response(), user_api_key_dict=caller, model=None, model_id=None)
+
+    assert [ep["model_id"] for ep in result["healthy_endpoints"]] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_background_health_checks", [False, True])
+async def test_health_endpoint_refuses_a_deployment_the_team_allowlist_forbids(use_background_health_checks: bool):
+    from fastapi import HTTPException, Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with (
+        _proxy_health_globals(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            _router_for(_PROVIDER_PREFIXED_MODEL_LIST),
+            use_background_health_checks=use_background_health_checks,
+            health_check_results=_PROVIDER_PREFIXED_CACHED_RESULTS,
+        ),
+        patch(  # test-quality-ok: the probe must never run; the endpoint has no injection seam for it
+            "litellm.proxy.health_endpoints._health_endpoints._perform_health_check_and_save", new_callable=AsyncMock
+        ) as probe,
+        pytest.raises(HTTPException) as refused,
+    ):
+        await health_endpoint(
+            response=Response(), user_api_key_dict=_RESTRICTED_TEAM_KEY, model=None, model_id="id-prefixed-nano"
+        )
+
+    assert refused.value.status_code == 403
+    probe.assert_not_awaited()
+
+
+_KEY_ALIASED_AWAY_FROM_HAIKU: Final = UserAPIKeyAuth(
+    api_key="hashed-test-key", models=["gpt-5.4-mini"], aliases={"claude-haiku-5-5": "gpt-5.4-mini"}
+)
+_TEAM_ALIASED_AWAY_FROM_HAIKU: Final = UserAPIKeyAuth(
+    api_key="hashed-test-key",
+    models=["claude-haiku-5-5"],
+    team_id="team-a",
+    team_model_aliases={"claude-haiku-5-5": "gpt-5.4-mini"},
+)
+_MINI_ONLY_KEY: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=["gpt-5.4-mini"])
+_ALIAS_SHADOW_CASES: Final = [
+    pytest.param(_KEY_ALIASED_AWAY_FROM_HAIKU, {}, id="key-alias"),
+    pytest.param(_TEAM_ALIASED_AWAY_FROM_HAIKU, {}, id="team-alias"),
+    pytest.param(_MINI_ONLY_KEY, {"claude-haiku-5-5": "gpt-5.4-mini"}, id="router-alias"),
+]
+
+
+def _router_with_aliases(model_group_alias: Mapping[str, str]) -> Router:
+    return Router(model_list=copy.deepcopy(_PROVIDER_PREFIXED_MODEL_LIST), model_group_alias=dict(model_group_alias))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller", "model_group_alias"), _ALIAS_SHADOW_CASES)
+async def test_health_endpoint_probes_the_deployment_an_alias_sends_the_key_to_not_the_one_it_shadows(
+    caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str]
+):
+    probed: Final = await _live_probed_model_ids(
+        _PROVIDER_PREFIXED_MODEL_LIST, caller, llm_router=_router_with_aliases(model_group_alias)
+    )
+
+    assert probed == {"id-mini"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller", "model_group_alias"), _ALIAS_SHADOW_CASES)
+async def test_health_endpoint_returns_the_deployment_an_alias_sends_the_key_to_on_background_cache_path(
+    caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str]
+):
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with _proxy_health_globals(
+        _PROVIDER_PREFIXED_MODEL_LIST,
+        _router_with_aliases(model_group_alias),
+        use_background_health_checks=True,
+        health_check_results=_PROVIDER_PREFIXED_CACHED_RESULTS,
+    ):
+        result: Final = await health_endpoint(response=Response(), user_api_key_dict=caller, model=None, model_id=None)
+
+    assert [ep["model_id"] for ep in result["healthy_endpoints"]] == ["id-mini"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_background_health_checks", [False, True])
+async def test_health_endpoint_refuses_the_deployment_a_key_alias_shadows(use_background_health_checks: bool):
+    from fastapi import HTTPException, Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with (
+        _proxy_health_globals(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            _router_for(_PROVIDER_PREFIXED_MODEL_LIST),
+            use_background_health_checks=use_background_health_checks,
+            health_check_results=_PROVIDER_PREFIXED_CACHED_RESULTS,
+        ),
+        patch(  # test-quality-ok: the probe must never run; the endpoint has no injection seam for it
+            "litellm.proxy.health_endpoints._health_endpoints._perform_health_check_and_save", new_callable=AsyncMock
+        ) as probe,
+        pytest.raises(HTTPException) as refused,
+    ):
+        await health_endpoint(
+            response=Response(), user_api_key_dict=_KEY_ALIASED_AWAY_FROM_HAIKU, model=None, model_id="id-haiku"
+        )
+
+    assert refused.value.status_code == 403
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller", "model_group_alias"), _ALIAS_SHADOW_CASES)
+async def test_health_endpoint_targets_the_deployment_an_alias_name_sends_the_key_to(
+    caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str]
+):
+    probed: Final = await _live_narrowed_model_ids(
+        _PROVIDER_PREFIXED_MODEL_LIST,
+        caller,
+        model="claude-haiku-5-5",
+        llm_router=_router_with_aliases(model_group_alias),
+    )
+
+    assert probed == {"id-mini"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller", "model_group_alias"), _ALIAS_SHADOW_CASES)
+async def test_health_endpoint_records_an_alias_check_under_the_name_the_caller_asked_for(
+    caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str]
+):
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None):
+        return [{"model": m["litellm_params"]["model"], "model_id": m["model_info"]["id"]} for m in model_list], [], {}
+
+    with (
+        _proxy_health_globals(
+            _PROVIDER_PREFIXED_MODEL_LIST, _router_with_aliases(model_group_alias), prisma_client=MagicMock()
+        ),
+        patch(  # test-quality-ok: the probe is the provider edge; the endpoint has no injection seam for it
+            "litellm.proxy.health_check._perform_health_check", side_effect=fake_probe
+        ),
+        patch(  # test-quality-ok: the history row is the assertion; the endpoint has no injection seam for its writer
+            "litellm.proxy.health_endpoints._health_endpoints._save_health_check_to_db", new_callable=AsyncMock
+        ) as save,
+    ):
+        result: Final = await health_endpoint(
+            response=Response(), user_api_key_dict=caller, model="claude-haiku-5-5", model_id=None
+        )
+
+    assert [ep["model_id"] for ep in result["healthy_endpoints"]] == ["id-mini"]
+    assert save.call_args.args[1] == "claude-haiku-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller", "model_group_alias"), _ALIAS_SHADOW_CASES)
+async def test_health_endpoint_targets_the_deployment_an_alias_name_sends_the_key_to_on_background_cache_path(
+    caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str]
+):
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with _proxy_health_globals(
+        _PROVIDER_PREFIXED_MODEL_LIST,
+        _router_with_aliases(model_group_alias),
+        use_background_health_checks=True,
+        health_check_results=_PROVIDER_PREFIXED_CACHED_RESULTS,
+    ):
+        result: Final = await health_endpoint(
+            response=Response(), user_api_key_dict=caller, model="claude-haiku-5-5", model_id=None
+        )
+
+    assert [ep["model_id"] for ep in result["healthy_endpoints"]] == ["id-mini"]
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_never_probes_a_deployment_without_a_model_name_for_a_restricted_key():
+    nameless_deployment: Final = {
+        "litellm_params": {"model": "openai/gpt-5.4-mini"},
+        "model_info": {"id": "id-nameless"},
+    }
+
+    probed: Final = await _live_probed_model_ids(
+        [*_PROVIDER_PREFIXED_MODEL_LIST, nameless_deployment],
+        _MINI_ONLY_KEY,
+        llm_router=_router_for(_PROVIDER_PREFIXED_MODEL_LIST),
+    )
+
+    assert probed == {"id-mini"}
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_never_probes_the_deployment_a_keys_router_alias_sends_it_to_but_forbids():
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-test-key",
+        models=["gpt-5.4-mini", "openai/gpt-5.4-nano"],
+        router_settings={"model_group_alias": {"gpt-5.4-mini": "claude-haiku-5-5"}},
+    )
+
+    probed: Final = await _live_probed_model_ids(_PROVIDER_PREFIXED_MODEL_LIST, caller)
+
+    assert probed == {"id-prefixed-nano"}
+
+
+_WILDCARD_DEPLOYMENT: Final = {
+    "model_name": "openai/*",
+    "litellm_params": {"model": "openai/*"},
+    "model_info": {"id": "id-wild"},
+}
+_CATCH_ALL_DEPLOYMENT: Final = {"model_name": "*", "litellm_params": {"model": "*"}, "model_info": {"id": "id-star"}}
+_TEAM_WILDCARD_DEPLOYMENT: Final = {
+    "model_name": "openai-wild_team-a_7c1e",
+    "litellm_params": {"model": "openai/*"},
+    "model_info": {"id": "id-team-wild", "team_id": "team-a", "team_public_model_name": "openai/*"},
+}
+
+
+def _team_key(team_models: list[str], team_model_aliases: Mapping[str, str] | None = None) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key="hashed-test-key",
+        models=[],
+        team_id="team-a",
+        team_models=team_models,
+        team_model_aliases=dict(team_model_aliases) if team_model_aliases is not None else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_list", "model_group_alias", "caller", "expected_ids"),
+    [
+        pytest.param(
+            [_WILDCARD_DEPLOYMENT, _PROVIDER_PREFIXED_MODEL_LIST[2]],
+            {},
+            _team_key(["openai/gpt-5.4-nano"]),
+            {"id-wild"},
+            id="team-name-served-by-provider-wildcard",
+        ),
+        pytest.param(
+            [_TEAM_WILDCARD_DEPLOYMENT, _PROVIDER_PREFIXED_MODEL_LIST[2]],
+            {},
+            _team_key(["openai/gpt-5.4-nano"]),
+            {"id-team-wild"},
+            id="team-name-served-by-teams-own-wildcard",
+        ),
+        pytest.param(
+            [_CATCH_ALL_DEPLOYMENT],
+            {},
+            _team_key(["gpt-5.4-mini"]),
+            {"id-star"},
+            id="team-name-served-by-catch-all",
+        ),
+        pytest.param(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            {"gpt-4": "gpt-5.4-mini"},
+            _team_key(["gpt-4"]),
+            {"id-mini"},
+            id="team-allows-router-alias",
+        ),
+        pytest.param(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            {},
+            _team_key(["my-alias"], {"my-alias": "gpt-5.4-mini"}),
+            {"id-mini"},
+            id="team-allows-team-alias",
+        ),
+        pytest.param(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            {"friendly-mini": RouterModelGroupAliasItem(model="gpt-5.4-mini", hidden=True)},
+            UserAPIKeyAuth(api_key="hashed-test-key", models=["friendly-*"]),
+            {"id-mini"},
+            id="wildcard-key-allows-hidden-router-alias",
+        ),
+        pytest.param(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            {},
+            _team_key(["friendly-*"], {"friendly-mini": "gpt-5.4-mini"}),
+            {"id-mini"},
+            id="wildcard-team-allows-team-alias",
+        ),
+        pytest.param(
+            _PROVIDER_PREFIXED_MODEL_LIST,
+            {"claude-haiku-5-5": "gpt-5.4-mini"},
+            UserAPIKeyAuth(api_key="hashed-test-key", models=[]),
+            {"id-prefixed-nano", "id-mini", "id-haiku"},
+            id="unrestricted-key-calls-shadowed-deployment-by-id",
+        ),
+    ],
+)
+async def test_health_endpoint_probes_every_deployment_the_callers_allowed_names_route_to(
+    model_list: Sequence[Mapping[str, object]],
+    model_group_alias: Mapping[str, str | RouterModelGroupAliasItem],
+    caller: UserAPIKeyAuth,
+    expected_ids: set[str],
+):
+    llm_router: Final = Router(
+        model_list=copy.deepcopy([dict(deployment) for deployment in model_list]),
+        model_group_alias=dict(model_group_alias),
+    )
+
+    probed: Final = await _live_probed_model_ids(llm_router.get_model_list() or [], caller, llm_router=llm_router)
+
+    assert probed == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-test-key", models=["gpt-5.4-mini", "gpt-4-retired"]), id="key-grant"
+        ),
+        pytest.param(_team_key(["gpt-5.4-mini", "gpt-4-retired"]), id="team-grant"),
+    ],
+)
+async def test_health_endpoint_never_probes_the_default_fallback_for_a_granted_name_no_deployment_serves(
+    caller: UserAPIKeyAuth,
+) -> None:
+    llm_router: Final = Router(
+        model_list=copy.deepcopy(_PROVIDER_PREFIXED_MODEL_LIST), default_fallbacks=["claude-haiku-5-5"]
+    )
+
+    probed: Final = await _live_probed_model_ids(_PROVIDER_PREFIXED_MODEL_LIST, caller, llm_router=llm_router)
+
+    assert probed == {"id-mini"}
+
+
+def _personal_key_whose_owner_may_call(models: list[str]) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import user_api_key_cache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    owner_id: Final = "health-scope-owner-" + "-".join(models)
+    user_api_key_cache.set_cache(
+        key=AuthObject.user(owner_id), value=LiteLLM_UserTable(user_id=owner_id, models=models)
+    )
+    return UserAPIKeyAuth(api_key="hashed-test-key", models=[], user_id=owner_id)
+
+
+def _managed_agent_key_granted(models: list[str]) -> UserAPIKeyAuth:
+    from litellm.types.agents import AgentResponse
+
+    policy: Final = AgentResponse(
+        agent_id="managed", agent_name="Managed", agent_card_params={}, object_permission={"models": models}
+    )
+    return UserAPIKeyAuth(api_key="hashed-test-key", models=[]).model_copy(update={"managed_agent_policy": policy})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_caller", "models", "expected_ids"),
+    [
+        pytest.param(_personal_key_whose_owner_may_call, ["gpt-5.4-mini"], {"id-mini"}, id="key-owners-models"),
+        pytest.param(_managed_agent_key_granted, ["gpt-5.4-mini"], {"id-mini"}, id="managed-agents-models"),
+        pytest.param(_managed_agent_key_granted, [], set(), id="managed-agent-without-model-grants"),
+    ],
+)
+async def test_health_endpoint_probes_only_the_models_the_keys_user_or_agent_may_call(
+    make_caller: Callable[[list[str]], UserAPIKeyAuth], models: list[str], expected_ids: set[str]
+):
+    probed: Final = await _live_probed_model_ids(_PROVIDER_PREFIXED_MODEL_LIST, make_caller(models))
+
+    assert probed == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_refuses_a_model_id_the_keys_owner_may_not_call():
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    with (
+        _proxy_health_globals(_PROVIDER_PREFIXED_MODEL_LIST, _router_for(_PROVIDER_PREFIXED_MODEL_LIST)),
+        patch(  # test-quality-ok: the probe must never run; the endpoint has no injection seam for it
+            "litellm.proxy.health_endpoints._health_endpoints._perform_health_check_and_save", new_callable=AsyncMock
+        ) as probe,
+        pytest.raises(HTTPException) as refused,
+    ):
+        await health_endpoint(
+            response=Response(),
+            user_api_key_dict=_personal_key_whose_owner_may_call(["gpt-5.4-mini"]),
+            model=None,
+            model_id="id-prefixed-nano",
+        )
+
+    assert refused.value.status_code == 403
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_caller",
+    [
+        pytest.param(_personal_key_whose_owner_may_call, id="key-owner"),
+        pytest.param(_managed_agent_key_granted, id="managed-agent"),
+    ],
+)
+async def test_health_endpoint_keeps_the_wildcard_serving_a_name_the_keys_user_or_agent_may_call(
+    make_caller: Callable[[list[str]], UserAPIKeyAuth],
+):
+    model_list: Final = [_WILDCARD_DEPLOYMENT, *_PROVIDER_PREFIXED_MODEL_LIST]
+
+    probed: Final = await _live_probed_model_ids(model_list, make_caller(["openai/gpt-5.6"]))
+
+    assert probed == {"id-wild"}
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_answers_an_agent_key_acting_for_an_unknown_user_the_way_chat_does():
+    from litellm.types.agents import AgentCaller
+
+    users_table: Final = MagicMock()
+    users_table.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+    agent_key: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=["gpt-5.4-mini"]).model_copy(
+        update={"agent_caller": AgentCaller(user_id="user-deleted-before-this-request")}
+    )
+
+    with pytest.raises(ProxyException) as failed:
+        await _live_probed_model_ids(_PROVIDER_PREFIXED_MODEL_LIST, agent_key, prisma_client=users_table)
+
+    assert (failed.value.code, failed.value.type) == ("401", ProxyErrorTypes.auth_error)
+    assert "user-deleted-before-this-request" in failed.value.message
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_lets_other_requests_run_while_it_scopes_a_large_model_list():
+    model_list: Final = [
+        {"model_name": f"model-{n}", "litellm_params": {"model": f"openai/model-{n}"}, "model_info": {"id": f"id-{n}"}}
+        for n in range(50)
+    ]
+    other_request_turns: Final = itertools.count()
+    scoping_done: Final = asyncio.Event()
+
+    async def scope() -> set[str]:
+        try:
+            return await _live_probed_model_ids(
+                model_list, UserAPIKeyAuth(api_key="hashed-test-key", models=["model-0"])
+            )
+        finally:
+            scoping_done.set()
+
+    async def other_request() -> None:
+        while not scoping_done.is_set():
+            next(other_request_turns)
+            await asyncio.sleep(0)
+
+    probed, _ = await asyncio.gather(scope(), other_request())
+
+    assert probed == {"id-0"}
+    assert next(other_request_turns) >= len(model_list)
+
+
+_WILDCARD_CACHED_RESULTS: Final = {
+    "healthy_endpoints": [
+        {"model": "openai/gpt-5.6", "model_id": "id-wild"},
+        {"model": "openai/gpt-5.6", "model_id": "id-team-wild"},
+        {"model": "anthropic/claude-haiku-5-5", "model_id": "id-haiku"},
+    ],
+    "unhealthy_endpoints": [],
+    "healthy_count": 3,
+    "unhealthy_count": 0,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_background_health_checks", [False, True])
+@pytest.mark.parametrize(
+    ("wildcard_deployment", "expected_id"),
+    [
+        pytest.param(_WILDCARD_DEPLOYMENT, "id-wild", id="proxy-wildcard"),
+        pytest.param(_TEAM_WILDCARD_DEPLOYMENT, "id-team-wild", id="teams-own-wildcard"),
+    ],
+)
+async def test_health_endpoint_model_param_reaches_the_wildcard_serving_a_team_allowed_name(
+    wildcard_deployment: Mapping[str, object], expected_id: str, use_background_health_checks: bool
+):
+    from fastapi import Response
+
+    from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
+
+    model_list: Final = [wildcard_deployment, _PROVIDER_PREFIXED_MODEL_LIST[2]]
+
+    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None):
+        return [{"model": m["litellm_params"]["model"], "model_id": m["model_info"]["id"]} for m in model_list], [], {}
+
+    with (
+        _proxy_health_globals(
+            model_list,
+            _router_for(model_list),
+            use_background_health_checks=use_background_health_checks,
+            health_check_results=_WILDCARD_CACHED_RESULTS,
+        ),
+        patch(  # test-quality-ok: the probe is the provider edge; which deployments reach it is the assertion
+            "litellm.proxy.health_check._perform_health_check", side_effect=fake_probe
+        ),
+    ):
+        result: Final = await health_endpoint(
+            response=Response(), user_api_key_dict=_team_key(["openai/gpt-5.6"]), model="openai/gpt-5.6", model_id=None
+        )
+
+    assert [ep["model_id"] for ep in result["healthy_endpoints"]] == [expected_id]
+
+
+_ACCESS_GROUP_SPLIT_MODEL_LIST: Final = [
+    {
+        "model_name": "gpt-5.4-mini",
+        "litellm_params": {"model": "openai/gpt-5.4-mini"},
+        "model_info": {"id": "id-mini-premium", "access_groups": ["premium"]},
+    },
+    {
+        "model_name": "gpt-5.4-mini",
+        "litellm_params": {"model": "openai/gpt-5.4-mini"},
+        "model_info": {"id": "id-mini-standard"},
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_probes_only_the_access_groups_deployments_of_a_shared_name() -> None:
+    caller: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=["premium"])
+
+    probed: Final = await _live_probed_model_ids(_ACCESS_GROUP_SPLIT_MODEL_LIST, caller)
+
+    assert probed == {"id-mini-premium"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct_grant", ["gpt-5.4-mini", "*", "all-proxy-models"])
+async def test_health_endpoint_probes_every_deployment_of_a_name_the_key_also_holds_directly(direct_grant: str) -> None:
+    caller: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=["premium", direct_grant])
+
+    probed: Final = await _live_probed_model_ids(_ACCESS_GROUP_SPLIT_MODEL_LIST, caller)
+
+    assert probed == {"id-mini-premium", "id-mini-standard"}
+
+
+_ACCESS_GROUP_SPLIT_WILDCARD_MODEL_LIST: Final = [
+    {
+        "model_name": "openai/*",
+        "litellm_params": {"model": "openai/*"},
+        "model_info": {"id": "id-wild-premium", "access_groups": ["premium"]},
+    },
+    {
+        "model_name": "openai/*",
+        "litellm_params": {"model": "openai/*"},
+        "model_info": {"id": "id-wild-standard", "access_groups": ["standard"]},
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_probes_only_the_access_groups_wildcard_deployments_serving_a_name() -> None:
+    caller: Final = _personal_key_whose_owner_may_call(["openai/gpt-5.4-nano"]).model_copy(
+        update={"models": ["premium"]}
+    )
+
+    probed: Final = await _live_probed_model_ids(_ACCESS_GROUP_SPLIT_WILDCARD_MODEL_LIST, caller)
+
+    assert probed == {"id-wild-premium"}
+
+
+def _team_deployment(
+    internal_name: str, public_name: str, model: str, model_id: str, access_groups: list[str]
+) -> Mapping[str, object]:
+    return {
+        "model_name": internal_name,
+        "litellm_params": {"model": model},
+        "model_info": {
+            "id": model_id,
+            "team_id": "team-a",
+            "team_public_model_name": public_name,
+            "access_groups": access_groups,
+        },
+    }
+
+
+def _team_split_model_list(public_name: str, model: str) -> list[Mapping[str, object]]:
+    return [
+        _team_deployment("model_name_team-a_7c1e4b2a", public_name, model, "id-team-premium", ["premium"]),
+        _team_deployment("model_name_team-a_9d2f6e01", public_name, model, "id-team-standard", ["standard"]),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("public_name", "model"),
+    [
+        pytest.param("openai/*", "openai/*", id="team-wildcard"),
+        pytest.param("gpt-5.4-mini", "openai/gpt-5.4-mini", id="team-model"),
+    ],
+)
+async def test_health_endpoint_probes_only_the_access_groups_team_deployments_serving_a_name(
+    public_name: str, model: str
+) -> None:
+    probed: Final = await _live_probed_model_ids(_team_split_model_list(public_name, model), _team_key(["premium"]))
+
+    assert probed == {"id-team-premium"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("internal_name_grant", ["model_name_team-a_9d2f6e01", "model_name_team-a_*"])
+async def test_health_endpoint_probes_a_team_deployment_whose_internal_name_the_key_holds(
+    internal_name_grant: str,
+) -> None:
+    caller: Final = _team_key(["premium", internal_name_grant])
+
+    probed: Final = await _live_probed_model_ids(_team_split_model_list("gpt-5.4-mini", "openai/gpt-5.4-mini"), caller)
+
+    assert probed == {"id-team-premium", "id-team-standard"}
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_probes_only_the_team_deployment_whose_internal_name_an_agent_holds() -> None:
+    from litellm.types.agents import AgentResponse
+
+    policy: Final = AgentResponse(
+        agent_id="managed",
+        agent_name="Managed",
+        agent_card_params={},
+        object_permission={"models": ["model_name_team-a_9d2f6e01"]},
+    )
+    caller: Final = _team_key(["gpt-5.4-mini"]).model_copy(update={"managed_agent_policy": policy})
+
+    probed: Final = await _live_probed_model_ids(_team_split_model_list("gpt-5.4-mini", "openai/gpt-5.4-mini"), caller)
+
+    assert probed == {"id-team-standard"}
 
 
 def test_resolve_targeted_model_ids_lets_model_id_win_over_model():
@@ -4256,6 +5380,12 @@ class TestConfigBaseForHealthCheck:
         assert "vertex_credentials" not in base
         assert base["rpm"] == 100
 
+    @pytest.mark.parametrize("param", ["vertex_project", "vertex_location", "vertex_ai_project", "vertex_ai_location"])
+    def test_request_naming_a_vertex_target_still_inherits_config_credentials(self, param: str) -> None:
+        base = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-central1"}, selected_by_id=False)
+        assert base["vertex_credentials"] == "configured-creds"
+        assert base["api_key"] == "sk-configured"
+
     def test_add_model_flow_keeps_its_own_credentials(self):
         """Adding a second deployment for an already-configured name sends a
         complete connection; it is tested as sent, not as configured."""
@@ -4304,6 +5434,24 @@ class TestConfigBaseForHealthCheck:
         base = self._base(config, {"api_base": "https://caller.example/v1"}, selected_by_id=False)
         assert "litellm_credential_name" not in base
         assert "api_key" not in base
+
+    def test_custom_pricing_fields_are_not_a_connection_override(self):
+        base = self._base(
+            self.CONFIG,
+            {"model": "openai/gpt-4o", **dict.fromkeys(CustomPricingLiteLLMParams.model_fields, 1e-9)},
+            selected_by_id=False,
+        )
+        assert base["api_key"] == "sk-configured"
+        assert base["api_base"] == "https://configured.example/v1"
+
+    def test_pricing_field_alongside_a_real_override_still_drops_credentials(self):
+        base = self._base(
+            self.CONFIG,
+            {"api_base": "https://caller.example/v1", "input_cost_per_token": 1e-9},
+            selected_by_id=False,
+        )
+        assert "api_key" not in base
+        assert "sk-configured" not in str(base)
 
     def test_stored_credential_reference_kept_when_request_sets_no_connection(self):
         """The Admin UI tests a configured model by naming it plus its stored
@@ -4459,8 +5607,8 @@ class TestTestConnectionUsesTheNamedCredential:
         app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
         router = MagicMock()
-        router.get_model_list.return_value = [deployment]
-        router.get_deployment.return_value = deployment_by_id
+        router.registry.return_value.deployments.return_value = [deployment]
+        router.registry.return_value.deployment.return_value = deployment_by_id
 
         with (
             patch(  # test-quality-ok: the endpoint reads the proxy-global DB client and 500s when it is None; it has no injection seam
@@ -4521,8 +5669,8 @@ class TestTestConnectionUsesTheNamedCredential:
         app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
         client: Final = TestClient(app)
         router: Final = MagicMock()
-        router.get_model_list.return_value = [deployment]
-        router.get_deployment.return_value = None
+        router.registry.return_value.deployments.return_value = [deployment]
+        router.registry.return_value.deployment.return_value = None
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
@@ -4578,7 +5726,7 @@ class TestTestConnectionUsesTheNamedCredential:
         app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
         router: Final = MagicMock()
-        router.get_model_list.return_value = [deployment]
+        router.registry.return_value.deployments.return_value = [deployment]
         ahealth_check: Final = MagicMock(return_value={"status": "healthy"})
 
         with (
@@ -4637,7 +5785,7 @@ class TestTestConnectionUsesTheNamedCredential:
         app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
         router: Final = MagicMock()
-        router.get_deployment.return_value = deployment
+        router.registry.return_value.deployment.return_value = deployment
         ahealth_check: Final = MagicMock(return_value={"status": "healthy"})
 
         with (
@@ -4751,7 +5899,7 @@ class TestNoRedisWarning:
 
     @staticmethod
     def _router(redis_cache):
-        return SimpleNamespace(cache=SimpleNamespace(redis_cache=redis_cache))
+        return SimpleNamespace(health=lambda: SimpleNamespace(store=SimpleNamespace(redis_cache=redis_cache)))
 
     @staticmethod
     def _prisma_with_workers(live_workers=None, error=None):
@@ -4902,6 +6050,7 @@ class TestNoRedisWarning:
     async def test_readiness_details_carries_the_flag(self, monkeypatch, has_prisma_client):
         monkeypatch.delenv("LITELLM_DISABLE_NO_REDIS_WARNING", raising=False)
         prisma_client = self._prisma_with_workers(2) if has_prisma_client else None
+        database = None if prisma_client is None else _database(prisma_client)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
@@ -4912,7 +6061,7 @@ class TestNoRedisWarning:
                 AsyncMock(return_value={"status": "connected"}),
             ),
         ):
-            details = await _health_endpoints_module._get_health_readiness_details()
+            details = await _health_endpoints_module._get_health_readiness_details(database)
         assert details["show_no_redis_warning"] is True
 
         with (
@@ -4924,7 +6073,7 @@ class TestNoRedisWarning:
                 AsyncMock(return_value={"status": "connected"}),
             ),
         ):
-            details = await _health_endpoints_module._get_health_readiness_details()
+            details = await _health_endpoints_module._get_health_readiness_details(database)
         assert details["show_no_redis_warning"] is False
 
 
@@ -5027,9 +6176,49 @@ def test_test_model_connection_accepts_image_edit_mode(monkeypatch):
     assert response.json()["status"] == "success"
 
 
-@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
-def test_test_model_connection_accepts_decision_modes(
-    monkeypatch, mode: Literal["evaluation", "decisions"]
+_TYPESAFE_TEST_CONNECTION: Final = (
+    {"model": "typesafe/jev-latest", "api_key": "sk-test"},
+    "https://api.typesafe.ai/v1/systemone",
+    {
+        "model": "jev-latest",
+        "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    },
+)
+_CLAIRIC_TEST_CONNECTION: Final = (
+    {
+        "model": "cloudflare/clairic",
+        "api_key": "sk-test",
+        "api_base": "https://api.cloudflare.com/client/v4/accounts/acct/ai/run",
+    },
+    "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clairic",
+    {
+        "result": {
+            "model": "clairic",
+            "answers": {"status": {"type": "text", "value": "ok"}},
+            "truncated": False,
+            "usage": {"input_tokens": 9, "output_tokens": 0},
+        },
+        "success": True,
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "litellm_params", "upstream_url", "upstream_json"),
+    (
+        ("decisions", *_TYPESAFE_TEST_CONNECTION),
+        ("evaluation", *_TYPESAFE_TEST_CONNECTION),
+        ("extraction", *_CLAIRIC_TEST_CONNECTION),
+    ),
+    ids=("decisions", "legacy-evaluation", "extraction"),
+)
+def test_test_model_connection_accepts_decision_and_extraction_modes(
+    monkeypatch,
+    mode: Literal["evaluation", "decisions", "extraction"],
+    litellm_params: Mapping[str, str],
+    upstream_url: str,
+    upstream_json: Mapping[str, object],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -5045,20 +6234,8 @@ def test_test_model_connection_accepts_decision_modes(
         ),
         respx.mock(assert_all_called=True) as respx_mock,
     ):
-        upstream = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(
-            json={
-                "model": "jev-latest",
-                "answers": {"reachable": {"type": "noul", "noul": 1.0}},
-                "usage": {"input_tokens": 12, "output_tokens": 1},
-            }
-        )
-        response = client.post(
-            "/health/test_connection",
-            json={
-                "mode": mode,
-                "litellm_params": {"model": "typesafe/jev-latest", "api_key": "sk-test"},
-            },
-        )
+        upstream = respx_mock.post(upstream_url).respond(json=upstream_json)
+        response = client.post("/health/test_connection", json={"mode": mode, "litellm_params": litellm_params})
 
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "success"
@@ -5139,3 +6316,73 @@ async def test_health_services_endpoint_langfuse_missing_keys_errors(monkeypatch
     with pytest.raises(ProxyException, match="auth_check failed") as raised:
         await health_services_endpoint(service="langfuse")
     assert "connection refused by lf.internal.example" in str(raised.value.message)
+
+
+@pytest.mark.asyncio
+async def test_health_services_reports_an_unknown_service_as_a_request_error_not_an_auth_error() -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await health_services_endpoint(service="totally_unknown_service_xyz")
+
+    assert (exc_info.value.code, exc_info.value.type) == ("400", "invalid_request_error")
+    assert "Authentication Error" not in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_unsaved_chatgpt_account_probe_requires_proxy_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admin: bool
+) -> None:
+    from starlette.requests import Request
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("CHATGPT_AUTH_FILE", str(tmp_path / "missing-default-auth.json"))
+    auth_file: Final = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps({"access_token": "token-probe", "account_id": "acct-probe", "expires_at": 4102444800})
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    output: Final = {
+        "id": "msg_probe",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+    }
+    response: Final = {
+        "id": "resp_probe",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "completed",
+        "model": "gpt-6.1-sol",
+        "output": [output],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post("https://chatgpt.com/backend-api/codex/responses").respond(
+            200,
+            text="data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+        call: Final = health_test_model_connection(
+            request=Request({"type": "http", "headers": []}),
+            mode="responses",
+            litellm_params={"model": "chatgpt/gpt-6.1-sol", "chatgpt_auth_file": str(auth_file)},
+            model_info={},
+            user_api_key_dict=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.PROXY_ADMIN if admin else LitellmUserRoles.INTERNAL_USER, token="test-key"
+            ),
+        )
+        if admin:
+            result: Final = await call
+            assert result["status"] == "success"
+            assert upstream.calls.last.request.headers["Authorization"] == "Bearer token-probe"
+            assert upstream.calls.last.request.headers["ChatGPT-Account-Id"] == "acct-probe"
+            assert isinstance(json.loads(upstream.calls.last.request.content)["input"], list)
+        else:
+            with pytest.raises(ProxyException) as error:
+                await call
+            assert error.value.code == "403"
+            assert len(upstream.calls) == 0
