@@ -3728,6 +3728,7 @@ class ResponsesWebSocketStreaming:
                         output_parse_pii=False,
                         presidio_config=presidio_config,
                         request_data=self.request_data,
+                        exclude_restored_values=True,
                     )
                     if masked_args != arguments:
                         output_item["arguments"] = masked_args
@@ -3744,6 +3745,7 @@ class ResponsesWebSocketStreaming:
                                 output_parse_pii=False,
                                 presidio_config=presidio_config,
                                 request_data=self.request_data,
+                                exclude_restored_values=True,
                             )
                             if masked_summary != summary_text:
                                 summary_block["text"] = masked_summary
@@ -3763,6 +3765,7 @@ class ResponsesWebSocketStreaming:
                             output_parse_pii=False,
                             presidio_config=presidio_config,
                             request_data=self.request_data,
+                            exclude_restored_values=True,
                         )
                         if masked != text:
                             content_block[text_field] = masked
