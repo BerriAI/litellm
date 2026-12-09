@@ -11,10 +11,16 @@ import bedrockLogo from "../../../../../public/assets/logos/bedrock.svg";
 import catoNetworksLogo from "../../../../../public/assets/logos/cato_networks.svg";
 import collieaiLogo from "../../../../../public/assets/logos/collieai.svg";
 import ciscoLogo from "../../../../../public/assets/logos/cisco.png";
+import compresrLogo from "../../../../../public/assets/logos/compresr.png";
+import crowdstrikeLogo from "../../../../../public/assets/logos/crowdstrike.png";
 import deepkeepLogo from "../../../../../public/assets/logos/deepkeep.svg";
+import dynamoaiLogo from "../../../../../public/assets/logos/dynamoai.png";
 import enkryptAiLogo from "../../../../../public/assets/logos/enkrypt_ai.avif";
 import googleLogo from "../../../../../public/assets/logos/google.svg";
+import grayswanLogo from "../../../../../public/assets/logos/grayswan.png";
 import guardrailsAiLogo from "../../../../../public/assets/logos/guardrails_ai.jpeg";
+import hiddenlayerLogo from "../../../../../public/assets/logos/hiddenlayer.png";
+import ibmLogo from "../../../../../public/assets/logos/ibm.png";
 import javelinLogo from "../../../../../public/assets/logos/javelin.png";
 import lakeraAiLogo from "../../../../../public/assets/logos/lakeraai.jpeg";
 import lassoLogo from "../../../../../public/assets/logos/lasso.png";
@@ -30,6 +36,7 @@ import promptguardLogo from "../../../../../public/assets/logos/promptguard.svg"
 import qohashLogo from "../../../../../public/assets/logos/qohash.jpg";
 import recoLogo from "../../../../../public/assets/logos/reco.png";
 import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
+import rubrikLogo from "../../../../../public/assets/logos/rubrik.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
 import wingbackLogo from "../../../../../public/assets/logos/wingback.png";
 import xecguardLogo from "../../../../../public/assets/logos/xecguard.svg";
@@ -45,8 +52,33 @@ export enum GuardrailProviders {
 // Dynamic guardrail providers object - populated from API response
 export let DynamicGuardrailProviders: Record<string, string> = {};
 
+const LEGACY_PROVIDER_ID_TO_KEY: Record<string, string> = {
+  presidio: "PresidioPII",
+  bedrock: "Bedrock",
+  lakera_v2: "Lakera",
+  llm_as_a_judge: "LlmAsAJudge",
+};
+
+export const providerIdToProviderKey = (providerId: string): string => {
+  if (Object.prototype.hasOwnProperty.call(LEGACY_PROVIDER_ID_TO_KEY, providerId)) {
+    return LEGACY_PROVIDER_ID_TO_KEY[providerId];
+  }
+  return providerId
+    .split("_")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join("");
+};
+
+const getValidUiFriendlyName = (value: unknown): string | null => {
+  if (!value || typeof value !== "object" || !("ui_friendly_name" in value)) {
+    return null;
+  }
+  const friendlyName = (value as { ui_friendly_name?: unknown }).ui_friendly_name;
+  return typeof friendlyName === "string" && friendlyName.trim().length > 0 ? friendlyName : null;
+};
+
 // Function to populate dynamic providers from API response
-export const populateGuardrailProviders = (providerParamsResponse: Record<string, any>) => {
+export const populateGuardrailProviders = (providerParamsResponse: Record<string, unknown>) => {
   const providers: Record<string, string> = {};
 
   // Legacy hardcoded providers for backward compatibility
@@ -57,16 +89,10 @@ export const populateGuardrailProviders = (providerParamsResponse: Record<string
 
   // Add dynamic providers from API response
   Object.entries(providerParamsResponse).forEach(([key, value]) => {
-    if (value && typeof value === "object" && "ui_friendly_name" in value) {
-      // Create a key from the provider name (camelCase)
-      const providerKey = key
-        .split("_")
-        .map((word, index) =>
-          index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word.charAt(0).toUpperCase() + word.slice(1),
-        )
-        .join("");
-
-      providers[providerKey] = value.ui_friendly_name;
+    const friendlyName = getValidUiFriendlyName(value);
+    if (friendlyName) {
+      const providerKey = providerIdToProviderKey(key);
+      providers[providerKey] = friendlyName;
     }
   });
 
@@ -93,6 +119,7 @@ export const guardrail_provider_map: Record<string, string> = {
   QostodianNexus: "qostodian_nexus",
   Repelloai: "repelloai",
   Alice: "alice",
+  LlmShieldProxy: "llm_shield_proxy",
   "LLM Shield Proxy": "llm_shield_proxy",
   Conduct: "conduct",
   DecisionModel: "decision_model",
@@ -105,18 +132,12 @@ export const guardrail_provider_search_aliases: Record<string, string[]> = {
 };
 
 // Function to populate provider map from API response - updates the original map
-export const populateGuardrailProviderMap = (providerParamsResponse: Record<string, any>) => {
+export const populateGuardrailProviderMap = (providerParamsResponse: Record<string, unknown>) => {
   // Add dynamic providers from API response directly to the main map
   Object.entries(providerParamsResponse).forEach(([key, value]) => {
-    if (value && typeof value === "object" && "ui_friendly_name" in value) {
-      // Create a key from the provider name (camelCase)
-      const providerKey = key
-        .split("_")
-        .map((word, index) =>
-          index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word.charAt(0).toUpperCase() + word.slice(1),
-        )
-        .join("");
-
+    const friendlyName = getValidUiFriendlyName(value);
+    if (friendlyName) {
+      const providerKey = providerIdToProviderKey(key);
       guardrail_provider_map[providerKey] = key; // Add directly to the main map
     }
   });
@@ -338,6 +359,15 @@ export const guardrailLogoMap = {
   CollieAi: collieaiLogo.src,
   Reco: recoLogo.src,
   "Decision Model": litellmLogo.src,
+  "Compresr (context compression)": compresrLogo.src,
+  "CrowdStrike AIDR Guardrail": crowdstrikeLogo.src,
+  "DynamoAI Guardrails": dynamoaiLogo.src,
+  "Gray Swan Guardrail": grayswanLogo.src,
+  "Hiddenlayer Guardrail": hiddenlayerLogo.src,
+  "IBM Guardrails Detector": ibmLogo.src,
+  "Microsoft Purview DLP": microsoftAzureLogo.src,
+  "Noma Security v2": nomaSecurityLogo.src,
+  "Rubrik Guardrail": rubrikLogo.src,
 } satisfies Record<string, string>;
 
 export const getGuardrailLogo = (displayName: string): string | undefined =>

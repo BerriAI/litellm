@@ -126,6 +126,12 @@ class SemanticGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_call,
         ]
 
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.semantic_guard import SemanticGuardConfigModel
+
+        return SemanticGuardConfigModel
+
     @log_guardrail_information
     async def async_pre_call_hook(
         self,

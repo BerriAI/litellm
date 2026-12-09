@@ -20,6 +20,9 @@ export interface GuardrailCardInfo {
     latency: string;
   };
   providerKey?: string;
+  providerId?: string;
+  defaultMode?: string | string[];
+  defaultOn?: boolean;
 }
 
 export const GARDEN_TAG_LABEL_KEYS: Readonly<Partial<Record<string, ParseKeys>>> = {

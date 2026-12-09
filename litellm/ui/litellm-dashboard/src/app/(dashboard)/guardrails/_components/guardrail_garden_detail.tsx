@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cva.config";
 import AddGuardrailForm from "./add_guardrail_form";
 import { Logo } from "@/components/molecules/logo/Logo";
-import { GUARDRAIL_PRESETS } from "./guardrail_garden_configs";
+import { getGuardrailPreset } from "./guardrail_garden_configs";
 import { GuardrailCardInfo, gardenCardDescription, gardenCardName, gardenTagLabel } from "./guardrail_garden_data";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -249,7 +249,7 @@ const GuardrailDetailView: React.FC<GuardrailDetailViewProps> = ({ card, onBack,
           setIsAddFormVisible(false);
           onGuardrailCreated();
         }}
-        preset={GUARDRAIL_PRESETS[card.id]}
+        preset={getGuardrailPreset(card)}
       />
     </div>
   );

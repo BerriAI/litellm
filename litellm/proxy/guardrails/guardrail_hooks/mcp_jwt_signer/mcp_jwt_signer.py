@@ -259,6 +259,12 @@ class MCPJWTSigner(CustomGuardrail):
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [GuardrailEventHooks.pre_mcp_call]
 
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import MCPJWTSignerGuardrailConfigModel
+
+        return MCPJWTSignerGuardrailConfigModel
+
     def __init__(
         self,
         # Core signing config

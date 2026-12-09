@@ -87,6 +87,12 @@ class MCPSecurityGuardrail(CustomGuardrail):
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [GuardrailEventHooks.pre_call]
 
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.mcp_security import MCPSecurityGuardrailConfigModel
+
+        return MCPSecurityGuardrailConfigModel
+
     @log_guardrail_information
     async def async_pre_call_hook(
         self,

@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { GUARDRAIL_PRESETS } from "./guardrail_garden_configs";
+import { GUARDRAIL_PRESETS, getGuardrailPreset } from "./guardrail_garden_configs";
 import {
   ALL_CARDS,
   DECISION_MODEL_CARDS,
   LITELLM_CONTENT_FILTER_CARDS,
   PARTNER_GUARDRAIL_CARDS,
 } from "./guardrail_garden_data";
+import { buildGardenCardsFromCatalog, type GuardrailUICatalogEntry } from "./guardrail_garden_catalog";
 import {
   getGuardrailLogoAndName,
   getGuardrailProviders,
   guardrailLogoMap,
+  guardrail_provider_map,
   populateGuardrailProviderMap,
   populateGuardrailProviders,
 } from "./guardrail_info_helpers";
@@ -130,5 +132,136 @@ describe("collieai preset", () => {
     expect(getGuardrailLogoAndName("collieai")).toEqual({ logo: guardrailLogoMap.CollieAi, displayName: "CollieAi" });
     expect(Object.keys(getGuardrailProviders())).toContain(provider);
     expect(PARTNER_GUARDRAIL_CARDS.find((card) => card.id === "collieai")?.providerKey).toBe(provider);
+  });
+});
+
+describe("backend UI catalog generation and preset alignment", () => {
+  it("generates cards for backend catalog providers while preserving overrides and omitting exclusions", () => {
+    const catalog: GuardrailUICatalogEntry[] = [
+      {
+        provider_id: "crowdstrike_aidr",
+        display_name: "CrowdStrike AIDR Guardrail",
+        description: "AI detection and response.",
+        category: "partner",
+        show_in_garden: true,
+        show_in_dropdown: true,
+        default_mode: "pre_call",
+        default_on: false,
+        supported_modes: ["pre_call", "post_call"],
+        logo_key: "CrowdStrike AIDR Guardrail",
+        tags: ["AI Security"],
+      },
+      {
+        provider_id: "lakera_v2",
+        display_name: "Lakera AI",
+        description: "Backend description",
+        category: "partner",
+        show_in_garden: true,
+        show_in_dropdown: true,
+        default_mode: "pre_call",
+        default_on: false,
+        supported_modes: ["pre_call", "post_call"],
+        logo_key: "Lakera AI",
+        tags: ["Prompt Injection"],
+      },
+      {
+        provider_id: "custom_code",
+        display_name: "Custom Code",
+        description: "Custom code modal only.",
+        category: "partner",
+        show_in_garden: false,
+        show_in_dropdown: false,
+        default_mode: "pre_call",
+        default_on: false,
+        supported_modes: ["pre_call"],
+        logo_key: null,
+        tags: [],
+        exclusion_reason: "Dedicated CustomCodeModal flow.",
+      },
+      {
+        provider_id: "lakera",
+        display_name: "Lakera",
+        description: "Legacy Lakera v1.",
+        category: "partner",
+        show_in_garden: false,
+        show_in_dropdown: false,
+        default_mode: "pre_call",
+        default_on: false,
+        supported_modes: ["pre_call"],
+        logo_key: null,
+        tags: [],
+        exclusion_reason: "Superseded by lakera_v2.",
+      },
+    ];
+
+    const cards = buildGardenCardsFromCatalog(catalog);
+    const crowdstrike = cards.find((c) => c.id === "crowdstrike_aidr");
+    expect(crowdstrike).toBeDefined();
+    expect(crowdstrike?.name).toBe("CrowdStrike AIDR Guardrail");
+    expect(crowdstrike?.logo).toContain("crowdstrike.png");
+    expect(crowdstrike?.providerId).toBe("crowdstrike_aidr");
+    expect(crowdstrike?.providerKey).toBe("CrowdstrikeAidr");
+
+    // lakera_v2 maps onto the existing hand-written "lakera" card without duplicating it
+    const lakeraCards = cards.filter((c) => c.id === "lakera" || c.id === "lakera_v2");
+    expect(lakeraCards).toHaveLength(1);
+    expect(lakeraCards[0].id).toBe("lakera");
+    expect(lakeraCards[0].providerId).toBe("lakera_v2");
+
+    // Excluded providers do not appear in the Garden
+    expect(cards.find((c) => c.id === "custom_code")).toBeUndefined();
+  });
+
+  it("maps aporia, cato_networks, and llm_shield_proxy presets to valid backend provider keys", () => {
+    const providerParams = {
+      aporia: { ui_friendly_name: "Aporia AI" },
+      cato_networks: { ui_friendly_name: "Cato Networks Guardrail" },
+      llm_shield_proxy: { ui_friendly_name: "LLM Shield Proxy" },
+    };
+    populateGuardrailProviders(providerParams);
+    populateGuardrailProviderMap(providerParams);
+
+    const providers: Record<string, string> = getGuardrailProviders();
+    expect(providers[GUARDRAIL_PRESETS.aporia.provider]).toBe("Aporia AI");
+    expect(guardrail_provider_map[GUARDRAIL_PRESETS.aporia.provider]).toBe("aporia");
+
+    expect(providers[GUARDRAIL_PRESETS.cato_networks.provider]).toBe("Cato Networks Guardrail");
+    expect(guardrail_provider_map[GUARDRAIL_PRESETS.cato_networks.provider]).toBe("cato_networks");
+
+    expect(providers[GUARDRAIL_PRESETS.llm_shield_proxy.provider]).toBe("LLM Shield Proxy");
+    expect(guardrail_provider_map[GUARDRAIL_PRESETS.llm_shield_proxy.provider]).toBe("llm_shield_proxy");
+  });
+
+  it("skips blank ui_friendly_name entries when populating dropdown providers", () => {
+    const providers = populateGuardrailProviders({
+      custom_code: { ui_friendly_name: "" },
+      crowdstrike_aidr: { ui_friendly_name: "CrowdStrike AIDR Guardrail" },
+    });
+
+    expect(providers).not.toHaveProperty("CustomCode");
+    expect(providers.CrowdstrikeAidr).toBe("CrowdStrike AIDR Guardrail");
+  });
+
+  it("builds a preset dynamically for generated cards without a hardcoded preset", () => {
+    const generatedCard = {
+      id: "crowdstrike_aidr",
+      providerId: "crowdstrike_aidr",
+      providerKey: "CrowdstrikeAidr",
+      name: "CrowdStrike AIDR Guardrail",
+      description: "AI detection and response.",
+      category: "partner" as const,
+      logo: "",
+      tags: ["AI Security"],
+      defaultMode: "pre_call",
+      defaultOn: false,
+    };
+    const expectedPreset = {
+      provider: "CrowdstrikeAidr",
+      guardrailNameSuggestion: "CrowdStrike AIDR Guardrail",
+      mode: "pre_call",
+      defaultOn: false,
+    };
+
+    expect(getGuardrailPreset(generatedCard)).toEqual(expectedPreset);
   });
 });

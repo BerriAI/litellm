@@ -112,6 +112,10 @@ class CustomCodeGuardrailConfigModel(GuardrailConfigModel):
         ),
     )
 
+    @staticmethod
+    def ui_friendly_name() -> str:
+        return "Custom Code"
+
 
 class CustomCodeGuardrail(CustomGuardrail):
     """

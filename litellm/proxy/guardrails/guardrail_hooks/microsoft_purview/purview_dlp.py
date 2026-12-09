@@ -38,14 +38,10 @@ from litellm.types.utils import (
 from .base import PurviewGuardrailBase
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
 
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.llms.openai import AllMessageValues
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import (
-        GuardrailConfigModel,
-    )
     from litellm.types.utils import (
         CallTypesLiteral,
         LLMResponseTypes,
@@ -94,8 +90,12 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
         )
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel[BaseModel]"] | None:
-        return None  # Config model can be added later for UI support
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.microsoft_purview import (
+            MicrosoftPurviewGuardrailConfigModel,
+        )
+
+        return MicrosoftPurviewGuardrailConfigModel
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:

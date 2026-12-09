@@ -1,3 +1,6 @@
+import type { GuardrailCardInfo } from "./guardrail_garden_data";
+import { providerIdToProviderKey } from "./guardrail_info_helpers";
+
 export interface GuardrailPreset {
   provider: string;
   categoryName?: string;
@@ -263,9 +266,9 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     defaultOn: false,
   },
   aporia: {
-    provider: "AporiaAi",
+    provider: "Aporia",
     guardrailNameSuggestion: "Aporia AI",
-    mode: "pre_call",
+    mode: "during_call",
     defaultOn: false,
   },
   aim: {
@@ -275,7 +278,7 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     defaultOn: false,
   },
   cato_networks: {
-    provider: "Cato Networks",
+    provider: "CatoNetworks",
     guardrailNameSuggestion: "Cato Networks Guardrail",
     mode: "pre_call",
     defaultOn: false,
@@ -366,7 +369,7 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     defaultOn: true,
   },
   llm_shield_proxy: {
-    provider: "LLM Shield Proxy",
+    provider: "LlmShieldProxy",
     guardrailNameSuggestion: "LLM Shield Proxy",
     // Both halves are required. With only pre_call the request is redacted and the
     // placeholders are handed straight back to the caller.
@@ -405,4 +408,20 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: "pre_call",
     defaultOn: false,
   },
+};
+
+export const getGuardrailPreset = (card: GuardrailCardInfo): GuardrailPreset | undefined => {
+  if (Object.prototype.hasOwnProperty.call(GUARDRAIL_PRESETS, card.id)) {
+    return GUARDRAIL_PRESETS[card.id];
+  }
+  const providerId = card.providerId ?? card.id;
+  if (!providerId) {
+    return undefined;
+  }
+  return {
+    provider: card.providerKey ?? providerIdToProviderKey(providerId),
+    guardrailNameSuggestion: card.name,
+    mode: card.defaultMode ?? "pre_call",
+    defaultOn: card.defaultOn ?? false,
+  };
 };

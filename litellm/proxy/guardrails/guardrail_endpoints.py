@@ -1722,6 +1722,7 @@ async def get_guardrail_ui_settings() -> GuardrailUIAddGuardrailSettings:
         get_pattern_metadata,
     )
     from litellm.proxy.guardrails.guardrail_registry import guardrail_class_registry
+    from litellm.proxy.guardrails.guardrail_ui_catalog import build_guardrail_ui_catalog
 
     category_maps: Final[list[PiiEntityCategoryMap]] = [
         {
@@ -1754,6 +1755,10 @@ async def get_guardrail_ui_settings() -> GuardrailUIAddGuardrailSettings:
         providers_without_directional_logging_only_scope=providers_without_directional_logging_only_scope,
         pii_entity_categories=category_maps,
         decision_model_providers=supported_decisions_providers(),
+        ui_catalog=build_guardrail_ui_catalog(
+            guardrail_class_registry=guardrail_class_registry,
+            supported_modes_by_provider=supported_modes_by_provider,
+        ),
         content_filter_settings={
             "prebuilt_patterns": get_pattern_metadata(),
             "pattern_categories": list(PATTERN_CATEGORIES.keys()),
@@ -2306,8 +2311,11 @@ async def get_provider_specific_params():
 
     ### get the config model for the guardrail - go through the registry and get the config model for the guardrail
     from litellm.proxy.guardrails.guardrail_registry import guardrail_class_registry
+    from litellm.proxy.guardrails.guardrail_ui_catalog import INTENTIONAL_UI_EXCLUSIONS
 
     for guardrail_name, guardrail_class in guardrail_class_registry.items():
+        if guardrail_name in INTENTIONAL_UI_EXCLUSIONS:
+            continue
         guardrail_config_model = guardrail_class.get_config_model()
 
         if guardrail_config_model:

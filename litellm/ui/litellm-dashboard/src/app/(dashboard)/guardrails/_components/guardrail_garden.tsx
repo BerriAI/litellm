@@ -1,15 +1,16 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, Search } from "lucide-react";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { getGuardrailUISettings } from "@/components/networking";
 import {
   GuardrailCardInfo,
-  ALL_CARDS,
   gardenCardDescription,
   gardenCardName,
   gardenTagLabel,
 } from "./guardrail_garden_data";
+import { GuardrailUICatalogEntry, buildGardenCardsFromCatalog } from "./guardrail_garden_catalog";
 import GuardrailCard from "./guardrail_garden_card";
 import GuardrailDetailView from "./guardrail_garden_detail";
 
@@ -24,10 +25,28 @@ const GuardrailGarden: React.FC<GuardrailGardenProps> = ({ accessToken, onGuardr
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCard, setSelectedCard] = useState<GuardrailCardInfo | null>(null);
   const [showAllLitellm, setShowAllLitellm] = useState(false);
+  const [uiCatalog, setUiCatalog] = useState<GuardrailUICatalogEntry[] | undefined>(undefined);
   const CARDS_PER_ROW = 5;
   const VISIBLE_ROWS = 2;
 
-  const filteredCards = ALL_CARDS.filter((card) => {
+  useEffect(() => {
+    if (!accessToken) return;
+    let cancelled = false;
+    getGuardrailUISettings(accessToken)
+      .then((settings) => {
+        if (!cancelled && Array.isArray(settings?.ui_catalog)) {
+          setUiCatalog(settings.ui_catalog);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
+
+  const cards = useMemo(() => buildGardenCardsFromCatalog(uiCatalog), [uiCatalog]);
+
+  const filteredCards = cards.filter((card) => {
     if (!searchQuery) return true;
     const q = searchQuery.toLowerCase();
     return (

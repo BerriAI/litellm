@@ -130,13 +130,23 @@ class ToolPolicyGuardrail(CustomGuardrail):
     ToolPolicyRegistry (synced from DB).
     """
 
+    @classmethod
+    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
+        return [
+            GuardrailEventHooks.pre_call,
+            GuardrailEventHooks.post_call,
+            GuardrailEventHooks.during_call,
+        ]
+
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.tool_policy import ToolPolicyGuardrailConfigModel
+
+        return ToolPolicyGuardrailConfigModel
+
     def __init__(self, **kwargs: Unpack[_CustomGuardrailOptions]) -> None:
         if "supported_event_hooks" not in kwargs:
-            kwargs["supported_event_hooks"] = [
-                GuardrailEventHooks.pre_call,
-                GuardrailEventHooks.post_call,
-                GuardrailEventHooks.during_call,
-            ]
+            kwargs["supported_event_hooks"] = list(self.get_supported_event_hooks())
         super().__init__(**kwargs)
 
     @log_guardrail_information

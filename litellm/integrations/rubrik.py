@@ -258,6 +258,12 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         """
         return [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call]
 
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.rubrik import RubrikGuardrailConfigModel
+
+        return RubrikGuardrailConfigModel
+
     def _parse_sampling_rate(self) -> None:
         self.sampling_rate = 1.0
         rbrk_sampling_rate: Final = os.getenv("RUBRIK_SAMPLING_RATE")

@@ -240,6 +240,12 @@ class GraySwanGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_call,
         ]
 
+    @staticmethod
+    def get_config_model():
+        from litellm.types.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigModel
+
+        return GraySwanGuardrailConfigModel
+
     # ------------------------------------------------------------------
     # Debug override to trace post_call issues
     # ------------------------------------------------------------------

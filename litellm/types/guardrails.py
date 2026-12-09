@@ -124,6 +124,7 @@ class SupportedGuardrailIntegrations(Enum):
     NOMA = "noma"
     NOMA_V2 = "noma_v2"
     TOOL_PERMISSION = "tool_permission"
+    TOOL_POLICY = "tool_policy"
     ZSCALER_AI_GUARD = "zscaler_ai_guard"
     JAVELIN = "javelin"
     ENKRYPTAI = "enkryptai"
@@ -1572,6 +1573,24 @@ class ListGuardrailsResponse(LiteLLMBaseModel):
     guardrails: list[GuardrailInfoResponse]
 
 
+GuardrailUICategory: TypeAlias = Literal["litellm", "decision_model", "partner"]
+
+
+class GuardrailUICatalogEntry(LiteLLMBaseModel):
+    provider_id: str
+    display_name: str
+    description: str
+    category: GuardrailUICategory = "partner"
+    show_in_garden: bool = True
+    show_in_dropdown: bool = True
+    default_mode: str | list[str] = "pre_call"
+    default_on: bool = False
+    supported_modes: list[str] = Field(default_factory=list)
+    logo_key: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    exclusion_reason: str | None = None
+
+
 class GuardrailUIAddGuardrailSettings(LiteLLMBaseModel):
     supported_entities: list[str]
     supported_actions: list[str]
@@ -1581,6 +1600,7 @@ class GuardrailUIAddGuardrailSettings(LiteLLMBaseModel):
     pii_entity_categories: list[PiiEntityCategoryMap]
     content_filter_settings: dict[str, object] | None = None
     decision_model_providers: tuple[str, ...] = Field(default_factory=tuple)
+    ui_catalog: list[GuardrailUICatalogEntry] = Field(default_factory=list)
 
 
 class PresidioPerRequestConfig(LiteLLMBaseModel):

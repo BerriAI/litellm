@@ -11,6 +11,10 @@ vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
   useUIConfig: () => ({ data: uiConfig.data }),
 }));
 
+vi.mock("@/components/networking", () => ({
+  getGuardrailUISettings: vi.fn().mockResolvedValue({}),
+}));
+
 vi.mock("./guardrail_garden_detail", () => ({
   __esModule: true,
   default: ({ card, onBack }: { card: { name: string }; onBack: () => void }) => (
