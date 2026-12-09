@@ -117,6 +117,15 @@ impl Query {
             .map(|(_, value)| value.as_str())
     }
 
+    pub(crate) fn last(&self, key: Key) -> Option<&str> {
+        let wanted: &'static str = key.into();
+        self.0
+            .iter()
+            .rev()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+
     pub(crate) fn ssl_mode(&self) -> SslModeText {
         let text = self.get(Key::LibpqSslmode).or(self.get(Key::Sslmode));
         text.map_or(SslModeText::Prefer, |text| {

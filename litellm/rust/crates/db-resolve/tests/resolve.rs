@@ -344,6 +344,21 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     SslMode::VerifyFull,
     Some("/prisma.pem")
 )]
+#[case::prisma_reads_an_unknown_accept_mode_as_strict(
+    "?sslmode=require&sslcert=/ca.pem&sslaccept=yes",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
+#[case::prisma_reads_a_blank_accept_mode_as_strict(
+    "?sslmode=require&sslaccept=",
+    SslMode::VerifyFull,
+    None
+)]
+#[case::a_blank_accept_mode_overrides_an_earlier_accept_invalid_certs(
+    "?sslmode=require&sslcert=/ca.pem&sslaccept=accept_invalid_certs&sslaccept=",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
 #[case::allow_prefers_tls_since_the_pools_allow_never_moves_to_tls(
     "?sslmode=allow",
     SslMode::Prefer,
