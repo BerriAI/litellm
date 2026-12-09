@@ -1,5 +1,6 @@
 import base64
 import configparser
+import errno
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import stat
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import urllib.parse
 from collections import deque
@@ -356,6 +358,21 @@ def _wait_until(condition: Callable[[], bool], timeout_seconds: float = 5.0) -> 
     return False
 
 
+def _unix_probe_raising_once(monkeypatch: pytest.MonkeyPatch, error: BaseException) -> threading.Event:
+    """Make the next ``socket.socket(AF_UNIX)`` in this process raise ``error``; the event is set once it did."""
+    raised: Final = threading.Event()
+    real_socket: Final = socket.socket
+
+    def socket_raising_once(*args: int, **kwargs: int) -> socket.socket:
+        if args[:1] == (socket.AF_UNIX,) and not raised.is_set():
+            raised.set()
+            raise error
+        return real_socket(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", socket_raising_once)
+    return raised
+
+
 class TestPgBouncerProcess:
     def test_start_waits_for_the_listener_and_stop_ends_it(self, socket_dir: Path):
         port: Final = _free_port()
@@ -436,6 +453,80 @@ class TestPgBouncerProcess:
             assert _wait_until(lambda: not _listening(wrong_port))
         pooler.stop()
         assert _wait_until(lambda: not _listening(port))
+
+    def test_a_replacement_whose_readiness_probe_runs_out_of_file_descriptors_is_kept_and_supervised(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),),
+            port=port,
+            socket_path=unix_socket_path(socket_dir, port),
+            restart_delay_seconds=0.1,
+        )
+        assert pooler.start() is None
+        first_pid: Final = pooler.pid
+        assert first_pid is not None
+        out_of_descriptors: Final = _unix_probe_raising_once(monkeypatch, OSError(errno.EMFILE, "Too many open files"))
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            os.kill(first_pid, signal.SIGKILL)
+            assert _wait_until(out_of_descriptors.is_set)
+            second_pid: Final = pooler.pid
+            assert second_pid not in (None, first_pid)
+            assert _wait_until(lambda: _listening(port))
+            os.kill(second_pid, signal.SIGKILL)
+            assert _wait_until(lambda: pooler.pid not in (None, first_pid, second_pid) and _listening(port))
+        assert [record.message for record in caplog.records if "readiness check raised" in record.message] == []
+        pooler.stop()
+        assert _wait_until(lambda: not _listening(port))
+
+    def test_a_replacement_whose_readiness_check_raises_is_ended_and_replaced_again(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),),
+            port=port,
+            socket_path=unix_socket_path(socket_dir, port),
+            restart_delay_seconds=0.1,
+        )
+        assert pooler.start() is None
+        first_pid: Final = pooler.pid
+        assert first_pid is not None
+        check_raised: Final = _unix_probe_raising_once(monkeypatch, MemoryError("probe"))
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            os.kill(first_pid, signal.SIGKILL)
+            assert _wait_until(check_raised.is_set)
+            unverified_pid: Final = pooler.pid
+            assert unverified_pid not in (None, first_pid)
+            assert _wait_until(
+                lambda: any(
+                    "could not be restarted (the pgbouncer readiness check raised MemoryError('probe'))"
+                    in record.message
+                    for record in caplog.records
+                )
+            )
+            assert _wait_until(lambda: pooler.pid not in (None, first_pid, unverified_pid) and _listening(port))
+        with pytest.raises(ProcessLookupError):
+            os.kill(unverified_pid, 0)
+        pooler.stop()
+        assert _wait_until(lambda: not _listening(port))
+
+    def test_start_interrupted_while_waiting_for_readiness_leaves_no_pooler_behind(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),), port=port, socket_path=unix_socket_path(socket_dir, port)
+        )
+        _unix_probe_raising_once(monkeypatch, KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            pooler.start()
+        pid: Final = pooler.pid
+        assert pid is not None
+        assert not _listening(port)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_stopping_during_the_restart_delay_leaves_no_pooler_behind(self, socket_dir: Path):
         port: Final = _free_port()
