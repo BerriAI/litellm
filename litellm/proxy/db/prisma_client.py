@@ -1330,6 +1330,7 @@ class PrismaManager:
 
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
+                    ProxyExtrasDBManager.raise_if_daily_team_spend_key_restore_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
                     run_prisma(
                         [

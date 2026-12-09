@@ -855,6 +855,24 @@ class TestCustomerMemberBudgetRenamePendingCheck:
         assert "FATAL:  sorry, too many clients already" in str(err.value)
 
 
+class TestDailyTeamSpendKeyRestorePendingCheck:
+    _DATABASE_URL: Final = "postgresql://localhost:5432/litellm?schema=tenant_a"
+
+    def test_a_leftover_per_member_and_tool_key_refuses_the_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
+        executed: Final[list[tuple[str, tuple[str]]]] = []
+
+        def nine_column_key_present(
+            conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
+        ) -> _FakePsycopgConn:
+            return _FakePsycopgConn(executed)
+
+        with pytest.raises(RuntimeError) as err:
+            ProxyExtrasDBManager.raise_if_daily_team_spend_key_restore_pending(connect=nine_column_key_present)
+        assert "20261208000000_restore_daily_team_spend_key" in str(err.value)
+        assert executed[0][1] == ("tenant_a",)
+
+
 class TestSpendLogsPartitionDetectionSchemaScope:
     """A same-named LiteLLM_SpendLogs in another schema must not trip the
     detector: the catalog lookup has to be scoped to Prisma's target schema."""
