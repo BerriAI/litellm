@@ -77,10 +77,17 @@ def _client_tool(item: object) -> Mapping[str, object] | None:
     kind: Final = message_field(item, "type")
     if kind in ("function_call_output", "custom_tool_call_output", "tool_result"):
         anthropic: Final = kind == "tool_result"
+        call_id: Final = message_field(item, "tool_use_id" if anthropic else "call_id")
+        content: Final = message_field(item, "content" if anthropic else "output")
+        is_error: Final = message_field(item, "is_error") if anthropic else None
         return {
             "role": "tool",
-            "tool_call_id": message_field(item, "tool_use_id" if anthropic else "call_id"),
-            "content": message_field(item, "content" if anthropic else "output"),
+            "tool_call_id": call_id,
+            "content": [
+                {"type": "tool_call_response", "id": call_id, "result": {"content": content, "is_error": is_error}}
+            ]
+            if isinstance(is_error, bool)
+            else content,
         }
     if kind not in ("function_call", "custom_tool_call", "tool_use"):
         return None

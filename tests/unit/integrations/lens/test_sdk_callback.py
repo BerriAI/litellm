@@ -695,6 +695,50 @@ def test_only_claude_background_titles_are_marked(
 
 
 @pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_gateway_keeps_anthropic_tool_result_error_flags(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    content: Final = [{"type": "text", "text": "sample tool output"}]
+    results: Final = [
+        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": failed}
+        for call_id, failed in (("first-call", True), ("second-call", False))
+    ]
+    request: Final = {
+        "standard_logging_object": {"metadata": {}, "call_type": "anthropic_messages"},
+        "messages": [{"role": "user", "content": results}],
+        "litellm_params": {},
+    }
+    logger.log_success_event(request, litellm.ModelResponse(), _START, _END)
+    assert logger._tracer_provider.force_flush()
+    wire: Final = endpoint.last_request.body
+    span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(wire)))
+    attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+    if not captures:
+        assert "gen_ai.input.messages" not in attributes
+        assert b"sample tool output" not in wire
+        return
+    messages: Final = json.loads(attributes["gen_ai.input.messages"])
+    assert [(message["tool_call_id"], message["parts"]) for message in messages] == [
+        (
+            result["tool_use_id"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": result["tool_use_id"],
+                    "result": {"content": content, "is_error": result["is_error"]},
+                }
+            ],
+        )
+        for result in results
+    ]
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
 @pytest.mark.parametrize("native", ("responses", "custom", "anthropic"))
 def test_gateway_model_span_keeps_the_client_call_and_reported_result(
     captures: bool,
