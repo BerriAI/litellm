@@ -1204,16 +1204,38 @@ class LiteLLM_Proxy_MCP_Handler:
                             )
                         except Exception:
                             verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
-                        try:
-                            await asyncio.shield(
-                                litellm_logging_obj.async_success_handler(
-                                    result=result,
-                                    start_time=start_time,
-                                    end_time=datetime.now(),
-                                )
+                        cancelled: asyncio.CancelledError | None = (
+                            None  # rebind-ok: defers cancellation until billing finishes
+                        )
+                        billing_task: Final = asyncio.ensure_future(
+                            litellm_logging_obj.async_success_handler(
+                                result=result,
+                                start_time=start_time,
+                                end_time=datetime.now(),
                             )
-                        except Exception:
-                            verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
+                        )
+                        try:
+                            while not billing_task.done():
+                                try:
+                                    await asyncio.shield(billing_task)
+                                except asyncio.CancelledError as exc:
+                                    if cancelled is None:
+                                        cancelled = exc
+                                except Exception:
+                                    verbose_logger.exception(
+                                        "Failed to log MCP tool call success for %s",
+                                        tool_name,
+                                    )
+                            if cancelled is not None:
+                                if not billing_task.cancelled():
+                                    billing_exc: Final = billing_task.exception()
+                                    if billing_exc is not None:
+                                        verbose_logger.exception(
+                                            "Failed to log MCP tool call success for %s",
+                                            tool_name,
+                                            exc_info=billing_exc,
+                                        )
+                                raise cancelled
                         finally:
                             succeeded_tool_calls.append(tool_call)
 
