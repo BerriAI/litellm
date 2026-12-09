@@ -262,6 +262,41 @@ async def test_string_prometheus_callback_records_first_pre_call_and_worker_path
     )
 
 
+@pytest.mark.asyncio
+async def test_final_stream_success_hook_runs_without_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    class StreamCallback(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            delivered.append(response_obj)
+
+    delivered: Final[list[object]] = []  # mutable-ok: capture actual hook deliveries
+    monkeypatch.setattr(litellm, "prometheus_callback_execution_metrics", True)
+    callback: Final = StreamCallback()
+    callback_timing.register_callback_name("callbacks.stream", callback)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger(), callback])
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    logging: Final = Logging(
+        model="chat",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=_TIMESTAMP,
+        litellm_call_id="call-stream",
+        function_id="fn",
+    )
+    response: Final = ModelResponse(model="chat")
+
+    await logging.async_success_handler(result=response, end_time=_TIMESTAMP)
+
+    assert len(delivered) == 1
+    assert (
+        REGISTRY.get_sample_value(
+            "litellm_callback_execution_seconds_count",
+            {"callback_name": "callbacks.stream", "hook": "async_log_success_event", "execution_path": "request_path"},
+        )
+        is None
+    )
+
+
 def test_multiprocess_scrape_aggregates_callback_execution_across_workers(tmp_path: Path) -> None:
     worker_script: Final = """
 import os

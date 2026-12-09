@@ -4145,7 +4145,8 @@ class ProxyLogging:
                 raw_request_snapshot=raw_request_snapshot,
                 latest=data,
                 measure_callback_latency=call_type in (CallTypes.completion.value, CallTypes.acompletion.value)
-                and not guardrails_only,
+                and not guardrails_only
+                and data.get("stream") is not True,
             )
         )
 

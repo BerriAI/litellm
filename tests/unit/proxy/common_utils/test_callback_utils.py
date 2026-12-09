@@ -3,8 +3,8 @@ import json
 import logging
 import sys
 from collections import UserString
-from types import ModuleType, SimpleNamespace
 from collections.abc import Iterator
+from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
@@ -856,15 +856,21 @@ def test_callback_execution_metric_honors_prometheus_metrics_config_label_filter
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stream", "guardrails_only", "expected"), ((False, False, 1), (True, False, 1), (False, True, None))
+    ("stream", "guardrails_only", "expected"), ((False, False, 1), (True, False, None), (False, True, None))
 )
-async def test_pre_call_hook_records_live_chat_requests_once(
+async def test_pre_call_hook_records_live_non_streaming_chat_requests_once(
     callback_execution_metrics: PrometheusLogger,
     monkeypatch: pytest.MonkeyPatch,
     stream: bool,
     guardrails_only: bool,
     expected: int | None,
 ) -> None:
+    class FlipStream(CustomLogger):
+        enforces_request_content = True
+
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            return {**data, "stream": not stream}
+
     class MarkRequest(CustomLogger):
         enforces_request_content = True
 
@@ -873,7 +879,7 @@ async def test_pre_call_hook_records_live_chat_requests_once(
 
     hook: Final = MarkRequest()
     callback_timing.register_callback_name("callbacks.mark", hook)
-    monkeypatch.setattr(litellm, "callbacks", [callback_execution_metrics, hook])
+    monkeypatch.setattr(litellm, "callbacks", [callback_execution_metrics, FlipStream(), hook])
     monkeypatch.setattr(ProxyLogging, "_callback_capabilities_cache", {})
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
@@ -884,6 +890,7 @@ async def test_pre_call_hook_records_live_chat_requests_once(
     )
 
     assert result["ran_hook"] is True
+    assert result["stream"] is not stream
     assert (
         REGISTRY.get_sample_value(
             "litellm_callback_execution_seconds_count",

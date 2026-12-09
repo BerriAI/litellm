@@ -5701,8 +5701,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _timed_success_callback_name(self, callback: CustomLogger) -> str | None:
-        """Live Chat Completions only: a replayed log did not run on this request's timeline."""
-        if self._is_callback_log_replay or self.call_type not in _CHAT_CALL_TYPES:
+        if self.stream or self._is_callback_log_replay or self.call_type not in _CHAT_CALL_TYPES:
             return None
         return timed_callback_name(callback, "async_log_success_event")
 
@@ -5754,6 +5753,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 execution_path: Final = "background" if in_logging_worker() else "request_path"
                 if isinstance(callback, ShadowEvalLogger) and (not self.stream or delivers_final_stream_log):
+                    shadow_response: Final = (
+                        model_call_details["async_complete_streaming_response"]
+                        if self.stream
+                        else redacted_response_obj_for_custom_logger(result, callback)
+                    )
                     with measure_callback_execution(
                         self._timed_success_callback_name(callback),
                         "async_log_success_event",
@@ -5761,26 +5765,19 @@ class Logging(LiteLLMLoggingBaseClass):
                     ):
                         await callback.async_log_success_event(
                             kwargs=model_call_details,
-                            response_obj=model_call_details["async_complete_streaming_response"]
-                            if self.stream
-                            else redacted_response_obj_for_custom_logger(result, callback),
+                            response_obj=shadow_response,
                             start_time=start_time,
                             end_time=end_time,
                             guardrail_snapshot=self.shadow_eval_request_snapshot,
                         )
                 elif self.stream is True:
                     if delivers_final_stream_log:
-                        with measure_callback_execution(
-                            self._timed_success_callback_name(callback),
-                            "async_log_success_event",
-                            execution_path,
-                        ):
-                            await callback.async_log_success_event(
-                                kwargs=model_call_details,
-                                response_obj=model_call_details["async_complete_streaming_response"],
-                                start_time=start_time,
-                                end_time=end_time,
-                            )
+                        await callback.async_log_success_event(
+                            kwargs=model_call_details,
+                            response_obj=model_call_details["async_complete_streaming_response"],
+                            start_time=start_time,
+                            end_time=end_time,
+                        )
                     else:
                         await callback.async_log_stream_event(  # [TODO]: move this to being an async log stream event function
                             kwargs=model_call_details,
