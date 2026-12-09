@@ -7,6 +7,7 @@
 
 import asyncio
 import functools
+import io
 import itertools
 import tempfile
 import traceback
@@ -766,52 +767,46 @@ def _verify_hook_selectors_unchanged(
 
 _FIRST_RECORD_CHUNK_BYTES: Final = 64 * 1024
 _MAX_FIRST_RECORD_BYTES: Final = 2 * 1024 * 1024
+_MAX_FIRST_RECORD_SCAN_BYTES: Final = _MAX_FIRST_RECORD_BYTES * 8
 
 
-def _first_nonblank_line_from_bytes(raw_bytes: bytes | bytearray) -> bytes | None:
-    scan_limit: Final = min(len(raw_bytes), _MAX_FIRST_RECORD_BYTES * 8)
-    for offset in range(0, scan_limit, _FIRST_RECORD_CHUNK_BYTES):
-        chunk = bytes(raw_bytes[offset : offset + _FIRST_RECORD_CHUNK_BYTES])
-        stripped_chunk = chunk.lstrip()
-        if not stripped_chunk:
-            continue
-        start_idx = offset + (len(chunk) - len(stripped_chunk))
-        window = bytes(raw_bytes[start_idx : start_idx + _MAX_FIRST_RECORD_BYTES + 1])
-        newline_pos = window.find(b"\n")
-        if newline_pos != -1:
-            return window[:newline_pos]
-        if len(window) <= _MAX_FIRST_RECORD_BYTES:
-            return window
-        return None
-    return None
+@dataclass(frozen=True, slots=True)
+class _FirstRecordScanLimitExceeded:
+    pass
 
 
-def _first_nonblank_line_from_stream(stream: BinaryIO) -> bytes | None:
+_FIRST_RECORD_SCAN_LIMIT_EXCEEDED: Final = _FirstRecordScanLimitExceeded()
+
+
+def _first_nonblank_line_from_stream(
+    stream: BinaryIO,
+) -> bytes | _FirstRecordScanLimitExceeded | None:
     stream.seek(0)
     try:
         pending: Final = bytearray()
-        started: Final = list[bool]()
-        for _ in range(0, _MAX_FIRST_RECORD_BYTES * 8, _FIRST_RECORD_CHUNK_BYTES):
-            chunk = stream.read(_FIRST_RECORD_CHUNK_BYTES)
-            if not chunk:
-                return bytes(pending) if pending else None
-            effective = chunk if started else chunk.lstrip()
-            if not effective:
-                continue
-            if not started:
-                started.append(True)
-            newline_pos = effective.find(b"\n")
-            if newline_pos != -1:
-                if len(pending) + newline_pos > _MAX_FIRST_RECORD_BYTES:
-                    return None
-                pending.extend(effective[:newline_pos])
-                return bytes(pending)
-            if len(pending) + len(effective) > _MAX_FIRST_RECORD_BYTES:
-                return None
-            pending.extend(effective)
-        return None
+        scanned_bytes = 0
+        while True:
+            part = stream.readline(_FIRST_RECORD_CHUNK_BYTES)
+            if not part:
+                return bytes(pending) if pending.strip() else None
+            scanned_bytes += len(part)
+            if scanned_bytes > _MAX_FIRST_RECORD_SCAN_BYTES or len(pending) + len(part) > _MAX_FIRST_RECORD_BYTES:
+                return _FIRST_RECORD_SCAN_LIMIT_EXCEEDED
+            pending.extend(part)
+            if part.endswith(b"\n"):
+                if pending.strip():
+                    return bytes(pending)
+                pending.clear()
     finally:
         stream.seek(0)
+
+
+def _first_nonblank_line(
+    file_source: bytes | bytearray | BinaryIO,
+) -> bytes | _FirstRecordScanLimitExceeded | None:
+    if isinstance(file_source, (bytes, bytearray)):
+        return _first_nonblank_line_from_stream(io.BytesIO(file_source))
+    return _first_nonblank_line_from_stream(file_source)
 
 
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
@@ -824,13 +819,31 @@ def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
     difference makes this return None, which silently sends the batch to the default provider.
     """
     try:
-        first_record: Final = (
-            _first_nonblank_line_from_bytes(file_source)
-            if isinstance(file_source, (bytes, bytearray))
-            else _first_nonblank_line_from_stream(file_source)
+        first_record: Final = _first_nonblank_line(file_source)
+        if not isinstance(first_record, bytes):
+            return None
+        return json.loads(first_record)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError, ValueError):
+        return None
+
+
+def _read_first_json_object_strict(file_source: bytes | BinaryIO) -> Mapping[str, object] | None:
+    first_record: Final = _first_nonblank_line(file_source)
+    if isinstance(first_record, _FirstRecordScanLimitExceeded):
+        raise ProxyException(
+            message=(
+                "Batch upload first record exceeds the model-inference scan limit; "
+                "pass an explicit `model` or `target_model_names` parameter for this upload."
+            ),
+            type="invalid_request_error",
+            param="model",
+            code=400,
         )
-        return None if first_record is None else json.loads(first_record.strip())
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError):
+    if first_record is None:
+        return None
+    try:
+        return as_str_mapping(_JSON_VALUE_ADAPTER.validate_python(json.loads(first_record)))
+    except (ValidationError, json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError, ValueError):
         return None
 
 
@@ -850,7 +863,7 @@ def _extract_legacy_batch_router_model(
     file_source: bytes | BinaryIO,
     llm_router: Router | None,
 ) -> tuple[str | None, bool]:
-    json_obj: Final = as_str_mapping(get_first_json_object(file_source))
+    json_obj: Final = _read_first_json_object_strict(file_source)
     if json_obj is None:
         return None, False
     candidate_model: Final = get_model_from_json_obj(json_object=json_obj)

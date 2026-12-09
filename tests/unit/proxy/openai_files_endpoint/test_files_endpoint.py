@@ -7459,6 +7459,85 @@ def test_get_first_json_object_bounded_scan_and_non_batch_skips_legacy_inference
     assert default_provider_route.call_count == 1
 
 
+@respx.mock
+def test_legacy_batch_router_scan_limit_fails_closed_instead_of_default_provider_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+
+    seen_models: Final[list[object]] = []
+
+    class InspectModelHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_models.append(data.get("model"))
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(litellm, "enable_loadbalancing_on_batch_endpoints", True)
+    monkeypatch.setattr(
+        "litellm.proxy.openai_files_endpoints.files_endpoints.files_config",
+        [{"custom_llm_provider": "openai", "api_key": "<API_KEY>"}],
+    )
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(litellm, "callbacks", [InspectModelHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(
+            api_key="<PROXY_KEY>",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            user_id="scoped-user",
+            models=["gpt-3.5-turbo"],
+        ),
+    )
+    default_provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=respx.MockResponse(status_code=200, json={"id": "file-unexpected"})
+    )
+
+    oversized_first_line: Final = (
+        b'{"custom_id":"1","method":"POST","url":"/v1/chat/completions","body":{"model":"gemini-2.0-flash"}}'
+        + b" " * (2 * 1024 * 1024)
+        + b"\n"
+    )
+    try:
+        oversized_line_resp: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", oversized_first_line, "application/jsonl")},
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        monkeypatch.setattr(
+            "litellm.proxy.openai_files_endpoints.files_endpoints._MAX_FIRST_RECORD_SCAN_BYTES",
+            4096,
+        )
+        oversized_prefix_resp: Final = client.post(
+            "/v1/files",
+            files={
+                "file": (
+                    "batch.jsonl",
+                    b"\n" * 5000
+                    + b'{"custom_id":"1","method":"POST","url":"/v1/chat/completions","body":{"model":"gemini-2.0-flash"}}\n',
+                    "application/jsonl",
+                )
+            },
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert oversized_line_resp.status_code == 400, oversized_line_resp.text
+    assert oversized_line_resp.json()["error"]["param"] == "model"
+    assert oversized_prefix_resp.status_code == 400, oversized_prefix_resp.text
+    assert oversized_prefix_resp.json()["error"]["param"] == "model"
+    assert seen_models == []
+    assert default_provider_route.call_count == 0
+
+
 def test_create_file_non_batch_over_max_file_size_mb_rejected_before_forwarding(monkeypatch, llm_router: Router):
     """max_file_size_mb applies to every purpose, unlike the batch-only max_batch_file_size_mb."""
     import litellm.proxy.proxy_server as ps
