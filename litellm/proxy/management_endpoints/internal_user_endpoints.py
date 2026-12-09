@@ -87,6 +87,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     customer_key_actor,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
     validated_customer_key_metadata,
@@ -686,6 +687,7 @@ async def new_user(
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+            raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
                 data.guardrails,
                 data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -1195,7 +1197,7 @@ async def _check_user_info_v2_access(
     Access rules:
     1. Proxy admins / proxy admin viewers can access any user
     2. User can access their own info
-    3. Team admins can access info of users in their teams
+    3. Team admins can access info of users in their teams, listing only the teams the caller also belongs to
     4. Org admins can access info of users in their organizations
 
     Raises on unexpected DB errors so they surface as 500s, not silent 404s.
@@ -1237,7 +1239,15 @@ async def _check_user_info_v2_access(
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
                     # Check if target user is in this team
                     if team.team_id in (target_user.teams or []):
-                        return target_user
+                        if await _target_in_caller_admin_org(
+                            prisma_client=prisma_client,
+                            caller_user_id=user_api_key_dict.user_id,
+                            target_user_id=target_user_id,
+                        ):
+                            return target_user
+                        return target_user.model_copy(
+                            update={"teams": [team_id for team_id in target_user.teams if team_id in caller_user.teams]}
+                        )
 
     if user_api_key_dict.user_id is not None and await _target_in_caller_admin_org(
         prisma_client=prisma_client,

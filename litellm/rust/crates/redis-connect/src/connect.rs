@@ -7,6 +7,8 @@ use litellm_redis_client::{
     RedisEvents, Target, Timeouts,
 };
 use litellm_redis_types::{Auth, HealthCheck, Resolution, StaticAuth};
+use tokio::runtime::Handle;
+use tracing::Instrument;
 
 use crate::{
     CredentialSource, Error, RefreshingCredentials,
@@ -46,7 +48,7 @@ pub fn connect(
     let credentials = credentials(resolved.auth, &host)?;
     let events = host.events;
     let health_check = health_check(&resolved.target, resolved.health_check);
-    Ok(RedisClient::new(RedisConfig {
+    let client = RedisClient::new(RedisConfig {
         target: resolved.target,
         credentials,
         namespace: resolved.namespace.map(Namespace::new).unwrap_or_default(),
@@ -58,7 +60,32 @@ pub fn connect(
         events,
         health_check,
         keepalive: resolved.keepalive,
-    })?)
+    })?;
+    read_server_version(&client);
+    Ok(client)
+}
+
+/// Asks the server for its version as the client is built, when `RedisCache.__init__` asks. Off a
+/// runtime nothing is asked, and the first command that needs the version asks for it.
+fn read_server_version(client: &RedisClient) {
+    let Ok(runtime) = Handle::try_current() else {
+        return;
+    };
+    let client = client.clone();
+    drop(litellm_call_scope::spawn_detached_on(
+        &runtime,
+        async move {
+            match client.server_version_at_startup().await {
+                Ok(Some(version)) => tracing::info!(%version, "redis server version read"),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(
+                    %error,
+                    "redis server version not read at startup, the first command that needs it asks again"
+                ),
+            }
+        }
+        .in_current_span(),
+    ));
 }
 
 fn health_check(target: &Target, configured: HealthCheck) -> Option<Duration> {
