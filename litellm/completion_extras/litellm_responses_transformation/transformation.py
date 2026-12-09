@@ -820,6 +820,30 @@ def _provider_annotation_fields(annotations: Sequence[object]) -> Mapping[str, o
     return MappingProxyType({"annotations": list(annotations)} if annotations else {})
 
 
+def _convert_annotations_to_chat_format(
+    annotations: Iterable[object] | None,
+) -> tuple[Sequence[ChatCompletionAnnotation], tuple[object, ...]]:
+    def as_dict(annotation: object) -> object:
+        try:
+            if has_attributes(annotation, _ModelDumpable, "model_dump"):
+                return annotation.model_dump()
+            if has_attributes(annotation, _LegacyDictable, "dict"):
+                return annotation.dict()
+            if isinstance(annotation, dict):
+                return annotation
+            verbose_logger.debug("Skipping unsupported annotation type: %s", type(annotation))
+        except Exception as e:
+            verbose_logger.debug("Skipping malformed annotation: %s, error: %s", annotation, e)
+        return None
+
+    normalized: Final = [value for value in map(as_dict, annotations or ()) if value is not None]
+    chat_annotations, provider_annotations = partition_annotations(normalized)
+    return (
+        cast(Sequence[ChatCompletionAnnotation], chat_annotations or ()),  # cast-ok: keep URL fields verbatim
+        provider_annotations,
+    )
+
+
 def _shifted_provider_annotations(groups: Iterable[Sequence[object]], offsets: Iterable[int]) -> Iterator[object]:
     for annotations, offset in zip(groups, offsets):
         for annotation in annotations:
@@ -851,10 +875,7 @@ def _terminal_chat_annotations(
     texts: Final = tuple(_json_field(part, "text") for part in visible_parts)
     offsets: Final = tuple(accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0))
     citations: Final = tuple(
-        LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
-            _json_list(_json_field(part, "annotations"))
-        )
-        for part in visible_parts
+        _convert_annotations_to_chat_format(_json_list(_json_field(part, "annotations"))) for part in visible_parts
     )
     shifted: Final = _shifted_annotations((chat for chat, _ in citations), offsets)
     shifted_provider: Final = _shifted_provider_annotations((other for _, other in citations), offsets)
@@ -1338,7 +1359,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     if content_type == "output_text":
                         response_text = content_item.get("text", "")
                         # Extract annotations from content if present
-                        annotations, provider_annotations = self._convert_annotations_to_chat_format(
+                        annotations, provider_annotations = _convert_annotations_to_chat_format(
                             content_item.get("annotations", None)
                         )
                         choice = Choices(
@@ -1839,9 +1860,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     response_text = getattr(content, "text", "")
                     # Extract annotations from content if present
                     raw_annotations = getattr(content, "annotations", None)
-                    annotations, provider_annotations = (
-                        LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(raw_annotations)
-                    )
+                    annotations, provider_annotations = _convert_annotations_to_chat_format(raw_annotations)
                     msg = Message(
                         role=item.role,
                         content=response_text if response_text else "",
@@ -2498,30 +2517,6 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         return None
 
-    @staticmethod
-    def _convert_annotations_to_chat_format(
-        annotations: Iterable[object] | None,
-    ) -> tuple[Sequence[ChatCompletionAnnotation], tuple[object, ...]]:
-        def as_dict(annotation: object) -> object:
-            try:
-                if has_attributes(annotation, _ModelDumpable, "model_dump"):
-                    return annotation.model_dump()
-                if has_attributes(annotation, _LegacyDictable, "dict"):
-                    return annotation.dict()
-                if isinstance(annotation, dict):
-                    return annotation
-                verbose_logger.debug("Skipping unsupported annotation type: %s", type(annotation))
-            except Exception as e:
-                verbose_logger.debug("Skipping malformed annotation: %s, error: %s", annotation, e)
-            return None
-
-        normalized: Final = [value for value in map(as_dict, annotations or ()) if value is not None]
-        chat_annotations, provider_annotations = partition_annotations(normalized)
-        return (
-            cast(Sequence[ChatCompletionAnnotation], chat_annotations or ()),  # cast-ok: keep URL fields verbatim
-            provider_annotations,
-        )
-
     def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
         """Map responses API status to chat completion finish_reason"""
         if not status:
@@ -2735,9 +2730,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             # New output item added
             output_item = parsed_chunk.get("item", {})
             if output_item.get("type") in _TOOL_CALL_ITEM_TYPES:
-                output_index: Final = parsed_chunk.get("output_index", 0)
+                output_index: Final = _stream_output_index(require_attributes(stream_event, _StreamEvent, "get")) or 0
                 if tool_call_index_map is None or (
-                    output_item.get("type") == "apply_patch_call" and output_index not in tool_call_index_map
+                    _json_field(output_item, "type") == "apply_patch_call" and output_index not in tool_call_index_map
                 ):
                     # Stateless callers, such as the Responses guardrail handler,
                     # need the complete tool call in one chunk.
