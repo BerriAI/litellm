@@ -653,6 +653,18 @@ async def test_person_token_refusals(
 
 
 @pytest.mark.asyncio
+async def test_row_16_a_person_refused_for_having_no_user_is_admitted_as_soon_as_their_user_exists(
+    gateway: Gateway,
+) -> None:
+    _delegated_without_user(gateway)
+    refused: Final = await gateway.outcome(SIGN_IN)
+    _person(gateway)
+
+    assert refused[:2] == ("refused", "403")
+    assert await gateway.outcome(SIGN_IN) == ("admitted", "invoice-bot", "delegated", MARIA)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("configure", "person", "expected_reason"),
     [

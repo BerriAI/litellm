@@ -55,23 +55,6 @@ async def test_session_grants_recheck_a_recently_missing_user(
         forget_missing_user(user_id)
 
 
-async def test_jwt_identity_skips_the_db_for_a_recently_missing_user(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
-) -> None:
-    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
-    user_id: Final = "jwt-subject-without-a-user-row"
-    resolver: Final = GrantResolver(cast("PrismaClient", SimpleNamespace(db=SimpleNamespace())), UserApiKeyCache())
-    forget_missing_user(user_id)
-    try:
-        for _ in range(2):
-            with pytest.raises(UserNotFoundError):
-                await resolver.resolve_identity(UserLookup(user_id=user_id), team_id=None)
-
-        assert len(rust_auth_stores.user.sign_ins) == 1
-    finally:
-        forget_missing_user(user_id)
-
-
 class _Loaders:
     """Fake row readers standing in for the ``auth_checks`` loaders, recording every call they receive."""
 
