@@ -12,7 +12,7 @@ import copy
 import pytest
 
 import litellm
-from litellm.proxy.auth.auth_checks import is_model_cost_zero
+from litellm.proxy.auth.auth_checks import is_model_cost_zero, model_has_no_cost_mapping
 from litellm.router import Router
 
 
@@ -769,3 +769,167 @@ class TestUnmappedModelBudgetEnforcement:
 
         result = is_model_cost_zero(model="paid-model", llm_router=mock_router)
         assert result is False
+
+    @pytest.mark.parametrize(
+        "extra_pricing",
+        [
+            {"input_cost_per_image": 0.04},
+            {"output_cost_per_image": 0.08},
+            {"input_cost_per_second": 0.006},
+            {"output_cost_per_second": 0.05},
+            {"input_cost_per_character": 0.0001},
+            {"ocr_cost_per_page": 0.001},
+            {"search_context_cost_per_query": {"search_context_size_low": 0.01}},
+            {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.001}]},
+            {"cache_creation_input_token_cost_above_1hr": 0.002},
+            {"cache_read_input_token_cost_flex": 0.001},
+            {"output_cost_per_video_clip": {"1080p": {"5s": 0.25}}},
+            {"input_cost_per_token_priority": 0.005},
+            {
+                "scheduled_pricing": {
+                    "peak": {"tiered_pricing": [{"output_cost_per_video_clip": {"1080p": {"5s": 0.25}}}]}
+                }
+            },
+        ],
+    )
+    def test_non_token_priced_deployment_enforces_budget_even_with_zero_token_rates(
+        self, extra_pricing: dict[str, object]
+    ) -> None:
+        """A deployment with explicit zero token rates and a positive non-token price must not waive budgets."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "non-token-priced-model",
+                    "litellm_params": {
+                        "model": "openai/custom-non-token-model",
+                        "api_key": "test-fake-key",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "non-token-priced-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        **extra_pricing,
+                    },
+                }
+            ]
+        )
+
+        assert is_model_cost_zero(model="non-token-priced-model", llm_router=router) is False
+
+    def test_explicitly_zero_non_token_pricing_stays_free(self) -> None:
+        """Explicitly zero non-token rates and empty tiered pricing keep zero-cost status."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "free-non-token-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "free-non-token-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "input_cost_per_image": 0.0,
+                        "tiered_pricing": [],
+                    },
+                }
+            ]
+        )
+
+        assert is_model_cost_zero(model="free-non-token-model", llm_router=router) is True
+
+    @pytest.mark.parametrize(
+        ("registered_cost", "override"),
+        [
+            ({"input_cost_per_image": 0.04}, {"input_cost_per_image": 0.0}),
+            (
+                {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.001}]},
+                {"tiered_pricing": []},
+            ),
+        ],
+    )
+    def test_explicit_zero_override_clears_stale_registered_non_token_cost(
+        self, registered_cost: dict[str, object], override: dict[str, object]
+    ) -> None:
+        """An explicit zero or empty override on the deployment clears a positive rate in litellm.model_cost."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "override-free-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "override-free-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        **override,
+                    },
+                }
+            ]
+        )
+        litellm.model_cost["override-free-id"] = {
+            **litellm.model_cost.get("override-free-id", {}),
+            **registered_cost,
+        }
+
+        assert is_model_cost_zero(model="override-free-model", llm_router=router) is True
+
+    def test_partial_nested_search_override_keeps_unoverridden_positive_rates(self) -> None:
+        """Zeroing one search context tier does not clear other positive search tiers in litellm.model_cost."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "partial-search-override-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "partial-search-override-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "search_context_cost_per_query": {"search_context_size_low": 0.0},
+                    },
+                }
+            ]
+        )
+        litellm.model_cost["partial-search-override-id"] = {
+            **litellm.model_cost.get("partial-search-override-id", {}),
+            "search_context_cost_per_query": {
+                "search_context_size_low": 0.01,
+                "search_context_size_high": 0.05,
+            },
+        }
+
+        assert is_model_cost_zero(model="partial-search-override-model", llm_router=router) is False
+
+    def test_zero_only_tiered_pricing_in_model_info_is_not_treated_as_unpriced(self) -> None:
+        """Zero-only tiered pricing in model_info counts as priced under block_requests_for_models_without_pricing."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "free-tiered-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                    },
+                    "model_info": {
+                        "id": "free-tiered-id",
+                        "tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0}],
+                    },
+                }
+            ]
+        )
+
+        assert model_has_no_cost_mapping(model="free-tiered-model", llm_router=router) is False
