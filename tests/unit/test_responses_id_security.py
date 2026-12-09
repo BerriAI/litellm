@@ -1147,11 +1147,11 @@ class TestUnrecognizedResponseIdIsRejected:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("call_type", sorted(_ADDRESSED_ID_FIELD_BY_CALL_TYPE))
     async def test_key_with_empty_user_id_and_no_team_reads_its_own_id_on_every_route(
-        self, mock_cache, salt_key_env, call_type
-    ):
+        self, mock_cache: MagicMock, salt_key_env: str, call_type: str
+    ) -> None:
         field: Final = _ADDRESSED_ID_FIELD_BY_CALL_TYPE[call_type]
         hook: Final = _hook()
-        owner: Final = UserAPIKeyAuth(user_id="", api_key="sk-empty-user-owner")
+        owner: Final = UserAPIKeyAuth(user_id="", token="empty-user-owner-token")
 
         result: Final = await hook.async_pre_call_hook(
             user_api_key_dict=owner,
@@ -1164,15 +1164,17 @@ class TestUnrecognizedResponseIdIsRejected:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("call_type", sorted(_ADDRESSED_ID_FIELD_BY_CALL_TYPE))
-    async def test_another_key_with_empty_user_id_cannot_read_that_id(self, mock_cache, salt_key_env, call_type):
+    async def test_another_key_with_empty_user_id_cannot_read_that_id(
+        self, mock_cache: MagicMock, salt_key_env: str, call_type: str
+    ) -> None:
         field: Final = _ADDRESSED_ID_FIELD_BY_CALL_TYPE[call_type]
         hook: Final = _hook()
-        issued_id: Final = _issue_managed_id(hook, UserAPIKeyAuth(user_id="", api_key="sk-empty-user-owner"))
+        issued_id: Final = _issue_managed_id(hook, UserAPIKeyAuth(user_id="", token="empty-user-owner-token"))
         data: Final = {field: issued_id}
 
         with pytest.raises(HTTPException) as exc_info:
             await hook.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(user_id="", api_key="sk-empty-user-stranger"),
+                user_api_key_dict=UserAPIKeyAuth(user_id="", token="empty-user-stranger-token"),
                 cache=mock_cache,
                 data=data,
                 call_type=call_type,

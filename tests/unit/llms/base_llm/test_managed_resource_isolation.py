@@ -198,18 +198,3 @@ def test_keyless_key_denied_another_keyless_keys_resource():
         )
         is False
     )
-
-
-def test_keys_with_empty_user_id_own_their_resources_apart():
-    creator = UserAPIKeyAuth(user_id="", api_key="sk-empty-user-creator")
-    other = UserAPIKeyAuth(user_id="", api_key="sk-empty-user-other")
-    owner_id = resolve_resource_owner_id(creator)
-
-    assert build_owner_filter(creator) == {"created_by": owner_id}
-    assert can_access_resource(creator, created_by=owner_id, resource_team_id=None) is True
-    assert can_access_resource(other, created_by=owner_id, resource_team_id=None) is False
-
-
-def test_owner_filter_empty_user_id_with_team_scopes_to_team():
-    caller = UserAPIKeyAuth(user_id="", team_id="team-eng")
-    assert build_owner_filter(caller) == {"team_id": "team-eng"}

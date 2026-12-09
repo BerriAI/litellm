@@ -43,7 +43,7 @@ async def repoint_key_owned_managed_resources(
     """A key with neither a user_id nor a team_id owns its managed files, batches and
     vector stores as ``key:<hashed token>`` (``resolve_resource_owner_id``), so a
     regenerated key would otherwise be denied its own resources."""
-    if existing_key_row.user_id or existing_key_row.team_id is not None:
+    if existing_key_row.user_id is not None or existing_key_row.team_id is not None:
         return
     writer: Final = _raw_writer(prisma_client)
     for table in _KEY_OWNED_TABLES:
