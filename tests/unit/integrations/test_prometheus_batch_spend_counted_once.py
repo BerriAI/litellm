@@ -134,11 +134,11 @@ async def test_each_finished_batch_counts_its_own_cost(prometheus_logger: Promet
 
 
 @pytest.mark.asyncio
-async def test_repeat_status_polls_of_a_finished_video_count_its_cost_once(prometheus_logger: PrometheusLogger):
+async def test_status_polls_of_a_finished_video_are_counted_as_before(prometheus_logger: PrometheusLogger):
     for _ in range(3):
         await _log_retrieve(prometheus_logger, None, call_type="avideo_status", polled_video_id="video-1")
 
-    assert _spend_counted() == pytest.approx(BATCH_COST)
+    assert _spend_counted() == pytest.approx(3 * BATCH_COST)
 
 
 @pytest.mark.asyncio

@@ -487,7 +487,7 @@ _JOB_SPEND_COUNTED_ONCE_TTL_SECONDS: Final = 7 * 24 * 60 * 60
 
 
 async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
-    """Whether no earlier poll of this job, on any worker sharing the proxy's cache, counted its cost."""
+    """Whether no earlier retrieve of this job, on any worker sharing the proxy's cache, counted its cost."""
     try:
         from litellm.proxy.proxy_server import proxy_logging_obj
     except ImportError:
@@ -501,10 +501,12 @@ async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
     return polls == 1
 
 
-async def _cost_counted_once_per_job(kwargs: Mapping[str, object], response_obj: object, response_cost: float) -> float:
-    """A finished batch or video reports its whole cost on every poll, so the spend metrics count it on one poll."""
+async def _cost_counted_once_per_batch(
+    kwargs: Mapping[str, object], response_obj: object, response_cost: float
+) -> float:
+    """A finished batch reports its whole cost on every retrieve, so the spend metrics count it on one retrieve."""
     job: Final = job_to_charge_once(kwargs, response_obj, finite_cost(charged_poll_cost(kwargs)) or 0.0)
-    if job is None or await _is_first_poll_counted(job):
+    if job is None or job.kind != "batch" or await _is_first_poll_counted(job):
         return response_cost
     return job.repeat_poll_cost
 
@@ -1989,7 +1991,7 @@ class PrometheusLogger(CustomLogger):
         user_api_key_org_alias: Final = standard_logging_payload["metadata"].get("user_api_key_org_alias")
         output_tokens: Final = standard_logging_payload["completion_tokens"]
         tokens_used: Final = standard_logging_payload["total_tokens"]
-        response_cost: Final = await _cost_counted_once_per_job(
+        response_cost: Final = await _cost_counted_once_per_batch(
             kwargs, response_obj, standard_logging_payload["response_cost"]
         )
         combined_metadata: Final = _get_combined_custom_metadata_from_standard_logging_payload(
