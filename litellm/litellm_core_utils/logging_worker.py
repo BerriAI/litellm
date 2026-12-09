@@ -37,6 +37,10 @@ def optional_callback_budget(maximum: float, *, fraction: float = 0.25) -> float
     )
 
 
+async def _run_callback(coroutine: Coroutine[object, None, object]) -> object:
+    return await coroutine
+
+
 def _coroutine_name(coroutine: Coroutine[object, None, object]) -> str:
     return getattr(coroutine, "__qualname__", None) or getattr(coroutine, "__name__", None) or type(coroutine).__name__
 
@@ -133,7 +137,11 @@ class LoggingWorker:
     def _create_callback_task(self, task: LoggingTask) -> asyncio.Task[object]:
         context: Final = task["context"].copy()
         context.run(_CALLBACK_DEADLINE.set, asyncio.get_running_loop().time() + self.timeout)
-        return context.run(asyncio.create_task, task["coroutine"])
+        return context.run(asyncio.create_task, _run_callback(task["coroutine"]))
+
+    def _discard_if_unstarted(self, task: LoggingTask) -> None:
+        if inspect.getcoroutinestate(task["coroutine"]) == inspect.CORO_CREATED:
+            self._discard(task)
 
     @staticmethod
     def _drain_pending(queue: "asyncio.Queue[LoggingTask]") -> tuple[LoggingTask, ...]:
@@ -217,6 +225,7 @@ class LoggingWorker:
                 except Exception as e:
                     verbose_logger.exception("LoggingWorker error: %s", e)
                 finally:
+                    self._discard_if_unstarted(task)
                     self._untrack_dequeued(task)
                     queue.task_done()
         finally:
@@ -471,6 +480,7 @@ class LoggingWorker:
             # Suppress errors during processing to ensure we keep going
             pass
         finally:
+            self._discard_if_unstarted(task)
             self._untrack_dequeued(task)
             self._queue.task_done()
 
@@ -589,6 +599,7 @@ class LoggingWorker:
                     # Suppress errors during cleanup
                     pass
                 finally:
+                    self._discard_if_unstarted(task)
                     # Clear reference to prevent memory leaks
                     task = None
                 queue.task_done()

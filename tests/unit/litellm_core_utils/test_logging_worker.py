@@ -188,6 +188,25 @@ def test_a_callback_enqueued_before_the_worker_has_a_queue_reports_its_discard()
     discarded.assert_called_once_with()
 
 
+def test_a_callback_the_closing_event_loop_cancels_before_it_starts_reports_its_discard() -> None:
+    worker: Final = LoggingWorker()
+    discarded: Final = Mock()
+    ran: Final = Mock()
+
+    async def callback() -> None:
+        ran()
+
+    async def main() -> None:
+        worker.ensure_initialized_and_enqueue(callback(), on_discard=discarded)
+        await asyncio.sleep(0)
+        assert worker._dequeued_tasks
+
+    asyncio.run(main())
+
+    ran.assert_not_called()
+    discarded.assert_called_once_with()
+
+
 def test_a_callback_that_overflows_the_queue_outside_an_event_loop_reports_its_discard() -> None:
     worker: Final = LoggingWorker(max_queue_size=1)
     worker._queue = asyncio.Queue(maxsize=1)
