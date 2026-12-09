@@ -45,6 +45,10 @@ from litellm.types.utils import (
 )
 
 
+def _mask(pattern_name: str) -> ContentFilterPattern:
+    return ContentFilterPattern(pattern_type="prebuilt", pattern_name=pattern_name, action=ContentFilterAction.MASK)
+
+
 class TestContentFilterGuardrail:
     """Test the ContentFilterGuardrail class"""
 
@@ -332,26 +336,92 @@ class TestContentFilterGuardrail:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("pattern_names", "text", "expected_count"),
+        ("patterns", "text", "expected_text", "expected_count"),
         [
-            (("email", "url"), "Open https://ops@example.com/inbox now", {"email": 1, "url": 1}),
-            (("ipv4", "url"), "Open http://10.0.0.12/login now", {"ipv4": 1, "url": 1}),
-            (("url", "email"), "Open https://ops@example.com/inbox now", {"url": 1}),
-            (("url", "ipv4"), "Open http://10.0.0.12/login now", {"url": 1}),
-            (("url", "credit_card"), "Open https://pay.example.com/?card=4111 1111 1111 1111 now", {"url": 1}),
-            (("us_phone", "email", "url"), "Open https://5551234567@example.com/inbox now", {"us_phone": 1, "url": 1}),
+            (
+                (_mask("email"), _mask("url")),
+                "Open https://ops@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"email": 1, "url": 1},
+            ),
+            (
+                (_mask("ipv4"), _mask("url")),
+                "Open http://10.0.0.12/login now",
+                "Open [URL_REDACTED] now",
+                {"ipv4": 1, "url": 1},
+            ),
+            (
+                (_mask("url"), _mask("email")),
+                "Open https://ops@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"url": 1},
+            ),
+            (
+                (_mask("url"), _mask("ipv4")),
+                "Open http://10.0.0.12/login now",
+                "Open [URL_REDACTED] now",
+                {"url": 1},
+            ),
+            (
+                (_mask("us_phone"), _mask("email"), _mask("url")),
+                "Open https://5551234567@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"us_phone": 1, "url": 1},
+            ),
+            (
+                (_mask("url"), _mask("credit_card")),
+                "Open https://pay.example.com/?card=4111 1111 1111 1111 now",
+                "Open [URL_REDACTED] now",
+                {"url": 1, "credit_card": 1},
+            ),
+            (
+                (_mask("us_phone"), _mask("email")),
+                "Text me at 4155551234@vtext.com",
+                "Text me at [EMAIL_REDACTED]",
+                {"us_phone": 1, "email": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(
+                        pattern_type="regex", name="host", pattern=r"example\.com", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="path", pattern=r"/[a-z]+", action=ContentFilterAction.MASK
+                    ),
+                    _mask("url"),
+                ),
+                "Open https://example.com/?ip=10.0.0.1 now",
+                "Open [URL_REDACTED] now",
+                {"host": 1, "url": 1},
+            ),
+            (
+                (
+                    _mask("us_phone"),
+                    _mask("email"),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="path", pattern=r"vtext\.com/\w+", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex",
+                        name="handle",
+                        pattern=r"\d{10}@vtext\.com/a",
+                        action=ContentFilterAction.MASK,
+                    ),
+                ),
+                "Text me at 4155551234@vtext.com/abc",
+                "Text me at [EMAIL_REDACTED]",
+                {"us_phone": 1, "email": 1, "path": 1, "handle": 1},
+            ),
         ],
     )
-    async def test_apply_guardrail_counts_mask_matches_on_the_text_left_by_earlier_patterns(
-        self, pattern_names: tuple[str, ...], text: str, expected_count: dict[str, int]
+    async def test_apply_guardrail_counts_each_mask_pattern_the_masked_text_hides(
+        self,
+        patterns: tuple[ContentFilterPattern, ...],
+        text: str,
+        expected_text: str,
+        expected_count: dict[str, int],
     ):
-        guardrail: Final = ContentFilterGuardrail(
-            guardrail_name="test-nested-mask-count",
-            patterns=[
-                ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
-                for name in pattern_names
-            ],
-        )
+        guardrail: Final = ContentFilterGuardrail(guardrail_name="test-overlapping-mask-count", patterns=list(patterns))
         request_data: Final = {"metadata": {}}
         guardrailed_inputs: Final = await guardrail.apply_guardrail(
             inputs={"texts": [text]},
@@ -359,7 +429,7 @@ class TestContentFilterGuardrail:
             input_type="request",
         )
         entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
-        assert guardrailed_inputs.get("texts") == ["Open [URL_REDACTED] now"]
+        assert guardrailed_inputs.get("texts") == [expected_text]
         assert entry["masked_entity_count"] == expected_count
 
     @pytest.mark.asyncio

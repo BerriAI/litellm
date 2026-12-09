@@ -256,6 +256,27 @@ class _RedactionSpan:
     pattern_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class _PatternMatches:
+    pattern_name: str
+    spans: tuple[tuple[int, int], ...]
+    matched_redacted_text: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _PatternScan:
+    masked: tuple[_RedactionSpan, ...] = ()
+    matches: tuple[_PatternMatches, ...] = ()
+
+
+def _inside_another_pattern(span: tuple[int, int], pattern_name: str, scan: _PatternScan) -> bool:
+    start, end = span
+    other_spans: Final = itertools.chain.from_iterable(
+        matches.spans for matches in scan.matches if matches.pattern_name != pattern_name
+    )
+    return any(other_start <= start and end <= other_end for other_start, other_end in other_spans)
+
+
 def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionSpan, ...]:
     ordered: Final = sorted(spans, key=lambda span: (span.start, -span.end))
     reach: Final = tuple(itertools.accumulate((span.end for span in ordered), max))
@@ -1482,20 +1503,39 @@ class ContentFilterGuardrail(CustomGuardrail):
         self,
         text: str,
         detections: list[ContentFilterDetection] | None,
-        earlier_spans: tuple[_RedactionSpan, ...],
+        earlier: _PatternScan,
         pattern_entry: CompiledPatternEntry,
-    ) -> tuple[_RedactionSpan, ...]:
-        redacted_matches: Final = self._redacted_text_matches(text, earlier_spans, pattern_entry)
+    ) -> _PatternScan:
+        pattern_name: Final = pattern_entry["pattern_name"]
+        redacted_matches: Final = self._redacted_text_matches(text, earlier.masked, pattern_entry)
         if redacted_matches:
-            self._handle_pattern_match(pattern_entry["pattern_name"], pattern_entry["action"], detections)
+            self._handle_pattern_match(pattern_name, pattern_entry["action"], detections)
         if pattern_entry["action"] != ContentFilterAction.MASK:
-            return earlier_spans
-        original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier_spans else ()
-        new_spans: Final = (
-            _RedactionSpan(start, end, pattern_entry["pattern_name"])
-            for start, end in (*original_matches, *redacted_matches)
+            return earlier
+        original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier.masked else ()
+        spans: Final = (*original_matches, *redacted_matches)
+        if not spans:
+            return earlier
+        return _PatternScan(
+            masked=_merge_redaction_spans(
+                (*earlier.masked, *(_RedactionSpan(start, end, pattern_name) for start, end in spans))
+            ),
+            matches=(*earlier.matches, _PatternMatches(pattern_name, spans, bool(redacted_matches))),
         )
-        return _merge_redaction_spans((*earlier_spans, *new_spans))
+
+    def _count_masks_hidden_by_earlier_masks(
+        self, scan: _PatternScan, detections: list[ContentFilterDetection] | None
+    ) -> None:
+        if detections is None:
+            return
+        tagged_patterns: Final = frozenset(span.pattern_name for span in scan.masked)
+        for matches in scan.matches:
+            if matches.matched_redacted_text:
+                continue
+            if matches.pattern_name in tagged_patterns or not all(
+                _inside_another_pattern(span, matches.pattern_name, scan) for span in matches.spans
+            ):
+                self._handle_pattern_match(matches.pattern_name, ContentFilterAction.MASK, detections)
 
     def _redacted_text_matches(
         self, text: str, spans: tuple[_RedactionSpan, ...], pattern_entry: CompiledPatternEntry
@@ -1593,9 +1633,9 @@ class ContentFilterGuardrail(CustomGuardrail):
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
-        no_spans: Final[tuple[_RedactionSpan, ...]] = ()
-        masked_spans: Final = reduce(partial(self._apply_pattern, text, detections), self.compiled_patterns, no_spans)
-        text = _redacted_text(masked_spans, self.pattern_redaction_format).render(text)
+        scan: Final = reduce(partial(self._apply_pattern, text, detections), self.compiled_patterns, _PatternScan())
+        self._count_masks_hidden_by_earlier_masks(scan, detections)
+        text = _redacted_text(scan.masked, self.pattern_redaction_format).render(text)
 
         # Check blocked words - iterate through ALL blocked words
         text_lower = text.lower()
