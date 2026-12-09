@@ -9,7 +9,7 @@ import sys
 import types
 import unittest
 from collections.abc import AsyncIterator, Mapping, Sequence
-from itertools import chain, islice, product
+from itertools import accumulate, chain, islice, product
 from typing import Final, cast
 
 import pytest
@@ -2017,7 +2017,7 @@ def test_native_duplicate_explicit_ids_and_missing_names_are_disambiguated() -> 
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
     assert _assistant_tool_call_ids(messages) == (("dup_id", "dup_id_2", "call_unknown"),)
-    assert _tool_response_ids(messages) == ("dup_id", "dup_id_2", "call_unknown", "unmatched_explicit")
+    assert _tool_response_ids(messages) == ("dup_id", "dup_id_2", "call_unknown", "dup_id")
 
 
 def test_native_abandoned_turn_reserves_ids_without_matching_later_responses() -> None:
@@ -2238,7 +2238,7 @@ def test_native_unknown_response_id_takes_the_call_left_after_id_matches_across_
     assert _city_results(messages) == (("Paris", '{"city": "Paris"}'), ("London", '{"city": "London"}'))
 
 
-def test_native_extra_response_whose_id_cleans_to_an_answered_call_leaves_that_call_one_result() -> None:
+def test_native_extra_response_whose_id_cleans_to_an_answered_call_goes_upstream_on_that_call() -> None:
     contents: Final = [
         {
             "role": "model",
@@ -2253,7 +2253,7 @@ def test_native_extra_response_whose_id_cleans_to_an_answered_call_leaves_that_c
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    assert sorted(_city_results(messages), key=str) == [("London", '{"city": "London"}'), (None, '{"city": "Paris"}')]
+    assert sorted(_city_results(messages), key=str) == [("London", '{"city": "London"}'), ("London", '{"city": "Paris"}')]
     assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in _tool_response_ids(messages))
 
 
@@ -2363,11 +2363,6 @@ def test_native_result_matching_no_call_skips_ids_of_calls_in_earlier_turns() ->
         ),
         pytest.param((), ({"id": "k" * 70, "name": "lookup"}, {"id": "k" * 70, "name": "lookup"}), id="long_ids"),
         pytest.param(
-            ({"name": "pkg.lookup", "args": {"city": "London"}},),
-            ({"name": "pkg.lookup"}, {"name": "pkg.lookup"}),
-            id="repeated_responses_with_no_id_to_a_call_with_no_id",
-        ),
-        pytest.param(
             ({"id": "a1", "name": "search", "args": {"city": "London"}},),
             ({"id": "a1", "name": "lookup"}, {"id": "a1", "name": "lookup"}),
             id="repeated_responses_with_the_valid_id_of_another_functions_call",
@@ -2379,11 +2374,6 @@ def test_native_result_matching_no_call_skips_ids_of_calls_in_earlier_turns() ->
                 {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
             ),
             id="long_ids_differing_only_by_thought_signature",
-        ),
-        pytest.param(
-            ({"name": "pkg.lookup", "args": {"city": "London"}},),
-            ({"name": "pkg.lookup"}, {"id": "call_pkg:lookup", "name": "pkg.lookup"}),
-            id="response_with_no_id_ahead_of_one_whose_id_cleans_to_the_call_id",
         ),
         pytest.param(
             ({"id": f"{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup", "args": {"city": "London"}},),
@@ -2410,6 +2400,55 @@ def test_native_results_in_one_reply_turn_go_upstream_with_distinct_valid_ids(
     assert len(unsigned_ids) == len(responses)
     assert len(set(unsigned_ids)) == len(unsigned_ids)
     assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in unsigned_ids)
+
+
+def _calls_in_force_after(call_ids: frozenset[str | None], msg: AllMessageValues) -> frozenset[str | None]:
+    if msg["role"] != "assistant":
+        return call_ids
+    return frozenset(call["id"] for call in msg.get("tool_calls") or ())
+
+
+def _tool_results_answering_no_preceding_call(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+    calls_in_force: Final = tuple(accumulate(messages, _calls_in_force_after, initial=frozenset[str | None]()))[1:]
+    return tuple(
+        msg["tool_call_id"]
+        for msg, call_ids in zip(messages, calls_in_force, strict=True)
+        if msg["role"] == "tool" and msg["tool_call_id"] not in call_ids
+    )
+
+
+def _weather_round(call_id: str, reply_ids: tuple[str | None, ...]) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    replies: Final = tuple(
+        {"name": "get_weather", "response": {"result": "18C"}} | ({"id": reply_id} if reply_id else {})
+        for reply_id in reply_ids
+    )
+    return (
+        {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "user", "parts": [{"functionResponse": reply} for reply in replies]},
+    )
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [
+        pytest.param((("w1", ("w1", "a.b")),), id="retry_with_a_new_id_after_the_answer"),
+        pytest.param((("w1", ("a.b", "w1")),), id="retry_with_a_new_id_ahead_of_the_answer"),
+        pytest.param((("w1", ("w1", "a.b", "a.b")),), id="two_retries_with_one_new_id"),
+        pytest.param((("w1", (None, None)),), id="repeated_replies_with_no_id"),
+        pytest.param((("w1", ("w1", "a.b")), ("w2", ("w2", "a.b"))), id="retry_in_each_of_two_rounds"),
+        pytest.param((("w1", ("w1", "a.b", "a.b")), ("w2", ("w2", "a.b", "a.b"))), id="two_retries_in_each_round"),
+    ],
+)
+def test_native_reply_with_no_waiting_call_goes_upstream_on_a_call_of_its_function(
+    rounds: tuple[tuple[str, tuple[str | None, ...]], ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        *chain.from_iterable(_weather_round(call_id, reply_ids) for call_id, reply_ids in rounds),
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert len(_tool_response_ids(messages)) == sum(len(reply_ids) for _, reply_ids in rounds)
+    assert _tool_results_answering_no_preceding_call(messages) == ()
 
 
 def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, object]:
@@ -2475,7 +2514,7 @@ def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, o
             (),
             (("a.2", "Paris"),),
             (_forecast_response("a:2", "forecast", "Rome"), _forecast_response("a.2", "forecast", "Paris")),
-            ((None, '{"city": "Rome"}'), ("Paris", '{"city": "Paris"}')),
+            (("Paris", '{"city": "Paris"}'),),
             id="answer_whose_id_cleans_alike_ahead_of_the_exact_answer",
         ),
         pytest.param(
