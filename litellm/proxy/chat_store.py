@@ -11,6 +11,7 @@ from litellm.chat.stores import (
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import PrismaClient
+from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
 
 class _Queries(Protocol):
@@ -44,7 +45,10 @@ class PrismaChatStore(_Store):
         if user_ids or key_hashes:
             async with db_span("delete_chats", "LiteLLM_ChatConversation"):
                 await self._client.writer_db.execute_raw(
-                    _DELETE_OWNERS, [f"user:{user_id}" for user_id in user_ids], list(key_hashes), list(user_ids)
+                    _DELETE_OWNERS,
+                    [f"user:{user_id}" for user_id in user_ids],
+                    [*key_hashes, *(hash_token(key_hash) for key_hash in key_hashes)],
+                    list(user_ids),
                 )
 
     async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:

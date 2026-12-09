@@ -26,7 +26,7 @@ from litellm.proxy.auth.user_api_key_auth import (
 )
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
-from litellm.proxy.utils import hash_token_if_needed
+from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.utils import ModelResponseStream
 
 CHAT_PREFIX: Final = "/v1/litellm-chat"
@@ -36,10 +36,19 @@ _OBJECT: Final = TypeAdapter(dict[str, object])
 
 def _principal(auth: _Auth) -> str:
     origin: Final = auth.dashboard_session_origin or auth
+    claims: Final = _OBJECT.validate_python(origin.jwt_claims) if origin.jwt_claims is not None else None
+    if origin.via_virtual_key and claims is not None:
+        issuer: Final = claims.get("iss")
+        subject: Final = claims.get("sub")
+        if not isinstance(issuer, str) or not isinstance(subject, str) or not all((issuer, subject)):
+            raise HTTPException(401, "Mapped JWT chat requires an issuer and subject")
+        if not origin.api_key:
+            raise HTTPException(401, "Authentication required")
+        return json.dumps(("key", hash_token(origin.api_key), origin.user_id, origin.team_id, issuer, subject))
     if origin.user_id and origin.team_id == UI_TEAM_ID and auth.impersonated_by is None:
         return f"user:{origin.user_id}"
     if auth.api_key:
-        return json.dumps(("key", hash_token_if_needed(auth.api_key), auth.user_id, auth.team_id))
+        return json.dumps(("key", hash_token(auth.api_key), auth.user_id, auth.team_id))
     raise HTTPException(401, "Authentication required")
 
 

@@ -1937,7 +1937,7 @@ _PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
 
 async def _read_request_body_deferring_parse_failure(
     request: Request,
-) -> tuple[dict, ProxyException | None]:
+) -> tuple[dict[str, object], ProxyException | None]:
     """Parse the body, returning a parse failure instead of raising it.
 
     A body that fails to parse is still a request from a known caller, so auth
@@ -1951,7 +1951,9 @@ async def _read_request_body_deferring_parse_failure(
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
     try:
-        parsed_body: Final = await read_request_body(request=request)
+        parsed_body: Final = cast(
+            dict[str, object], await read_request_body(request=request)
+        )  # cast-ok: the HTTP parser produces a JSON object with string keys
     except ProxyException as parse_exception:
         return {}, parse_exception
     if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
@@ -3919,11 +3921,7 @@ async def user_api_key_auth(
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
-        _seed_request_user_id(
-            request_auth,
-            cast(Mapping[str, object], request_data),  # cast-ok: request bodies are dynamically typed
-            request,
-        )
+        _seed_request_user_id(request_auth, request_data, request)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -3950,7 +3948,7 @@ async def user_api_key_auth(
     # span — pre-call, LLM call, guardrail, spend write — inherits team/key/user.
     seed_request_identity(
         user_api_key_auth_obj,
-        model=request_data.get("model") if isinstance(request_data, dict) else None,
+        model=request_data.get("model"),
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
     REQUEST_AUTH.set(user_api_key_auth_obj)

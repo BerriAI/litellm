@@ -6497,7 +6497,7 @@ async def delete_verification_tokens(
             )
 
             await PrismaChatStore(prisma_client).delete_for_principals(
-                key_hashes=tuple(key.token for key in authorized_keys)
+                key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
             )
             if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
                 deleted_tokens = await prisma_client.delete_data(tokens=tokens)

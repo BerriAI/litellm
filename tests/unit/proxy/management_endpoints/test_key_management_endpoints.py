@@ -6145,7 +6145,7 @@ async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
     assert len(deleted_keys) == 2
     assert mock_prisma_client.writer_db.execute_raw.await_args.args[1:] == (
         [],
-        ["hashed-token-1", "hashed-token-2"],
+        ["hashed-token-1", "hashed-token-2", hash_token("hashed-token-1"), hash_token("hashed-token-2")],
         [],
     )
 
