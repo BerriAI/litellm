@@ -75,16 +75,10 @@ def _prices(row: Mapping[str, object]) -> _Prices:
     )
 
 
-def _catalog_prices(model: str, model_info: ModelInfo | None) -> _Prices | None:
-    """The reranker's own prices, read without the rows routers register for their deployments.
-
-    A row found under a reranker's name may belong to another router deployment whose id is that name.
-    """
+def _catalog_prices(model: str) -> _Prices | None:
+    """The reranker's catalog prices, read without the rows routers register for their deployments."""
     catalog: Final = catalog_with_runtime_registrations()
-    key: Final = model_info.get("key") if model_info else None
-    names: Final = (key, model) if isinstance(key, str) else (model,)
-    keys: Final = (*names, *(f"fireworks_ai/{_catalog_name(name)}" for name in names))
-    entry: Final = next((row for name in keys if (row := catalog.get(name)) is not None), None)
+    entry: Final = catalog.get(model) or catalog.get(f"fireworks_ai/{_catalog_name(model)}")
     return _prices(entry) if entry is not None else None
 
 
@@ -117,11 +111,10 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        catalog_prices: Final = _catalog_prices(model, model_info)
         prices: Final = (
             _prices(model_info)
-            if model_info is not None and _has_rerank_price(model_info) and catalog_prices is None
-            else catalog_prices or _Prices()
+            if model_info is not None and _has_rerank_price(model_info)
+            else _catalog_prices(model) or _Prices()
         )
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
         if billed_tokens is None or billed_tokens < 0:
