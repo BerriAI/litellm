@@ -4,12 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowRight, Search } from "lucide-react";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { getGuardrailUISettings } from "@/components/networking";
-import {
-  GuardrailCardInfo,
-  gardenCardDescription,
-  gardenCardName,
-  gardenTagLabel,
-} from "./guardrail_garden_data";
+import { GuardrailCardInfo, gardenCardDescription, gardenCardName, gardenTagLabel } from "./guardrail_garden_data";
 import { GuardrailUICatalogEntry, buildGardenCardsFromCatalog } from "./guardrail_garden_catalog";
 import GuardrailCard from "./guardrail_garden_card";
 import GuardrailDetailView from "./guardrail_garden_detail";

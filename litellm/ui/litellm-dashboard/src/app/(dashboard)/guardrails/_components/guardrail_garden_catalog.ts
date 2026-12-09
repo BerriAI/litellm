@@ -51,8 +51,7 @@ export const buildGardenCardsFromCatalog = (
   const decisionModelEntry = catalogById.get("decision_model");
 
   const litellmCards = litellmEntry && !litellmEntry.show_in_garden ? [] : [...LITELLM_CONTENT_FILTER_CARDS];
-  const decisionModelCards =
-    decisionModelEntry && !decisionModelEntry.show_in_garden ? [] : [...DECISION_MODEL_CARDS];
+  const decisionModelCards = decisionModelEntry && !decisionModelEntry.show_in_garden ? [] : [...DECISION_MODEL_CARDS];
 
   const curatedPartnerCards: { order: number; card: GuardrailCardInfo }[] = [];
   const generatedPartnerCards: GuardrailCardInfo[] = [];
@@ -82,9 +81,7 @@ export const buildGardenCardsFromCatalog = (
     }
 
     const logo =
-      (entry.logo_key ? getGuardrailLogo(entry.logo_key) : undefined) ??
-      getGuardrailLogo(entry.display_name) ??
-      "";
+      (entry.logo_key ? getGuardrailLogo(entry.logo_key) : undefined) ?? getGuardrailLogo(entry.display_name) ?? "";
 
     const generatedCard: GuardrailCardInfo = {
       id: entry.provider_id,

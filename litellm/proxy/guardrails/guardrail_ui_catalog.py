@@ -270,8 +270,7 @@ def build_guardrail_ui_catalog(
     supported_modes_by_provider: Mapping[str, list[str]],
 ) -> list[GuardrailUICatalogEntry]:
     provider_ids: Final[list[str]] = sorted(
-        set(guardrail_class_registry.keys())
-        | {SupportedGuardrailIntegrations.HIDE_SECRETS.value}
+        set(guardrail_class_registry.keys()) | {SupportedGuardrailIntegrations.HIDE_SECRETS.value}
     )
 
     entries: list[GuardrailUICatalogEntry] = []
