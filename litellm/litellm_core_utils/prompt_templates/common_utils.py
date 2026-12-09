@@ -678,6 +678,10 @@ def messages_without_pdf_file_parts(messages: Sequence[_Message]) -> tuple[_Mess
     return _messages_without_pdf_parts(messages, is_pdf_file_part)
 
 
+def messages_have_user_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(message.get("role") == "user" for message in messages)
+
+
 def messages_have_anthropic_pdf_document(messages: Sequence[Mapping[str, object]]) -> bool:
     return any(_has_pdf_part(message, is_anthropic_pdf_document) for message in messages)
 

@@ -9865,7 +9865,7 @@ class _CountsLocally(BaseTokenCounter):
         return None
 
 
-def _deepseek_r1_router() -> Router:
+def _tool_drop_router() -> Router:
     return Router(
         model_list=[
             {
@@ -9875,6 +9875,7 @@ def _deepseek_r1_router() -> Router:
             for model_name, model in (
                 ("r1-converse", "bedrock/us.deepseek.r1-v1:0"),
                 ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0"),
+                ("ollama-llama", "ollama/llama3.2"),
             )
         ]
     )
@@ -9981,12 +9982,16 @@ _ROUTE_COUNTS: Final = MappingProxyType({"utils": _utils_count, "anthropic": _an
             "responses", "r1-chat-completions", {"reasoning": {"effort": "high"}}, False, id="responses_reasoning_on"
         ),
         pytest.param("responses", "r1-chat-completions", {"reasoning": "none"}, True, id="responses_reasoning_str_off"),
+        *(
+            pytest.param(route, "ollama-llama", {}, True, id=f"{route}_ollama_puts_tools_in_the_prompt")
+            for route in ("utils", "anthropic", "responses")
+        ),
     ),
 )
 async def test_count_routes_keep_tools_exactly_when_inference_sends_them_under_drop_params(
     monkeypatch: pytest.MonkeyPatch, route: str, model: str, fields: Mapping[str, JsonValue], tools_counted: bool
 ) -> None:
-    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _deepseek_r1_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _tool_drop_router())
     monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
     monkeypatch.setattr(
         litellm.proxy.proxy_server,

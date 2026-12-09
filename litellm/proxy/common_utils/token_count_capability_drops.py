@@ -8,6 +8,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     content_parts,
     messages_have_anthropic_pdf_document,
     messages_have_pdf_file_part,
+    messages_have_user_turn,
     messages_without_anthropic_pdf_documents,
     messages_without_pdf_file_parts,
 )
@@ -16,7 +17,7 @@ from litellm.main import pdf_input_unreadable, pdf_only_request_error
 from litellm.responses.litellm_completion_transformation.count_request import COUNTED_CHAT_PARAMS
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.utils import TokenCountMessagesFormat
-from litellm.utils import supported_chat_params
+from litellm.utils import supported_chat_params, tools_go_into_prompt
 
 TOOL_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
 CHAT_ROUTE_PARAMS: Final = TOOL_PARAMS | frozenset(COUNTED_CHAT_PARAMS)
@@ -62,16 +63,19 @@ def _is_anthropic_tool_result(part: object) -> bool:
             return False
 
 
-def _keeps_user_turn(message: Mapping[str, object], messages_format: TokenCountMessagesFormat) -> bool:
-    if message.get("role") != "user":
-        return False
+def _is_anthropic_user_turn(message: Mapping[str, object]) -> bool:
+    return message.get("role") == "user" and (
+        not isinstance(message.get("content"), list)
+        or not all(_is_anthropic_tool_result(part) for part in content_parts(message))
+    )
+
+
+def _has_user_turn(messages: Sequence[Mapping[str, object]], messages_format: TokenCountMessagesFormat) -> bool:
     match messages_format:
         case "anthropic":
-            return not isinstance(message.get("content"), list) or not all(
-                _is_anthropic_tool_result(part) for part in content_parts(message)
-            )
+            return any(_is_anthropic_user_turn(message) for message in messages)
         case "openai":
-            return True
+            return messages_have_user_turn(messages)
 
 
 def pdf_free_messages(
@@ -86,7 +90,7 @@ def pdf_free_messages(
     ):
         return None
     kept: Final = _without_pdfs(messages, messages_format)
-    if not any(_keeps_user_turn(message, messages_format) for message in kept):
+    if not _has_user_turn(kept, messages_format):
         return PdfOnlyRequest(message=pdf_only_request_error(target.model, target.custom_llm_provider))
     return kept
 
@@ -127,6 +131,11 @@ def inference_chat_params(
 def dropped_tool_params(target: DroppingCompletionTarget | None, sent_params: Mapping[str, object]) -> frozenset[str]:
     if target is None or not any(sent_params.get(name) is not None for name in TOOL_PARAMS):
         return frozenset()
-    return TOOL_PARAMS - supported_chat_params(
-        target.model, target.custom_llm_provider, target.base_model, sent_params, target.allowed_openai_params
+    prompt_tools: Final = frozenset({"tools"}) if tools_go_into_prompt(target.custom_llm_provider) else frozenset()
+    return (
+        TOOL_PARAMS
+        - prompt_tools
+        - supported_chat_params(
+            target.model, target.custom_llm_provider, target.base_model, sent_params, target.allowed_openai_params
+        )
     )

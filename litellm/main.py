@@ -142,6 +142,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_has_gemini_slices,
     message_without_gemini_slices,
     messages_have_pdf_file_part,
+    messages_have_user_turn,
     messages_without_pdf_file_parts,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -599,7 +600,7 @@ def _messages_without_unreadable_pdfs(
             llm_provider=custom_llm_provider,
         )
     readable_messages: Final = messages_without_pdf_file_parts(messages)
-    if not any(message["role"] == "user" for message in readable_messages):
+    if not messages_have_user_turn(readable_messages):
         raise litellm.BadRequestError(
             message=pdf_only_request_error(model, custom_llm_provider),
             model=model,
