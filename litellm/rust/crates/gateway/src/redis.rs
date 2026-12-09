@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use litellm_cache_redis::RedisCache;
 use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
 use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
@@ -19,7 +20,7 @@ use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
 use serde::Deserialize;
 
-use crate::{Error, Resources};
+use crate::{Error, Resources, services::RedisCalls};
 
 const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
@@ -87,16 +88,27 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
     })
 }
 
-pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<RedisClients, Error> {
+/// The Redis clients `config` names, whose calls are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    resources: &Resources,
+    services: Option<Arc<Services>>,
+) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(TracingEvents::new(environment));
+    let hosts = RedisHosts::default();
+    let calls = Arc::new(RedisCalls {
+        logged: Arc::new(TracingEvents::new(environment)),
+        services,
+        breakers: hosts.breaker_registry(),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
         .core
         .pool
         .client(&resources.http, ClientVariant::Provider)?;
-    let hosts = RedisHosts::default();
     let client = |params: Params| -> Result<RedisClient, Error> {
         Ok(hosts.client(
             params,
@@ -132,6 +144,7 @@ pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<Re
         Some(params) => Some(client(params)?),
         None => coordination.clone(),
     };
+    calls.record_breaker_phases();
     Ok(RedisClients {
         coordination,
         transaction_buffer,
@@ -332,7 +345,7 @@ mod tests {
         config: &Config,
         environment: &[(&str, &str)],
     ) -> Result<super::RedisClients, Error> {
-        super::connect(config, &resources(config, environment)).await
+        super::connect(config, &resources(config, environment), None).await
     }
 
     fn standalone(name: &str, port: u16, db: i64) -> litellm_redis_client::Target {
@@ -652,7 +665,7 @@ mod tests {
         ))
         .unwrap();
         let resources = resources(&config, &[]);
-        let clients = super::connect(&config, &resources).await.unwrap();
+        let clients = super::connect(&config, &resources, None).await.unwrap();
         let routing = super::routing(&clients, &Environment::default());
 
         routing
