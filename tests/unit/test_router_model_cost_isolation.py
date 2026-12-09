@@ -40,7 +40,7 @@ from litellm.litellm_core_utils.model_cost_table import changed_in_place, publis
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
-from litellm.proxy.utils import create_model_info_response
+from litellm.proxy.utils import _estimated_input_cost, create_model_info_response
 from litellm.router_api import ChangeSet
 from litellm.types.router import (
     Deployment,
@@ -2495,6 +2495,50 @@ def test_bedrock_profile_row_keyed_by_the_bare_arn_prices_model_id_and_base_mode
     assert (group.input_cost_per_token, group.output_cost_per_token) == pytest.approx((0.01, 0.02))
     assert bill("by-model-id") == pytest.approx(100 * 0.01 + 3 * 0.02)
     assert bill("by-base-model") == pytest.approx(100 * 0.01 + 3 * 0.02)
+
+
+@pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+@pytest.mark.parametrize("route", ("bedrock/", "bedrock/converse/"))
+def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_and_estimates_at_the_profile_prices(
+    monkeypatch: pytest.MonkeyPatch, route: str, base_model_route: str, arn_deployment: str
+) -> None:
+    model: Final = "anthropic.prefixed-arn-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/prefixed-arn-row-test"
+    base_model: Final = f"{base_model_route}{profile}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {"litellm_provider": "bedrock", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+        },
+    )
+    by_arn: Final = {
+        "model_name": "by-arn",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "prefixed-arn-row-arn"},
+    }
+    by_base_model: Final = {
+        "model_name": "by-base-model",
+        "litellm_params": {"model": f"{route}{model}"},
+        "model_info": {"id": "prefixed-arn-row-base-model", "base_model": base_model},
+    }
+    router: Final = Router(
+        model_list={
+            "listed first": [by_arn, by_base_model],
+            "listed last": [by_base_model, by_arn],
+            "absent": [by_base_model],
+        }[arn_deployment]
+    )
+
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+    assert _estimated_input_cost(
+        {"model": f"{route}{model}", "custom_llm_provider": "bedrock", "call_type": "completion"},
+        100,
+        "prefixed-arn-row-base-model",
+        base_model,
+    ) == pytest.approx(100 * 0.01)
 
 
 def _bedrock_served_model_cost(model: str) -> dict[str, object]:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
 
@@ -11,7 +11,7 @@ from litellm import verbose_logger
 from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, strip_to_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
@@ -177,18 +177,17 @@ def bedrock_profile_pricing(profile_key: str, overrides: Mapping[str, object]) -
     return pricing_with_overrides(cost_map_key_declared_prices(profile_key), overrides)
 
 
+def _bedrock_arn_cost_map_keys(model: str) -> Iterator[str]:
+    names: Final = dict.fromkeys((model, strip_to_bedrock_arn(model)))
+    return (key for name in names if (key := cached_cost_map_key(name, "bedrock")) is not None)
+
+
 def unpriced_bedrock_arn(model: str) -> bool:
-    if not contains_bedrock_arn(model):
-        return False
-    key: Final = cached_cost_map_key(model, "bedrock")
-    return key is None or not cost_map_key_declared_prices(key)
+    return contains_bedrock_arn(model) and not any(map(cost_map_key_declared_prices, _bedrock_arn_cost_map_keys(model)))
 
 
 def bedrock_arn_without_rates(model: str) -> bool:
-    if not contains_bedrock_arn(model):
-        return False
-    key: Final = cached_cost_map_key(model, "bedrock")
-    return key is None or not cost_map_key_prices_anything(key)
+    return contains_bedrock_arn(model) and not any(map(cost_map_key_prices_anything, _bedrock_arn_cost_map_keys(model)))
 
 
 def base_model_for_pricing(base_model: object) -> str | None:
