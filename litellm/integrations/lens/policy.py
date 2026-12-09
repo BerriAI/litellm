@@ -11,6 +11,7 @@ from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DE
 from litellm.integrations.lens.collection import (
     UNMANAGED,
     Subject,
+    capture_turned_off,
     collection_state,
     decide,
     message_capture,
@@ -76,9 +77,9 @@ def keeping_lens_switch(
     """The metadata a write stores when it leaves the Lens switch out, on a gateway that manages collection: the
     stored switch stays, so replacing the other metadata does not count as changing it."""
     kept: Final = _enabled_override(stored)
-    if saved_collection() is None or kept is None or LENS_ENABLED_METADATA_KEY in (requested or {}):
+    if saved_collection() is None or kept is None or requested is None or LENS_ENABLED_METADATA_KEY in requested:
         return requested
-    return {**(requested or {}), LENS_ENABLED_METADATA_KEY: kept}
+    return {**requested, LENS_ENABLED_METADATA_KEY: kept}
 
 
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
@@ -109,7 +110,7 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     return LensLoggingPolicy(
         enabled=lens_logging_enabled(auth),
         owner_id=owner,
-        message_content=message_capture(saved) if saved is not None else None,
+        message_content=message_capture(saved) if saved is not None else (False if capture_turned_off() else None),
     )
 
 

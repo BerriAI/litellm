@@ -19072,6 +19072,48 @@ async def test_update_team_team_admin_cannot_change_a_proxy_controlled_metadata_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "written"),
+    (({"region": "us"}, {"region": "us", "lens_enabled": False}), ({"region": "us", "lens_enabled": True}, None)),
+    ids=("leaves-the-switch-out", "flips-the-switch"),
+)
+async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out_and_cannot_flip_it(
+    requested: dict[str, object],
+    written: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    disable_audit_logging_for_mocked_team,
+) -> None:
+    from litellm.integrations.lens.collection import CollectionSettings, CollectionState
+    from litellm.proxy import proxy_server
+    from tests.unit.integrations.lens.collection_store import CollectionStore
+
+    saved: Final = CollectionSettings(mode="everyone")
+    managed: Final = CollectionState(CollectionStore(saved), lambda: None)
+    managed.apply(saved)
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", managed, raising=False)
+
+    async def update() -> object:
+        return await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata=requested),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "eu", "lens_enabled": False})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        if written is None:
+            with pytest.raises(ProxyException) as exc:
+                await update()
+            assert str(exc.value.code) == "403" and "'lens_enabled'" in str(exc.value.message)
+            assert not prisma.db.litellm_teamtable.update.called
+            return
+        await update()
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+
+
+@pytest.mark.asyncio
 async def test_team_admin_cannot_update_a_team_with_invalid_semantic_cache_metadata() -> None:
     with ExitStack() as stack:
         _wire_update_team(stack, {})
