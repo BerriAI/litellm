@@ -1,3 +1,4 @@
+import asyncio
 import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -1192,7 +1193,6 @@ class LiteLLM_Proxy_MCP_Handler:
                             user_api_key_dict=tool_logging_auth,
                         )
 
-                    succeeded_tool_calls.append(tool_call)
                     if litellm_logging_obj:
                         try:
                             litellm_logging_obj.post_call(original_response=result)
@@ -1205,13 +1205,17 @@ class LiteLLM_Proxy_MCP_Handler:
                         except Exception:
                             verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
                         try:
-                            await litellm_logging_obj.async_success_handler(
-                                result=result,
-                                start_time=start_time,
-                                end_time=datetime.now(),
+                            await asyncio.shield(
+                                litellm_logging_obj.async_success_handler(
+                                    result=result,
+                                    start_time=start_time,
+                                    end_time=datetime.now(),
+                                )
                             )
                         except Exception:
                             verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
+                        finally:
+                            succeeded_tool_calls.append(tool_call)
 
                     # Format result for inclusion in response
                     result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
