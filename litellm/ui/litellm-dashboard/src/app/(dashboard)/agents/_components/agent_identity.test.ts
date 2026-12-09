@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildIdentityParams,
   entraTenantFromIssuer,
+  isAllowedOktaIssuerForMode,
   parseIdentityForForm,
   readAgentIdentity,
   withAgentIdentity,
@@ -173,6 +174,86 @@ describe("agent identity configuration", () => {
           workload_principal_id: "wlp1realagentid",
         },
       });
+    });
+    const orgIssuer = "https://example.okta.com";
+    const orgSaved = (execution_mode: "autonomous" | "delegated" | "both", active = true) => ({
+      identity: { ...stored, issuer: orgIssuer, active },
+      execution_mode,
+    });
+    it.each([
+      { name: "custom + autonomous", issuer: okta.issuer, mode: "autonomous", expected: true },
+      { name: "org + delegated", issuer: orgIssuer, mode: "delegated", expected: true },
+      { name: "new org + both", issuer: orgIssuer, mode: "both", expected: false },
+      { name: "new org + autonomous", issuer: orgIssuer, mode: "autonomous", expected: false },
+      { name: "new org + omitted mode", issuer: orgIssuer, mode: undefined, expected: false },
+      {
+        name: "existing autonomous org kept",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        existing: orgSaved("autonomous"),
+        expected: true,
+      },
+      {
+        name: "existing both org kept",
+        issuer: orgIssuer,
+        mode: "both",
+        existing: orgSaved("both"),
+        expected: true,
+      },
+      {
+        name: "existing delegated org switched to both",
+        issuer: orgIssuer,
+        mode: "both",
+        existing: orgSaved("delegated"),
+        expected: false,
+      },
+      {
+        name: "existing autonomous org switched issuer",
+        issuer: "https://other.okta.com",
+        mode: "autonomous",
+        existing: orgSaved("autonomous"),
+        expected: false,
+      },
+      {
+        name: "existing autonomous org switched client",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        clientId: "0oa2ReplacementClient",
+        existing: orgSaved("autonomous"),
+        expected: false,
+      },
+      {
+        name: "existing both org switched to autonomous",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        existing: orgSaved("both"),
+        expected: false,
+      },
+      {
+        name: "existing delegated org switched to autonomous",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        existing: orgSaved("delegated"),
+        expected: false,
+      },
+      {
+        name: "existing custom switched to org in autonomous",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        existing: { identity: stored, execution_mode: "autonomous" as const },
+        expected: false,
+      },
+      {
+        name: "inactive org rebound in autonomous",
+        issuer: orgIssuer,
+        mode: "autonomous",
+        existing: orgSaved("autonomous", false),
+        expected: false,
+      },
+    ])("issuer/mode guard: $name", ({ issuer, mode, clientId = stored.client_id, existing, expected }) => {
+      expect(
+        isAllowedOktaIssuerForMode(issuer, { execution_mode: mode, identity_okta_client_id: clientId }, existing),
+      ).toBe(expected);
     });
   });
 });
