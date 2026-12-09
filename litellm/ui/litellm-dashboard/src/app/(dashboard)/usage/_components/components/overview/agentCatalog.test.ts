@@ -143,10 +143,7 @@ describe("topAgents", () => {
   });
 
   it("should count GitHub Copilot Chat as Copilot and a slash separated Codex client as Codex", () => {
-    const agents = topAgents([
-      row("User-Agent: GitHubCopilotChat", 1, 100),
-      row("User-Agent: codex/0.50.0", 2, 200),
-    ]);
+    const agents = topAgents([row("User-Agent: GitHubCopilotChat", 1, 100), row("User-Agent: codex/0.50.0", 2, 200)]);
     expect(agents.map((agent) => agent.id).sort()).toEqual(["codex", "copilot"]);
   });
 
