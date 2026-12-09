@@ -19809,6 +19809,13 @@
               },
               "title": "Supported Modes By Provider",
               "type": "object"
+            },
+            "ui_catalog": {
+              "items": {
+                "$ref": "#/components/schemas/GuardrailUICatalogEntry"
+              },
+              "title": "Ui Catalog",
+              "type": "array"
             }
           },
           "required": [
@@ -19820,6 +19827,105 @@
             "pii_entity_categories"
           ],
           "title": "GuardrailUIAddGuardrailSettings",
+          "type": "object"
+        },
+        "GuardrailUICatalogEntry": {
+          "properties": {
+            "category": {
+              "default": "partner",
+              "enum": [
+                "litellm",
+                "decision_model",
+                "partner"
+              ],
+              "title": "Category",
+              "type": "string"
+            },
+            "default_mode": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ],
+              "default": "pre_call",
+              "title": "Default Mode"
+            },
+            "default_on": {
+              "default": false,
+              "title": "Default On",
+              "type": "boolean"
+            },
+            "description": {
+              "title": "Description",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "exclusion_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Exclusion Reason"
+            },
+            "logo_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Logo Key"
+            },
+            "provider_id": {
+              "title": "Provider Id",
+              "type": "string"
+            },
+            "show_in_dropdown": {
+              "default": true,
+              "title": "Show In Dropdown",
+              "type": "boolean"
+            },
+            "show_in_garden": {
+              "default": true,
+              "title": "Show In Garden",
+              "type": "boolean"
+            },
+            "supported_modes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Supported Modes",
+              "type": "array"
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Tags",
+              "type": "array"
+            }
+          },
+          "required": [
+            "provider_id",
+            "display_name",
+            "description"
+          ],
+          "title": "GuardrailUICatalogEntry",
           "type": "object"
         },
         "HTTPValidationError": {

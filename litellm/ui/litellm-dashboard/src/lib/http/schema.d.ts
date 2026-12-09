@@ -37740,6 +37740,51 @@ export interface components {
             supported_modes_by_provider: {
                 [key: string]: string[];
             };
+            /** Ui Catalog */
+            ui_catalog?: components["schemas"]["GuardrailUICatalogEntry"][];
+        };
+        /** GuardrailUICatalogEntry */
+        GuardrailUICatalogEntry: {
+            /**
+             * Category
+             * @default partner
+             * @enum {string}
+             */
+            category: "litellm" | "decision_model" | "partner";
+            /**
+             * Default Mode
+             * @default pre_call
+             */
+            default_mode: string | string[];
+            /**
+             * Default On
+             * @default false
+             */
+            default_on: boolean;
+            /** Description */
+            description: string;
+            /** Display Name */
+            display_name: string;
+            /** Exclusion Reason */
+            exclusion_reason?: string | null;
+            /** Logo Key */
+            logo_key?: string | null;
+            /** Provider Id */
+            provider_id: string;
+            /**
+             * Show In Dropdown
+             * @default true
+             */
+            show_in_dropdown: boolean;
+            /**
+             * Show In Garden
+             * @default true
+             */
+            show_in_garden: boolean;
+            /** Supported Modes */
+            supported_modes?: string[];
+            /** Tags */
+            tags?: string[];
         };
         /**
          * HTTPAuthSecurityScheme

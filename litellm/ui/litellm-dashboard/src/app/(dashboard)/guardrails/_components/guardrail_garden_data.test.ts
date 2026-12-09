@@ -202,13 +202,11 @@ describe("backend UI catalog generation and preset alignment", () => {
     expect(crowdstrike?.providerId).toBe("crowdstrike_aidr");
     expect(crowdstrike?.providerKey).toBe("CrowdstrikeAidr");
 
-    // lakera_v2 maps onto the existing hand-written "lakera" card without duplicating it
     const lakeraCards = cards.filter((c) => c.id === "lakera" || c.id === "lakera_v2");
     expect(lakeraCards).toHaveLength(1);
     expect(lakeraCards[0].id).toBe("lakera");
     expect(lakeraCards[0].providerId).toBe("lakera_v2");
 
-    // Excluded providers do not appear in the Garden
     expect(cards.find((c) => c.id === "custom_code")).toBeUndefined();
   });
 

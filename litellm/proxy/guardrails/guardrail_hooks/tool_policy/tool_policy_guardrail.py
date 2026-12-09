@@ -132,12 +132,12 @@ class ToolPolicyGuardrail(CustomGuardrail):
     """
 
     @classmethod
-    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
-        return [
+    def get_supported_event_hooks(cls) -> tuple[GuardrailEventHooks, ...]:
+        return (
             GuardrailEventHooks.pre_call,
             GuardrailEventHooks.post_call,
             GuardrailEventHooks.during_call,
-        ]
+        )
 
     @staticmethod
     def get_config_model() -> type[ToolPolicyGuardrailConfigModel]:

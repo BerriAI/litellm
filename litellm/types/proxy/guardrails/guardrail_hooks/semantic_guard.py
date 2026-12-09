@@ -18,9 +18,16 @@ class SemanticGuardConfigModel(GuardrailConfigModel):  # pyright: ignore[reportM
         le=1.0,
         description="Cosine similarity threshold between 0 and 1 for triggering a semantic route match.",
     )
-    on_flagged_action: Literal["block", "monitor"] | None = Field(
+    on_flagged_action: Literal["block", "passthrough"] | None = Field(
         default="block",
-        description="Action when a prompt matches a semantic guard route: 'block' rejects the request and 'monitor' logs only.",
+        description=(
+            "Action when a prompt matches a semantic guard route: "
+            "'block' rejects the request and 'passthrough' logs only."
+        ),
+    )
+    route_templates: tuple[str, ...] | None = Field(
+        default=("prompt_injection",),
+        description="Built-in semantic route templates to enable (for example, prompt_injection, sql_injection).",
     )
     custom_routes_file: str | None = Field(
         default=None,

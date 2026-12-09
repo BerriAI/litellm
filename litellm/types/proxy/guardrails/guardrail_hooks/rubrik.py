@@ -12,7 +12,7 @@ class RubrikGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[repor
     )
     api_base: str | None = Field(
         default=None,
-        description="Rubrik moderation webhook base URL. Reads from the RUBRIK_API_BASE environment variable when omitted.",
+        description="Rubrik moderation webhook base URL. Reads from RUBRIK_WEBHOOK_URL when omitted.",
     )
 
     @staticmethod

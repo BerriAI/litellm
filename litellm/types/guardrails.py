@@ -1577,17 +1577,19 @@ GuardrailUICategory: TypeAlias = Literal["litellm", "decision_model", "partner"]
 
 
 class GuardrailUICatalogEntry(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     provider_id: str
     display_name: str
     description: str
     category: GuardrailUICategory = "partner"
     show_in_garden: bool = True
     show_in_dropdown: bool = True
-    default_mode: str | list[str] = "pre_call"
+    default_mode: str | tuple[str, ...] = "pre_call"
     default_on: bool = False
-    supported_modes: list[str] = Field(default_factory=list)
+    supported_modes: tuple[str, ...] = Field(default_factory=tuple)
     logo_key: str | None = None
-    tags: list[str] = Field(default_factory=list)
+    tags: tuple[str, ...] = Field(default_factory=tuple)
     exclusion_reason: str | None = None
 
 
@@ -1600,7 +1602,7 @@ class GuardrailUIAddGuardrailSettings(LiteLLMBaseModel):
     pii_entity_categories: list[PiiEntityCategoryMap]
     content_filter_settings: dict[str, object] | None = None
     decision_model_providers: tuple[str, ...] = Field(default_factory=tuple)
-    ui_catalog: list[GuardrailUICatalogEntry] = Field(default_factory=list)
+    ui_catalog: tuple[GuardrailUICatalogEntry, ...] = Field(default_factory=tuple)
 
 
 class PresidioPerRequestConfig(LiteLLMBaseModel):

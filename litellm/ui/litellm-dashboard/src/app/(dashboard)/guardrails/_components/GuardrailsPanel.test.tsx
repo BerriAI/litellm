@@ -8,6 +8,7 @@ import { fireEvent, renderWithProviders, screen, waitFor, within } from "@/../te
 vi.mock("@/components/networking", () => ({
   getGuardrailsList: vi.fn(),
   deleteGuardrailCall: vi.fn(),
+  getGuardrailUISettings: vi.fn().mockResolvedValue({ ui_catalog: [] }),
 }));
 
 vi.mock("@/lib/toast", () => ({ toast: { success: vi.fn(), fromError: vi.fn() } }));
