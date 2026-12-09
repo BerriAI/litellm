@@ -2,12 +2,15 @@ import json
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import ValidationError, field_validator
 
+from ..backend import ChatBackend
 from ..core import Chat
 from ..models import (
+    ChatDraft,
     ChatEvent,
     ChatPatch,
     ChatRecord,
@@ -19,7 +22,7 @@ from ..models import (
     TextPart,
     ToolPart,
 )
-from ..stores import ChatNotFound, TurnConflict
+from ..stores import ChatNotFound, ConversationStore, TurnConflict
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
@@ -118,6 +121,7 @@ def _ui_message(message: Message) -> Mapping[str, object]:
         "parts": [_ui_part(part) for part in message.parts],
         "metadata": {
             "status": message.status,
+            **({"a2aAgentId": message.a2a_agent_id} if message.a2a_agent_id else {}),
             **(_metadata(message.model) if message.model is not None else {}),
         },
     }
@@ -126,6 +130,7 @@ def _ui_message(message: Message) -> Mapping[str, object]:
 class _NewChat(Record):
     title: Identifier = "New chat"
     default_model: Identifier | None = None
+    a2a_agent_id: Identifier | None = None
 
 
 class _IncomingMessage(Record):
@@ -173,12 +178,12 @@ class _Send(Record):
 
 
 async def _chat_events(
-    chat: Chat,
+    chat: ChatBackend,
     owner: str,
     chat_id: str,
     message_id: str,
     text: str,
-    model: str,
+    model: str | None,
 ) -> AsyncGenerator[ChatEvent, None]:
     turn: Final = chat.stream_turn(owner=owner, conversation_id=chat_id, message_id=message_id, text=text, model=model)
     async with aclosing(turn):
@@ -232,11 +237,71 @@ def _checked_principal(principal: Callable[..., object]) -> Callable[..., Awaita
     return require_owner
 
 
+@dataclass(frozen=True, slots=True)
+class ChatRouterBackend:
+    store: ConversationStore
+    chat: ChatBackend
+    authorize_model: Callable[[str, str], Awaitable[None]]
+    default_model: str | None = None
+    a2a_chat: ChatBackend | None = None
+    authorize_a2a: Callable[[str], Awaitable[None]] | None = None
+
+    async def create(self, body: _NewChat, owner: str) -> ChatRecord:
+        from fastapi import HTTPException
+
+        if body.a2a_agent_id is not None:
+            if body.default_model is not None or self.a2a_chat is None or self.authorize_a2a is None:
+                raise HTTPException(422, "Choose a supported A2A agent without a model")
+            await self.authorize_a2a(body.a2a_agent_id)
+            return await self.a2a_chat.create(owner, ChatDraft(title=body.title, a2a_agent_id=body.a2a_agent_id))
+        model: Final = body.default_model or self.default_model
+        if model is None:
+            raise HTTPException(422, "Choose a model")
+        await _check_model(owner, model, self.authorize_model)
+        return await self.chat.create(owner, ChatDraft(title=body.title, default_model=model))
+
+    async def resolve(self, owner: str, record: ChatRecord, model: str | None) -> tuple[ChatBackend, str | None]:
+        from fastapi import HTTPException
+
+        if record.a2a_agent_id is not None:
+            if model is not None:
+                raise HTTPException(422, "A2A conversations do not support model overrides")
+            if self.a2a_chat is None or self.authorize_a2a is None:
+                raise HTTPException(403, "A2A agent unavailable")
+            await self.authorize_a2a(record.a2a_agent_id)
+            return self.a2a_chat, None
+        selector: Final = model or record.default_model
+        if selector is None:
+            raise HTTPException(422, "Choose a model")
+        await _check_model(owner, selector, self.authorize_model)
+        return self.chat, selector
+
+
+def _legacy_backend(
+    chat: Chat | None, authorize_model: Callable[[str, str], Awaitable[None]] | None
+) -> ChatRouterBackend:
+    if chat is None or authorize_model is None:
+        raise RuntimeError("A chat backend is required")
+    if not isinstance(chat.store, ConversationStore):
+        raise TypeError("The chat router requires conversation management")
+    return ChatRouterBackend(chat.store, chat, authorize_model, chat.default_model)
+
+
+async def _owned_chat(store: ConversationStore, owner: str, chat_id: str) -> ChatRecord:
+    from fastapi import HTTPException
+
+    record: Final = await store.load(owner, chat_id)
+    if record is None:
+        raise HTTPException(404, "Conversation not found")
+    return record
+
+
 def create_chat_router(
     *,
-    chat: Chat,
+    chat: Chat | None = None,
     principal: Callable[..., object],
-    authorize_model: "Callable[[str, str], Awaitable[None]]",
+    authorize_model: Callable[[str, str], Awaitable[None]] | None = None,
+    backend: Callable[..., ChatRouterBackend] | None = None,
     version: AISDKVersion = 5,
     max_message_chars: int = 32_768,
 ) -> "APIRouter":
@@ -253,63 +318,82 @@ def create_chat_router(
     router: Final = APIRouter(strict_content_type=True)
     owner_dependency: Final = Depends(_checked_principal(principal))  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
 
-    async def create(body: _NewChat, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
-        model: Final = chat.default_model if body.default_model is None else body.default_model
-        await _check_model(owner, model, authorize_model)
-        record: Final = await chat.create_conversation(owner=owner, title=body.title, default_model=model)
-        return record.model_dump(exclude={"messages"})
+    def resources() -> ChatRouterBackend:
+        return _legacy_backend(chat, authorize_model)
+
+    resources_dependency: Final = Depends(backend or resources)  # pyright: ignore[reportAny]  # FastAPI dependency marker.
+
+    async def create(
+        body: _NewChat,
+        owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
+    ) -> Mapping[str, object]:
+        return (await runtime.create(body, owner)).model_dump(exclude={"messages"})
 
     async def list_chats(
         owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
         response: Response,
         cursor: str | None = None,
         limit: int = Query(50, ge=1, le=100),
     ) -> Mapping[str, object]:
         response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL  # rebind-ok: FastAPI response headers.
-        return (await chat.store.list_chats(owner, cursor=cursor, limit=limit)).model_dump()
+        return (await runtime.store.list_chats(owner, cursor=cursor, limit=limit)).model_dump()
 
-    async def owned_chat(owner: str, chat_id: str) -> ChatRecord:
-        record: Final = await chat.store.get_chat(owner, chat_id)
-        if record is None:
-            raise HTTPException(404, "Conversation not found")
-        return record
-
-    async def get(chat_id: str, owner: Annotated[str, owner_dependency], response: Response) -> Mapping[str, object]:
-        record: Final = await owned_chat(owner, chat_id)
+    async def get(
+        chat_id: str,
+        owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
+        response: Response,
+    ) -> Mapping[str, object]:
+        record: Final = await _owned_chat(runtime.store, owner, chat_id)
         response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL  # rebind-ok: FastAPI response headers.
         return {**record.model_dump(exclude={"messages"}), "messages": [_ui_message(msg) for msg in record.messages]}
 
-    async def patch(chat_id: str, body: ChatPatch, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
+    async def patch(
+        chat_id: str,
+        body: ChatPatch,
+        owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
+    ) -> Mapping[str, object]:
         if body.default_model is not None:
-            await _check_model(owner, body.default_model, authorize_model)
+            await _check_model(owner, body.default_model, runtime.authorize_model)
         try:
-            record: Final = await chat.store.update_chat(owner, chat_id, body)
+            record: Final = await runtime.store.update_chat(owner, chat_id, body)
         except ChatNotFound as exc:
             raise HTTPException(404, "Conversation not found") from exc
+        except TurnConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         return record.model_dump(exclude={"messages"})
 
-    async def delete(chat_id: str, owner: Annotated[str, owner_dependency]) -> Response:
+    async def delete(
+        chat_id: str,
+        owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
+    ) -> Response:
         try:
-            await chat.store.delete_chat(owner, chat_id)
+            await runtime.store.delete_chat(owner, chat_id)
         except ChatNotFound as exc:
             raise HTTPException(404, "Conversation not found") from exc
         except TurnConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         return Response(status_code=204)
 
-    async def send(body: _Send, owner: Annotated[str, owner_dependency]) -> StreamingResponse:
+    async def send(
+        body: _Send,
+        owner: Annotated[str, owner_dependency],
+        runtime: Annotated[ChatRouterBackend, resources_dependency],
+    ) -> StreamingResponse:
         try:
             message_id, text = body.prompt(max_message_chars)
         except ValidationError as exc:
             raise HTTPException(422, "Expected a user message") from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        record: Final = await owned_chat(owner, body.id)
-        model: Final = record.default_model if body.model is None else body.model
-        await _check_model(owner, model, authorize_model)
-
+        record: Final = await _owned_chat(runtime.store, owner, body.id)
+        selected_backend, model = await runtime.resolve(owner, record, body.model)
         return _response(
-            stream_ui_messages(_chat_events(chat, owner, body.id, message_id, text, model), version=version)
+            stream_ui_messages(_chat_events(selected_backend, owner, body.id, message_id, text, model), version=version)
         )
 
     router.add_api_route("/conversations", create, methods=["POST"], status_code=201)

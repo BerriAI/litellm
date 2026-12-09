@@ -21,6 +21,19 @@ from litellm.chat.stores import ChatNotFound, ChatStore, InMemoryChatStore, SQLi
 
 
 class ChatStoreConformance:
+    async def test_load_and_save_without_reservation(self, store: ChatStore) -> None:
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        user = Message(id="prompt", role="user", parts=(TextPart(text="Hello"),))
+        assistant = Message(id="answer", role="assistant", parts=(TextPart(text="Hi"),))
+        await store.save_turn("owner", chat.id, StoredTurn(status="complete", user=user, assistant=assistant))
+        restored = await store.load("owner", chat.id)
+        assert restored is not None
+        assert [(message.id, message.status) for message in restored.messages] == [
+            ("prompt", "complete"),
+            ("answer", "complete"),
+        ]
+        assert await store.load("other", chat.id) is None
+
     async def test_owner_scope_pagination_patch_and_delete(self, store: ChatStore) -> None:
         draft = ChatDraft(default_model="default")
         first = await store.create_chat("owner", draft)

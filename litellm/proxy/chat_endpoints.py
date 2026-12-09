@@ -1,0 +1,165 @@
+import json
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
+from typing import Annotated, Final, TypeAlias
+
+import anyio
+from fastapi import Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import TypeAdapter
+
+from litellm.chat import A2AChat, Chat
+from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
+from litellm.chat.tools import ChatCompletionToolParam
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
+from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
+from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+from litellm.proxy.utils import hash_token_if_needed
+from litellm.types.utils import ModelResponseStream
+
+CHAT_PREFIX: Final = "/v1/litellm-chat"
+_Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]  # pyright: ignore[reportArgumentType]  # The proxy exposes its decorated auth dependency here.
+_OBJECT: Final = TypeAdapter(dict[str, object])
+
+
+def _principal(auth: _Auth) -> str:
+    if auth.user_id:
+        return f"user:{auth.user_id}"
+    if auth.api_key:
+        return f"key:{hash_token_if_needed(auth.api_key)}"
+    raise HTTPException(401, "Authentication required")
+
+
+def _request_with_body(request: Request, payload: Mapping[str, object], *, session_id: str | None = None) -> Request:
+    raw: Final = json.dumps(payload).encode()
+    ignored: Final = {b"content-length", b"content-type", b"x-litellm-session-id", b"x-litellm-trace-id"}
+    headers: Final = [(key, value) for key, value in request.headers.raw if key.lower() not in ignored]
+    session_headers: Final = [(b"x-litellm-session-id", session_id.encode())] if session_id is not None else []
+    scope: Final = {**request.scope, "headers": [*headers, (b"content-type", b"application/json"), *session_headers]}
+
+    async def receive() -> Mapping[str, object]:
+        nonlocal body_sent
+        if body_sent:
+            await anyio.sleep_forever()
+        body_sent = True  # rebind-ok: the internal body has been delivered.
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    body_sent = False  # rebind-ok: ASGI sends the internal request body once.
+    forwarded: Final = Request(scope, receive)  # pyright: ignore[reportArgumentType]  # Starlette expects an ASGI mapping.
+    safe_set_request_parsed_body(forwarded, payload)
+    return forwarded
+
+
+async def _events(response: object) -> AsyncGenerator[Mapping[str, object], None]:
+    if not isinstance(response, StreamingResponse) or response.status_code >= 400:
+        raise RuntimeError("Expected an upstream event stream")
+    iterator: Final = response.body_iterator
+    buffer = ""  # rebind-ok: remainder between SSE chunks
+    try:
+        async for chunk in iterator:
+            buffer += chunk if isinstance(chunk, str) else bytes(chunk).decode()
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                payload = _OBJECT.validate_json(data)
+                if "error" in payload:
+                    raise RuntimeError("Upstream stream failed")
+                yield payload
+    finally:
+        if isinstance(iterator, AsyncGenerator):
+            await iterator.aclose()
+
+
+def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
+    from litellm.proxy import proxy_server as proxy
+
+    if proxy.prisma_client is None:
+        raise HTTPException(503, "Chat requires a Gateway database")
+    store: Final = PrismaChatStore(proxy.prisma_client)
+
+    async def authorize_model(_owner: str, model: str) -> None:
+        llm_router: Final = proxy.llm_router
+        if llm_router is None or not llm_router.registry().deployments(model_name=model, team_id=auth.team_id):
+            raise HTTPException(403, "Select a model deployed in this Gateway")
+        await can_key_call_resolved_model(model, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
+
+    async def authorize_a2a(agent_id: str) -> None:
+        if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
+            raise HTTPException(403, "A2A agent unavailable")
+        if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
+            raise HTTPException(403, "A2A agent unavailable")
+
+    async def complete(
+        conversation_id: str,
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[ChatCompletionToolParam],
+    ) -> AsyncGenerator[ModelResponseStream, None]:
+        payload: Final[Mapping[str, object]] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "fallbacks": [],
+            "context_window_fallbacks": [],
+            "content_policy_fallbacks": [],
+            "max_fallbacks": 0,
+            "cache": {"no-cache": True, "no-store": True},
+            "metadata": {"session_id": conversation_id},
+            **({"tools": tools} if tools else {}),
+        }
+        upstream: Final = await proxy.chat_completion(
+            _request_with_body(request, payload, session_id=conversation_id),
+            Response(),
+            user_api_key_dict=auth,
+        )
+        async with aclosing(_events(upstream)) as chunks:
+            async for chunk in chunks:
+                yield ModelResponseStream.model_validate(chunk)
+
+    async def stream_a2a(
+        agent_id: str, message_id: str, text: str, context_id: str | None, task_id: str | None
+    ) -> AsyncGenerator[object, None]:
+        message: Final = {
+            "kind": "message",
+            "role": "user",
+            "messageId": message_id,
+            "parts": [{"kind": "text", "text": text}],
+            **({"contextId": context_id} if context_id else {}),
+            **({"taskId": task_id} if task_id else {}),
+        }
+        payload: Final = {
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "method": "message/stream",
+            "params": {"message": message},
+        }
+        upstream: Final = await invoke_agent_a2a(
+            agent_id, _request_with_body(request, payload), Response(), user_api_key_dict=auth
+        )
+        async with aclosing(_events(upstream)) as updates:
+            async for update in updates:
+                yield update["result"]
+
+    return ChatRouterBackend(
+        store,
+        Chat(store=store, default_model="gateway", completion=complete),
+        authorize_model,
+        a2a_chat=A2AChat(store=store, stream=stream_a2a),
+        authorize_a2a=authorize_a2a,
+    )
+
+
+router: Final = create_chat_router(principal=_principal, backend=_backend)
+
+
+@router.get("/a2a-agents")
+async def list_chat_agents(auth: _Auth) -> Sequence[Mapping[str, str]]:
+    return tuple({"id": agent.agent_id, "name": agent.agent_name} for agent in await accessible_agents(auth))

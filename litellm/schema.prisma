@@ -2564,3 +2564,13 @@ model LiteLLM_PerformanceAlertState {
   completed_at DateTime?
   updated_at   DateTime  @default(now()) @updatedAt
 }
+
+model LiteLLM_ChatConversation {
+  owner      String
+  id         String
+  state      Json
+  created_at DateTime @default(now())
+  updated_at DateTime @default(now()) @updatedAt
+
+  @@id([owner, id])
+}

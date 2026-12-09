@@ -7,6 +7,7 @@ export const productNames = {
   moyai: "Moyai",
   lens: "Lens",
   playground: "Playground",
+  chat: "Chat v2",
   apiPlayground: "API Playground",
   moyaiRepository: "github.com/BerriAI/moyai",
   switchyard: "Switchyard",

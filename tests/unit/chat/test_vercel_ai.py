@@ -4,15 +4,80 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 import litellm
-from litellm.chat import Chat
-from litellm.chat.adapters.vercel_ai import create_chat_router
+from litellm.chat import A2AChat, Chat
+from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
 from litellm.chat.stores import InMemoryChatStore
 from litellm.types.utils import ModelResponseStream
 
 from .conftest import ProviderStream
+
+
+def test_a2a_binding_resumes_remote_context_and_remains_readable_after_revocation() -> None:
+    agent = FastAPI()
+    permitted = True
+    calls = []
+
+    @agent.post("/")
+    async def reply(body: dict) -> StreamingResponse:
+        calls.append(body)
+        update = {
+            "kind": "status-update",
+            "contextId": "context",
+            "taskId": "task",
+            "status": {"state": "input-required", "message": {"parts": [{"text": "Agent response"}]}},
+        }
+        return StreamingResponse(iter((f"data: {json.dumps(update)}\n\n",)), media_type="text/event-stream")
+
+    async def stream(agent_id, message_id, text, context_id, task_id):
+        async with AsyncClient(transport=ASGITransport(app=agent), base_url="http://agent") as remote:
+            response = await remote.post(
+                "/", json={"agent": agent_id, "id": message_id, "text": text, "context": context_id, "task": task_id}
+            )
+        yield json.loads(response.text.removeprefix("data: "))
+
+    async def authorize(agent_id: str) -> None:
+        if not permitted or agent_id != "renewal":
+            raise HTTPException(403, "Agent unavailable")
+
+    store = InMemoryChatStore()
+    runtime = ChatRouterBackend(
+        store,
+        Chat(default_model="default", store=store),
+        AsyncMock(),
+        a2a_chat=A2AChat(store=store, stream=stream),
+        authorize_a2a=authorize,
+    )
+    app = FastAPI()
+    app.include_router(create_chat_router(principal=lambda: "owner", backend=lambda: runtime))
+    with TestClient(app) as client:
+        record = client.post("/conversations", json={"a2a_agent_id": "renewal"})
+        assert record.status_code == 201, record.text
+        chat_id = record.json()["id"]
+
+        def send(message_id, **kwargs):
+            message = {"id": message_id, "role": "user", "parts": [{"type": "text", "text": "Next"}]}
+            return client.post("/vercel-ai/chat", json={"id": chat_id, "message": message, **kwargs})
+
+        assert send("blocked", model="default").status_code == 422
+        assert "Agent response" in send("first").text
+        assert "Agent response" in send("second").text
+        permitted = False
+        assert send("third").status_code == 403
+        saved = client.get(f"/conversations/{chat_id}").json()
+
+    assert calls == [
+        {"agent": "renewal", "id": "first", "text": "Next", "context": None, "task": None},
+        {"agent": "renewal", "id": "second", "text": "Next", "context": "context", "task": "task"},
+    ]
+    assert saved["a2a_agent_id"] == "renewal"
+    assert saved["a2a_context_id"] == "context"
+    assert saved["a2a_task_id"] == "task"
+    assert [message["metadata"]["a2aAgentId"] for message in saved["messages"][1::2]] == ["renewal", "renewal"]
 
 
 @pytest.mark.parametrize("owner", [None, "", " \t", 42])

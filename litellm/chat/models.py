@@ -1,6 +1,6 @@
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
 Identifier: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
@@ -44,12 +44,20 @@ class Message(Record):
     role: Literal["user", "assistant"]
     parts: tuple[MessagePart, ...]
     model: ModelAttribution | None = None
+    a2a_agent_id: Identifier | None = None
     status: TurnStatus = "complete"
 
 
 class ChatDraft(Record):
     title: Identifier = "New chat"
-    default_model: Identifier
+    default_model: Identifier | None = None
+    a2a_agent_id: Identifier | None = None
+
+    @model_validator(mode="after")
+    def validate_backend(self) -> "ChatDraft":
+        if (self.default_model is None) == (self.a2a_agent_id is None):
+            raise ValueError("Choose a model or an A2A agent")
+        return self
 
 
 class ChatPatch(Record):
@@ -68,6 +76,8 @@ class ChatSummary(ChatDraft):
 class ChatRecord(ChatSummary):
     revision: int = 0
     messages: tuple[Message, ...] = ()
+    a2a_context_id: str | None = None
+    a2a_task_id: str | None = None
 
 
 class ChatPage(Record):
@@ -83,13 +93,16 @@ class TurnRequest(Record):
 
 class TurnReservation(Record):
     id: Identifier
-    requested_model: Identifier
+    requested_model: Identifier | None = None
     request: TurnRequest
 
 
 class StoredTurn(Record):
     status: TurnStatus
     assistant: Message
+    user: Message | None = None
+    a2a_context_id: str | None = None
+    a2a_task_id: str | None = None
 
 
 EventType: TypeAlias = Literal[

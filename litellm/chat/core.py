@@ -1,9 +1,9 @@
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import groupby
-from typing import Final
+from typing import Final, TypeAlias
 from uuid import uuid4
 
 import anyio
@@ -25,8 +25,13 @@ from .models import (
     TurnReservation,
     TurnStatus,
 )
-from .stores import ChatNotFound, ChatStore
-from .tools import ChatTool
+from .stores import ChatNotFound, ChatStore, create_conversation, persist_turn, reserve_turn
+from .tools import ChatCompletionToolParam, ChatTool
+
+Completion: TypeAlias = Callable[
+    [str, str, Sequence[Mapping[str, object]], Sequence[ChatCompletionToolParam]],
+    AsyncGenerator[ModelResponseStream, None],
+]
 
 
 def _replay(message: Message) -> Sequence[Mapping[str, object]]:
@@ -113,10 +118,13 @@ class Chat:
         system_prompt: str | None = None,
         tools: Sequence[ChatTool] = (),
         max_tool_rounds: int = 5,
+        completion: Completion | None = None,
     ) -> None:
         if max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be nonnegative")
-        self.default_model = ChatDraft(default_model=default_model).default_model
+        validated_model: Final = ChatDraft(default_model=default_model).default_model
+        assert validated_model is not None
+        self.default_model = validated_model
         self.store = store
         self._system_prompt = system_prompt
         self._tools = {tool.name: tool for tool in tools}
@@ -124,6 +132,7 @@ class Chat:
             raise ValueError("Tool names must be unique")
         self._definitions = tuple(tool.definition() for tool in tools)
         self._max_tool_rounds = max_tool_rounds
+        self._completion = completion
 
     async def create_conversation(
         self,
@@ -132,9 +141,18 @@ class Chat:
         title: str = "New chat",
         default_model: str | None = None,
     ) -> ChatRecord:
-        return await self.store.create_chat(
+        return await self.create(
             owner, ChatDraft(title=title, default_model=self.default_model if default_model is None else default_model)
         )
+
+    async def create(self, owner: str, draft: ChatDraft) -> ChatRecord:
+        if draft.default_model is None:
+            raise ValueError("A model is required")
+        return await create_conversation(self.store, owner, draft)
+
+    async def history(self, owner: str, conversation_id: str) -> ChatRecord | None:
+        record: Final = await self.store.load(owner, conversation_id)
+        return record if record is not None and record.a2a_agent_id is None else None
 
     async def stream_turn(
         self,
@@ -147,8 +165,12 @@ class Chat:
     ) -> AsyncGenerator[ChatEvent, None]:
         request: Final = TurnRequest(message_id=message_id, text=text, model=model)
         parts: Final[list[MessagePart]] = []  # mutable-ok: parts collected during streaming
-        reservation: Final = await self._reserve(owner, conversation_id, request)
+        current: Final = await self.history(owner, conversation_id)
+        if current is None:
+            raise ChatNotFound("Model conversation not found")
+        reservation: Final = await self._reserve(owner, current, request)
         requested: Final = reservation.requested_model
+        assert requested is not None
         assistant_id: Final = f"assistant-{reservation.id}"
         resolved: str | None = None  # rebind-ok: provider reports its model during streaming
         reason: str | None = None  # rebind-ok: provider reports its finish reason during streaming
@@ -160,7 +182,7 @@ class Chat:
             for index in range(self._max_tool_rounds + 1):
                 yield ChatEvent(type="start-step")
                 round_state = _Round()
-                async with aclosing(self._complete(requested, messages, round_state)) as completion:
+                async with aclosing(self._complete(conversation_id, requested, messages, round_state)) as completion:
                     async for event in completion:
                         yield event
                 resolved = round_state.model or resolved
@@ -195,7 +217,8 @@ class Chat:
                 resolved_model=round_state.model if round_state and round_state.model else resolved,
             )
             with anyio.CancelScope(shield=True):
-                await self.store.commit_turn(
+                await persist_turn(
+                    self.store,
                     owner,
                     conversation_id,
                     reservation=reservation,
@@ -214,13 +237,13 @@ class Chat:
         else:
             yield ChatEvent(type="finish", model=attribution, finish_reason=reason)
 
-    async def _reserve(self, owner: str, conversation_id: str, request: TurnRequest) -> TurnReservation:
+    async def _reserve(self, owner: str, chat: ChatRecord, request: TurnRequest) -> TurnReservation:
         with anyio.CancelScope(shield=True):
-            return await self.store.begin_turn(owner, conversation_id, request=request)
+            return await reserve_turn(self.store, owner, chat, request)
         raise RuntimeError("Turn reservation was interrupted")
 
     async def _messages(self, owner: str, conversation_id: str, text: str) -> Sequence[Mapping[str, object]]:
-        current: Final = await self.store.get_chat(owner, conversation_id)
+        current: Final = await self.history(owner, conversation_id)
         if current is None:
             raise ChatNotFound("Conversation not found")
         messages: Final[list[Mapping[str, object]]] = []  # mutable-ok: local replay accumulator
@@ -233,10 +256,17 @@ class Chat:
 
     async def _complete(
         self,
+        conversation_id: str,
         model: str,
         messages: Sequence[Mapping[str, object]],
         state: _Round,
     ) -> AsyncGenerator[ChatEvent, None]:
+        if self._completion is not None:
+            async with aclosing(self._completion(conversation_id, model, messages, self._definitions)) as chunks:
+                async for chunk in chunks:
+                    for event in state.consume(chunk):
+                        yield event
+            return
         response: Final = await litellm.acompletion(
             model=model,
             messages=deepcopy(list(messages)),
