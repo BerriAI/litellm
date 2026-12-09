@@ -747,6 +747,12 @@ def _build_responses_kwargs(
         and target_reasoning is None
         and deployment_effort == "minimal"
         and _sends_web_search(responses_kwargs)
+        and not model_excludes_effort(
+            "minimal",
+            model=model,
+            custom_llm_provider=provider,
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
+        )
     )
     if lifts_deployment_effort:
         _warn_lifting_deployment_effort(model)

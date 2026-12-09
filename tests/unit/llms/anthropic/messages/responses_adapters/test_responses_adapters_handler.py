@@ -557,6 +557,27 @@ def test_build_responses_kwargs_lifts_a_deployment_pinned_to_minimal_to_low_when
     assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == sent_as_configured
 
 
+@pytest.mark.parametrize("model", ["gpt-5.6", "gpt-6.2-sol"])
+def test_build_responses_kwargs_leaves_a_pinned_minimal_the_model_turns_off_as_it_is_when_searching(model: str) -> None:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model=f"openai/{model}",
+            tools=tools,
+            extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": "minimal", "drop_params": True},
+        )
+
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    not_searching: Final = build(None)
+
+    assert litellm.model_cost[model].get("supports_minimal_reasoning_effort") is False
+    assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (
+        not_searching.get("reasoning"),
+        not_searching.get("reasoning_effort"),
+    )
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.1", "gpt-6-luna", "gpt-bridge-unmapped"])
 @pytest.mark.parametrize("thinking", [None, {"type": "adaptive"}], ids=["thinking-left-out", "adaptive"])
 def test_build_responses_kwargs_never_turns_on_reasoning_the_client_left_off(
