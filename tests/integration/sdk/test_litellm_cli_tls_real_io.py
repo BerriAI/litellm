@@ -1,7 +1,9 @@
 import datetime
 import http.server
+import importlib.metadata
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -18,6 +20,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
+from packaging.requirements import Requirement
 
 from litellm.cli.main import cli
 
@@ -110,8 +113,40 @@ def _certifi_bundle_with(ca_file: Path, tmp_path: Path) -> Path:
     return package.parent
 
 
-def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts(private_ca_proxy: tuple[str, Path], tmp_path: Path):
+def _lowest_requests_allowed_by(extra: str) -> str:
+    declared: Final = tuple(Requirement(spec) for spec in importlib.metadata.requires("litellm") or ())
+    floored: Final = next(
+        (
+            requirement
+            for requirement in declared
+            if requirement.name == "requests"
+            and requirement.marker is not None
+            and requirement.marker.evaluate({"extra": extra})
+        ),
+        None,
+    )
+    assert floored is not None, f"litellm[{extra}] runs lite with truststore, so it must set a floor on requests"
+    return next(spec.version for spec in floored.specifier if spec.operator == ">=")
+
+
+def _requests_install(version: str, tmp_path: Path) -> Path:
+    uv: Final = shutil.which("uv")
+    assert uv is not None, "uv installs the requests version under test"
+    target: Final = tmp_path / f"requests-{version}"
+    subprocess.run(
+        [uv, "pip", "install", "--quiet", "--no-deps", "--target", str(target), f"requests=={version}"],
+        check=True,
+        timeout=300,
+    )
+    return target
+
+
+@pytest.mark.parametrize("extra", ["cli", "proxy"])
+def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts_on_the_lowest_requests_allowed(
+    extra: str, private_ca_proxy: tuple[str, Path], tmp_path: Path
+):
     base_url, ca_file = private_ca_proxy
+    requests_dir: Final = _requests_install(_lowest_requests_allowed_by(extra), tmp_path)
     certifi_dir: Final = _certifi_bundle_with(ca_file, tmp_path)
     no_system_roots: Final = tmp_path / "no-system-roots.pem"
     no_system_roots.write_text("")
@@ -120,7 +155,9 @@ def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts(private_ca_pr
         for key, value in os.environ.items()
         if key not in {"REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"}
     }
-    python_path: Final = os.pathsep.join(filter(None, (str(certifi_dir), inherited.get("PYTHONPATH"))))
+    python_path: Final = os.pathsep.join(
+        filter(None, (str(requests_dir), str(certifi_dir), inherited.get("PYTHONPATH")))
+    )
 
     lite: Final = subprocess.run(
         [sys.executable, "-P", "-c", "from litellm.cli.main import cli; cli()", "--base-url", base_url, "--version"],
