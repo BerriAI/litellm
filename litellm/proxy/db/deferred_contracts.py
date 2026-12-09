@@ -24,11 +24,19 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as LITELLM_VERSION
-from litellm.proxy.db.deferred_contract_steps import CONTRACT_STEPS, ContractStep
+from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.deferred_contract_steps import (
+    CONTRACT_STEPS,
+    RESTORE_DAILY_TEAM_SPEND_KEY,
+    WIDE_TEAM_SPEND_KEY_COLUMNS,
+    ContractStep,
+)
 from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
+    from prisma import Prisma
+
     from litellm.proxy.utils import PrismaClient
 
 CONTRACT_ADVISORY_LOCK_KEY: Final = 7_265_114_001
@@ -72,6 +80,11 @@ def automatic_contracts_enabled() -> bool:
     return os.getenv("LITELLM_DISABLE_AUTOMATIC_CONTRACT_MIGRATIONS", "").lower() not in ("1", "true")
 
 
+def is_conflict_key_mismatch(error: Exception) -> bool:
+    """True when Postgres rejected an upsert before writing because its conflict target matches no unique index."""
+    return "no unique or exclusion constraint matching the ON CONFLICT specification" in str(error)
+
+
 class DeferredContracts:
     def __init__(self, steps: tuple[ContractStep, ...] = CONTRACT_STEPS) -> None:
         self.steps: Final = steps
@@ -81,6 +94,11 @@ class DeferredContracts:
     def contract_pending(self, name: str) -> bool:
         return name in self._pending
 
+    def defaulted_key_columns(self, table_name: str) -> tuple[str, ...]:
+        """Extra conflict columns a daily spend upsert must name while an older release's wider key is in place."""
+        wide: Final = table_name == "LiteLLM_DailyTeamSpend" and self.contract_pending(RESTORE_DAILY_TEAM_SPEND_KEY)
+        return WIDE_TEAM_SPEND_KEY_COLUMNS if wide else ()
+
     async def refresh(self, prisma_client: PrismaClient) -> frozenset[str]:
         """Re-read which steps are pending, until none are. Keeps the last known answer when the database cannot say."""
         if self._finished:
@@ -88,9 +106,14 @@ class DeferredContracts:
         try:
             db: Final = prisma_client.db
             primary: Final = db.writer if isinstance(db, RoutingPrismaWrapper) else db
-            self._pending = frozenset(
-                [step.name for step in self.steps if _ROWS.validate_python(await primary.query_raw(step.pending_sql))]
-            )
+            async with db_span("probe_contract_steps", None):
+                self._pending = frozenset(
+                    [
+                        step.name
+                        for step in self.steps
+                        if _ROWS.validate_python(await primary.query_raw(step.pending_sql))
+                    ]
+                )
             self._finished = not self._pending
         except Exception as refresh_err:  # noqa: BLE001  # a failed probe must never take down the worker
             verbose_proxy_logger.warning("Could not read pending contract steps: %s", refresh_err)
@@ -107,10 +130,9 @@ class DeferredContracts:
             verbose_proxy_logger.warning("Contract step failed and will be retried: %s", apply_err)
 
     async def _apply_safe_steps(self, prisma_client: PrismaClient) -> bool:
+        """Apply the first pending step if the census allows it. One step per tick keeps each lock short."""
         db: Final = prisma_client.db
         primary: Final = db.writer if isinstance(db, RoutingPrismaWrapper) else db
-        quiet: Final = quiet_seconds()
-        applied = False
         async with primary.tx(timeout=CONTRACT_TRANSACTION_TIMEOUT) as transaction:
             lock: Final = _LOCK_ROWS.validate_python(
                 await transaction.query_raw(
@@ -122,33 +144,38 @@ class DeferredContracts:
             _ = await transaction.execute_raw("SET LOCAL lock_timeout = '10s'")
             _ = await transaction.execute_raw('LOCK TABLE "LiteLLM_ProxyWorkerHeartbeat" IN SHARE ROW EXCLUSIVE MODE')
             for step in self.steps:
-                if not _ROWS.validate_python(await transaction.query_raw(step.pending_sql)):
-                    continue
-                census = _CENSUS_ROWS.validate_python(
-                    await transaction.query_raw(
-                        CENSUS_SQL, LITELLM_VERSION, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS
-                    )
-                )[0]
-                if census["other_workers"] > 0 or census["unsettled_workers"] > 0 or census["same_workers"] == 0:
-                    verbose_proxy_logger.warning(
-                        "Contract step %s is waiting: %d live workers on another version, %d of %d workers on %s "
-                        "saw another version in the last %ds",
-                        step.name,
-                        census["other_workers"],
-                        census["unsettled_workers"],
-                        census["same_workers"],
-                        LITELLM_VERSION,
-                        quiet,
-                    )
-                    break
-                started = time.perf_counter()
-                for statement in step.statements:
-                    _ = await transaction.execute_raw(statement)
-                verbose_proxy_logger.warning(
-                    "Applied contract step %s in %.1f ms", step.name, (time.perf_counter() - started) * 1000
-                )
-                applied = True
-        return applied
+                async with db_span("probe_contract_steps", None):
+                    still_pending = _ROWS.validate_python(await transaction.query_raw(step.pending_sql))
+                if still_pending:
+                    return await _apply_if_settled(transaction, step)
+        return False
+
+
+async def _apply_if_settled(transaction: Prisma, step: ContractStep) -> bool:
+    quiet: Final = quiet_seconds()
+    census: Final = _CENSUS_ROWS.validate_python(
+        await transaction.query_raw(CENSUS_SQL, LITELLM_VERSION, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+    )[0]
+    if census["other_workers"] > 0 or census["unsettled_workers"] > 0 or census["same_workers"] == 0:
+        verbose_proxy_logger.warning(
+            "Contract step %s is waiting: %d live workers on another version, %d of %d workers on %s "
+            "saw another version in the last %ds",
+            step.name,
+            census["other_workers"],
+            census["unsettled_workers"],
+            census["same_workers"],
+            LITELLM_VERSION,
+            quiet,
+        )
+        return False
+    started: Final = time.perf_counter()
+    async with db_span("apply_contract_step", None):
+        for statement in step.statements:
+            _ = await transaction.execute_raw(statement)
+    verbose_proxy_logger.warning(
+        "Applied contract step %s in %.1f ms", step.name, (time.perf_counter() - started) * 1000
+    )
+    return True
 
 
 deferred_contracts: Final = DeferredContracts()

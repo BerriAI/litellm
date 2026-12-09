@@ -284,10 +284,11 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
     sql: Final = (
         f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
         f"VALUES {rows}\n"
-        f"ON CONFLICT ({_quoted(('id',) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns))}) DO UPDATE SET\n"
+        f"ON CONFLICT ({_quoted(conflict_columns)}) DO UPDATE SET\n"
         f"  {increments}{request_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )

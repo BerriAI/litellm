@@ -159,3 +159,24 @@ async def test_a_failed_probe_keeps_the_last_known_answer():
 def test_quiet_window_cannot_be_shorter_than_the_liveness_window(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LITELLM_CONTRACT_QUIET_SECONDS", "5")
     assert quiet_seconds() == PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_team_spend_upserts_name_the_wide_key_only_until_the_default_step_has_run():
+    contracts = DeferredContracts()
+    db = _Db()
+    db.query_raw = _answering(present=True)  # pyright: ignore[reportAttributeAccessIssue]  # scripting the fake's probe
+    await contracts.refresh(_Prisma(db))
+    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
+    assert contracts.defaulted_key_columns("LiteLLM_DailyUserSpend") == ()
+
+    db.query_raw = _answering(present=False)  # pyright: ignore[reportAttributeAccessIssue]  # scripting the fake's probe
+    await contracts.refresh(_Prisma(db))
+    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+
+
+def _answering(*, present: bool):
+    async def query_raw(sql: str, *args: object) -> list[dict[str, object]]:
+        return [{"?column?": 1}] if present else []
+
+    return query_raw

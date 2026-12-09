@@ -20,6 +20,7 @@ class ContractStep:
 
 
 RESTORE_DAILY_TEAM_SPEND_KEY: Final = "restore_daily_team_spend_key"
+WIDE_TEAM_SPEND_KEY_COLUMNS: Final = ("user_id", "ai_tool")
 
 _MERGE_SPLIT_TEAM_SPEND_ROWS: Final = """
 DO $$
