@@ -689,3 +689,26 @@ async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(mon
 
     assert read_timeouts == [8]
     assert "".join(streamed.choices[0].delta.content or "" for streamed in chunks) == "hi"
+
+
+@pytest.mark.parametrize("logit_bias", [{"16": -1.5}, {"16": "-100"}], ids=["float", "string"])
+def test_watsonx_chat_drop_params_drops_a_logit_bias_watsonx_rejects(logit_bias: dict[str, object]) -> None:
+    """watsonx answered 400 `logit_bias.16 must be of type integer` for both values (us-south, 2026-12-09)."""
+    dropped: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", drop_params=True, logit_bias=logit_bias
+    )
+    kept: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", logit_bias=logit_bias
+    )
+
+    assert (dropped, kept) == ({"stream": False}, {"logit_bias": logit_bias, "stream": False})
+
+
+def test_watsonx_chat_global_drop_params_drops_a_logit_bias_watsonx_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    optional_params: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", logit_bias={"16": -1.5}
+    )
+
+    assert optional_params == {"stream": False}
