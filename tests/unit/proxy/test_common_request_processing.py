@@ -16577,6 +16577,57 @@ class TestDetachedStreamFailureHook:
         )
 
     @pytest.mark.asyncio
+    async def test_client_leaving_while_a_guardrail_holds_provider_output_logs_the_success_the_stream_parks_on_close(
+        self,
+    ):
+        recorder: Final = _FailureHookRecorder()
+        guardrail_holds_provider_output: Final = asyncio.Event()
+        success_logs: Final[list[object]] = []
+
+        async def log_success(parked: object) -> None:
+            success_logs.append(parked)
+
+        class _BillsWhatItReadOnClose:
+            def __init__(self) -> None:
+                self._frames: Final = iter([b"event: message_start\n\n"])
+
+            def __aiter__(self) -> "_BillsWhatItReadOnClose":
+                return self
+
+            async def __anext__(self) -> bytes:
+                try:
+                    return next(self._frames)
+                except StopIteration:
+                    raise StopAsyncIteration from None
+
+            async def aclose(self) -> None:
+                logging_obj._deferred_stream_complete_args = ("billed at close",)
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(*, response, **_kwargs):
+                held: Final = [chunk async for chunk in response]
+                guardrail_holds_provider_output.set()
+                await asyncio.Event().wait()
+                for chunk in held:
+                    yield chunk
+
+            return iterator_hook
+
+        logging_obj, stream = self._armed_stream(recorder, iterator_hook_for, _BillsWhatItReadOnClose())
+        logging_obj._on_deferred_stream_complete = log_success
+
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        assert success_logs == ["billed at close"], "the usage the stream read before the caller left is billed once"
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("response", "reported_statuses"),
         [
