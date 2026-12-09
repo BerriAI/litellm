@@ -54,6 +54,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, keeps_budget_reset
@@ -3039,6 +3040,9 @@ async def delete_user(
     )
     if isinstance(deleted_users, str):
         raise HTTPException(status_code=500, detail={"error": deleted_users})
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        user_ids=data.user_ids, key_hashes=hashed_tokens_to_delete
+    )
     return deleted_users
 
 

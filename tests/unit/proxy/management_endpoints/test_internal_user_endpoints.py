@@ -46,7 +46,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import (
     ui_view_users,
 )
 from litellm.proxy.proxy_server import app
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
@@ -3686,6 +3686,7 @@ def _serve_locked_user_delete(prisma_client: MagicMock, *users: object) -> None:
         yield prisma_client.db
 
     prisma_client.tx = tx
+    prisma_client.writer_db.execute_raw = AsyncMock()
     prisma_client.db.query_raw = AsyncMock(return_value=[])
     prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=list(users))
     prisma_client.db.litellm_teammembership.find_many = AsyncMock(return_value=[])
@@ -3735,11 +3736,24 @@ async def test_delete_user_cleans_up_created_by_invitation_links(mocker):
 
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
+    async def clean_transcripts(*args):
+        mock_prisma_client.db.litellm_verificationtoken.delete_many.assert_awaited_once()
+        mock_prisma_client.db.litellm_usertable.delete_many.assert_awaited_once()
+        raise RuntimeError("Chat storage unavailable")
+
+    mock_prisma_client.writer_db.execute_raw.side_effect = clean_transcripts
+
     # Call delete_user
     data = DeleteUserRequest(user_ids=["admin-creator"])
     user_api_key_dict = UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     await delete_user(data=data, user_api_key_dict=user_api_key_dict)
+
+    assert mock_prisma_client.writer_db.execute_raw.await_args.args[1:] == (
+        ["user:admin-creator"],
+        [],
+        ["admin-creator"],
+    )
 
     # Verify invitation link deletion uses OR with user_id, created_by, updated_by
     mock_prisma_client.db.litellm_invitationlink.delete_many.assert_called_once()
@@ -3829,7 +3843,7 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
         "litellm.proxy.proxy_server.user_api_key_cache", cache
     )  # test-quality-ok: exercise a real isolated cache
     mocker.patch(
-        "litellm.proxy.proxy_server.proxy_logging_obj", None
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)
     )  # test-quality-ok: delete_user reads it off proxy_server at call time
 
     await delete_user(
@@ -6063,7 +6077,7 @@ async def test_delete_user_evicts_cached_user_rows(mocker: MockerFixture) -> Non
         "litellm.proxy.proxy_server.user_api_key_cache", cache
     )  # test-quality-ok: exercise a real isolated cache
     mocker.patch(
-        "litellm.proxy.proxy_server.proxy_logging_obj", None
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)
     )  # test-quality-ok: delete_user reads it off proxy_server at call time
     broadcast: Final = mocker.patch(  # test-quality-ok: observe the Redis publication boundary
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
@@ -6083,6 +6097,7 @@ async def test_delete_user_evicts_cached_user_rows(mocker: MockerFixture) -> Non
 @pytest.mark.asyncio
 async def test_delete_user_drops_the_committed_spend_of_the_users_it_deleted(mocker: MockerFixture) -> None:
     from litellm.proxy._types import DeleteUserRequest, LiteLLM_UserTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.internal_user_endpoints import delete_user
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
@@ -6108,7 +6123,7 @@ async def test_delete_user_drops_the_committed_spend_of_the_users_it_deleted(moc
         "litellm.proxy.proxy_server.prisma_client", prisma_client
     )  # test-quality-ok: substitute the database dependency
     mocker.patch(
-        "litellm.proxy.proxy_server.proxy_logging_obj", None
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
     )  # test-quality-ok: delete_user reads it off proxy_server at call time
 
     await delete_user(
