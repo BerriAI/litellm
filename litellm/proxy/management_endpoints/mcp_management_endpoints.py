@@ -873,6 +873,8 @@ if MCP_AVAILABLE:
         sanitized.args = []
         sanitized.extra_headers = []
         sanitized.allowed_tools = []
+        if sanitized.tool_call_rate_limits is not None:
+            sanitized.tool_call_rate_limits = sanitized.tool_call_rate_limits.model_copy(update={"per_tool_rpm": None})
         sanitized.mcp_access_groups = []
         sanitized.teams = []
         sanitized.env_vars = None

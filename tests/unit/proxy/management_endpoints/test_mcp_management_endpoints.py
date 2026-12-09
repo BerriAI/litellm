@@ -47,7 +47,12 @@ from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServ
 from litellm.proxy.utils import ProxyLogging
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
+from litellm.types.mcp_server.mcp_server_manager import (
+    MCPOAuthIdentityBinding,
+    MCPServer,
+    MCPToolCallRateLimits,
+    PinnedMCPTool,
+)
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 
@@ -506,9 +511,11 @@ class TestListMCPServers:
             generate_mock_mcp_server_db_record(server_id="server-1", alias="One"),
             generate_mock_mcp_server_db_record(server_id="server-2", alias="Two"),
         ]
+        limits = MCPToolCallRateLimits(per_tool_rpm={"private_tool": 5}, per_user_rpm=20, per_team_rpm=100)
         for idx, server in enumerate(mock_servers):
             server.credentials = {"auth_value": f"secret_{idx}"}
             server.pinned_tools = _leaky_list_server().pinned_tools
+            server.tool_call_rate_limits = limits
             server.env = {"API_KEY": "super-secret"}
             server.static_headers = {"Authorization": "Bearer super-secret"}
             server.mcp_access_groups = ["group-a"]
@@ -563,8 +570,10 @@ class TestListMCPServers:
                 assert server.mcp_access_groups == []
                 assert server.teams == []
                 assert server.pinned_tools is None
+                assert server.tool_call_rate_limits == MCPToolCallRateLimits(per_user_rpm=20, per_team_rpm=100)
 
             assert all(server.pinned_tools == _leaky_list_server().pinned_tools for server in mock_servers)
+            assert all(server.tool_call_rate_limits == limits for server in mock_servers)
 
     @pytest.mark.asyncio
     async def test_list_mcp_servers_combined_config_and_db(self):

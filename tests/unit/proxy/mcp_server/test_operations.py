@@ -1206,8 +1206,11 @@ def _mcp_rate_limited_proxy_logging() -> ProxyLogging:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("configured_name", "registered_name"), [("echo", "echo"), ("Get User", "get_user")])
 async def test_gateway_tool_call_reports_the_limit_for_the_resolved_upstream_name(
     monkeypatch: pytest.MonkeyPatch,
+    configured_name: str,
+    registered_name: str,
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
@@ -1218,13 +1221,13 @@ async def test_gateway_tool_call_reports_the_limit_for_the_resolved_upstream_nam
         transport=MCPTransport.http,
         spec_path="/catalog.yaml",
         allow_all_keys=True,
-        tool_call_rate_limits=MCPToolCallRateLimits(per_tool_rpm={"echo": 0}),
+        tool_call_rate_limits=MCPToolCallRateLimits(per_tool_rpm={configured_name: 0}),
     )
     manager: Final = operations.global_mcp_server_manager
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", _mcp_rate_limited_proxy_logging())
     monkeypatch.setitem(manager.registry, server.server_id, server)
     global_mcp_tool_registry.register_tool(
-        name="limited-echo",
+        name=f"limited-{registered_name}",
         description="Echo",
         input_schema={"type": "object"},
         handler=_served_catalog_tool,
@@ -1233,7 +1236,7 @@ async def test_gateway_tool_call_reports_the_limit_for_the_resolved_upstream_nam
     caller: Final = UserAPIKeyAuth(api_key="demo-key", user_id="caller")
     try:
         result: Final = await GatewayOperations().execute(
-            CallToolRequest(params=CallToolRequestParams(name="limited-echo", arguments={})),
+            CallToolRequest(params=CallToolRequestParams(name=f"limited-{registered_name}", arguments={})),
             prepare_context(caller, mcp_servers=[server.server_id]),
         )
     finally:
