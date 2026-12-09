@@ -25,6 +25,7 @@ import json
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import date, datetime, time
 from functools import partial
 from time import perf_counter
@@ -58,11 +59,13 @@ from litellm.litellm_core_utils.attempt_settlement import (
 )
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     get_parent_otel_span_from_kwargs,
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.encrypted_reasoning_policy import replay_origins
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
     ROUTER_OUTCOME_LEAD,
@@ -5368,8 +5371,9 @@ class _Driver:
             fallback_model_group=shape.fallback_model_group,
             authenticated=self._request,
         )
-        self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
-        shaped: Final = shape_attempt_kwargs(call.kwargs, deployment)
+        shaped: Final = shape_attempt_kwargs(
+            self._reasoning_for_attempt(step, shape, deployment, call.kwargs), deployment
+        )
         # The walk's metadata for the attempt's level (retries, fallback hops) and its hop kwargs.
         call.kwargs = self._walk.stamp(step, shaped, shape) if self._plan.stamps_walk else shaped
         field: Final = self._plan.metadata_field
@@ -5398,25 +5402,40 @@ class _Driver:
         locks: Final = (cache_lock(as_str_mapping(member.get("litellm_params")) or {}) for member in cut or members)
         return strictest_cache_lock(tuple(lock for lock in locks if lock is not None))
 
-    def _strip_undecryptable_reasoning(
+    def _reasoning_for_attempt(
         self,
         step: Mapping[str, object],
         shape: "AttemptShape",
         deployment: Mapping[str, object],
         kwargs: Mapping[str, object],
-    ) -> None:
-        """``_update_kwargs_with_deployment`` on a fallback hop (``_is_fallback_hop``): the encrypted
-        reasoning the target cannot decrypt is dropped; reasoning with no origin marker came from
-        the deployment that just failed."""
-        if not shape.is_fallback:
-            return
+    ) -> Mapping[str, object]:
+        group: Final = str(step.get("model_group") or step.get("model"))
+        affinity: Final = any(
+            isinstance(check, EncryptedContentAffinityCheck) and check.is_enabled_for_model_group(group)
+            for check in self._core.optional_callbacks or ()
+        )
+        request_input: Final = as_object_list(kwargs.get("input"))
+        messages: Final = as_object_list(kwargs.get("messages"))
+        origins: Final = replay_origins(request_input, messages) if affinity else ()
+        if not shape.is_fallback and not origins:
+            return kwargs
+        attempt: Final = {
+            **kwargs,
+            **({"input": deepcopy(list(request_input))} if request_input is not None else {}),
+            **({"messages": deepcopy(list(messages))} if messages is not None else {}),
+        }
         EncryptedContentAffinityCheck.strip_reasoning_the_targets_cannot_decrypt(
             RoutingContext(self._core),  # pyright: ignore[reportArgumentType]  # the check reads registry()
-            kwargs.get("input"),
-            kwargs.get("messages"),
+            attempt.get("input"),
+            attempt.get("messages"),
             (deployment,),
-            unmarked_origin=self._walk.deployment_that_just_failed(step) or self._cut_deployment,
+            unmarked_origin=(
+                self._walk.deployment_that_just_failed(step) or self._cut_deployment
+                if shape.is_fallback
+                else next(iter(origins), None)
+            ),
         )
+        return attempt
 
     @property
     def response(self) -> object:
@@ -6038,7 +6057,9 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+                step, request, messages, input, defer_reasoning_strip=True
+            )
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)

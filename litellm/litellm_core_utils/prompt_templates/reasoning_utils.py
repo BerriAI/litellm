@@ -9,6 +9,12 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.encrypted_reasoning_policy import (
+    names_invalid_encrypted_content,
+)
+from litellm.litellm_core_utils.encrypted_reasoning_policy import (
+    rejects_encrypted_reasoning as rejects_encrypted_reasoning,  # noqa: PLC0414  # public compatibility re-export
+)
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
     ChatCompletionReasoningSummaryTextBlock,
@@ -108,32 +114,6 @@ def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
 
 
-_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
-
-
-def _provider_error_code(body: object) -> str | None:
-    mapping: Final = as_str_mapping(body)
-    if mapping is None:
-        return None
-    nested: Final = as_str_mapping(mapping.get("error"))
-    source: Final = nested if nested is not None else mapping
-    code: Final = source.get("code")
-    return code if isinstance(code, str) else None
-
-
-def names_invalid_encrypted_content(code: object, body: object, text: str) -> bool:
-    return (
-        code == "invalid_encrypted_content"
-        or _provider_error_code(body) == "invalid_encrypted_content"
-        or "invalid_encrypted_content" in text
-    )
-
-
-def rejects_encrypted_reasoning(code: object, body: object, text: str) -> bool:
-    """The backend refused the request because it cannot decrypt replayed encrypted reasoning."""
-    return names_invalid_encrypted_content(code, body, text) or _UNVERIFIED_ENCRYPTED_CONTENT.search(text) is not None
-
-
 def warn_resending_without_rejected_reasoning(
     *, provider: str, model: str, status_code: int, code: object, body: object, text: str
 ) -> None:
@@ -144,7 +124,7 @@ def warn_resending_without_rejected_reasoning(
         provider,
         model,
         status_code,
-        "invalid_encrypted_content" if names_invalid_encrypted_content(code, body, text) else "could_not_be_verified",
+        "invalid_encrypted_content" if names_invalid_encrypted_content(code, body, text) else "encrypted_reasoning",
     )
 
 

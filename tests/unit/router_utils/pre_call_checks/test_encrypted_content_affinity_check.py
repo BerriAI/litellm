@@ -1898,7 +1898,9 @@ async def test_encrypted_content_affinity_pins_anthropic_messages_replayed_throu
 
 
 def _bridge_replayed_anthropic_messages(minted_by: str, turn_settings: str = "") -> list:
-    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA_turn_one", minted_by)
+    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+        "gAAAAA_turn_one", minted_by
+    )
     return [
         {"role": "user", "content": "Solve the zebra puzzle"},
         {
@@ -1969,7 +1971,11 @@ class TestStripEncryptedReasoningFromInput:
             {"type": "reasoning", "id": encoded_id, "encrypted_content": wrapped},
             {"type": "reasoning", "encrypted_content": wrapped, "summary": []},
             {"type": "message", "id": "msg_1", "role": "assistant", "content": "hi"},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "query", "arguments": "{}"},
+            {"type": "item_reference", "id": "msg_reference"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "done"},
             {"role": "user", "content": "second turn"},
+            {"type": "message", "id": "msg_2", "role": "assistant", "content": "bye"},
         ]
         ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
         assert request_input == [
@@ -1978,8 +1984,12 @@ class TestStripEncryptedReasoningFromInput:
                 "type": "reasoning",
                 "summary": [{"type": "summary_text", "text": "thought about it"}],
             },
-            {"type": "message", "id": "msg_1", "role": "assistant", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": "hi"},
+            {"type": "function_call", "call_id": "call_1", "name": "query", "arguments": "{}"},
+            {"type": "item_reference", "id": "msg_reference"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "done"},
             {"role": "user", "content": "second turn"},
+            {"type": "message", "id": "msg_2", "role": "assistant", "content": "bye"},
         ]
 
     def test_keeps_string_form_summary_when_stripping(self):
@@ -2180,8 +2190,8 @@ async def test_affinity_keeps_mixed_origins_on_the_same_encryption_boundary():
 
     shared_api_base = "https://account-a.openai.azure.com/"
     shared_api_key = "shared-key"
-    origin_d2 = _make_originating_mock(shared_api_base, shared_api_key)
-    mock_ctx = _make_router_mock_with_cooldown(origin_d2, cooldown_entries=[], routed_group_model_ids=["d1", "d2"])
+    shared_origin = _make_originating_mock(shared_api_base, shared_api_key)
+    mock_ctx = _make_router_mock_with_cooldown(shared_origin, cooldown_entries=[], routed_group_model_ids=["d1", "d2"])
     deployment_d1 = {
         "model_info": {"id": "d1"},
         "litellm_params": {"api_base": shared_api_base, "api_key": shared_api_key},
@@ -2205,7 +2215,6 @@ async def test_affinity_keeps_mixed_origins_on_the_same_encryption_boundary():
             d2_item.copy(),
         ]
     }
-    mock_ctx.registry.return_value.deployment.side_effect = lambda model_id: origin_d2 if model_id == "d2" else None
     check = EncryptedContentAffinityCheck(ctx=mock_ctx)
 
     result = await check.async_filter_deployments(
@@ -2215,7 +2224,10 @@ async def test_affinity_keeps_mixed_origins_on_the_same_encryption_boundary():
         request_kwargs=request_kwargs,
     )
 
-    assert result == [deployment_d1]
+    assert result == [deployment_d2]
+    assert request_kwargs["input"][0]["encrypted_content"] == (
+        ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("blob-d1", "d1")
+    )
     assert request_kwargs["input"][1] == d2_item
 
 
@@ -2310,7 +2322,7 @@ async def test_affinity_keeps_only_anthropic_reasoning_from_the_pinned_origin():
         request_kwargs={"model": "gpt-5.4"},
     )
 
-    assert result == [deployment_a]
+    assert result == [deployment_b]
     assert messages[1]["content"] is assistant_content
     assert assistant_content == [
         {"type": "thinking", "thinking": "Anthropic minted this one", "signature": "ErcCCpIBCBEYAipA"},
@@ -2318,15 +2330,7 @@ async def test_affinity_keeps_only_anthropic_reasoning_from_the_pinned_origin():
             "type": "redacted_thinking",
             "data": (
                 "litellm_encrypted_reasoning:"
-                f"{ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id('gAAAAA_turn_one', 'origin-a')}"
-            ),
-        },
-        {
-            "type": "thinking",
-            "thinking": "The bridge packed this one",
-            "signature": (
-                "litellm_encrypted_reasoning:"
-                f"{ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id('gAAAAA_turn_one', 'origin-a')}"
+                f"{ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id('gAAAAA_turn_one', 'origin-b')}"
             ),
         },
         {"type": "text", "text": "The zebra owner lives in the green house."},
@@ -3588,6 +3592,89 @@ async def _forwarded_reasoning_after_order_fallback(boundary: str | None) -> tup
 )
 async def test_order_fallback_keeps_reasoning_only_on_a_declared_boundary_peer(boundary, expected_reasoning):
     assert await _forwarded_reasoning_after_order_fallback(boundary) == ("region-3", expected_reasoning)
+
+
+def _recorded_reasoning(origin: str, text: str) -> dict:
+    return {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": text}],
+        "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(text, origin),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("priorities", "first_turn", "served_by", "expected_blobs"),
+    [
+        ({"older": 1, "newer": 1}, [_recorded_reasoning("a", "first")], "b", (None, "second")),
+        ({"older": 1, "newer": 2}, [{"role": "assistant", "content": "first answer"}], "a", (None,)),
+    ],
+    ids=["newest-at-same-priority", "highest-priority-before-affinity"],
+)
+async def test_replay_pins_the_newest_origin_in_the_serving_priority(priorities, first_turn, served_by, expected_blobs):
+    router = litellm.Router(
+        model_list=[_regional_deployment("older", "a", "first"), _regional_deployment("newer", "b", "second")],
+        routing_groups=[
+            {
+                "group_name": "priority",
+                "routing_strategy": "priority",
+                "models": ["older", "newer"],
+                "model_priorities": priorities,
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    handler = AsyncMock(return_value=_build_mock_response(output_items=[]))
+    try:
+        with patch("litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler", handler):
+            response = await router.aresponses(
+                model="priority",
+                input=[
+                    {"role": "user", "content": "first question"},
+                    *first_turn,
+                    {"role": "user", "content": "second question"},
+                    _recorded_reasoning("b", "second"),
+                    {"role": "user", "content": "third question"},
+                ],
+                litellm_metadata={},
+            )
+        assert response._hidden_params["model_id"] == served_by
+        assert (
+            tuple(
+                item.get("encrypted_content")
+                for item in handler.await_args.kwargs["input"]
+                if item.get("type") == "reasoning"
+            )
+            == expected_blobs
+        )
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
+async def test_fallback_replays_its_reasoning_after_the_primary_attempt_strips_it():
+    router = litellm.Router(
+        model_list=[_regional_deployment("primary", "a", "first"), _regional_deployment("backup", "b", "second")],
+        fallbacks=[{"primary": ["backup"]}],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    reasoning = _recorded_reasoning("b", "fallback reasoning")
+    history = [reasoning, {"role": "user", "content": "next question"}]
+    primary_error = litellm.InternalServerError("primary unavailable", model="primary", llm_provider="openai")
+    handler = AsyncMock(side_effect=[primary_error, _build_mock_response(output_items=[])])
+    try:
+        with patch("litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler", handler):
+            response = await router.aresponses(model="primary", input=history, litellm_metadata={})
+        assert response._hidden_params["model_id"] == "b"
+        assert [attempt.kwargs["input"] for attempt in handler.await_args_list] == [
+            [{"type": "reasoning", "summary": reasoning["summary"]}, history[1]],
+            [{**reasoning, "encrypted_content": "fallback reasoning"}, history[1]],
+        ]
+        assert history == [_recorded_reasoning("b", "fallback reasoning"), {"role": "user", "content": "next question"}]
+    finally:
+        router.discard()
 
 
 def _tagged_deployment(

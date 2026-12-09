@@ -831,7 +831,13 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
+        self,
+        step: Mapping[str, object],
+        request: Mapping[str, object],
+        messages: object,
+        input: object,
+        *,
+        defer_reasoning_strip: bool = False,
     ) -> tuple[object, BaseException | None]:
         """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
         filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
@@ -841,7 +847,12 @@ class RustOptionalChecks:
         if not self._opt.has_filters(request):
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
-        narrowed: Final = _request_with_failed_ids(request, step)
+        filtered_request: Final = _request_with_failed_ids(request, step)
+        narrowed: Final = (
+            {**filtered_request, "_encrypted_reasoning_selection_only": True}
+            if defer_reasoning_strip
+            else filtered_request
+        )
         pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(

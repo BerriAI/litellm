@@ -8780,7 +8780,6 @@ def test_a_three_turn_bridged_conversation_maps_each_overlong_id_the_same_way_ev
     assert len({call_id for _, call_id in sent[2]}) == 3, sent
 
 
-
 _OVERLONG_HISTORY_IDS: Final = [_OVERLONG_FUNCTION_ID] * 2 + [_OVERLONG_CUSTOM_ID] * 2
 
 
@@ -8846,8 +8845,6 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
 
 
-
-
 _FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"
 _STRIPPED_SWITCHED_THREAD: Final[tuple[Mapping[str, object], ...]] = (
     MappingProxyType({"role": "user", "content": "read the file"}),
@@ -8868,6 +8865,9 @@ _ENCRYPTED_CONTENT_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
 )
 _ORGANIZATION_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
     {"error": {"message": "The organization could not be verified.", "type": "invalid_request_error", "code": None}}
+)
+_ENCRYPTED_REASONING_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"error": {"message": "invalid encrypted reasoning", "code": "validation_error"}}
 )
 _SENT_BODY: Final = TypeAdapter(Mapping[str, object])
 _SentInput: TypeAlias = "str | tuple[Mapping[str, object], ...]"
@@ -9010,10 +9010,15 @@ async def _switched_thread_answer(
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "rejection",
+    [_ENCRYPTED_CONTENT_REJECTION, _ENCRYPTED_REASONING_REJECTION],
+    ids=["invalid-encrypted-content-code", "invalid-encrypted-reasoning-message"],
+)
 async def test_a_thread_switched_from_another_account_resends_once_without_the_reasoning_it_cannot_decrypt(
-    provider: Literal["openai", "azure"], stream: bool, is_async: bool
+    provider: Literal["openai", "azure"], stream: bool, is_async: bool, rejection: Mapping[str, object]
 ) -> None:
-    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning()
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(rejection=rejection)
 
     answer: Final = await _switched_thread_answer(
         upstream, _SwitchedThreadCall(provider, stream, _switched_thread()), is_async=is_async

@@ -116,11 +116,11 @@ from litellm.litellm_core_utils.core_helpers import (
     str_param,
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
+from litellm.litellm_core_utils.encrypted_reasoning_policy import rejects_encrypted_reasoning
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
-    rejects_encrypted_reasoning,
     warn_resending_without_rejected_reasoning,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -343,7 +343,7 @@ def _input_without_rejected_reasoning(
     """The input to resend once without the encrypted reasoning the backend refused, else ``None``."""
     if isinstance(request_input, str) or error.status_code != 400:
         return None
-    if not rejects_encrypted_reasoning(None, None, error.message):
+    if not rejects_encrypted_reasoning(None, error.body, error.message):
         return None
     stripped: Final = list(request_input)
     ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(stripped)
@@ -354,7 +354,7 @@ def _input_without_rejected_reasoning(
         model=model,
         status_code=error.status_code,
         code=None,
-        body=None,
+        body=error.body,
         text=error.message,
     )
     return stripped
