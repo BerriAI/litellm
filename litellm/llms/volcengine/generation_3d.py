@@ -12,8 +12,9 @@ from typing import BinaryIO, Final, Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.exceptions import APIError, BadRequestError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
@@ -30,6 +31,8 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
+_FLAGS: Final = TypeAdapter(Mapping[str, object])
 _SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
 _HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
 _HYPER3D_COMMANDS: Final = frozenset(
@@ -88,6 +91,16 @@ def _status(task: _Task) -> Status3D:
             return "completed"
         case "expired":
             return "failed"
+
+
+def _takes_text_commands(provider: str, model: str) -> bool:
+    row: Final = raw_cost_map_entry(f"{provider}/{model}")
+    if row is None:
+        return model.startswith("hyper3d-")
+    try:
+        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(_TEXT_COMMANDS_FLAG) == 1
+    except ValidationError:
+        return False
 
 
 def _image_content(image: str | None) -> tuple[Mapping[str, object], ...]:
@@ -221,7 +234,7 @@ class Ark3DConfig:
         detail: Detail3D,
         provider_options: Mapping[str, object],
     ) -> Mapping[str, object]:
-        build: Final = _hyper3d_payload if model.startswith("hyper3d-") else _seed3d_payload
+        build: Final = _hyper3d_payload if _takes_text_commands(self.provider, model) else _seed3d_payload
         try:
             return build(model, image, prompt, output_format, detail, provider_options)
         except ValueError as exc:

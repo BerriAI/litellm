@@ -194,6 +194,36 @@ async def test_hyper3d_rejects_requests_ark_would_misread_before_credentials(
         await litellm.acreate_3d_generation(f"volcengine/{_HYPER3D}", **options)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "row", "text_commands"),
+    [
+        ("future-3d-model", {"provider_specific_entry": {"ark_3d_text_commands": 1}}, True),
+        ("hyper3d-renamed", {"mode": "3d_generation"}, False),
+        ("hyper3d-unmapped", None, True),
+        ("seed3d-unmapped", None, False),
+    ],
+    ids=["flagged_row", "unflagged_row_ignores_name", "unmapped_hyper3d_name", "unmapped_other_name"],
+)
+async def test_cost_map_flag_selects_the_text_command_request_before_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, row: dict[str, object] | None, text_commands: bool
+) -> None:
+    if row is not None:
+        monkeypatch.setitem(litellm.model_cost, f"volcengine/{model}", row)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        assert ("file_format" not in body) is text_commands
+        assert (body["content"][0]["type"] == "text") is text_commands
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"volcengine/{model}", image=_IMAGE, client=client, api_key="<API_KEY>"
+        )
+    assert result.status == "queued"
+
+
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
 def test_hyper3d_completed_task_is_priced_from_the_bundled_cost_map(provider: str) -> None:
     model: Final = f"{provider}/{_HYPER3D}"
