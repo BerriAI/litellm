@@ -2098,7 +2098,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         rewrites: Final = MappingProxyType(
             dict(zip(distinct_texts, chain.from_iterable(guardrailed_batches), strict=True))
         )
-        changed: Final = MappingProxyType(
+        changed: Final[Mapping[_OutputPosition, str]] = MappingProxyType(
             {position: rewrites[text] for position, text in reasoning_texts if rewrites[text] != text}
         )
         await self._apply_guardrail_responses_to_output(
