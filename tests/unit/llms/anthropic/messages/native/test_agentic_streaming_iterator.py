@@ -480,7 +480,7 @@ def _thinking_follow_up_stream() -> list[bytes]:
     ]
 
 
-def _client_message_content(events: list[tuple[str, dict]]) -> list[dict]:
+def _client_message_content(events: List[Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """The assistant content an Anthropic SDK client assembles from the stream and replays on the next turn."""
     blocks = {data["index"]: dict(data["content_block"]) for event, data in events if event == "content_block_start"}
     for event, data in events:
