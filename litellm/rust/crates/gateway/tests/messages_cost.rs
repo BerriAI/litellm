@@ -92,7 +92,7 @@ async fn the_setting_or_the_calls_header_puts_the_cost_on_an_admitted_messages_s
     let admitted = Arc::new(Admit::new(
         &config,
         &state,
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         litellm_gateway::Companion::Python,
     ))
     .admit(request)

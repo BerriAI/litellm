@@ -215,7 +215,7 @@ impl Admit {
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
-            stored: StoredConfig::Unused,
+            stored: StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
             deployed,
             host: RustHost::default(),
             inference: None,

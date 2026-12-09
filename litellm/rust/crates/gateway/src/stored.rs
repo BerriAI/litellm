@@ -10,6 +10,10 @@
 //! whenever it has one (`sync_ui_settings_to_general_settings`). The poller reads them again only
 //! while `store_model_in_db` is on, as the proxy does on each reload.
 //!
+//! With `store_model_in_db` off the proxy still loads its guardrails and policies from the
+//! database, at startup and on each reload (`reload_guardrails_and_policies_from_db`), so boot
+//! reads which of them it holds into [`StoredConfig::Unused(Some(StoredObjects::default()))`] and the poller reads that again.
+//!
 //! Every stored string is decrypted the way Python decrypts it before it is layered in: each
 //! top-level string of a model's `litellm_params` (`_resolve_db_litellm_param`), each credential
 //! value (`decrypted_or_stored`) and each stored variable (`decrypt_and_set_db_env_variables`). A
@@ -42,7 +46,10 @@ use litellm_repositories::{
 use litellm_secret_value::SecretValue;
 use litellm_secrets::SecretResolver;
 
-use crate::{Error, Resources, reload::Source};
+use crate::{
+    Error, Resources,
+    reload::{Off, Source},
+};
 
 const SALT_KEY: &str = "LITELLM_SALT_KEY";
 const MASTER_KEY: &str = "LITELLM_MASTER_KEY";
@@ -53,8 +60,10 @@ pub(crate) type Secrets = dyn Fn() -> SecretResolver + Send + Sync;
 /// Whether the config the proxy stores in its database is part of the config the Rust app runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredConfig {
-    /// `store_model_in_db` is off, so the proxy reads no config from its database.
-    Unused,
+    /// `store_model_in_db` is off, so the proxy reads no config from its database. It still loads
+    /// its guardrails and policies from it, so this holds which kinds of stored object the
+    /// database holds, `None` when they could not be read.
+    Unused(Option<StoredObjects>),
     /// It is on and the database was read, so the config holds what it stores, beside which kinds
     /// of the other objects the proxy loads with it the database holds.
     Loaded(StoredObjects),
@@ -102,13 +111,20 @@ pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
     }
 }
 
+/// Whether the proxy loads `object` from its database with `store_model_in_db` off, as it does
+/// its guardrails and policies (`reload_guardrails_and_policies_from_db`).
+pub(crate) fn loaded_while_off(object: DbObject) -> bool {
+    matches!(object, DbObject::Guardrails | DbObject::Policies)
+}
+
 /// A config the Rust app is built from, and whether it holds the config the proxy stores in its
 /// database.
 pub struct Loaded {
     pub config: Config,
     pub stored: StoredConfig,
-    /// Where the poller reads the stored config again, `None` when `store_model_in_db` is off or
-    /// the gateway has no database to read it from.
+    /// Where the poller reads the stored config again, `None` when the gateway has no database to
+    /// read it from, or when it could tell neither whether `store_model_in_db` is on nor read
+    /// the UI settings with it off.
     pub source: Option<Source>,
 }
 
@@ -196,9 +212,18 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
         &*secrets,
     )
     .await;
-    let (true, Ok(key)) = (reads_again(loaded.stored), key) else {
+    let readable = match (reads_again(loaded.stored), loaded.stored) {
+        (false, _) => None,
+        (true, StoredConfig::Unused(_)) => Some(key.ok().flatten()),
+        (true, _) => key.ok(),
+    };
+    let Some(key) = readable else {
         pools.close().await;
         return Ok(loaded);
+    };
+    let off = match loaded.stored {
+        StoredConfig::Unused(_) => Some(Off::new(loaded.config.clone(), loaded.stored)),
+        _ => None,
     };
     let source = Source::new(
         document,
@@ -208,6 +233,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
         database,
         pools,
         fetched,
+        off,
     );
     Ok(Loaded {
         source: Some(source),
@@ -215,13 +241,14 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     })
 }
 
-/// Whether the poller reads the stored config again after boot ended in `stored`: only when
-/// `store_model_in_db` is on, as the proxy reloads only then, whether boot could read it or not.
-/// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
+/// Whether the poller reads the database again after boot ended in `stored`. With
+/// `store_model_in_db` on it reads the stored config, as the proxy reloads it, whether boot could
+/// read it or not. With it off it reads only which guardrails and policies the database holds, as
+/// the proxy reloads only those, and not at all when the UI settings left every request to Python.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
-        StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unused(_) => true,
+        StoredConfig::UiSettingsUnread => false,
     }
 }
 
@@ -267,8 +294,9 @@ pub(crate) async fn load_stored_config(
         (false, None) => return (ui_settings_unread(file), None),
     };
     if !on {
+        let objects = objects_while_off(rows).await;
         return (
-            with_ui_settings(document, file, ui_settings, secrets).await,
+            with_ui_settings(document, file, ui_settings, objects, secrets).await,
             None,
         );
     }
@@ -315,21 +343,41 @@ pub(crate) async fn load_stored_config(
     }
 }
 
+/// Which kinds of stored object `rows` hold, for a proxy with `store_model_in_db` off, `None` when
+/// they cannot be read.
+pub(crate) async fn objects_while_off(rows: &impl StoredRows) -> Option<StoredObjects> {
+    match rows.find_objects().await {
+        Ok(objects) => Some(objects),
+        Err(error) => {
+            tracing::warn!(
+                error = %Report::new(&error),
+                "could not read which guardrails and policies the proxy stores in its database, so python answers every request until a later read finds them"
+            );
+            None
+        }
+    }
+}
+
 /// `document` with only the UI settings layered in, for a proxy that reads no other stored
-/// config, or `file` when the UI never saved settings.
+/// config, or `file` when the UI never saved settings, beside the stored `objects` it loads anyway.
 async fn with_ui_settings(
     document: Document,
     file: Config,
     ui_settings: Option<UiSettings>,
+    objects: Option<StoredObjects>,
     secrets: &Secrets,
 ) -> Loaded {
     let Some(ui_settings) = ui_settings else {
-        return without_stored(file, false);
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unused(objects),
+            source: None,
+        };
     };
     match ui_settings_only(document, ui_settings, secrets).await {
         Ok(config) => Loaded {
             config,
-            stored: StoredConfig::Unused,
+            stored: StoredConfig::Unused(objects),
             source: None,
         },
         Err(error) => {
@@ -368,13 +416,14 @@ fn ui_settings_unread(file: Config) -> Loaded {
     }
 }
 
-/// `file` alone, which leaves every request to Python when `on`.
+/// `file` alone, which leaves every request to Python when `on`. Off, it is for a gateway with no
+/// database, which holds no stored object.
 fn without_stored(file: Config, on: bool) -> Loaded {
     Loaded {
         config: file,
         stored: match on {
             true => StoredConfig::Unread,
-            false => StoredConfig::Unused,
+            false => StoredConfig::Unused(Some(StoredObjects::default())),
         },
         source: None,
     }
@@ -711,7 +760,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::off_everywhere(FILE, rows_with(None, true, true), (StoredConfig::Unused, vec!["file"]))]
+    #[case::off_everywhere(FILE, rows_with(None, true, true), (StoredConfig::Unused(Some(StoredObjects::default())), vec!["file"]))]
+    #[case::off_beside_a_default_on_guardrail(
+        FILE,
+        Rows {
+            objects: Ok(StoredObjects { default_on_guardrails: true, ..StoredObjects::default() }),
+            ..rows_with(None, true, true)
+        },
+        (
+            StoredConfig::Unused(Some(StoredObjects { default_on_guardrails: true, ..StoredObjects::default() })),
+            vec!["file"]
+        )
+    )]
+    #[case::off_with_the_stored_objects_unreadable(
+        FILE,
+        Rows { objects: Err(()), ..rows_with(None, true, true) },
+        (StoredConfig::Unused(None), vec!["file"])
+    )]
     #[case::on_in_the_file(
         &format!("{FILE}{ON}"),
         rows_with(None, true, true),
@@ -893,22 +958,27 @@ mod tests {
     #[case::store_model_in_db_off(
         FILE,
         Ok(Some(FORWARD_HEADERS)),
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(StoredObjects::default())),
         Some(true)
     )]
     #[case::saved_as_json_text(
         FILE,
         Ok(Some(r#""{\"forward_client_headers_to_llm_api\": true}""#)),
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(StoredObjects::default())),
         Some(true)
     )]
     #[case::the_file_wins(
         "general_settings:\n  forward_client_headers_to_llm_api: false\n",
         Ok(Some(FORWARD_HEADERS)),
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(StoredObjects::default())),
         Some(false)
     )]
-    #[case::no_row(FILE, Ok(None), StoredConfig::Unused, None)]
+    #[case::no_row(
+        FILE,
+        Ok(None),
+        StoredConfig::Unused(Some(StoredObjects::default())),
+        None
+    )]
     #[case::unreadable_with_store_model_in_db_off(FILE, Err(()), StoredConfig::UiSettingsUnread, None)]
     #[case::unloadable_with_store_model_in_db_off(
         FILE,
@@ -1101,7 +1171,7 @@ mod tests {
         Ok(Some(UNLOADABLE_FLAG)),
         (StoredConfig::UiSettingsUnread, false)
     )]
-    #[case::store_model_in_db_off(FILE, Ok(None), (StoredConfig::Unused, false))]
+    #[case::store_model_in_db_off(FILE, Ok(None), (StoredConfig::Unused(Some(StoredObjects::default())), true))]
     #[case::store_model_in_db_on_and_the_ui_settings_unreadable(
         &format!("{FILE}{ON}"),
         Err(()),
@@ -1109,7 +1179,7 @@ mod tests {
     )]
     #[case::store_model_in_db_on(&format!("{FILE}{ON}"), Ok(None), (StoredConfig::Loaded(StoredObjects::default()), true))]
     #[tokio::test]
-    async fn the_stored_config_is_read_again_only_with_store_model_in_db_on(
+    async fn the_database_is_read_again_unless_the_ui_settings_leave_every_request_to_python(
         #[case] yaml: &str,
         #[case] ui_settings: Result<Option<&'static str>, ()>,
         #[case] expected: (StoredConfig, bool),

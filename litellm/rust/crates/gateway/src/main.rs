@@ -495,7 +495,10 @@ mod tests {
         let loaded = pythons_config(Some(file.path())).await.unwrap();
 
         assert_eq!(loaded.config.model_list.len(), 1);
-        assert_eq!(loaded.stored, StoredConfig::Unused);
+        assert_eq!(
+            loaded.stored,
+            StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default()))
+        );
     }
 
     #[rstest]
@@ -610,12 +613,12 @@ mod tests {
     #[rstest]
     #[case::a_setting_the_rust_app_does_not_honor(
         "litellm_settings:\n  cache: true\n",
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         "settings"
     )]
     #[case::a_config_the_rust_app_cannot_be_built_from(
         "general_settings:\n  coordination_redis:\n    host: coord\n    port: not-a-port\n",
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         "configuration"
     )]
     #[case::a_stored_config_the_gateway_could_not_read(
@@ -651,7 +654,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::an_admitted_request("/v1/messages", StoredConfig::Unused, (StatusCode::OK, None))]
+    #[case::an_admitted_request("/v1/messages", StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())), (StatusCode::OK, None))]
     #[case::a_stored_config_layered_in(
         "/v1/messages",
         StoredConfig::Loaded(litellm_repositories::StoredObjects::default()),
@@ -659,7 +662,7 @@ mod tests {
     )]
     #[case::a_refused_request(
         "/v1/chat/completions",
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         (StatusCode::NOT_IMPLEMENTED, Some("route"))
     )]
     #[case::a_stored_config_the_gateway_could_not_read(
@@ -718,7 +721,7 @@ mod tests {
     fn unstored(config: Config) -> Loaded {
         Loaded {
             config,
-            stored: StoredConfig::Unused,
+            stored: StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
             source: None,
         }
     }
@@ -745,7 +748,7 @@ mod tests {
         let booted = alone_state(
             &retaining_spend_logs("claude"),
             &Environment::default(),
-            StoredConfig::Unused,
+            StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         )
         .await;
 
@@ -767,8 +770,22 @@ mod tests {
         let environment = Environment::default();
         let config = Config::from_yaml(&deploying("claude")).unwrap();
         let (state, admit) = match front {
-            Front::Nothing => alone_state(&config, &environment, StoredConfig::Unused).await,
-            Front::Python => admitted_state(&config, &environment, StoredConfig::Unused).await,
+            Front::Nothing => {
+                alone_state(
+                    &config,
+                    &environment,
+                    StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
+                )
+                .await
+            }
+            Front::Python => {
+                admitted_state(
+                    &config,
+                    &environment,
+                    StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
+                )
+                .await
+            }
         }
         .unwrap();
         let in_flight = InFlight::new();
@@ -785,7 +802,7 @@ mod tests {
             .swap(|current| {
                 rebuild.build(
                     retaining_spend_logs("claude"),
-                    StoredConfig::Unused,
+                    StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
                     current,
                 )
             })

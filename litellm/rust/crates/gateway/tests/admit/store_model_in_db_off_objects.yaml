@@ -1,0 +1,23 @@
+# With store_model_in_db off the proxy still loads its guardrails and policies from the database,
+# so a default-on guardrail held there sends every request to Python. The tool policies held here
+# change nothing, since the proxy loads them only with store_model_in_db on.
+stored: unused
+held:
+  default_on_guardrails: true
+  tool_policies: true
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: general_settings.supported_db_objects.guardrails

@@ -1,0 +1,20 @@
+# With store_model_in_db off and the stored guardrails and policies unreadable, each counts as held,
+# so Python answers until a read finds out, rather than the Rust app skipping a guardrail.
+stored: unused_objects_unread
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    supported_db_objects: [policies]
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: general_settings.supported_db_objects.policies

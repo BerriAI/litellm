@@ -20,6 +20,9 @@
 //! the current one. The first read that loads lifts `db_config_not_loaded`, since the swap builds
 //! `Admit` over [`StoredConfig::Loaded`]. A poll that finds the database came to hold or stopped
 //! holding a kind of stored object the gateway does not read swaps too, so `admit` follows it.
+//!
+//! With `store_model_in_db` off the proxy reloads only its guardrails and policies, so each poll
+//! reads only which of them the database holds ([`Off`]) and swaps when that changed.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -127,6 +130,10 @@ pub struct Source {
 }
 
 impl Source {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a separate part of what boot read, and the poller reads on from all of them"
+    )]
     pub(crate) fn new(
         document: Document,
         key: Option<AtRestKey>,
@@ -135,6 +142,7 @@ impl Source {
         database: Database,
         pools: Pools,
         served: Option<Fetched>,
+        off: Option<Off>,
     ) -> Self {
         let booted = booted_document(&document, served.as_ref());
         Self {
@@ -143,7 +151,7 @@ impl Source {
                 booted,
                 key,
                 switched_on,
-                off: false,
+                off,
                 secrets,
                 served,
             },
@@ -293,11 +301,25 @@ pub(crate) struct Reading {
     /// Whether the file or `STORE_MODEL_IN_DB` turns `store_model_in_db` on, without the stored
     /// `general_settings` row.
     switched_on: bool,
-    /// Whether a read found `store_model_in_db` off after boot could not tell, which ends reading.
-    off: bool,
+    /// What the Rust app serves once boot or a read found `store_model_in_db` off, after which
+    /// only the guardrails and policies are read again.
+    off: Option<Off>,
     secrets: Arc<Secrets>,
     /// `None` until a read loads, so while boot could not read the stored config.
     served: Option<Fetched>,
+}
+
+/// What a proxy with `store_model_in_db` off serves: the config it was built from, which never
+/// changes, and whether it holds the stored guardrails and policies, the one part a read changes.
+pub(crate) struct Off {
+    config: Config,
+    stored: StoredConfig,
+}
+
+impl Off {
+    pub(crate) fn new(config: Config, stored: StoredConfig) -> Self {
+        Self { config, stored }
+    }
 }
 
 /// How one poll ended.
@@ -310,8 +332,9 @@ pub(crate) enum Reloaded {
     /// The config the rows describe could not be built, so the current one is kept.
     Unbuilt,
     Swapped,
-    /// Boot could not tell whether `store_model_in_db` is on, and a read found it off. The Rust
-    /// app serves the file with only the UI settings, as the proxy does, and nothing is read again.
+    /// `store_model_in_db` is off and the UI settings left every request to Python, so nothing
+    /// is read. When a read finds it off after boot could not tell, it ends this way too, and the
+    /// Rust app serves the file with only the UI settings, as the proxy does.
     Off,
 }
 
@@ -327,8 +350,8 @@ impl Reading {
         R: Fn(Config, StoredConfig, Arc<Served>) -> F,
         F: Future<Output = Result<Served, Error>>,
     {
-        if self.off {
-            return Reloaded::Off;
+        if self.off.is_some() {
+            return self.reload_objects(rows, live, rebuild).await;
         }
         let Some(fetched) = self.read(rows).await else {
             return Reloaded::Unread;
@@ -338,7 +361,9 @@ impl Reading {
             && !self.switched_on
             && !store_model_in_db(None, &no_variables, &fetched.settings)
         {
-            return self.off(fetched.settings.ui_settings, live, rebuild).await;
+            return self
+                .off(fetched.settings.ui_settings, fetched.objects, live, rebuild)
+                .await;
         }
         self.warn_restart_only(&fetched.settings);
         let changes = Changes::between(self.served.as_ref(), &fetched);
@@ -389,11 +414,18 @@ impl Reading {
         differ
     }
 
-    /// Swaps `live` to the file with only `ui_settings` layered in, or to the file alone over
-    /// [`StoredConfig::UiSettingsUnread`] when they do not load, and stops reading, for a
+    /// Swaps `live` to the file with only `ui_settings` layered in beside the stored `objects`, or
+    /// to the file alone over [`StoredConfig::UiSettingsUnread`] when they do not load, for a
     /// `store_model_in_db` boot found off once it could read the settings. Python decided the same
-    /// at startup from its own read, so it serves no stored model and never reloads.
-    async fn off<R, F>(&mut self, ui_settings: UiSettings, live: &Live, rebuild: &R) -> Reloaded
+    /// at startup from its own read, so it serves no stored model and reloads only its guardrails
+    /// and policies, which later reads follow.
+    async fn off<R, F>(
+        &mut self,
+        ui_settings: UiSettings,
+        objects: StoredObjects,
+        live: &Live,
+        rebuild: &R,
+    ) -> Reloaded
     where
         R: Fn(Config, StoredConfig, Arc<Served>) -> F,
         F: Future<Output = Result<Served, Error>>,
@@ -408,7 +440,7 @@ impl Reading {
         )
         .await
         {
-            Ok(config) => (config, StoredConfig::Unused),
+            Ok(config) => (config, StoredConfig::Unused(Some(objects))),
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
@@ -426,15 +458,69 @@ impl Reading {
                 }
             }
         };
-        match live.swap(|current| rebuild(config, stored, current)).await {
+        match live
+            .swap(|current| rebuild(config.clone(), stored, current))
+            .await
+        {
             Ok(_) => {
-                self.off = true;
+                self.off = Some(Off::new(config, stored));
                 Reloaded::Off
             }
             Err(error) => {
                 tracing::warn!(
                     error = %Report::new(&error),
                     "could not build the Rust app from the config file, so python answers every request"
+                );
+                Reloaded::Unbuilt
+            }
+        }
+    }
+
+    /// Reads which guardrails and policies `rows` hold again, for a proxy with `store_model_in_db`
+    /// off, which reloads them on the same interval, and swaps `live` when that changed so `admit`
+    /// follows it. A read that fails keeps what `admit` decided from, so when boot could not read
+    /// them either, Python keeps answering every request until a read does.
+    async fn reload_objects<R, F>(
+        &mut self,
+        rows: &impl StoredRows,
+        live: &Live,
+        rebuild: &R,
+    ) -> Reloaded
+    where
+        R: Fn(Config, StoredConfig, Arc<Served>) -> F,
+        F: Future<Output = Result<Served, Error>>,
+    {
+        let Some(Off {
+            config,
+            stored: StoredConfig::Unused(was),
+        }) = &self.off
+        else {
+            return Reloaded::Off;
+        };
+        let Some(now) = stored::objects_while_off(rows).await else {
+            return Reloaded::Unread;
+        };
+        if *was == Some(now) {
+            return Reloaded::Unchanged;
+        }
+        tracing::info!(
+            objects = objects(was.unwrap_or_default(), now).join(", "),
+            "the stored objects the proxy loads with store_model_in_db off changed"
+        );
+        let config = config.clone();
+        let stored = StoredConfig::Unused(Some(now));
+        match live
+            .swap(|current| rebuild(config.clone(), stored, current))
+            .await
+        {
+            Ok(_) => {
+                self.off = Some(Off::new(config, stored));
+                Reloaded::Swapped
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %Report::new(&error),
+                    "could not build the Rust app from the changed stored objects, so the gateway keeps serving the one it has"
                 );
                 Reloaded::Unbuilt
             }
@@ -732,11 +818,89 @@ mod tests {
         Ok(Served::new(state, Some(Arc::new(admit)), rust()))
     }
 
+    const OFF_FILE: &str = "model_list:\n  - model_name: file\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: file-key\ngeneral_settings:\n  master_key: gateway-key\n";
+
     fn document() -> Document {
+        document_of(FILE)
+    }
+
+    fn document_of(text: &str) -> Document {
         let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
-        file.write_all(FILE.as_bytes()).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
         Document::read(file.path()).unwrap()
     }
+
+    /// What the gateway serves once boot found `store_model_in_db` off and read `rows`, and the
+    /// reading the poller goes on from.
+    async fn booted_off(rows: &Rows) -> (Arc<Live>, Reading) {
+        let document = document_of(OFF_FILE);
+        let config = document.clone().resolve(secrets(&[])()).await.unwrap();
+        let (loaded, _) = load_stored_config(
+            document.clone(),
+            config,
+            &environment(&[]),
+            rows,
+            &Ok(None),
+            &secrets(&[]),
+        )
+        .await;
+        let state = AppState::build(&loaded.config, &Environment::default())
+            .await
+            .unwrap();
+        let admit = Admit::new(
+            &loaded.config,
+            &state,
+            loaded.stored,
+            crate::Companion::Python,
+        );
+        let live = Live::new(Served::new(state, Some(Arc::new(admit)), rust()));
+        let reading = Reading {
+            booted: document.clone(),
+            document,
+            key: None,
+            switched_on: false,
+            off: Some(Off::new(loaded.config, loaded.stored)),
+            secrets: Arc::new(secrets(&[])),
+            served: None,
+        };
+        (Arc::new(live), reading)
+    }
+
+    fn off_rows(objects: Result<StoredObjects, ()>) -> Rows {
+        Rows {
+            settings: Some(Vec::new()),
+            ui_settings: Ok(None),
+            objects,
+            ..Rows::default()
+        }
+    }
+
+    const GUARDED: StoredObjects = StoredObjects {
+        default_on_guardrails: true,
+        policy_attachments: false,
+        tool_policies: false,
+        cache_settings: false,
+        config_overrides: false,
+        anthropic_beta_headers_reload: false,
+        model_cost_map_reload: false,
+    };
+
+    const ATTACHED: StoredObjects = StoredObjects {
+        policy_attachments: true,
+        default_on_guardrails: false,
+        ..GUARDED
+    };
+
+    const TOOLS: StoredObjects = StoredObjects {
+        tool_policies: true,
+        default_on_guardrails: false,
+        ..GUARDED
+    };
+
+    const NONE: StoredObjects = StoredObjects {
+        default_on_guardrails: false,
+        ..GUARDED
+    };
 
     /// What the gateway serves once boot read `rows`, and the reading the poller goes on from.
     async fn booted(rows: &Rows) -> (Arc<Live>, Reading) {
@@ -766,7 +930,7 @@ mod tests {
             document,
             key: None,
             switched_on: true,
-            off: false,
+            off: None,
             secrets: Arc::new(secrets(&[])),
             served,
         };
@@ -1049,7 +1213,7 @@ mod tests {
         let first = reading.reload(&rows, &live, &rebuild).await;
         let second = reading.reload(&rows, &live, &rebuild).await;
 
-        assert_eq!((first, second), (Reloaded::Off, Reloaded::Off));
+        assert_eq!((first, second), (Reloaded::Off, Reloaded::Unchanged));
         assert_eq!(api_key(&live, "a"), None);
         assert_eq!(refused_for(&live, "file").await, None);
     }
@@ -1086,6 +1250,61 @@ mod tests {
             (first, second, over.as_deref()),
             (Reloaded::Off, Reloaded::Off, Some("ui_settings"))
         );
+    }
+
+    #[rstest]
+    #[case::a_guardrail_turned_on(Ok(NONE), Ok(GUARDED), Reloaded::Swapped, Some("settings"))]
+    #[case::a_policy_attached(Ok(NONE), Ok(ATTACHED), Reloaded::Swapped, Some("settings"))]
+    #[case::the_guardrail_turned_off(Ok(GUARDED), Ok(NONE), Reloaded::Swapped, None)]
+    #[case::the_same_objects(Ok(GUARDED), Ok(GUARDED), Reloaded::Unchanged, Some("settings"))]
+    #[case::a_tool_policy_the_proxy_does_not_load_while_off(
+        Ok(NONE),
+        Ok(TOOLS),
+        Reloaded::Swapped,
+        None
+    )]
+    #[case::a_read_after_boot_could_not_read_them(Err(()), Ok(NONE), Reloaded::Swapped, None)]
+    #[case::a_read_that_fails_keeps_python_answering(
+        Err(()),
+        Err(()),
+        Reloaded::Unread,
+        Some("settings")
+    )]
+    #[case::a_read_that_fails_keeps_the_guardrail(
+        Ok(GUARDED),
+        Err(()),
+        Reloaded::Unread,
+        Some("settings")
+    )]
+    #[tokio::test]
+    async fn with_store_model_in_db_off_a_read_follows_the_stored_guardrails_and_policies(
+        #[case] at_boot: Result<StoredObjects, ()>,
+        #[case] now: Result<StoredObjects, ()>,
+        #[case] reloaded: Reloaded,
+        #[case] refused: Option<&str>,
+    ) {
+        let (live, mut reading) = booted_off(&off_rows(at_boot)).await;
+
+        let read = reading.reload(&off_rows(now), &live, &rebuild).await;
+
+        assert_eq!(
+            (read, refused_for(&live, "file").await),
+            (reloaded, refused)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn with_store_model_in_db_off_a_read_serves_no_stored_model() {
+        let (live, mut reading) = booted_off(&off_rows(Ok(NONE))).await;
+        let rows = Rows {
+            objects: Ok(GUARDED),
+            ..serving(&[("a", "key-1")])
+        };
+
+        let read = reading.reload(&rows, &live, &rebuild).await;
+
+        assert_eq!((read, api_key(&live, "a")), (Reloaded::Swapped, None));
     }
 
     fn with_window(seconds: &str) -> Rows {

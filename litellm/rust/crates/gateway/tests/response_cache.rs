@@ -102,7 +102,7 @@ async fn sent_twice_to(
     let admit = Arc::new(Admit::new(
         &config,
         &state,
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         Companion::Python,
     ));
     let app = litellm_gateway::router(state, &config);

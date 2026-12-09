@@ -47,7 +47,7 @@ async fn standalone(config: &Config, request: Request<Body>) -> Response {
     let admit = Arc::new(Admit::new(
         config,
         &state,
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         litellm_gateway::Companion::Alone,
     ));
     match admit.admit(request).await {
@@ -492,7 +492,7 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
     let admit = Arc::new(Admit::new(
         &config,
         &state,
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         litellm_gateway::Companion::Python,
     ));
 

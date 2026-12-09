@@ -71,7 +71,7 @@ general_settings:
         let admit = Arc::new(Admit::new(
             &config,
             &state,
-            StoredConfig::Unused,
+            StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
             litellm_gateway::Companion::Python,
         ));
         Self {

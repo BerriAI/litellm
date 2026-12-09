@@ -20,7 +20,7 @@ use crate::{
         registration::{self, HostFact},
         s3_log,
     },
-    stored::holds,
+    stored::{holds, loaded_while_off},
 };
 
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
@@ -67,7 +67,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         StoredConfig::UiSettingsUnread => {
             return Some(Reason::new(Refused::DbConfigNotLoaded, UI_SETTINGS));
         }
-        StoredConfig::Unused | StoredConfig::Loaded(_) => {}
+        StoredConfig::Unused(_) | StoredConfig::Loaded(_) => {}
     }
     unhonored_settings(&admit.config, &admit.environment, admit.companion)
         .chain(stored_objects(admit))
@@ -76,19 +76,23 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         .map(|over| Reason::new(Refused::Settings, over))
 }
 
-/// Each kind of stored object the database holds that the proxy loads beside the stored config and
-/// the Rust app does not read, unless `general_settings.supported_db_objects` leaves it out.
+/// Each kind of stored object the database holds that the proxy loads and the Rust app does not
+/// read, unless `general_settings.supported_db_objects` leaves it out. With `store_model_in_db`
+/// off the proxy loads only its guardrails and policies, and when the gateway could not read
+/// which of those the database holds, each counts as held.
 fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
     let supported = SupportedDbObjects::of(&admit.config.general_settings);
-    let held = match admit.stored {
-        StoredConfig::Loaded(objects) => Some(objects),
-        StoredConfig::Unused | StoredConfig::Unread | StoredConfig::UiSettingsUnread => None,
+    let stored = admit.stored;
+    let held = move |object: DbObject| match stored {
+        StoredConfig::Loaded(objects) => holds(objects, object),
+        StoredConfig::Unused(objects) => {
+            loaded_while_off(object) && objects.is_none_or(|objects| holds(objects, object))
+        }
+        StoredConfig::Unread | StoredConfig::UiSettingsUnread => false,
     };
     <DbObject as strum::VariantArray>::VARIANTS
         .iter()
-        .filter(move |object| {
-            held.is_some_and(|objects| holds(objects, **object)) && supported.loads(**object)
-        })
+        .filter(move |object| held(**object) && supported.loads(**object))
         .map(|object| {
             format!(
                 "general_settings.supported_db_objects.{}",

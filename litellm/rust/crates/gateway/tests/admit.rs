@@ -58,7 +58,7 @@ struct Scenario {
     /// What boot read of the config the proxy stores in its database.
     #[serde(default)]
     stored: Stored,
-    /// Which other stored objects the database holds, when `stored` is `loaded`.
+    /// Which other stored objects the database holds, when `stored` is `loaded` or `unused`.
     #[serde(default)]
     held: Held,
     /// Whether the deployment's license is an enterprise one, which JWT authentication needs.
@@ -91,14 +91,17 @@ async fn jwks_url(jwks: Jwks) -> String {
     }
 }
 
-/// `unused` when `store_model_in_db` is off, `loaded` when the config holds what the database
-/// stores, `unread` when the database could not be read, and `ui_settings_unread` when it is off
-/// and the UI settings could not be read or layered in.
+/// `unused` when `store_model_in_db` is off, `unused_objects_unread` when it is off and which
+/// stored objects the database holds could not be read, `loaded` when the config holds what the
+/// database stores, `unread` when the database could not be read, and `ui_settings_unread` when it
+/// is off and the UI settings could not be read or layered in.
 #[derive(Clone, Copy, Default, Deserialize)]
 enum Stored {
     #[default]
     #[serde(rename = "unused")]
     Unused,
+    #[serde(rename = "unused_objects_unread")]
+    UnusedObjectsUnread,
     #[serde(rename = "loaded")]
     Loaded,
     #[serde(rename = "unread")]
@@ -145,7 +148,8 @@ impl From<Held> for StoredObjects {
 
 fn stored_config(stored: Stored, held: Held) -> StoredConfig {
     match stored {
-        Stored::Unused => StoredConfig::Unused,
+        Stored::Unused => StoredConfig::Unused(Some(held.into())),
+        Stored::UnusedObjectsUnread => StoredConfig::Unused(None),
         Stored::Loaded => StoredConfig::Loaded(held.into()),
         Stored::Unread => StoredConfig::Unread,
         Stored::UiSettingsUnread => StoredConfig::UiSettingsUnread,
@@ -342,6 +346,9 @@ impl Sent {
 #[case::store_prompts_off_beside_its_variable("store_prompts_off_beside_its_variable")]
 #[case::store_prompts_on("store_prompts_on")]
 #[case::store_model_in_db_objects("store_model_in_db_objects")]
+#[case::store_model_in_db_off_objects("store_model_in_db_off_objects")]
+#[case::store_model_in_db_off_objects_left_out("store_model_in_db_off_objects_left_out")]
+#[case::store_model_in_db_off_objects_unread("store_model_in_db_off_objects_unread")]
 #[case::store_model_in_db_nothing_held("store_model_in_db_nothing_held")]
 #[case::router_settings_by_group("router_settings_by_group")]
 #[case::groups_and_fallbacks("groups_and_fallbacks")]
@@ -532,7 +539,7 @@ general_settings:
     let admit = Arc::new(litellm_gateway::Admit::new(
         &config,
         &state,
-        StoredConfig::Unused,
+        StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         litellm_gateway::Companion::Python,
     ));
     let over = || {

@@ -268,7 +268,7 @@ async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>)
     let admit = Arc::new(litellm_gateway::Admit::new(
         &config,
         &state,
-        litellm_gateway::StoredConfig::Unused,
+        litellm_gateway::StoredConfig::Unused(Some(litellm_repositories::StoredObjects::default())),
         litellm_gateway::Companion::Python,
     ));
     let rust = middleware::global(
