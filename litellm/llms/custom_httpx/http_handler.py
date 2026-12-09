@@ -681,15 +681,20 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
 
 _REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
 _KEY_PARAMETER_VALUE: Final = re.compile(
-    rf"""((?<![\w-])key=(?:\\?["'])?)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+"""
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?:(?!(?P=quote))[^\n]){1,512}(?P=quote)|(?P<open>\\?["'])?[^&\s"'\\<>]+)"""
 )
 
 
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
+
+
 def decode_streamed_error_body(body: bytes) -> str:
-    return _KEY_PARAMETER_VALUE.sub(
-        lambda found: found.group(1) + _REDACTED_API_KEY,
-        body.decode("utf-8", errors="replace"),
-    )
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
