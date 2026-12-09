@@ -5,6 +5,7 @@ Backoff values carry litellm's random jitter (up to ``JITTER`` seconds), so slee
 inside ``[base, base + JITTER)`` rather than exactly.
 """
 
+import itertools
 from collections.abc import Callable, Mapping
 from typing import Final
 
@@ -14,7 +15,7 @@ import pytest
 import litellm
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, INITIAL_RETRY_DELAY, JITTER
 from litellm.exceptions import UnresolvablePreviousResponseError
-from litellm.litellm_core_utils.total_deadline import TotalTimeoutNotApplicable, total_deadline
+from litellm.litellm_core_utils.total_deadline import TotalTimeoutNotApplicable, sync_total_deadline, total_deadline
 from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
@@ -559,6 +560,21 @@ def test_a_sync_call_given_an_invalid_total_timeout_keyword_is_refused_before_th
 
     assert isinstance(refused, litellm.BadRequestError)
     assert "total_timeout" in str(refused)
+    assert host.calls_to("completion") == []
+
+
+def test_a_sync_call_whose_total_timeout_ran_out_before_its_first_attempt_times_out_without_calling_the_provider(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+    ticks: Final = itertools.chain([0.0], itertools.repeat(10.0))
+
+    with sync_total_deadline(5, clock=lambda: next(ticks)):
+        outcome: Final = attempt_sync(core)
+
+    assert isinstance(outcome, litellm.Timeout)
+    assert "total_timeout" in str(outcome)
     assert host.calls_to("completion") == []
 
 

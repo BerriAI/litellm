@@ -37,7 +37,7 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, UnknownPreviousResponseError
+from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -4202,7 +4202,14 @@ def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseEx
     deadline: Final = current_total_deadline()
     if deadline is None or deadline.allows_wait(seconds):
         return None
-    return driver.last_error
+    if driver.last_error is not None:
+        return driver.last_error
+    model: Final = driver.requested_model
+    return Timeout(
+        "the request used up its total_timeout before its first attempt",
+        model if isinstance(model, str) else None,
+        None,
+    )
 
 
 def _sleep_seconds(step: Mapping[str, object]) -> float:
@@ -5381,6 +5388,10 @@ class _Driver:
     @property
     def last_error(self) -> BaseException | None:
         return self._last_error
+
+    @property
+    def requested_model(self) -> object:
+        return self._request.get("model")
 
     @property
     def raises_stream_origin(self) -> bool:
