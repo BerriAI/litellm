@@ -844,25 +844,30 @@ def _convert_annotations_to_chat_format(
     )
 
 
+def _shift_provider_annotation(annotation: object, offset: int) -> object:
+    fields: Final = as_str_mapping(annotation)
+    if offset == 0 or fields is None:
+        return annotation
+    annotation_type: Final = fields.get("type")
+    position_keys: Final = (
+        ("index",)
+        if annotation_type in ("file_citation", "file_path")
+        else ("start_index", "end_index")
+        if annotation_type == "container_file_citation"
+        else ()
+    )
+    return {
+        key: value + offset if key in position_keys and isinstance(value, int) else value
+        for key, value in fields.items()
+    }
+
+
 def _shifted_provider_annotations(groups: Iterable[Sequence[object]], offsets: Iterable[int]) -> Iterator[object]:
-    for annotations, offset in zip(groups, offsets):
-        for annotation in annotations:
-            fields: Final = as_str_mapping(annotation)
-            if offset == 0 or fields is None:
-                yield annotation
-                continue
-            annotation_type: Final = fields.get("type")
-            position_keys: Final = (
-                ("index",)
-                if annotation_type in ("file_citation", "file_path")
-                else ("start_index", "end_index")
-                if annotation_type == "container_file_citation"
-                else ()
-            )
-            yield {
-                key: value + offset if key in position_keys and isinstance(value, int) else value
-                for key, value in fields.items()
-            }
+    return (
+        _shift_provider_annotation(annotation, offset)
+        for annotations, offset in zip(groups, offsets)
+        for annotation in annotations
+    )
 
 
 def _terminal_chat_annotations(
