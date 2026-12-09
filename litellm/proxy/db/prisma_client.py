@@ -212,6 +212,7 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
+_MEMORY_KEY_SCOPE_MIGRATION: Final = "20261102000000_scope_memory_keys_by_visibility"
 
 __all__ = (
     "IAMEndpoint",
@@ -1268,6 +1269,28 @@ class PrismaManager:
             )
 
     @staticmethod
+    def _apply_memory_key_scope_indexes() -> None:
+        """Create the partial unique indexes for `LiteLLM_MemoryTable.key` after `prisma db push`."""
+        from litellm_proxy_extras.prisma_toolchain import (
+            prisma_command_timeout,
+            run_prisma,
+        )
+
+        migration: Final = (
+            importlib.resources.files("litellm_proxy_extras")
+            / "migrations"
+            / _MEMORY_KEY_SCOPE_MIGRATION
+            / "migration.sql"
+        )
+        if not migration.is_file():
+            raise RuntimeError(f"Required memory key scope migration is missing: {migration}")
+        run_prisma(
+            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
+            timeout=prisma_command_timeout(),
+            env=os.environ.copy(),
+        )
+
+    @staticmethod
     def _raise_if_partitioned_spend_logs() -> None:
         """`prisma db push` rewrites a doc-partitioned LiteLLM_SpendLogs
         primary key back to ("request_id"), which Postgres rejects. Fail fast
@@ -1345,6 +1368,7 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+                    PrismaManager._apply_memory_key_scope_indexes()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:

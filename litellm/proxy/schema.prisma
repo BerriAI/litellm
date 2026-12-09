@@ -2026,16 +2026,16 @@ model LiteLLM_ClaudeCodePluginUpload {
 }
 
 
-// User/team-scoped memory store with a GLOBAL unique key.
+// User/team-scoped memory store.
 // `value` is a string (typically markdown/text meant for LLM context);
 // `metadata` is an optional JSON envelope for structured tags without schema changes.
-// Note: `key` is globally unique across all users/teams — callers should
-// namespace their keys (e.g. `user:123:notes`) if they need per-user isolation.
-// `user_id` / `team_id` stamp ownership for visibility filtering, but do NOT
-// participate in the unique constraint.
+// `key` uniqueness is enforced by migration-only partial indexes on each
+// non-null visibility scope (`key`, `user_id`) and (`key`, `team_id`), plus a
+// global-row index for rows with neither scope. Prisma cannot state partial
+// indexes, so the model leaves `key` unconstrained here.
 model LiteLLM_MemoryTable {
   memory_id   String   @id @default(uuid())
-  key         String   @unique
+  key         String
   value       String
   metadata    Json?
   user_id     String?
