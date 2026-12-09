@@ -101,6 +101,23 @@ pub(crate) fn libpq_url(original: &str, head: &str, query: &str, fragment: &str)
         .map_or_else(|| original.to_owned(), |options| options.to_string())
 }
 
+/// PgBouncer reads the CA at the path where its supervisor copies it.
+#[pyfunction]
+pub(crate) fn pgbouncer_tls_ini(
+    mode: &str,
+    cert: &str,
+    accept: &str,
+    runtime_ca: &str,
+) -> PyResult<String> {
+    litellm_db_resolve::pgbouncer::ConnectOptions::from_url_settings(mode, cert, accept)
+        .map(|options| {
+            options
+                .with_runtime_ca(std::path::Path::new(runtime_ca))
+                .to_string()
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);

@@ -1,0 +1,102 @@
+//! The upstream TLS settings written to PgBouncer's ini file.
+
+use std::{fmt, path::Path};
+
+use litellm_db::{ConnectOptions as PoolOptions, SslMode};
+use litellm_python_compat::repr::str_repr;
+
+use crate::tls::CaFile;
+
+#[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
+enum Mode {
+    #[strum(serialize = "disable")]
+    Disable,
+    #[strum(serialize = "allow")]
+    Allow,
+    #[strum(serialize = "prefer")]
+    Prefer,
+    #[strum(serialize = "require")]
+    Require,
+    #[strum(serialize = "verify-ca")]
+    VerifyCa,
+    #[strum(serialize = "verify-full")]
+    VerifyFull,
+}
+
+/// PgBouncer can only verify a server against a CA file.
+pub struct ConnectOptions {
+    mode: Mode,
+    ca_file: Option<CaFile>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error("unsupported sslmode {0} on DATABASE_URL")]
+    UnsupportedMode(String),
+    #[error(
+        "DATABASE_URL asks for a verified TLS connection but names no CA bundle; add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
+    )]
+    NoCaFile,
+    #[error("client certificates (sslidentity) are not supported with the in-container PgBouncer")]
+    ClientIdentity,
+}
+
+impl ConnectOptions {
+    fn new(mode: Mode, ca_file: Option<CaFile>) -> Result<Self, Refusal> {
+        if matches!(mode, Mode::VerifyCa | Mode::VerifyFull) && ca_file.is_none() {
+            return Err(Refusal::NoCaFile);
+        }
+        Ok(Self { mode, ca_file })
+    }
+
+    /// Preserve the ini that the Python planner writes for an operator URL.
+    pub fn from_url_settings(mode: &str, cert: &str, accept: &str) -> Result<Self, Refusal> {
+        let mode = mode
+            .parse()
+            .map_err(|_| Refusal::UnsupportedMode(str_repr(mode)))?;
+        let mode = match mode {
+            Mode::VerifyCa | Mode::VerifyFull => Mode::VerifyFull,
+            Mode::Require if accept == "strict" => Mode::VerifyFull,
+            other => other,
+        };
+        Self::new(mode, (!cert.is_empty()).then(|| CaFile(cert.into())))
+    }
+
+    pub fn ca_source(&self) -> Option<&Path> {
+        self.ca_file.as_ref().map(|file| file.0.as_path())
+    }
+
+    /// PgBouncer reads the runtime copy after dropping privileges.
+    pub fn with_runtime_ca(mut self, copy: &Path) -> Self {
+        self.ca_file = self.ca_file.map(|_| CaFile(copy.into()));
+        self
+    }
+}
+
+impl TryFrom<&PoolOptions> for ConnectOptions {
+    type Error = Refusal;
+
+    fn try_from(pool: &PoolOptions) -> Result<Self, Self::Error> {
+        if pool.ssl_client.is_some() {
+            return Err(Refusal::ClientIdentity);
+        }
+        let mode = match pool.ssl_mode {
+            SslMode::Disable => Mode::Disable,
+            SslMode::Prefer => Mode::Prefer,
+            SslMode::Require => Mode::Require,
+            SslMode::VerifyCa => Mode::VerifyCa,
+            SslMode::VerifyFull => Mode::VerifyFull,
+        };
+        Self::new(mode, pool.ssl_root_cert.clone().map(CaFile))
+    }
+}
+
+impl fmt::Display for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "server_tls_sslmode = {}", self.mode)?;
+        if let Some(ca) = self.ca_source() {
+            write!(f, "\nserver_tls_ca_file = {}", ca.display())?;
+        }
+        Ok(())
+    }
+}
