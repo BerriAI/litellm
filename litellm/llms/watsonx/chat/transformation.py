@@ -43,6 +43,7 @@ def _accepts_param(model: str, param: str) -> bool:
 
 
 _INTEGER_LOGIT_BIAS: Final = TypeAdapter(dict[str | int, StrictInt])
+_MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
 
 
 def _is_integer_logit_bias(logit_bias: object) -> bool:
@@ -121,7 +122,10 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             optional_params["tool_choice"] = _tool_choice
         return dict(
             _without_a_logit_bias_to_drop(
-                super().map_openai_params(non_default_params, optional_params, model, drop_params), drop_params
+                _MAPPED_PARAMS.validate_python(
+                    super().map_openai_params(non_default_params, optional_params, model, drop_params)
+                ),
+                drop_params,
             )
         )
 
