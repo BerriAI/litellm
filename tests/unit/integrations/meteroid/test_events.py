@@ -206,6 +206,13 @@ def test_an_sdk_call_names_its_customer_by_the_request_s_user():
     assert identities_of_call(sdk_call).end_user == identities_of_call(proxied_call).end_user == "acme"
 
 
+@pytest.mark.parametrize("padded", ["acme ", " acme", "acme\t"])
+def test_an_identity_with_surrounding_spaces_names_no_customer(padded: str):
+    team = replace(_NO_ONE, team_id=padded, team_alias="acme")
+
+    assert customer_of(team, ("team_id", "team_alias")) is None
+
+
 def test_by_default_a_team_is_billed_by_its_id_not_its_name():
     team = replace(_NO_ONE, team_id="team-7f3a", team_alias="acme")
 

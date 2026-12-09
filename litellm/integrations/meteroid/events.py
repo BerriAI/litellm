@@ -143,8 +143,13 @@ def _identity(identities: CustomerIdentities, source: CustomerSource) -> str | N
 
 def customer_of(identities: CustomerIdentities, sources: Sequence[CustomerSource]) -> str | None:
     """The first identity of ``sources`` the call carries, which is the Meteroid customer's alias."""
-    present: Final = (value.strip() for value in (_identity(identities, source) for source in sources) if value)
-    return next((value for value in present if value), None)
+    for source in sources:
+        value = _identity(identities, source)
+        if value is None or not value.strip():
+            continue
+        # Taken as written: trimmed, a team id "acme " would be billed to the customer "acme".
+        return value if value == value.strip() else None
+    return None
 
 
 def _count(value: int | None) -> int:
