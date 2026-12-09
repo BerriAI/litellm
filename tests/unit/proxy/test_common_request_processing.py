@@ -8063,7 +8063,11 @@ class TestCancelOnDisconnect:
             skip_pre_call_logic=True,
         )
 
-    async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "cancel_setting",
+        [{}, {"cancel_on_disconnect": "false"}, {"cancel_on_disconnect": "off"}, {"cancel_on_disconnect": "0"}],
+    )
+    async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch, cancel_setting):
         upstream_cancelled = asyncio.Event()
         model_response = litellm.ModelResponse()
 
@@ -8077,15 +8081,46 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings=cancel_setting,
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
+            process_in_python=True,
         )
 
         assert result is model_response
         assert not upstream_cancelled.is_set()
 
-    async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("cancel_on_disconnect", "keeps_reading"),
+        [(None, True), (False, True), ("false", True), (True, False), ("true", True)],
+    )
+    async def test_stream_retention_requires_an_explicit_boolean_to_disable(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object, keeps_reading: bool
+    ) -> None:
+        retained: Final = asyncio.Event()
+
+        class DrainableResponse(litellm.ModelResponse):
+            def outlive_consumer_until_settled(self) -> None:
+                retained.set()
+
+            async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+                return False
+
+        async def llm_call() -> DrainableResponse:
+            return DrainableResponse()
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings={"cancel_on_disconnect": cancel_on_disconnect},
+            llm_call=llm_call,
+            request=self._request([]),
+            process_in_python=True,
+        )
+
+        assert retained.is_set() is keeps_reading
+
+    @pytest.mark.parametrize("cancel_setting", [True, "true", "on", "1"])
+    async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch, cancel_setting):
         upstream_cancelled = asyncio.Event()
 
         async def llm_call():
@@ -8099,9 +8134,10 @@ class TestCancelOnDisconnect:
         with pytest.raises(HTTPException) as exc_info:
             await self._drive_base_process_llm_request(
                 monkeypatch,
-                general_settings={"cancel_on_disconnect": True},
+                general_settings={"cancel_on_disconnect": cancel_setting},
                 llm_call=llm_call,
                 request=self._request([{"type": "http.disconnect"}]),
+                process_in_python=True,
             )
 
         assert exc_info.value.status_code == 499

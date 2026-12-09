@@ -112,6 +112,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     independent_snapshot,
     is_expected_client_error,
+    lax_bool,
     map_finish_reason,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
@@ -4493,6 +4494,10 @@ class ProxyBaseLLMRequestProcessing:
             self.data["contents"] = contents
 
         try:
+            cancel_setting: Final = general_settings.get("cancel_on_disconnect")
+            cancel_on_disconnect: Final = (
+                lax_bool(cancel_setting) is True if isinstance(cancel_setting, str) else bool(cancel_setting)
+            )
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = await route_request(
@@ -4508,7 +4513,7 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        if general_settings.get("cancel_on_disconnect", False):
+                        if cancel_on_disconnect:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4525,7 +4530,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
+        reads_on: Final = read_stream_on_after_disconnect and cancel_setting is not True
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 

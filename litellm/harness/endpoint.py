@@ -177,7 +177,7 @@ class UsageTracker:
 
 
 def _as_int(value: object) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         return 0
     if isinstance(value, (int, float)):
         return int(value)

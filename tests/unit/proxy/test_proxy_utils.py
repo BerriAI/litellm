@@ -695,6 +695,7 @@ async def test_proxy_config_update_from_db():
     proxy_config = ProxyConfig()
 
     pc = AsyncMock()
+    pc.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
 
     test_config = {
         "litellm_settings": {

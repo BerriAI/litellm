@@ -8,6 +8,7 @@ import pytest
 
 import litellm
 from litellm.harness import endpoint as endpoint_module
+from litellm.harness.context import GatewayTarget
 from litellm.harness.endpoint import (
     ModelEndpoint,
     SSEUsageParser,
@@ -17,7 +18,6 @@ from litellm.harness.endpoint import (
     usage_mapping_of_body,
 )
 from litellm.harness.errors import HarnessInstallFailed
-from litellm.harness.context import GatewayTarget
 from litellm.harness.types import Harness, Usage
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
@@ -534,6 +534,11 @@ def test_usage_helpers() -> None:
     tracker.add(3, 4, 0.2)
     assert tracker.snapshot() == Usage(input_tokens=4, output_tokens=6, calls=2)
     assert tracker.cost == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("count", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
+def test_usage_keeps_finite_counts_when_one_count_is_unavailable(count: float) -> None:
+    assert usage_from_mapping({"input_tokens": count, "output_tokens": 3}) == (0, 3)
 
 
 def test_sse_usage_parser_counts_usage_past_a_data_line_nested_too_deep_to_decode() -> None:

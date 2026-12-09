@@ -184,8 +184,12 @@ async def layered(case):
             return None
         return SimpleNamespace(id="ui_settings", ui_settings=copy.deepcopy(rows["ui_settings"]))
 
-    ui_settings_client = SimpleNamespace(
-        db=SimpleNamespace(litellm_uisettings=SimpleNamespace(find_unique=find_unique))
+    async def find_config(where):
+        return await get_config_param(None, where["param_name"])
+
+    client = SimpleNamespace(
+        db=SimpleNamespace(litellm_uisettings=SimpleNamespace(find_unique=find_unique)),
+        writer_db=SimpleNamespace(litellm_config=SimpleNamespace(find_unique=find_config)),
     )
 
     proxy_server.get_config_param = get_config_param
@@ -195,8 +199,8 @@ async def layered(case):
     config._load_yaml_settings_stores(file)
     environment = dict(os.environ)
     try:
-        merged = await config._update_config_from_db(prisma_client=object(), config=file, store_model_in_db=True)
-        await sync_ui_settings_to_general_settings(ui_settings_client)
+        merged = await config._update_config_from_db(prisma_client=client, config=file, store_model_in_db=True)
+        await sync_ui_settings_to_general_settings(client)
         merged = config._config_with_resolved_settings(merged)
     finally:
         os.environ.clear()
