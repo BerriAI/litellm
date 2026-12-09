@@ -715,16 +715,29 @@ async def test_model_group_info_lists_a_key_alias_to_a_team_model_whose_public_n
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("target", "provider"), [("visible", "gemini"), ("model_name_team1_abc", "anthropic")])
-async def test_model_group_info_describes_a_key_alias_on_a_shared_public_name_by_the_alias_target(
-    shared_name_router: Router, target: str, provider: str
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize("listed_target", [[], ["visible"]])
+@pytest.mark.parametrize("alias_field", ["aliases", "router_settings"])
+@pytest.mark.parametrize(("team_id", "provider"), [(None, "openai"), ("team1", "anthropic")])
+async def test_model_group_info_describes_a_listed_shared_name_by_itself_when_the_key_aliases_it_elsewhere(
+    shared_name_router: Router,
+    models: list[str],
+    listed_target: list[str],
+    alias_field: str,
+    team_id: str | None,
+    provider: str,
 ) -> None:
-    caller: Final = UserAPIKeyAuth(
-        api_key="<API_KEY>",
-        user_id="u",
-        user_role=LitellmUserRoles.INTERNAL_USER,
-        models=["model_name_team1_abc", "shared", "visible"],
-        aliases={"shared": target},
+    aliases: Final = {"shared": "visible"}
+    caller: Final = UserAPIKeyAuth.model_validate(
+        {
+            "api_key": "<API_KEY>",
+            "user_id": "u",
+            "user_role": LitellmUserRoles.INTERNAL_USER,
+            "team_id": team_id,
+            "team_models": [*models, *listed_target] if team_id else [],
+            "models": [*models, *listed_target],
+            alias_field: aliases if alias_field == "aliases" else {"model_group_alias": aliases},
+        }
     )
 
     rows: Final = await _model_group_rows(caller)

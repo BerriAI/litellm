@@ -20105,17 +20105,18 @@ async def model_group_info(
     reaches_a_paused_group: Final = partial(
         _reaches_a_paused_group, registry=llm_router.registry(), team_id=effective_team_id, blocked_names=blocked_names
     )
+    describable_groups: Final = _describable_model_groups(
+        kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+    )
     reached_entries: Final = tuple(
         _entry_for_the_group_its_calls_reach(
-            entry, caller_aliases, listed_names, unpaused_names, reaches_a_paused_group
+            entry, caller_aliases, listed_names, describable_groups, unpaused_names, reaches_a_paused_group
         )
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
             TeamModelNameTranslator.public_name_entries(unpaused_names, internal_to_public),
             caller_aliases,
-            _describable_model_groups(
-                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
-            ),
+            describable_groups,
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
@@ -20157,6 +20158,7 @@ def _entry_for_the_group_its_calls_reach(
     entry: tuple[str, str],
     aliases: CallerAliases,
     listed_names: Container[str],
+    deployed: Container[str],
     unpaused_names: Container[str],
     reaches_a_paused_group: Callable[[str], bool],
 ) -> tuple[str, str] | None:
@@ -20165,7 +20167,7 @@ def _entry_for_the_group_its_calls_reach(
     if target == name:
         return (name, name)
     if name in listed_names:
-        return entry
+        return (name, name) if name in deployed else entry
     if reaches_a_paused_group(target):
         return None
     return (name, target) if target in unpaused_names else entry
