@@ -1358,7 +1358,7 @@ _EXTRA_SECRET_GENERAL_SETTINGS_FIELDS: Final = frozenset(
 def _worker_config_or_bucket_object_key() -> str | bool | None:
     worker_config: Final = get_secret("WORKER_CONFIG")
     if worker_config is None and os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None:
-        return os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "")
+        return os.path.basename(os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY", ""))
     return worker_config
 
 

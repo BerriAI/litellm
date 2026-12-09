@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import types
@@ -1948,8 +1949,13 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_config", [None, "s3"])
 async def test_proxy_startup_loads_models_from_config_bucket(
-    monkeypatch: pytest.MonkeyPatch, worker_config: str | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_config: str | None
 ) -> None:
+    shutil.copy(
+        Path(proxy_server_module.__file__).parent / "example_config_yaml" / "custom_guardrail.py",
+        tmp_path / "bucket_only_guardrail.py",
+    )
+    monkeypatch.chdir(tmp_path)
     s3_client: Final = MagicMock()
     s3_client.get_object.return_value = {
         "Body": MagicMock(
@@ -1963,7 +1969,7 @@ async def test_proxy_startup_loads_models_from_config_bucket(
                             {
                                 "guardrail_name": "bucket-only-guardrail",
                                 "litellm_params": {
-                                    "guardrail": "litellm.proxy.example_config_yaml.custom_guardrail.myCustomGuardrail",
+                                    "guardrail": "bucket_only_guardrail.myCustomGuardrail",
                                     "mode": "pre_call",
                                 },
                             }
@@ -1979,7 +1985,7 @@ async def test_proxy_startup_loads_models_from_config_bucket(
     else:
         monkeypatch.setenv("WORKER_CONFIG", worker_config)
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
-    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
     monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
     monkeypatch.setattr(proxy_server_module, "llm_router", None)
     monkeypatch.setattr(proxy_server_module, "scheduler", None)
@@ -1993,7 +1999,7 @@ async def test_proxy_startup_loads_models_from_config_bucket(
             assert router is not None
             assert list(router.registry().names()) == ["bucket-only-model"]
 
-    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="config.yaml")
+    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="prod/config.yaml")
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
