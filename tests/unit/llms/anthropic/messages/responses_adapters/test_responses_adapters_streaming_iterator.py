@@ -1548,8 +1548,10 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
     await _read_until_blocks_close(sse, 1)
 
     partial: Final = sse.partial_response_on_disconnect()
+    left_before_provider_output: Final = sse.relayed_no_provider_output
     await sse.aclose()
 
+    assert left_before_provider_output is False, "relayed thinking is provider output the proxy must settle"
     assert partial is not None, "thinking relayed from a whole reasoning item must still be billed"
     assert partial.response.usage.output_tokens == litellm.token_counter(
         model="gpt-5.4-nano", text="Weighing which fox story fits best."

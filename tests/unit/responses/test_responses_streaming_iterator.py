@@ -661,6 +661,7 @@ def test_partial_response_on_disconnect_bills_a_stream_that_relayed_only_reasoni
     assert usage.input_tokens == litellm.token_counter(
         model="gpt-5.4-nano", messages=[{"role": "user", "content": "tell me a story"}]
     )
+    assert iterator.relayed_no_billable_output is False, "relayed reasoning is output the proxy must settle"
 
 
 def test_partial_response_on_disconnect_never_fetches_image_dimensions_for_a_reasoning_only_stream() -> None:
