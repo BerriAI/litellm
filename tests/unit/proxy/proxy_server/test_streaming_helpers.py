@@ -1336,6 +1336,55 @@ async def test_a_refused_chat_stream_keeps_its_raw_provider_request_out_of_the_f
     assert _CUSTOM_AUTH_VALUE not in json.dumps(raw_request_snapshots, default=str)
 
 
+class _TurnsRawRequestLoggingOffMidStream(CustomLogger):
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        super().__init__()
+        self.monkeypatch: Final = monkeypatch
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        self.monkeypatch.setattr(litellm, "log_raw_request_response", False)
+        async for chunk in response:
+            yield chunk
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_logs_no_raw_request_once_raw_request_logging_is_turned_off_mid_stream(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    failure_inputs: Final = _FailureCallbackInputs()
+    logged: Final = _LoggedEvents()
+    deployment: Final = {
+        **_CHAT_API_DEPLOYMENT,
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "extra_headers": {"x-custom-auth": _CUSTOM_AUTH_VALUE},
+    }
+
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(deployment),
+        [
+            _TurnsRawRequestLoggingOffMidStream(monkeypatch),
+            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+            failure_inputs,
+        ],
+        logged,
+    )
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    _ = await _logged_spend_rows(logged, database)
+
+    (refusal,) = failure_inputs.inputs
+    logged_metadata: Final = cast(Mapping[str, object], refusal["litellm_params"])["metadata"]
+    assert respx_mock.calls.last.request.headers["x-custom-auth"] == _CUSTOM_AUTH_VALUE
+    assert "raw_request_typed_dict" not in refusal
+    assert "raw_request" not in cast(Mapping[str, object], logged_metadata)
+
+
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.asyncio
 async def test_a_refused_chat_stream_logs_the_raw_request_of_no_provider_call_to_its_failure_callbacks(
