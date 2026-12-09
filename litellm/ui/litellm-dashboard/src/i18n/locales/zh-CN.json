@@ -22264,6 +22264,8 @@
     "preferenceSaveFailed": "无法保存你的 Lens 偏好。",
     "excludedByAdmin": "已被管理员排除",
     "allowSelfOptOut": "允许用户退出 Lens 数据收集",
+    "allowSelfOptOutDescription": "在每位用户的账户菜单中显示 Lens 退出开关。关闭此设置不会清除现有的退出偏好。",
+    "settingsTab": "Lens 设置",
     "exclusionsTitle": "Lens 数据收集排除列表",
     "exclusionsDescription": "停止通过网关收集分配给这些用户的所有密钥的新数据并发送给 Lens。移除排除项不会更改用户自己的选择。",
     "userId": "用户 ID",
