@@ -1873,15 +1873,17 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 llm_model_list,
                 general_settings,
             ) = await proxy_config.load_config(router=llm_router, config_file_path=env_config_yaml)
+    elif os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None and not isinstance(worker_config, dict):
+        (
+            llm_router,
+            llm_model_list,
+            general_settings,
+        ) = await proxy_config.load_config(router=llm_router, config_file_path=worker_config or "")
     elif worker_config is not None:
         if (
-            (
-                isinstance(worker_config, str)
-                and os.path.isfile(worker_config)
-                and proxy_config.is_yaml(config_file_path=worker_config)
-            )
-            or os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None
-            and isinstance(worker_config, str)
+            isinstance(worker_config, str)
+            and os.path.isfile(worker_config)
+            and proxy_config.is_yaml(config_file_path=worker_config)
         ):
             (
                 llm_router,

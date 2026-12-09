@@ -1945,6 +1945,38 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         assert master_key == test_resolved_key
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_config", [None, "s3"])
+async def test_proxy_startup_loads_models_from_config_bucket(
+    monkeypatch: pytest.MonkeyPatch, worker_config: str | None
+) -> None:
+    from litellm.proxy.common_utils import load_config_utils
+
+    bucket_config: Final = {
+        "model_list": [{"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}]
+    }
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    if worker_config is None:
+        monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_CONFIG", worker_config)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setattr(
+        load_config_utils,
+        "s3_object_reader",
+        lambda bucket_name: lambda object_key: bucket_config if object_key == "config.yaml" else None,
+    )
+
+    async with proxy_server_module.proxy_startup_event(FastAPI()):
+        router: Final = proxy_server_module.llm_router
+        assert router is not None
+        assert list(router.registry().names()) == ["bucket-only-model"]
+
+
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
     import yaml
 
