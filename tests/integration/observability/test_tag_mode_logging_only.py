@@ -56,13 +56,13 @@ def _provider(request: Request) -> Reply:
     )
 
 
-def _word_filter(name: str, mode: JsonValue) -> dict[str, JsonValue]:
+def _word_filter(name: str, mode: JsonValue, *, default_on: bool = True) -> dict[str, JsonValue]:
     return {
         "guardrail_name": name,
         "litellm_params": {
             "guardrail": "litellm_content_filter",
             "mode": mode,
-            "default_on": True,
+            "default_on": default_on,
             "blocked_words": [{"keyword": FORBIDDEN_WORD, "action": "BLOCK"}],
         },
     }
@@ -82,7 +82,7 @@ def _rig_config(root: Path) -> Path:
         },
         "guardrails": [
             _word_filter(ALWAYS_OBSERVES, "logging_only"),
-            _word_filter(OBSERVES_ITS_TAG, {"tags": {OBSERVE_TAG: "logging_only"}}),
+            _word_filter(OBSERVES_ITS_TAG, {"tags": {OBSERVE_TAG: "logging_only"}}, default_on=False),
             _word_filter(
                 ENFORCES_ITS_TAG_ELSE_OBSERVES, {"tags": {ENFORCE_TAG: "pre_call"}, "default": "logging_only"}
             ),
@@ -231,15 +231,15 @@ def test_untagged_request_gets_the_default_mode_and_skips_a_guardrail_with_no_de
     }
 
 
-def test_tag_mapped_to_pre_call_keeps_the_default_logging_scan_off_its_request(rig: Rig) -> None:
+def test_tag_mapped_to_pre_call_does_not_remove_the_default_logging_scan(rig: Rig) -> None:
     response_id: Final = _chat(rig, _prompt("nothing forbidden"), {"x-litellm-tags": ENFORCE_TAG})
 
     assert _scan_statuses(_spend_row(response_id)) == {
         ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
-        ENFORCES_ITS_TAG_ELSE_OBSERVES: ("success",),
+        ENFORCES_ITS_TAG_ELSE_OBSERVES: ("success", "success", "success"),
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
-    }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should record its one pre_call check and no logging scan"
+    }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should record its pre_call check and the default's two logging scans"
 
 
 def test_baggage_mapped_tag_the_caller_did_not_send_selects_no_logging_mode(rig: Rig) -> None:

@@ -18,6 +18,8 @@ class EnterpriseCustomGuardrailHelper:
         Logic:
         - If a request tag matches a Mode tag key, only run if event_type matches
           the tag's value (the mode for that tag).
+        - A logging_only event the matched tag's mode does not list falls back to
+          default mode(s), so a tag never removes the default logging scan.
         - If no request tag matches, fall back to default mode(s).
         """
         from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
@@ -72,7 +74,9 @@ class EnterpriseCustomGuardrailHelper:
                     matched_mode = event_hook.tags[tag]
                     break
 
-        if matched_mode is not None:
+        tag_modes: Final = matched_mode if isinstance(matched_mode, list) else [matched_mode]
+        tag_decides: Final = event_type is not GuardrailEventHooks.logging_only or event_type.value in tag_modes
+        if matched_mode is not None and tag_decides:
             # Tag matched: only run if event_type matches the tag's mode value(s)
             if event_type is not None:
                 if isinstance(matched_mode, list):
@@ -80,7 +84,7 @@ class EnterpriseCustomGuardrailHelper:
                 return event_type.value == matched_mode
             return True
 
-        # No tag matched: fall back to default mode(s)
+        # No tag decided: fall back to default mode(s)
         if event_hook.default is not None:
             if event_type is not None:
                 default_list = (
