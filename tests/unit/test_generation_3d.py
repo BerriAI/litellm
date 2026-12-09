@@ -40,6 +40,7 @@ from litellm.types.generation_3d import (
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 _MODEL: Final = "doubao-seed3d-2-0-260328"
+_HITEM3D: Final = "hitem3d-2-0-251223"
 _HYPER3D: Final = "hyper3d-gen2-260112"
 _IMAGE: Final = "https://example.com/product.png"
 _TASKS_URL: Final = "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks"
@@ -98,6 +99,170 @@ async def test_create_forwards_unified_options(
         "error": None,
         "usage": None,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "host", "output_format", "detail", "options", "command"),
+    [
+        (
+            "volcengine",
+            "ark.cn-beijing.volces.com",
+            "glb",
+            "low",
+            {},
+            "--resolution 1536 --request_type 3 --ff 2 --face 100000",
+        ),
+        (
+            "volcengine",
+            "ark.cn-beijing.volces.com",
+            "obj",
+            "medium",
+            {"request_type": 1},
+            "--resolution 1536 --request_type 1 --ff 1 --face 500000",
+        ),
+        (
+            "byteplus",
+            "ark.ap-southeast.bytepluses.com",
+            "stl",
+            "high",
+            {"resolution": "1536pro", "request_type": 1},
+            "--resolution 1536pro --request_type 1 --ff 3 --face 1000000",
+        ),
+        (
+            "byteplus",
+            "ark.ap-southeast.bytepluses.com",
+            "fbx",
+            "low",
+            {"resolution": "1536pro", "face": 2_000_000},
+            "--resolution 1536pro --request_type 3 --ff 4 --face 2000000",
+        ),
+        (
+            "volcengine",
+            "ark.cn-beijing.volces.com",
+            "usdz",
+            "high",
+            {"resolution": 1536, "face": 100_000},
+            "--resolution 1536 --request_type 3 --ff 5 --face 100000",
+        ),
+    ],
+)
+async def test_hitem3d_create_sends_unified_options_as_a_text_command(
+    provider: str, host: str, output_format: OutputFormat3D, detail: Detail3D, options: dict[str, object], command: str
+) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"https://{host}/api/v3/contents/generations/tasks"
+        assert json.loads(request.content) == {
+            "model": _HITEM3D,
+            "content": [{"type": "text", "text": command}, {"type": "image_url", "image_url": {"url": _IMAGE}}],
+            "callback_url": "https://example.com/hook",
+        }
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"{provider}/{_HITEM3D}",
+            image=_IMAGE,
+            output_format=output_format,
+            detail=detail,
+            client=client,
+            api_key="<API_KEY>",
+            callback_url="https://example.com/hook",
+            **options,
+        )
+    decoded: Final = Generation3DId.decode(result.id)
+    assert (decoded.upstream_id, decoded.provider, decoded.model, decoded.output_format, result.status) == (
+        "task-1",
+        provider,
+        _HITEM3D,
+        output_format,
+        "queued",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"output_format": "usd"}, "output_format"),
+        ({"prompt": "a lamp"}, "text prompt"),
+        ({"image": "data:image/png;base64,AA=="}, "image URL"),
+        ({"face": 99_999}, "face 100000 to 2000000"),
+        ({"face": 2_000_001}, "face 100000 to 2000000"),
+        ({"face": "100000 --ff 1"}, "face 100000 to 2000000"),
+        ({"resolution": "2048"}, "resolution 1536 or 1536pro"),
+        ({"resolution": "1536 --face 1"}, "resolution 1536 or 1536pro"),
+        ({"resolution": ["1536 --face 1"]}, "resolution 1536 or 1536pro"),
+        ({"resolution": {"value": "1536 --face 1"}}, "resolution 1536 or 1536pro"),
+        ({"request_type": [1, "--ff 1"]}, "request_type 1 or 3"),
+        ({"face": ["100000 --ff 1"]}, "face 100000 to 2000000"),
+        ({"request_type": 2}, "request_type 1 or 3"),
+        ({"ff": 1}, "unified 3D fields"),
+        ({"fileformat": 1}, "unified 3D fields"),
+        ({"content": []}, "unified 3D fields"),
+        ({"multi_images_bit": "1010"}, "unified 3D fields"),
+    ],
+)
+async def test_hitem3d_rejects_options_it_cannot_send_before_credentials(
+    options: dict[str, object], message: str
+) -> None:
+    with pytest.raises(BadRequestError, match=message):
+        await litellm.acreate_3d_generation(f"volcengine/{_HITEM3D}", **{"image": _IMAGE, **options})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "row", "hitem3d_commands"),
+    [
+        ("future-3d-model", {"provider_specific_entry": {"ark_3d_hitem3d_commands": 1}}, True),
+        ("hitem3d-renamed", {"mode": "3d_generation"}, False),
+        ("hitem3d-unmapped", None, True),
+        ("seed3d-unmapped", None, False),
+    ],
+    ids=["flagged_row", "unflagged_row_ignores_name", "unmapped_hitem3d_name", "unmapped_other_name"],
+)
+async def test_cost_map_flag_selects_the_hitem3d_request_before_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, row: dict[str, object] | None, hitem3d_commands: bool
+) -> None:
+    if row is not None:
+        monkeypatch.setitem(litellm.model_cost, f"volcengine/{model}", row)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        text: Final = "".join(part.get("text", "") for part in json.loads(request.content)["content"])
+        assert ("--request_type" in text) is hitem3d_commands
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"volcengine/{model}", image=_IMAGE, client=client, api_key="<API_KEY>"
+        )
+
+    assert result.status == "queued"
+
+
+def test_hitem3d_tiers_are_priced_from_the_tokens_ark_reports() -> None:
+    def cost(provider: str, tokens: int) -> float | None:
+        return generation_3d_cost(
+            Generation3D(
+                id=_job(),
+                model=f"{provider}/{_HITEM3D}",
+                status="completed",
+                output_format="glb",
+                created_at=100,
+                usage=Generation3DUsage(completion_tokens=tokens, total_tokens=tokens),
+            ),
+            "aget_3d_generation",
+        )
+
+    # Tier tokens and prices from https://ark.volcengine.com/region:cn-beijing/docs/model-pricing (2026-12-08).
+    # The cost map converts CNY at 7.0 per USD, as its other volcengine rows do.
+    assert [cost("volcengine", tokens) for tokens in (72_500, 126_875, 108_750, 163_125)] == pytest.approx(
+        [5.80 / 7, 10.15 / 7, 8.70 / 7, 13.05 / 7]
+    )
+    # Tier tokens and prices from https://docs.byteplus.com/en/docs/modelark/model-pricing (2026-12-08).
+    assert [cost("byteplus", tokens) for tokens in (40_000, 70_000, 60_000, 90_000)] == pytest.approx(
+        [0.80, 1.40, 1.20, 1.80]
+    )
 
 
 @pytest.mark.asyncio
@@ -290,7 +455,7 @@ async def test_poll_normalizes_status_and_preserves_usage(upstream_status: str, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "options",
-    [{"detail": "extreme"}, {"output_format": "stl"}, {"prompt": "a lamp"}],
+    [{"detail": "extreme"}, {"output_format": "ply"}, {"output_format": "stl"}, {"prompt": "a lamp"}],
 )
 async def test_unsupported_options_fail_before_credentials(options: dict[str, str]) -> None:
     with pytest.raises(BadRequestError, match=r"output_format|text prompt"):

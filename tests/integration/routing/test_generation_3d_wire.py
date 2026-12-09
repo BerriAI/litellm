@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Final
 from urllib.parse import quote
 
@@ -7,37 +8,49 @@ from integration._support.wire import Reply, Request, wire_server
 
 _ROUTE: Final = "/v1/3d/generations"
 _TASK_PATH: Final = "/api/v3/contents/generations/tasks"
-_MODEL: Final = "doubao-seed3d-2-0-260328"
+_SEED3D: Final = "doubao-seed3d-2-0-260328"
+_HITEM3D: Final = "hitem3d-2-0-251223"
 _HYPER3D: Final = "hyper3d-gen2-260112"
 _IMAGE: Final = "https://example.com/product.png"
+_IMAGE_CONTENT: Final = {"type": "image_url", "image_url": {"url": _IMAGE}}
+_UPSTREAM_BODIES: Final = {
+    _SEED3D: {"model": _SEED3D, "content": [_IMAGE_CONTENT], "file_format": "obj", "subdivision_level": "high"},
+    _HITEM3D: {
+        "model": _HITEM3D,
+        "content": [
+            {"type": "text", "text": "--resolution 1536pro --request_type 1 --ff 1 --face 1000000"},
+            _IMAGE_CONTENT,
+        ],
+    },
+}
+_EXTRA_BODIES: Final = {_SEED3D: None, _HITEM3D: {"resolution": "1536pro", "request_type": 1}}
 
 
-def _ark(request: Request) -> Reply:
-    match request.method:
-        case "POST":
-            assert request.target == _TASK_PATH
-            assert JSON_OBJECT.validate_json(request.body) == {
-                "model": _MODEL,
-                "content": [{"type": "image_url", "image_url": {"url": _IMAGE}}],
-                "file_format": "obj",
-                "subdivision_level": "high",
-            }
-            return Reply(body=b'{"id":"task-3d"}')
-        case "GET":
-            assert request.target == f"{_TASK_PATH}/task-3d"
-            return Reply(body=b'{"id":"task-3d","status":"queued","created_at":100}')
-        case "DELETE":
-            assert request.target == f"{_TASK_PATH}/task-3d"
-            return Reply(status=204, body=b"")
-        case _:
-            return Reply(status=405)
+def _ark(model: str) -> Callable[[Request], Reply]:
+    def handle(request: Request) -> Reply:
+        match request.method:
+            case "POST":
+                assert request.target == _TASK_PATH
+                assert JSON_OBJECT.validate_json(request.body) == _UPSTREAM_BODIES[model]
+                return Reply(body=b'{"id":"task-3d"}')
+            case "GET":
+                assert request.target == f"{_TASK_PATH}/task-3d"
+                return Reply(body=b'{"id":"task-3d","status":"queued","created_at":100}')
+            case "DELETE":
+                assert request.target == f"{_TASK_PATH}/task-3d"
+                return Reply(status=204, body=b"")
+            case _:
+                return Reply(status=405)
+
+    return handle
 
 
+@pytest.mark.parametrize("model_id", [_SEED3D, _HITEM3D])
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
-def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) -> None:
-    with gateway_from_environment() as gateway, gateway.scenario() as scenario, wire_server(_ark) as wire:
+def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str, model_id: str) -> None:
+    with gateway_from_environment() as gateway, gateway.scenario() as scenario, wire_server(_ark(model_id)) as wire:
         reserved: Final = scenario.model(
-            model=f"{provider}/{_MODEL}",
+            model=f"{provider}/{model_id}",
             api_base=f"{wire.url}/reserved",
             output_cost_per_token=0.003,
             model_info={
@@ -48,13 +61,19 @@ def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) 
             },
         )
         model: Final = scenario.model(
-            name=reserved, model=f"{provider}/{_MODEL}", api_base=f"{wire.url}/api/v3", output_cost_per_token=0.003
+            name=reserved, model=f"{provider}/{model_id}", api_base=f"{wire.url}/api/v3", output_cost_per_token=0.003
         )
         owner: Final = scenario.key(models=[model])
         other_key: Final = scenario.key(models=[model])
         created: Final = gateway.post(
             _ROUTE,
-            {"model": model, "image": _IMAGE, "output_format": "obj", "detail": "high"},
+            {
+                "model": model,
+                "image": _IMAGE,
+                "output_format": "obj",
+                "detail": "high",
+                "extra_body": _EXTRA_BODIES[model_id],
+            },
             key=owner,
         )
         task: Final = f"{_ROUTE}/{quote(string_value(created['id']), safe='')}"

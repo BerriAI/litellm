@@ -8,11 +8,12 @@ from json import dumps
 from tempfile import TemporaryFile
 from threading import BoundedSemaphore, Event
 from time import time
-from typing import BinaryIO, Final, Literal
+from types import MappingProxyType
+from typing import Annotated, BinaryIO, Final, Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.exceptions import APIError, BadRequestError
@@ -32,6 +33,7 @@ _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
 _TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
+_HITEM3D_COMMANDS_FLAG: Final = "ark_3d_hitem3d_commands"
 _FLAGS: Final = TypeAdapter(Mapping[str, object])
 _IMAGE_PREFIXES: Final = ("https://", "data:image/")
 _IMAGE_PROBLEM: Final = "Pass the image as an https URL or an image data URL"
@@ -49,9 +51,21 @@ _HYPER3D_COMMANDS: Final = frozenset(
         "hd_texture",
     }
 )
+_HITEM3D_FORMAT_CODES: Final = MappingProxyType({"obj": 1, "glb": 2, "stl": 3, "fbx": 4, "usdz": 5})
+_HITEM3D_FACES: Final = MappingProxyType({"low": 100_000, "medium": 500_000, "high": 1_000_000})
+_HITEM3D_COMMAND_FIELDS: Final = frozenset({"resolution", "request_type", "face"})
+_HITEM3D_RESERVED_FIELDS: Final = frozenset({"model", "content", "fileformat", "ff", "multi_images_bit"})
 _MAX_CONCURRENT_DOWNLOADS: Final = 4
 _downloads: Final = BoundedSemaphore(_MAX_CONCURRENT_DOWNLOADS)
 _extractors: Final = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="3d-extract")
+
+
+class _Hitem3DCommand(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    resolution: Annotated[Literal["1536", "1536pro"], BeforeValidator(str)] = "1536"
+    request_type: Literal[1, 3] = 3
+    face: int | None = Field(default=None, ge=100_000, le=2_000_000, strict=True)
 
 
 class _Created(BaseModel):
@@ -95,12 +109,12 @@ def _status(task: _Task) -> Status3D:
             return "failed"
 
 
-def _takes_text_commands(provider: str, model: str) -> bool:
+def _flagged(provider: str, model: str, flag: str, name_prefix: str) -> bool:
     row: Final = raw_cost_map_entry(f"{provider}/{model}")
     if row is None:
-        return model.startswith("hyper3d-")
+        return model.startswith(name_prefix)
     try:
-        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(_TEXT_COMMANDS_FLAG) == 1
+        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(flag) == 1
     except ValidationError:
         return False
 
@@ -172,6 +186,50 @@ def _hyper3d_payload(
     }
 
 
+def _hitem3d_payload(
+    model: str,
+    image: str | None,
+    prompt: str | None,
+    output_format: OutputFormat3D,
+    detail: Detail3D,
+    options: Mapping[str, object],
+) -> Mapping[str, object] | str:
+    if not image or not image.startswith("https://"):
+        return "Hitem3D requires an image URL"
+    if prompt is not None:
+        return "Hitem3D does not accept a text prompt"
+    format_code: Final = _HITEM3D_FORMAT_CODES.get(output_format)
+    if format_code is None:
+        return "Hitem3D supports output_format glb, obj, stl, fbx, or usdz"
+    if options.keys() & _HITEM3D_RESERVED_FIELDS:
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
+    try:
+        command: Final = _Hitem3DCommand.model_validate(
+            {key: value for key, value in options.items() if key in _HITEM3D_COMMAND_FIELDS}
+        )
+    except ValidationError:
+        return "Hitem3D accepts resolution 1536 or 1536pro, request_type 1 or 3, and face 100000 to 2000000"
+    face: Final = command.face if command.face is not None else _HITEM3D_FACES[detail]
+    text: Final = (
+        f"--resolution {command.resolution} --request_type {command.request_type} --ff {format_code} --face {face}"
+    )
+    return {
+        **{key: value for key, value in options.items() if key not in _HITEM3D_COMMAND_FIELDS},
+        "model": model,
+        "content": ({"type": "text", "text": text}, *_image_content(image)),
+    }
+
+
+def _payload_builder(
+    provider: str, model: str
+) -> Callable[
+    [str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object] | str
+]:
+    if _flagged(provider, model, _HITEM3D_COMMANDS_FLAG, "hitem3d-"):
+        return _hitem3d_payload
+    return _hyper3d_payload if _flagged(provider, model, _TEXT_COMMANDS_FLAG, "hyper3d-") else _seed3d_payload
+
+
 @dataclass(frozen=True, slots=True)
 class Ark3DConfig:
     provider: Provider3D
@@ -231,7 +289,7 @@ class Ark3DConfig:
         detail: Detail3D,
         provider_options: Mapping[str, object],
     ) -> Mapping[str, object]:
-        build: Final = _hyper3d_payload if _takes_text_commands(self.provider, model) else _seed3d_payload
+        build: Final = _payload_builder(self.provider, model)
         built: Final = build(model, image, prompt, output_format, detail, provider_options)
         if isinstance(built, str):
             raise self.bad_request(model, built)
