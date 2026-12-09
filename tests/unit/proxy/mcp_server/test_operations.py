@@ -2512,6 +2512,66 @@ async def test_local_call_cannot_borrow_another_servers_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_refusal", "expected_status", "expected_detail"),
+    [
+        (
+            401,
+            401,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 401)",
+        ),
+        (
+            403,
+            403,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 403)",
+        ),
+        (None, 404, "Tool 'get_order' not found"),
+    ],
+)
+async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorization_not_a_missing_tool(
+    monkeypatch: pytest.MonkeyPatch, upstream_refusal: int | None, expected_status: int, expected_detail: str
+) -> None:
+    from datetime import datetime
+
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    manager: Final = MCPServerManager()
+    orders: Final = MCPServer(server_id="id-orders", name="orders", server_name="orders", transport=MCPTransport.http)
+    peer: Final = MCPServer(server_id="id-peer", name="peer", server_name="peer", transport=MCPTransport.http)
+    manager.config_mcp_servers = {server.server_id: server for server in (orders, peer)}
+    upstream: Final = AsyncMock(
+        return_value=[],
+        side_effect=None
+        if upstream_refusal is None
+        else MCPUpstreamAuthError(status_code=upstream_refusal, www_authenticate=None, server_name=orders.name),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[orders.server_id, peer.server_id]))
+    monkeypatch.setattr(manager, "get_tools_from_server", upstream)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await operations._execute_mcp_tool(
+                name="orders-get_order",
+                arguments={},
+                allowed_mcp_servers=[orders, peer],
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=UserAPIKeyAuth(api_key="sk-aggregate"),
+            )
+
+    assert (refused.value.status_code, refused.value.detail) == (expected_status, expected_detail)
+    assert upstream.await_args.kwargs["server"].server_id == orders.server_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_owned", [False, True])
 @pytest.mark.parametrize("requested_server", [False, True])
 async def test_local_call_preserves_matching_and_legacy_handlers(
