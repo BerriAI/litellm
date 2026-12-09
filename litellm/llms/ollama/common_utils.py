@@ -21,6 +21,9 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_SERVER_REPORTED_FIELDS: Final = frozenset(
+    {"max_tokens", "max_input_tokens", "max_output_tokens", "supports_function_calling"}
+)
 
 
 class _JsonLookup(Protocol):
@@ -222,8 +225,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _cost_map_rows(model: str) -> tuple[tuple[str, Mapping[str, object] | None], ...]:
-        from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key
+    def _cost_map_keys(model: str) -> tuple[str, ...]:
+        from litellm.utils import get_model_cost_key
 
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
         potential_model_names: Final = (
@@ -232,23 +235,34 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "ollama/" + stripped_model,
             "ollama_chat/" + stripped_model,
         )
-        keys: Final = dict.fromkeys(key for key in map(get_model_cost_key, potential_model_names) if key is not None)
-        registrations: Final = catalog_with_runtime_registrations()
-        return tuple((key, registrations.get(key)) for key in keys)
+        return tuple(dict.fromkeys(key for key in map(get_model_cost_key, potential_model_names) if key is not None))
 
     @staticmethod
-    def _lacks_context_window(registration: Mapping[str, object]) -> bool:
-        return registration.get("max_input_tokens") is None and registration.get("max_tokens") is None
+    def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
+        return frozenset(field for field, value in row.items() if value is not None)
 
     @staticmethod
-    def _price_registrations(model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
-        rows: Final = OllamaModelInfo._cost_map_rows(model)
+    def _unmapped_registration(key: str) -> Mapping[str, object] | None:
+        from litellm.utils import catalog_with_runtime_registrations, registered_fields
+
+        row: Final = catalog_with_runtime_registrations().get(key)
+        if row is None or not OllamaModelInfo._set_fields(row) <= registered_fields(key):
+            return None
+        return row
+
+    @staticmethod
+    def _registrations_to_complete(model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        keys: Final = OllamaModelInfo._cost_map_keys(model)
         registrations: Final = tuple(
             (key, registration)
-            for key, registration in rows
-            if registration is not None and OllamaModelInfo._lacks_context_window(registration)
+            for key in keys
+            if (registration := OllamaModelInfo._unmapped_registration(key)) is not None
         )
-        return registrations if len(registrations) == len(rows) else None
+        if len(registrations) != len(keys):
+            return None
+        if registrations and _SERVER_REPORTED_FIELDS <= OllamaModelInfo._set_fields(registrations[0][1]):
+            return None
+        return registrations
 
     @staticmethod
     def _with_registration(
@@ -343,7 +357,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
-        registrations: Final = self._price_registrations(model)
+        registrations: Final = self._registrations_to_complete(model)
         if registrations is None:
             return None
         looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)

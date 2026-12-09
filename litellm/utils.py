@@ -4951,6 +4951,11 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
+def registered_fields(key: str) -> frozenset[str]:
+    entry: Final = _builtin_cost_map().get(key)
+    return entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset()
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:
