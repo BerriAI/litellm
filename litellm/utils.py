@@ -4951,9 +4951,10 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
-def registered_fields(key: str) -> frozenset[str]:
-    entry: Final = _builtin_cost_map().get(key)
-    return entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset()
+def unmapped_registration(key: str) -> Mapping[str, object] | None:
+    if GetModelCostMap.loaded_model_cost_map_key(key) is not None:
+        return None
+    return _builtin_cost_map().get(key)
 
 
 def runtime_model_cost_registrations(
@@ -7572,6 +7573,8 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
+        if model in litellm.model_cost and looks_up_model_info_at_runtime(model, None):
+            return get_model_info(model)["max_output_tokens"]
         get_llm_provider: Final = litellm_utils.get_llm_provider
         model, custom_llm_provider, _, _ = get_llm_provider(model=model)
         if custom_llm_provider == "huggingface":
@@ -11848,7 +11851,7 @@ class ProviderConfigManager:
             # Dynamic model listing for Ollama server
             from litellm.llms.ollama.common_utils import OllamaModelInfo
 
-            return OllamaModelInfo()
+            return OllamaModelInfo(provider.value)
         elif LlmProviders.VLLM == provider:
             from litellm.llms.vllm.common_utils import VLLMModelInfo
 

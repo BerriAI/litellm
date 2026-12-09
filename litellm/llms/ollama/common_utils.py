@@ -1,7 +1,8 @@
 import base64
 import io
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Final, Protocol, overload
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Protocol, overload
 
 import httpx
 from openai.types.chat import ChatCompletionChunk
@@ -17,10 +18,14 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
+if TYPE_CHECKING:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_SERVER_LOOKUP_TIMEOUT: Final = httpx.Timeout(5.0)
 _SERVER_REPORTED_FIELDS: Final = frozenset(
     {"max_tokens", "max_input_tokens", "max_output_tokens", "supports_function_calling"}
 )
@@ -136,6 +141,9 @@ class OllamaModelInfo(BaseLLMModelInfo):
     Returns the union of all model names.
     """
 
+    def __init__(self, custom_llm_provider: str = "ollama") -> None:
+        self.custom_llm_provider: Final = custom_llm_provider
+
     @staticmethod
     def get_api_key(api_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
@@ -241,24 +249,26 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
         return frozenset(field for field, value in row.items() if value is not None)
 
-    @staticmethod
-    def _unmapped_registration(key: str) -> Mapping[str, object] | None:
-        from litellm.utils import catalog_with_runtime_registrations, registered_fields
+    def _registration_for_this_provider(self, key: str) -> Mapping[str, object] | None:
+        from litellm.utils import unmapped_registration
 
-        row: Final = catalog_with_runtime_registrations().get(key)
-        if row is None or not OllamaModelInfo._set_fields(row) <= registered_fields(key):
+        row: Final = unmapped_registration(key)
+        if row is None or row.get("litellm_provider") not in (None, self.custom_llm_provider):
             return None
         return row
 
-    @staticmethod
-    def _registrations_to_complete(model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+    def _registrations_to_complete(self, model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        from litellm.utils import catalog_with_runtime_registrations
+
         keys: Final = OllamaModelInfo._cost_map_keys(model)
         registrations: Final = tuple(
             (key, registration)
             for key in keys
-            if (registration := OllamaModelInfo._unmapped_registration(key)) is not None
+            if (registration := self._registration_for_this_provider(key)) is not None
         )
         if len(registrations) != len(keys):
+            return None
+        if registrations and not any(key in catalog_with_runtime_registrations() for key in keys):
             return None
         if registrations and _SERVER_REPORTED_FIELDS <= OllamaModelInfo._set_fields(registrations[0][1]):
             return None
@@ -288,6 +298,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
             if "context_length" in key:
                 return value
         return None
+
+    def get_runtime_model_info(
+        self,
+        model: str,
+        api_base: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, object]:
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
     def _look_up_runtime_model_info(
         self,
@@ -339,6 +358,28 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "max_input_tokens": max_tokens,
             "max_output_tokens": max_tokens,
         }
+
+    def serves_unmapped_model(self, model: str) -> bool:
+        return all(self._registration_for_this_provider(key) is not None for key in self._cost_map_keys(model))
+
+    async def aget_server_model_info(
+        self, model: str, api_base: str | None, headers: Mapping[str, str], client: "AsyncHTTPHandler"
+    ) -> Mapping[str, int]:
+        response: Final = await client.post(
+            url=join_api_base(self.get_server_api_base(api_base), "api/show"),
+            json={"name": self._strip_ollama_model_prefix(model)},
+            headers=dict(headers),
+            timeout=_SERVER_LOOKUP_TIMEOUT,
+        )
+        response.raise_for_status()
+        model_info: Final = _DECODED_JSON.validate_python(response.json())
+        context_length: Final = self._get_max_tokens(model_info)
+        window: Final = (
+            {"max_tokens": context_length, "max_input_tokens": context_length, "max_output_tokens": context_length}
+            if isinstance(context_length, int) and not isinstance(context_length, bool)
+            else {}
+        )
+        return MappingProxyType({**window, "supports_function_calling": self._supports_function_calling(model_info)})
 
     def get_model_info(
         self,

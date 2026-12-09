@@ -1078,6 +1078,16 @@ class HostRegistry(HostModelInfo):
                 client=client,
             )
             if provider == LlmProviders.OPENROUTER.value
+            else self._adiscover_ollama_model_info(
+                raw_deployment,
+                params,
+                model=model,  # pyright: ignore[reportAny]  # see above
+                provider=provider,  # pyright: ignore[reportAny]  # see above
+                api_key=params.api_key or dynamic_api_key,  # pyright: ignore[reportAny]  # see above
+                api_base=api_base,  # pyright: ignore[reportAny]  # see above
+                client=client,
+            )
+            if provider in (LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value)
             else self._adiscover_openai_compatible_model_info(
                 raw_deployment,
                 params,
@@ -1139,6 +1149,37 @@ class HostRegistry(HostModelInfo):
         if limits is None:
             return None
         return DiscoveredDeploymentModelInfo(deployment=raw_deployment, limits=limits)
+
+    async def _adiscover_ollama_model_info(
+        self,
+        raw_deployment: Mapping[str, object],
+        params: LiteLLM_Params,
+        *,
+        model: str,
+        provider: str,
+        api_key: str | None,
+        api_base: str | None,
+        client: "AsyncHTTPHandler | None",
+    ) -> DiscoveredDeploymentModelInfo | None:
+        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.llms.ollama.common_utils import OllamaModelInfo
+        from litellm.utils import aresolve_api_key_secret_reference
+
+        model_info: Final = OllamaModelInfo(provider)
+        if "*" in model or not model_info.serves_unmapped_model(model):
+            return None
+        resolved_key: Final = await aresolve_api_key_secret_reference(
+            api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
+        )
+        return DiscoveredDeploymentModelInfo(
+            deployment=raw_deployment,
+            limits=await model_info.aget_server_model_info(
+                model,
+                api_base,
+                _model_info_request_headers(params, resolved_key),
+                client or get_async_httpx_client(llm_provider=LlmProviders.OLLAMA),
+            ),
+        )
 
     async def _adiscover_openrouter_model_info(
         self,
