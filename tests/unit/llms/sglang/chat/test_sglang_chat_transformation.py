@@ -2,12 +2,11 @@ import json
 from typing import Final
 from unittest.mock import patch
 
-import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.sglang.chat.transformation import SGLangChatConfig
 
 _SGLANG_ENV: Final = {"SGLANG_API_BASE": "http://env.test/v1", "SGLANG_API_KEY": "env-key"}
@@ -18,7 +17,7 @@ _SGLANG_ENV: Final = {"SGLANG_API_BASE": "http://env.test/v1", "SGLANG_API_KEY":
     [
         ("http://user.test/v1", "user-key", _SGLANG_ENV, ("http://user.test/v1", "user-key")),
         (None, None, _SGLANG_ENV, ("http://env.test/v1", "env-key")),
-        (None, None, {}, (None, "fake-api-key")),
+        (None, None, {}, ("http://127.0.0.1:30000/v1", "fake-api-key")),
     ],
 )
 def test_sglang_resolves_api_base_and_key_from_its_own_env_vars(
@@ -29,13 +28,12 @@ def test_sglang_resolves_api_base_and_key_from_its_own_env_vars(
 
 
 def test_sglang_completion_posts_to_the_env_api_base_with_thinking_as_reasoning_effort() -> None:
-    sent_requests: Final[list[httpx.Request]] = []
     messages: Final = [{"role": "user", "content": "Say OK"}]
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent_requests.append(request)
-        return httpx.Response(
-            200,
+    with (
+        patch.dict("os.environ", {"SGLANG_API_BASE": "http://sglang.test/v1"}, clear=True),
+        respx.mock() as router,
+    ):
+        route: Final = router.post("http://sglang.test/v1/chat/completions").respond(
             json={
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
@@ -43,24 +41,18 @@ def test_sglang_completion_posts_to_the_env_api_base_with_thinking_as_reasoning_
                 "model": "test",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
-            },
+            }
         )
-
-    with (
-        patch.dict("os.environ", {"SGLANG_API_BASE": "http://sglang.test/v1"}, clear=True),
-        httpx.Client(transport=httpx.MockTransport(respond)) as client,
-    ):
         response: Final = litellm.completion(
             model="sglang/test",
             messages=messages,
-            client=HTTPHandler(client=client),
             top_k=20,
             thinking={"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET - 1},
         )
 
-    assert str(sent_requests[0].url) == "http://sglang.test/v1/chat/completions"
-    assert sent_requests[0].headers["authorization"] == "Bearer fake-api-key"
-    assert json.loads(sent_requests[0].content) == {
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == "Bearer fake-api-key"
+    assert json.loads(request.content) == {
         "model": "test",
         "messages": messages,
         "top_k": 20,

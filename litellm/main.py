@@ -2987,12 +2987,7 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
-    api_base = (
-        api_base
-        or litellm.api_base
-        # SGLang serves the same OpenAI-compatible chat API, so it shares this dispatch
-        or get_secret_str("SGLANG_API_BASE" if custom_llm_provider == "sglang" else "HOSTED_VLLM_API_BASE")
-    )
+    api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
 
     response: Final = base_llm_http_handler.completion(
         model=model,
@@ -7096,7 +7091,7 @@ def completion(
             response = _complete_cometapi(_dispatch_ctx)
         elif custom_llm_provider == "minimax":
             response = _complete_minimax(_dispatch_ctx)
-        elif custom_llm_provider in ("hosted_vllm", "sglang"):
+        elif custom_llm_provider == "hosted_vllm":
             response = _complete_hosted_vllm(_dispatch_ctx)
         elif custom_llm_provider == "edenai":
             response = _complete_edenai(_dispatch_ctx)  # rebind-ok: dispatch chain binds response per branch
