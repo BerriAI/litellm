@@ -695,16 +695,15 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    if kwargs is None:
-        kwargs = {}
+    call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
     return _without_incoherent_prefix_block_hashes(
-        legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+        legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
 
 
