@@ -6046,7 +6046,8 @@ async def test_persist_deleted_verification_tokens():
 
 
 @pytest.mark.asyncio
-async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch, cleanup_fails):
     mock_prisma_client = AsyncMock()
     mock_user_api_key_cache = MagicMock()
 
@@ -6103,6 +6104,19 @@ async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
     # Or the code extracts it. Let's return the list directly since that's what the test expects
     mock_delete_data = AsyncMock(return_value=["hashed-token-1", "hashed-token-2"])
     mock_prisma_client.delete_data = mock_delete_data
+    cache_eviction = AsyncMock()
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.delete_cache_key_objects",
+        cache_eviction,
+    )
+
+    async def clean_transcripts(*args):
+        mock_delete_data.assert_awaited_once()
+        cache_eviction.assert_awaited_once()
+        if cleanup_fails:
+            raise RuntimeError("Chat storage unavailable")
+
+    mock_prisma_client.writer_db.execute_raw = AsyncMock(side_effect=clean_transcripts)
 
     # Mock cache delete_cache method
     mock_user_api_key_cache.delete_cache = MagicMock()
@@ -6146,6 +6160,11 @@ async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
     assert isinstance(result["deleted_keys"], list)
     assert set(result["deleted_keys"]) == {"hashed-token-1", "hashed-token-2"}
     assert len(deleted_keys) == 2
+    assert mock_prisma_client.writer_db.execute_raw.await_args.args[1:] == (
+        [],
+        ["hashed-token-1", "hashed-token-2", hash_token("hashed-token-1"), hash_token("hashed-token-2")],
+        [],
+    )
 
 
 class _RecordingEvict:

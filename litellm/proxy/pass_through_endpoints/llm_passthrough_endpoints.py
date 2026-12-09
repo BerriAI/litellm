@@ -930,7 +930,7 @@ async def vllm_proxy_route(
                 method=request.method,
                 endpoint=endpoint,
                 request_query_params=request.query_params,
-                request_headers=safe_get_request_headers(request),
+                request_headers=BasePassthroughUtils.client_header_text(safe_get_request_headers(request)),
                 stream=is_streaming_request,
                 content=None,
                 data=None,
@@ -1758,7 +1758,9 @@ async def bedrock_passthrough_error_response(
 def _bedrock_pass_through_headers(request: Request) -> Mapping[str, str]:
     from litellm.proxy.litellm_pre_call_utils import without_credential_headers
 
-    return without_credential_headers(BasePassthroughUtils.pass_through_prefixed_headers(request.headers))
+    return without_credential_headers(
+        BasePassthroughUtils.client_header_text(BasePassthroughUtils.pass_through_prefixed_headers(request.headers))
+    )
 
 
 async def handle_bedrock_passthrough_router_model(
@@ -2930,7 +2932,7 @@ async def _relay_router_model(
                 method=request.method,
                 endpoint=endpoint,
                 request_query_params=request.query_params,
-                request_headers=safe_get_request_headers(request),
+                request_headers=BasePassthroughUtils.client_header_text(safe_get_request_headers(request)),
                 stream=is_streaming_request,
                 content=None,
                 data=None,

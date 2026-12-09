@@ -101,6 +101,7 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_and_broadcast,
 )
@@ -6610,6 +6611,9 @@ async def delete_verification_tokens(
         hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
