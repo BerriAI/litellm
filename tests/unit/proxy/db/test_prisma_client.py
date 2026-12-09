@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -274,6 +275,37 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     assert PrismaManager.setup_database(use_migrate=False) is True
 
     assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+
+
+def test_db_push_and_its_trigger_hand_prisma_a_libpq_spelled_url_in_prisma_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qsl, urlsplit
+
+    from litellm_proxy_extras import prisma_toolchain
+
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    location: Final = "db.example.com:5432/x?sslmode=verify-full&sslrootcert=/certs/root.pem"
+    monkeypatch.setenv("DATABASE_URL", "".join(("postgresql://", "u", ":", "p", "@", location)))
+    runs: Final[list[tuple[Sequence[str], Mapping[str, str]]]] = []  # mutable-ok: records what the fake runner gets
+
+    def record_run(argv: Sequence[str], *, env: Mapping[str, str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        runs.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(prisma_toolchain, "run_prisma", record_run)
+
+    PrismaManager._push_schema(record_run, 1.0)
+    PrismaManager._apply_environment_variables_revision_trigger()
+
+    assert [list(argv[1:3]) for argv, _ in runs] == [["db", "push"], ["db", "execute"]]
+    for _, env in runs:
+        assert dict(parse_qsl(urlsplit(env["DATABASE_URL"]).query)) == {
+            "sslmode": "require",
+            "sslcert": "/certs/root.pem",
+            "sslaccept": "strict",
+        }
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -765,6 +797,34 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     assert PrismaManager.setup_database(use_migrate=False) is True
     assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
+
+
+def test_proxy_extras_migrates_with_the_urls_in_prisma_spelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """litellm-proxy-extras ships on its own schedule and hands Prisma the URLs exactly as it finds them in
+    the environment, and Prisma skips the certificate check on libpq's spelling."""
+    from litellm_proxy_extras.utils import (
+        ProxyExtrasDBManager,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+    )
+
+    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+
+    written: Final = "postgresql://app@db.internal:5432/litellm?sslmode=verify-full&sslrootcert=/missing/ca.pem"
+    prisma_spelled: Final = translate_libpq_ssl_params(written)
+    monkeypatch.setenv("DATABASE_URL", written)
+    monkeypatch.setenv("DIRECT_URL", written)
+
+    def proxy_extras_setup(use_migrate: bool, use_v2_resolver: bool) -> bool:
+        return (os.environ["DATABASE_URL"], os.environ["DIRECT_URL"]) == (prisma_spelled, prisma_spelled)
+
+    monkeypatch.setattr(
+        ProxyExtrasDBManager,  # pyright: ignore[reportUnknownArgumentType]  # litellm-proxy-extras is an optional install
+        "setup_database",
+        staticmethod(proxy_extras_setup),
+    )
+
+    assert prisma_spelled != written
+    assert PrismaManager.setup_database(use_migrate=True) is True
+    assert os.environ["DATABASE_URL"] == written
 
 
 def test_db_push_without_the_prisma_runner_fails_the_migration_instead_of_crashing_boot(

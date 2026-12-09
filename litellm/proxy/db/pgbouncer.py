@@ -90,9 +90,7 @@ PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
-    ("libpq_sslmode", "options", "pgbouncer")
-)
+POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
 
 
 class PgBouncerSettings(BaseSettings):
@@ -180,8 +178,8 @@ def _connect_query(options: str) -> str | PgBouncerError:
 
 
 def _server_tls_settings(sslmode: str, sslcert: str, sslaccept: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
-    """``server_tls_*`` lines naming ``ca_path``, the runtime-dir copy of the bundle: the original (or the
-    0600 root pinned by ``pin_bundle_root``) is often unreadable for the user PgBouncer drops to."""
+    """``server_tls_*`` lines naming ``ca_path``, the runtime-dir copy of the bundle: the original is often
+    unreadable for the user PgBouncer drops to."""
     from litellm.rust_bridge._rust import pgbouncer_tls_ini
 
     try:
@@ -206,7 +204,9 @@ def plan_pgbouncer(
     unprivileged user PgBouncer drops to when the proxy runs as root, which
     PgBouncer itself refuses to do.
     """
-    parsed: Final = urllib.parse.urlsplit(upstream_url)
+    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+
+    parsed: Final = urllib.parse.urlsplit(translate_libpq_ssl_params(upstream_url, lambda path, _host, _port: path))
     params: Final[Mapping[str, str]] = MappingProxyType(
         dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     )
