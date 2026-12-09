@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
-from litellm.chat.models import ChatDraft, ChatSummary, Message, StoredTurn, TextPart
+from litellm.chat.models import ChatDraft, ChatPatch, ChatSummary, Message, StoredTurn, TextPart
+from litellm.chat.stores import _Mutation, _State
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.proxy_server import proxy_logging_obj
 from litellm.proxy.utils import PrismaClient
@@ -22,8 +23,8 @@ class TestPrismaChatStore(ChatStoreConformance):
         query: Final = """SELECT m.seq, m.role, m.parts, m.xmin::text AS version
             FROM "LiteLLM_ChatMessage" m WHERE conversation_id = %s ORDER BY m.seq"""
         for turn in (1, 2):
-            user = Message(id=f"prompt-{turn}", role="user", parts=(TextPart(text=f"Question {turn}"),))
-            assistant = Message(id=f"answer-{turn}", role="assistant", parts=(TextPart(text=f"Answer {turn}"),))
+            user: Final = Message(id=f"prompt-{turn}", role="user", parts=(TextPart(text=f"Question {turn}"),))
+            assistant: Final = Message(id=f"answer-{turn}", role="assistant", parts=(TextPart(text=f"Answer {turn}"),))
             await store.save_turn(
                 "owner",
                 chat.id,
@@ -83,15 +84,37 @@ class TestPrismaChatStore(ChatStoreConformance):
             await db.execute_raw(delete, user_id)
             await store.delete_for_principals(user_ids=(user_id,))
 
+    async def test_rename_and_delete_do_not_deserialize_message_rows(self, client: PrismaClient) -> None:
+        store: Final = PrismaChatStore(client)
+        owner: Final = uuid4().hex
+        chat: Final = await store.create_chat(owner, ChatDraft(default_model="model"))
+        db: Final = client.writer_db
+        try:
+            await db.execute_raw(
+                """INSERT INTO "LiteLLM_ChatMessage" (conversation_id, seq, id, role, parts, status)
+                   VALUES ($1, 1, 'message', 'user', '{}'::jsonb, 'complete')""",
+                chat.id,
+            )
+            renamed: Final = await store.update_chat_metadata(owner, chat.id, ChatPatch(title="Renamed"))
+            assert renamed.title == "Renamed"
+            assert (await store.list_chats(owner)).items[0].title == "Renamed"
+            await store.delete_chat(owner, chat.id)
+            assert (await store.list_chats(owner)).items == ()
+        finally:
+            await db.execute_raw('DELETE FROM "LiteLLM_ChatConversation" WHERE id = $1', chat.id)
+
     @pytest_asyncio.fixture(loop_scope="function")
     async def store(self, client: PrismaClient) -> AsyncIterator[PrismaChatStore]:
         owner_prefix: Final = uuid4().hex
 
         class IsolatedStore(PrismaChatStore):
-            async def _mutate(self, owner: str, chat_id: str, mutate):
+            async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
                 return await super()._mutate(owner_prefix + owner, chat_id, mutate)
 
-            async def _read(self, owner: str, chat_id: str):
+            async def _mutate_metadata(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
+                return await super()._mutate_metadata(owner_prefix + owner, chat_id, mutate)
+
+            async def _read(self, owner: str, chat_id: str) -> _State | None:
                 return await super()._read(owner_prefix + owner, chat_id)
 
             async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:

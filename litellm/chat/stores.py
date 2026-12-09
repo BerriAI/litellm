@@ -3,7 +3,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, Protocol, TypeAlias, runtime_checkable
 from uuid import uuid4
@@ -49,6 +49,11 @@ class ConversationStore(ChatStore, ChatCreation, Protocol):
 
 
 @runtime_checkable
+class ChatMetadataUpdates(Protocol):
+    async def update_chat_metadata(self, owner: str, chat_id: str, patch: ChatPatch) -> ChatRecord: ...
+
+
+@runtime_checkable
 class TurnReservations(Protocol):
     async def begin_turn(self, owner: str, chat_id: str, *, request: TurnRequest) -> TurnReservation: ...
     async def commit_turn(
@@ -66,7 +71,7 @@ _TURN_LEASE: Final = timedelta(hours=1)
 
 
 def _now() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 def _has_active_turn(state: _State) -> bool:
@@ -141,6 +146,9 @@ class _Store:
     async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
         raise NotImplementedError
 
+    async def _mutate_metadata(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
+        return await self._mutate(owner, chat_id, mutate)
+
     async def _read(self, owner: str, chat_id: str) -> _State | None:
         raise NotImplementedError
 
@@ -182,6 +190,12 @@ class _Store:
         return ChatPage(items=items, next_cursor=items[-1].id if len(summaries) > limit else None)
 
     async def update_chat(self, owner: str, chat_id: str, patch: ChatPatch) -> ChatRecord:
+        return await self._update_chat(owner, chat_id, patch, metadata_only=False)
+
+    async def update_chat_metadata(self, owner: str, chat_id: str, patch: ChatPatch) -> ChatRecord:
+        return await self._update_chat(owner, chat_id, patch, metadata_only=True)
+
+    async def _update_chat(self, owner: str, chat_id: str, patch: ChatPatch, *, metadata_only: bool) -> ChatRecord:
         def update(state: _State | None) -> _State:
             current: Final = _require(state)
             if current.chat.a2a_agent_id is not None and patch.default_model is not None:
@@ -189,14 +203,15 @@ class _Store:
             chat: Final = current.chat.model_copy(update=patch.model_dump(exclude_none=True))
             return _State(chat=chat, active=current.active)
 
-        return _require(await self._mutate(owner, chat_id, update)).chat
+        mutate: Final = self._mutate_metadata if metadata_only else self._mutate
+        return _require(await mutate(owner, chat_id, update)).chat
 
     async def delete_chat(self, owner: str, chat_id: str) -> None:
         def delete(state: _State | None) -> None:
             if _has_active_turn(_require(state)):
                 raise TurnConflict("Conversation already has an active turn")
 
-        await self._mutate(owner, chat_id, delete)
+        await self._mutate_metadata(owner, chat_id, delete)
 
     async def begin_turn(self, owner: str, chat_id: str, *, request: TurnRequest) -> TurnReservation:
         def reserve(state: _State | None) -> _State:
@@ -225,7 +240,7 @@ class _Store:
     ) -> ChatRecord:
         def commit(state: _State | None) -> _State:
             current: Final = _require(state)
-            if current.active != reservation:
+            if current.active != reservation or not _has_active_turn(current):
                 raise TurnConflict("Turn reservation is no longer active")
             return _append_turn(current.chat, _user_message(reservation, turn), turn)
 

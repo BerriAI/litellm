@@ -34,6 +34,7 @@ from litellm.types.utils import ModelResponseStream
 
 CHAT_PREFIX: Final = "/v1/litellm-chat"
 _Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]  # pyright: ignore[reportArgumentType]  # The proxy exposes its decorated auth dependency here.
+_AgentGrant: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[bool]]
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _MCP_LIST_ROUTE: Final = "/mcp-rest/tools/list"
 _MCP_CALL_ROUTE: Final = "/mcp-rest/tools/call"
@@ -134,14 +135,23 @@ async def _authorize_native_role(route: str, request: Request, auth: UserAPIKeyA
     _is_api_route_allowed(route, request, {}, auth, user)
 
 
+def agent_grant_checker() -> _AgentGrant:
+    return AgentRequestHandler.is_agent_allowed
+
+
 async def _authorize_a2a(
-    agent_id: str, request: Request, auth: UserAPIKeyAuth, store: AgentIdentityStore, is_turn: bool
+    agent_id: str,
+    request: Request,
+    auth: UserAPIKeyAuth,
+    store: AgentIdentityStore,
+    is_turn: bool,
+    check_grant: _AgentGrant,
 ) -> None:
     route: Final = _a2a_stream_route(agent_id)
     RouteChecks.should_call_route(route, auth, request)
     if is_turn:
         await _authorize_native_role(route, request, auth)
-    if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
+    if not await check_grant(agent_id, auth):
         raise HTTPException(403, "A2A agent unavailable")
     if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
         raise HTTPException(403, "A2A agent unavailable")
@@ -229,7 +239,9 @@ async def _registered_toolsets(
     return tuple(toolset(server_id) for server_id in server_ids)
 
 
-def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
+def _backend(
+    request: Request, auth: _Auth, check_grant: Annotated[_AgentGrant, Depends(agent_grant_checker)]
+) -> ChatRouterBackend:
     from litellm.proxy import proxy_server as proxy
 
     if proxy.prisma_client is None:
@@ -257,7 +269,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             await can_key_call_resolved_model(selected, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
 
     async def authorize_a2a(agent_id: str) -> None:
-        await _authorize_a2a(agent_id, request, auth, agent_store, is_turn)
+        await _authorize_a2a(agent_id, request, auth, agent_store, is_turn, check_grant)
 
     async def resolve_mcp(server_ids: tuple[str, ...]) -> tuple[ChatToolset, ...]:
         return await _registered_toolsets(request, auth, server_ids)

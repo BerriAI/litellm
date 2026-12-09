@@ -60,11 +60,12 @@ def _apply_content(
     delta: Final = content.text()
     if not isinstance(content, _Artifact) or content.artifact_id is None:
         if delta:
-            text[len(text)] = delta
+            text[len(text)] = delta  # rebind-ok: record the next standalone text fragment in stream order
         return delta
     artifact_id: Final = content.artifact_id
     previous: Final = text.get(artifact_id, "")
-    text[artifact_id] = previous + delta if append else delta
+    snapshot: Final = previous + delta if append else delta
+    text[artifact_id] = snapshot  # rebind-ok: update the artifact in place
     if append:
         return delta
     return delta[len(previous) :] if delta.startswith(previous) else ""

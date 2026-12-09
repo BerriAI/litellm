@@ -22,7 +22,7 @@ from ..models import (
     TextPart,
     ToolPart,
 )
-from ..stores import ChatNotFound, ConversationStore, TurnConflict
+from ..stores import ChatMetadataUpdates, ChatNotFound, ConversationStore, TurnConflict
 from ..tools import ChatToolset
 
 if TYPE_CHECKING:
@@ -377,8 +377,10 @@ def create_chat_router(
     ) -> Mapping[str, object]:
         if body.default_model is not None:
             await _check_model(owner, body.default_model, runtime.authorize_model)
+        store: Final = runtime.store
+        update: Final = store.update_chat_metadata if isinstance(store, ChatMetadataUpdates) else store.update_chat
         try:
-            record: Final = await runtime.store.update_chat(owner, chat_id, body)
+            record: Final = await update(owner, chat_id, body)
         except ChatNotFound as exc:
             raise HTTPException(404, "Conversation not found") from exc
         except TurnConflict as exc:

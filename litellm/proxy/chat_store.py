@@ -52,7 +52,9 @@ _DELETE_OWNERS: Final = (
 )
 
 
-async def _load(db: _Queries, query: LiteralString, owner: str, chat_id: str) -> _State | None:
+async def _load(
+    db: _Queries, query: LiteralString, owner: str, chat_id: str, *, include_messages: bool = True
+) -> _State | None:
     async with db_span("load_chat", "LiteLLM_ChatConversation"):
         rows: Final = await db.query_raw(query, owner, chat_id)
     if not rows:
@@ -61,6 +63,8 @@ async def _load(db: _Queries, query: LiteralString, owner: str, chat_id: str) ->
     if not isinstance(payload, str):
         raise TypeError("Expected a JSON chat state")
     state: Final = _State.model_validate_json(payload)
+    if not include_messages:
+        return state
     async with db_span("load_chat_messages", "LiteLLM_ChatMessage"):
         messages: Final = await db.query_raw(_SELECT_MESSAGES, chat_id)
     return _State(
@@ -113,8 +117,18 @@ class PrismaChatStore(_Store):
                 verbose_proxy_logger.warning("Persistent chat cleanup failed after revocation (%s)", type(exc).__name__)
 
     async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
+        return await self._mutate_state(owner, chat_id, mutate, include_messages=True)
+
+    async def _mutate_metadata(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
+        return await self._mutate_state(owner, chat_id, mutate, include_messages=False)
+
+    async def _mutate_state(
+        self, owner: str, chat_id: str, mutate: _Mutation, *, include_messages: bool
+    ) -> _State | None:
         async with self._client.tx() as tx:
-            previous: Final = await _load(tx, _SELECT_STATE + " FOR UPDATE", owner, chat_id)
+            previous: Final = await _load(
+                tx, _SELECT_STATE + " FOR UPDATE", owner, chat_id, include_messages=include_messages
+            )
             state: Final = mutate(previous)
             if state is None:
                 async with db_span("delete_chat", "LiteLLM_ChatConversation"):
