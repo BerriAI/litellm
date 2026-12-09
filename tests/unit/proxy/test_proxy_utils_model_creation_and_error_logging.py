@@ -807,6 +807,20 @@ def test_get_model_group_info_order():
     assert model_groups == ["openai/tts-1", "openai/gpt-3.5-turbo"]
 
 
+def test_model_group_info_exposes_sampling_restriction_for_aliased_model():
+    from litellm import Router
+    from litellm.proxy.proxy_server import get_model_group_info
+
+    router = Router(
+        model_list=[
+            {"model_name": "runtime-model", "litellm_params": {"model": "anthropic/claude-opus-5-5", "api_key": "<API_KEY>"}},
+        ],
+    )
+    [model] = get_model_group_info(llm_router=router, all_models_str=["runtime-model"], model_group=None)
+    assert model.supports_sampling_params is False
+    assert "temperature" in (model.supported_openai_params or [])
+
+
 def test_join_paths_no_duplication():
     """Test that join_paths doesn't duplicate route when base_path already ends with it"""
     result = join_paths(base_path="http://0.0.0.0:4000/my-custom-path/", route="/my-custom-path")

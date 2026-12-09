@@ -189,6 +189,7 @@ _GROUP_COMPARED_FIELDS: Final = frozenset(
         "input_cost_per_token",
         "output_cost_per_token",
         "supports_fast_mode",
+        "supports_sampling_params",
         "supported_endpoints",
         "supported_reasoning_efforts",
     }
