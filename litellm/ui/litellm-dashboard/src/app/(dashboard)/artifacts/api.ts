@@ -14,7 +14,6 @@ export const fetchArtifactList = async (offset: number): Promise<ArtifactListRes
   return data as ArtifactListResponse;
 };
 
-/** The artifact with its page. A visitor who is not signed in can open only a public one. */
 export const openArtifact = async (artifactId: string, signedIn: boolean): Promise<OpenedArtifact> => {
   const { data } = signedIn
     ? await backgroundFetchClient.GET("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } })

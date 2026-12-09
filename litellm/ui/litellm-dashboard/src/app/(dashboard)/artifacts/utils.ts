@@ -9,7 +9,6 @@ export const ARTIFACT_VISIBILITIES = [
   "public",
 ] as const satisfies readonly ArtifactVisibility[];
 
-/** The page that shows one artifact on its own, which is also the link people share. */
 export const artifactViewerHref = (artifactId: string): string =>
   `${uiHref("artifact")}?id=${encodeURIComponent(artifactId)}`;
 
