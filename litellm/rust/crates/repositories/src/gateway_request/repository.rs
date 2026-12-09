@@ -14,6 +14,7 @@ use litellm_core_utils::billable_route::Category;
 use litellm_db::Call;
 
 use super::queries::{self, FailedColumns, TotalColumns};
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const COMMIT_GATEWAY_REQUESTS: Call = Call {
@@ -51,9 +52,11 @@ impl GatewayRequestRepository {
         }
         let (failed, totals) = (failed_columns(counts), total_columns(counts));
         self.database
-            .run(COMMIT_GATEWAY_REQUESTS, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::increment_gateway_requests(session.executor(), &failed, &totals).await
+            .run(COMMIT_GATEWAY_REQUESTS, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::increment_gateway_requests(db, &failed, &totals).await
+                    })
             })
             .await
     }

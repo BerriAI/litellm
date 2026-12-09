@@ -346,6 +346,15 @@ impl Deployment {
             || self.has_io_token_limits()
     }
 
+    /// What `total_tokens` adds to the deployment's per-minute tokens: all of them, less the
+    /// `cached_tokens` read from the provider's cache when `tpm_counts_cached_tokens` is false.
+    pub fn tpm_tokens(&self, total_tokens: u64, cached_tokens: u64) -> u64 {
+        match self.params.tpm_counts_cached_tokens {
+            Some(false) => total_tokens.saturating_sub(cached_tokens),
+            Some(true) | None => total_tokens,
+        }
+    }
+
     /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
     /// or in `model_info`.
     pub fn has_io_token_limits(&self) -> bool {

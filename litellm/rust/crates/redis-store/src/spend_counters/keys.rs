@@ -55,7 +55,6 @@ pub enum SpendCounter {
     Tag(String),
     Project(String),
     ModelAccessGroup(String),
-    Scope(String),
     ShadowEval(String),
     CustomerOrg(String),
     CustomerTeam(String),
@@ -100,7 +99,6 @@ impl SpendCounter {
             Self::Tag(name) => format!("spend:tag:{name}"),
             Self::Project(id) => format!("spend:project:{id}"),
             Self::ModelAccessGroup(name) => format!("spend:model_access_group:{name}"),
-            Self::Scope(id) => format!("spend:scope:{id}"),
             Self::ShadowEval(job_id) => format!("spend:shadow_eval:{job_id}"),
             Self::CustomerOrg(id) => format!("spend:customer_org:{id}"),
             Self::CustomerTeam(id) => format!("spend:customer_team:{id}"),
@@ -207,7 +205,6 @@ impl SpendCounter {
             "tag" => Self::Tag(id.to_owned()),
             "project" => Self::Project(id.to_owned()),
             "model_access_group" => Self::ModelAccessGroup(id.to_owned()),
-            "scope" if !id.is_empty() => Self::Scope(id.to_owned()),
             "shadow_eval" => Self::ShadowEval(id.to_owned()),
             _ => return Err(invalid()),
         })
@@ -219,7 +216,6 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case::scope("spend:scope:scope-id:user%3A1:1mo@2026-12-01")]
     #[case::member("spend:customer_member:member%3A1:window:1mo@2026-11-01T05:30:00+00:00")]
     #[case::team("spend:customer_team:team:window:12mo@2026-01-01T05:30:00+00:00")]
     #[case::organization("spend:customer_org:org:window:1mo@2026-11-01T00:00:00+00:00")]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator, Mapping
+from datetime import date
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -32,6 +33,25 @@ CostMap = Mapping[str, Mapping[str, JsonValue]]
 @pytest.fixture(scope="module")
 def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
+
+
+@pytest.mark.parametrize("context_tier", ("", "_above_200k_tokens"))
+def test_perplexity_grok_cache_writes_cost_the_same_as_uncached_input(prices: CostMap, context_tier: str) -> None:
+    row: Final = prices["perplexity/xai/grok-4.7"]
+
+    assert row[f"cache_creation_input_token_cost{context_tier}"] == row[f"input_cost_per_token{context_tier}"]
+
+
+@pytest.mark.parametrize("retired_model", ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
+def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, retired_model: str) -> None:
+    bare: Final = _ShutdownRow.model_validate(prices[retired_model])
+    qualified: Final = _ShutdownRow.model_validate(prices[f"deepseek/{retired_model}"])
+    assert bare.deprecation_date is not None
+    assert date.fromisoformat(bare.deprecation_date).isoformat() == qualified.deprecation_date
+    assert bare.successor_model is not None
+    assert qualified.successor_model == f"deepseek/{bare.successor_model}"
+    assert _ShutdownRow.model_validate(prices[bare.successor_model]).deprecation_date is None
+    assert _ShutdownRow.model_validate(prices[qualified.successor_model]).deprecation_date is None
 
 
 @pytest.mark.parametrize(
@@ -1719,3 +1739,59 @@ def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_wi
     assert rows
 
     assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []
+
+
+def _regional_twins(prices: CostMap) -> Iterator[tuple[str, str]]:
+    for key in prices:
+        if key.startswith("qwen_ai_platform/"):
+            yield key, f"dashscope/{key.removeprefix('qwen_ai_platform/')}"
+        elif key.startswith("tencent/ap-guangzhou/"):
+            yield key, f"tencent/{key.removeprefix('tencent/ap-guangzhou/')}"
+
+
+def _price_parts(entry: Mapping[str, JsonValue]) -> tuple[tuple[str, Mapping[str, JsonValue]], ...]:
+    tiers: Final = entry.get("tiered_pricing")
+    tier_parts: Final = tuple(enumerate(tiers)) if isinstance(tiers, list) else ()
+    return (("", entry), *((f"tier {index} ", tier) for index, tier in tier_parts if isinstance(tier, dict)))
+
+
+def _part_cache_fields(entry: Mapping[str, JsonValue]) -> Iterator[str]:
+    for prefix, part in _price_parts(entry):
+        yield from (prefix + field for field in part if "cache" in field and "_cost" in field)
+
+
+def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
+    return frozenset(_part_cache_fields(entry))
+
+
+def test_regional_rows_price_every_cache_field_their_default_region_prices(prices: CostMap) -> None:
+    missing: Final = {
+        regional: sorted(_cache_fields(prices[base]) - _cache_fields(prices[regional]))
+        for regional, base in _regional_twins(prices)
+        if regional.startswith("tencent/")
+        and base in prices
+        and _cache_fields(prices[base]) - _cache_fields(prices[regional])
+    }
+    assert missing == {}
+
+
+def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: CostMap) -> None:
+    def over(entry: Mapping[str, JsonValue]) -> bool:
+        def part_over(part: Mapping[str, JsonValue]) -> bool:
+            cache_read: Final = part.get("cache_read_input_token_cost")
+            input_rate: Final = part.get("input_cost_per_token")
+            return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+
+        return any(part_over(part) for _, part in _price_parts(entry))
+
+    assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
+
+
+def test_chinese_provider_rows_that_price_a_cache_never_declare_prompt_caching_unsupported(prices: CostMap) -> None:
+    providers: Final = ("dashscope/", "qwencloud/", "qwen_ai_platform/", "tencent/")
+    contradicting: Final = [
+        key
+        for key, entry in prices.items()
+        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is False
+    ]
+    assert contradicting == []
