@@ -97,7 +97,6 @@ proxy = [
     "azure-storage-blob>=12.28.0,<13.0",
     "mcp>=2.3.0,<3",
     "httpx2>=2.10.0,<3",
-    "requests>=2.32.5,<3.0",
     "pydantic>=2.12.0,<3",
     "litellm-proxy-extras==0.4.125",
     "litellm-enterprise==0.1.94",
@@ -120,7 +119,7 @@ proxy = [
 cli = [
     "rich>=13.9.4,<14.0",
     "pyyaml>=6.0.3,<7.0",
-    "requests>=2.32.5,<3.0",
+    "requests>=2.32.0,<3.0",
     "InquirerPy>=0.3.4,<1.0",
     "keyring>=25.6.0,<26.0",
     "tomlkit>=0.13.3,<1.0",

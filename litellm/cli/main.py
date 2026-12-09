@@ -211,6 +211,17 @@ def _trust_system_certificates() -> None:
     import truststore
 
     truststore.inject_into_ssl()
+    _reload_requests_ca_bundle_into_its_preloaded_truststore_context()
+
+
+def _reload_requests_ca_bundle_into_its_preloaded_truststore_context() -> None:
+    import certifi
+    import requests.adapters
+    import truststore
+
+    preloaded: Final[object] = getattr(requests.adapters, "_preloaded_ssl_context", None)
+    if isinstance(preloaded, truststore.SSLContext):
+        preloaded.load_verify_locations(certifi.where())
 
 
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
