@@ -12,7 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, repeat
+from itertools import chain, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1886,25 +1886,29 @@ def _converse_message_without_reasoning(message: object) -> tuple[object, bool] 
     return ({**mapped, "content": kept}, True)
 
 
-def _merge_converse_message_pair(
-    accumulated: tuple[object, ...],
-    message: object,
-) -> tuple[object, ...]:
-    if not accumulated:
-        return (message,)
-    previous_map: Final = validated_object_mapping(accumulated[-1])
-    current_map: Final = validated_object_mapping(message)
-    if previous_map is None or current_map is None:
-        return (*accumulated, message)
-    previous_role: Final = previous_map.get("role")
-    if not isinstance(previous_role, str) or previous_role != current_map.get("role"):
-        return (*accumulated, message)
-    previous_content: Final = _as_object_tuple(previous_map.get("content"))
-    current_content: Final = _as_object_tuple(current_map.get("content"))
-    if previous_content is None or current_content is None:
-        return (*accumulated, message)
-    merged: Final = {**previous_map, "content": (*previous_content, *current_content)}
-    return (*accumulated[:-1], merged)
+def _mergeable_converse_role_key(message: object) -> object:
+    mapped: Final = validated_object_mapping(message)
+    if mapped is None:
+        return object()
+    role: Final = mapped.get("role")
+    if not isinstance(role, str) or _as_object_tuple(mapped.get("content")) is None:
+        return object()
+    return role
+
+
+def _merge_converse_role_group(group: tuple[object, ...]) -> object:
+    if len(group) == 1:
+        return group[0]
+    first: Final = validated_object_mapping(group[0])
+    if first is None:
+        return group[0]
+    content_tuples: Final = tuple(
+        content
+        for item in group
+        if (mapped := validated_object_mapping(item)) is not None
+        and (content := _as_object_tuple(mapped.get("content"))) is not None
+    )
+    return {**first, "content": tuple(chain.from_iterable(content_tuples))}
 
 
 def _converse_messages_without_reasoning(messages: object) -> tuple[tuple[object, ...], bool] | None:
@@ -1917,8 +1921,11 @@ def _converse_messages_without_reasoning(messages: object) -> tuple[tuple[object
     changed: Final = dropped or any(entry[1] for entry in transformed if entry is not None)
     if not kept:
         return None
-    initial: Final[tuple[object, ...]] = ()
-    normalized: Final = functools.reduce(_merge_converse_message_pair, kept, initial) if dropped else kept
+    normalized: Final = (
+        tuple(_merge_converse_role_group(tuple(group)) for _, group in groupby(kept, key=_mergeable_converse_role_key))
+        if dropped
+        else kept
+    )
     return (normalized, changed)
 
 
