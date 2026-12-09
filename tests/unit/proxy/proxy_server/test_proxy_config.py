@@ -6992,11 +6992,11 @@ class SigV4RecordingSecretManager(CustomSecretManager):
     ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
 )
 async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
-    tmp_path, monkeypatch, fips_mode: str, env: str | None, sign_module: str
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fips_mode: str, env: str | None, sign_module: str
+) -> None:
     if env is not None:
         monkeypatch.setenv("LITELLM_FIPS_MODE", env)
-    config_file_path = _write_vault_backed_config(
+    config_file_path: Final = _write_vault_backed_config(
         tmp_path,
         monkeypatch,
         TLS_RECORDING_CONFIG.format(fips_mode=fips_mode).replace(
