@@ -17,7 +17,7 @@ import os
 import posixpath
 import re
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from types import MappingProxyType
@@ -353,15 +353,10 @@ def _is_azure_deployment(litellm_params: LiteLLMParamsTypedDict) -> bool:
         return False
 
 
-def _azure_model_group_routed_endpoints(llm_router: litellm.Router, model_group: str, endpoint: str) -> frozenset[str]:
+def _azure_deployment_paths(llm_router: litellm.Router, model_group: str, endpoint: str) -> frozenset[str]:
     return frozenset(
-        (
-            endpoint,
-            *(
-                replace_path_segment(endpoint, model_group, deployment_model)
-                for deployment_model in _models_served_by_group(llm_router, model_group)
-            ),
-        )
+        f"/{replace_path_segment(endpoint, model_group, deployment_model)}"
+        for deployment_model in _models_served_by_group(llm_router, model_group)
     )
 
 
@@ -703,16 +698,23 @@ def _is_batch_create(method: str, path: str) -> bool | None:
     return "batches" in re.split(r"[/\\]", decoded_path.lower())
 
 
-async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
+async def _enforce_batch_input_file_ownership(
+    request: Request,
+    path: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    paths_sent_upstream: Callable[[], Iterable[str]] = tuple,
+) -> None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
     if not isinstance(hook, _ProviderFileAccessGuard):
         return
-    is_batch_create: Final = _is_batch_create(request.method, path)
-    if is_batch_create is None:
+    batch_creates: Final = tuple(
+        _is_batch_create(request.method, candidate) for candidate in (path, *paths_sent_upstream())
+    )
+    if None in batch_creates:
         raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
-    if not is_batch_create:
+    if not any(batch_creates):
         return
     body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
     input_file_id: Final = body.get("input_file_id")
@@ -3150,8 +3152,12 @@ async def azure_proxy_route(
             is_vector_store_index = is_managed_search_index and part == search_index_name
 
             if is_router_model:
-                for routed_endpoint in _azure_model_group_routed_endpoints(llm_router, part, endpoint):
-                    await _enforce_batch_input_file_ownership(request, f"/{routed_endpoint}", user_api_key_dict)
+                await _enforce_batch_input_file_ownership(
+                    request,
+                    f"/{endpoint}",
+                    user_api_key_dict,
+                    lambda: _azure_deployment_paths(llm_router, part, endpoint),
+                )
                 request_body = await get_request_body(request)
                 is_streaming_request = is_passthrough_request_streaming(request_body)
                 return await open_sse_before_first_byte(
