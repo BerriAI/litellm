@@ -127,7 +127,9 @@ struct Level<'a> {
 /// A step of a level's fallback chain: a configured target, or an order level of the group.
 #[derive(Clone, Debug, PartialEq)]
 enum Next {
-    Fallback(FallbackTarget),
+    /// A configured target, with the order level a dict target of the router's own lists pins
+    /// through `_target_order`. A list the request passed never pins one.
+    Fallback(FallbackTarget, Option<i64>),
     Order(String, i64),
     /// A weighted failover hop: the same group without the deployments already excluded.
     Failover(String, Arc<[String]>),
@@ -687,7 +689,7 @@ impl<H: RouterHost> Call<'_, H> {
             let dicts: Vec<Map<String, Value>> = targets
                 .iter()
                 .filter_map(|next| match next {
-                    Next::Fallback(FallbackTarget::Params(dict)) => Some(dict.clone()),
+                    Next::Fallback(FallbackTarget::Params(dict), _) => Some(dict.clone()),
                     _ => None,
                 })
                 .collect();
@@ -726,15 +728,15 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
-                    Next::Fallback(fallback)
+                    Next::Fallback(fallback, _)
                         if request.same_group_fallbacks_only
                             && fallback.model() != Some(target.group.as_str()) =>
                     {
                         continue;
                     }
-                    Next::Fallback(fallback) => {
+                    Next::Fallback(fallback, order) => {
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::fallback(snapshot, request, fallback), group, None)
+                        (Tried::fallback(snapshot, request, fallback), group, *order)
                     }
                 };
                 let mut alias_targets = None;
@@ -806,7 +808,7 @@ impl<H: RouterHost> Call<'_, H> {
                         continue;
                     }
                 }
-                if let Next::Fallback(fallback) = next
+                if let Next::Fallback(fallback, _) = next
                     && let Some(model) = fallback.model()
                     && model != target.group
                 {
@@ -817,7 +819,7 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                 }
                 chain.attempted.push(tried);
-                if let Next::Fallback(fallback) = next
+                if let Next::Fallback(fallback, _) = next
                     && let Some(merged) = fallback.params()
                 {
                     let mut combined = params.as_deref().cloned().unwrap_or_default();
@@ -825,7 +827,7 @@ impl<H: RouterHost> Call<'_, H> {
                     params = Some(Arc::new(combined));
                 }
                 match next {
-                    Next::Fallback(fallback) if fallback.model().is_none() => {
+                    Next::Fallback(fallback, _) if fallback.model().is_none() => {
                         if let Some(model) = fallback.unroutable_model() {
                             unroutable = Some(model.clone());
                         }
@@ -1049,18 +1051,32 @@ impl<H: RouterHost> Call<'_, H> {
                 list.lookup_groups(&lookup, lists.keys)
             }
         };
-        let fallbacks_of = |targets: Vec<FallbackTarget>| {
-            targets.into_iter().map(Next::Fallback).collect::<Vec<_>>()
+        let fallbacks_of = |targets: Vec<FallbackTarget>, router_owned: bool| {
+            targets
+                .into_iter()
+                .map(|target| {
+                    let order = target.target_order().filter(|_| router_owned);
+                    Next::Fallback(target, order)
+                })
+                .collect::<Vec<_>>()
         };
+        let regular_router_owned = request.fallbacks.is_none();
         // Only an error-specific chain the group matched takes precedence; an unmatched one falls
         // through to the order tiers and the regular fallbacks.
-        let error_specific_list = if is_a("ContextWindowExceededError") {
-            lists.context_window
-        } else if is_a("ContentPolicyViolationError") {
-            lists.content_policy
-        } else {
-            None
-        };
+        let (error_specific_list, error_specific_router_owned) =
+            if is_a("ContextWindowExceededError") {
+                (
+                    lists.context_window,
+                    request.context_window_fallbacks.is_none(),
+                )
+            } else if is_a("ContentPolicyViolationError") {
+                (
+                    lists.content_policy,
+                    request.content_policy_fallbacks.is_none(),
+                )
+            } else {
+                (None, false)
+            };
         let error_specific_targets =
             error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
         if error_specific_targets.is_none() {
@@ -1092,7 +1108,10 @@ impl<H: RouterHost> Call<'_, H> {
                     .map(|order| Next::Order(order_group.to_owned(), order))
                     .collect();
                 if let Some(list) = lists.fallbacks {
-                    targets.extend(fallbacks_of(chain(list).unwrap_or_default()));
+                    targets.extend(fallbacks_of(
+                        chain(list).unwrap_or_default(),
+                        regular_router_owned,
+                    ));
                 }
                 if !targets.is_empty() {
                     return (Some(targets), true);
@@ -1100,18 +1119,24 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
         if let Some(targets) = error_specific_targets {
-            return (Some(fallbacks_of(targets)), false);
+            return (
+                Some(fallbacks_of(targets, error_specific_router_owned)),
+                false,
+            );
         }
         if let Some(list) = lists.fallbacks
             && list.is_client_side(lists.keys)
         {
-            return (Some(fallbacks_of(list.as_chain())), false);
+            return (
+                Some(fallbacks_of(list.as_chain(), regular_router_owned)),
+                false,
+            );
         }
         (
             lists
                 .fallbacks
                 .and_then(|list| list.lookup_groups(&lookup, lists.keys))
-                .map(fallbacks_of),
+                .map(|targets| fallbacks_of(targets, regular_router_owned)),
             false,
         )
     }
