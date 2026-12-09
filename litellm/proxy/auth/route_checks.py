@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -774,6 +775,8 @@ class RouteChecks:
     def get_request_method(request: Request | None) -> str | None:
         if request is None:
             return None
+        if is_fixed_model_websocket(request):
+            return "WEBSOCKET"
 
         try:
             method: Final = cast(  # cast-ok: request.method is str at runtime; tests hand a MagicMock

@@ -1658,7 +1658,11 @@ async def user_api_key_auth_websocket_with_model(
     select_default: Callable[[UserAPIKeyAuth], Awaitable[str]] | None = None,
 ) -> tuple[UserAPIKeyAuth, str]:
     ws_scope: Final = websocket.scope or {}
-    scope_headers: Final = list(ws_scope.get("headers") or [])
+    scope_headers: Final = [
+        (name, value)
+        for name, value in (ws_scope.get("headers") or [])
+        if not (fixed_model and name.lower() == b"content-type")
+    ] + ([(b"content-type", b"application/json")] if fixed_model else [])
     # ``get_request_route`` falls back to ``request.url.path`` when
     # ``scope["path"]`` is absent. On WebSockets that fallback reads
     # ``websocket.url``, which Starlette reconstructs from the (poisonable)
@@ -1666,7 +1670,8 @@ async def user_api_key_auth_websocket_with_model(
     # never reaches the fallback.
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
-        "method": "WEBSOCKET" if fixed_model else "GET",
+        # DPoP verifies the HTTP upgrade method. Route checks read the WebSocket marker.
+        "method": "GET",
         FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,

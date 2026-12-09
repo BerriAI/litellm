@@ -1,17 +1,24 @@
 import json
 import time
+from typing import Final, NoReturn
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException
 from starlette.requests import Request
+from starlette.types import Message
+from starlette.websockets import WebSocket
 
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
-from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
-from litellm.proxy.auth.dpop import access_token_hash, open_dpop_proof
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY, access_token_hash, open_dpop_proof
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket_for_model
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.proxy_server import hash_token
+from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 URL = "https://llm.example.com/v1/chat/completions"
 KEY = ec.generate_private_key(ec.SECP256R1())
@@ -145,3 +152,52 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
     with pytest.raises(HTTPException) as replayed:
         await _authenticate(monkeypatch, bound_credential, scheme, proof)
     assert replayed.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
+    credential: Final = "sk-dpop-websocket-key"
+    token: Final = hash_token(credential)
+    key_cache: Final = UserApiKeyCache()
+    key_cache.set_cache(
+        key=AuthObject.virtual_key(token),
+        value=UserAPIKeyAuth(
+            token=token,
+            models=["soniox-rt"],
+            metadata={DPOP_JKT_METADATA_KEY: rfc7638_thumbprint(KEY.public_key())},
+        ),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", key_cache)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    path: Final = "/soniox"
+    proof: Final = dpop_proof(method="GET", url=f"http://llm.example.com{path}", access_token=credential)
+
+    async def receive() -> NoReturn:
+        pytest.fail("Authentication read a WebSocket frame")
+
+    async def send(message: Message) -> NoReturn:
+        pytest.fail(f"Authentication sent a WebSocket frame: {message}")
+
+    websocket: Final = WebSocket(
+        {
+            "type": "websocket",
+            "scheme": "ws",
+            "path": path,
+            "query_string": b"",
+            "headers": [
+                (b"host", b"llm.example.com"),
+                (b"authorization", f"Bearer {credential}".encode()),
+                (b"dpop", proof.encode()),
+            ],
+        },
+        receive=receive,
+        send=send,
+    )
+
+    authorized: Final = await user_api_key_auth_websocket_for_model(
+        websocket, "soniox-rt", fixed_model=True, close_on_auth_error=False
+    )
+    assert authorized.api_key == token
