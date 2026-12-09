@@ -1257,7 +1257,7 @@ async def test_converse_tool_result_inherits_ttl_from_the_reminder_moved_after_i
 @pytest.mark.parametrize("role", ["system", "developer"])
 async def test_tool_role_point_inherits_ttl_from_the_reminder_between_tool_outputs(role: str) -> None:
     one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
-    body = await _bridged_body(
+    body: Final = await _bridged_body(
         AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200)),
         points=[{"location": "message", "role": "tool"}],
         input=[

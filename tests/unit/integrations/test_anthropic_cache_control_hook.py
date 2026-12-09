@@ -6027,9 +6027,9 @@ def test_cache_control_as_prompt_cache_breakpoints_leaves_unmarked_parts_with_no
     ],
 )
 def test_one_hour_point_after_a_client_short_system_mark_is_placed_at_the_default_ttl(system_control, placed):
-    system_block = {"type": "text", "text": "You are terse."}
-    system = [system_block if system_control is None else {**system_block, "cache_control": system_control}]
-    messages, sent_system, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+    system_block: Final = {"type": "text", "text": "You are terse."}
+    system: Final = [system_block if system_control is None else {**system_block, "cache_control": system_control}]
+    result: Final = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
         [
             {"role": "user", "content": "one"},
             {"role": "assistant", "content": "two"},
@@ -6039,8 +6039,8 @@ def test_one_hour_point_after_a_client_short_system_mark_is_placed_at_the_defaul
         [{"location": "message", "index": -3, "control": {"type": "ephemeral", "ttl": "1h"}}],
     )
 
-    assert sent_system == system
-    assert messages == [
+    assert result[1] == system
+    assert result[0] == [
         {"role": "user", "content": [{"type": "text", "text": "one", "cache_control": placed}]},
         {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
         {"role": "user", "content": [{"type": "text", "text": "three"}]},
@@ -6049,8 +6049,8 @@ def test_one_hour_point_after_a_client_short_system_mark_is_placed_at_the_defaul
 
 @pytest.mark.parametrize(("index", "placed"), [(0, {"type": "ephemeral", "ttl": "1h"}), (-1, {"type": "ephemeral"})])
 def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(index, placed):
-    client_mark = {"type": "ephemeral", "ttl": "5m"}
-    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+    client_mark: Final = {"type": "ephemeral", "ttl": "5m"}
+    result: Final = AnthropicCacheControlHook().get_chat_completion_prompt(
         model="anthropic/claude-sonnet-4-6",
         messages=[
             {"role": "user", "content": "one"},
@@ -6067,7 +6067,7 @@ def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(in
         dynamic_callback_params={},
     )
 
-    assert messages == [
+    assert result[1] == [
         {"role": "user", "content": "one", **({"cache_control": placed} if index == 0 else {})},
         {"role": "assistant", "content": [{"type": "text", "text": "two", "cache_control": client_mark}]},
         {"role": "user", "content": "three", **({"cache_control": placed} if index == -1 else {})},
