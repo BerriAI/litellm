@@ -1,4 +1,5 @@
 import _hashlib
+import contextlib
 import hmac
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
@@ -24,6 +25,7 @@ from litellm.proxy.common_utils.fips import (
     cryptography_enforces_fips,
     enforce_fips_mode,
     fips_mode_active,
+    fips_mode_refusal,
     key_derivation_key,
     openssl_enforces_fips,
 )
@@ -483,39 +485,63 @@ def test_the_rds_iam_token_is_signed_with_hmac_digest_when_the_fips_mode_environ
     assert client.provider_hmac_when_signing == [provider_hmac]
 
 
-def test_kms_decrypts_environment_variables_with_hmac_digest_when_the_fips_mode_environment_variable_is_on(
-    fips_mode_env_var: None, monkeypatch: pytest.MonkeyPatch, sigv4_hmac_digest: MagicMock
+@pytest.fixture
+def aws_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _AWS_SECRET_KEY)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+
+def test_the_kms_decrypt_of_environment_variables_turns_on_hmac_digest_when_the_fips_mode_environment_variable_is_on(
+    fips_mode_env_var: None, aws_environment: None, sigv4_hmac_digest: MagicMock
 ) -> None:
-    from litellm.secret_managers import aws_secret_manager
+    from litellm.secret_managers.aws_secret_manager import decrypt_env_var
 
-    seen: Final[list[bool]] = []
-    monkeypatch.setattr(
-        aws_secret_manager,
-        "AWSKeyManagementService_V2",
-        lambda: seen.append(_signs_with_hmac_digest(sigv4_hmac_digest)),
-    )
+    before: Final = _signs_with_hmac_digest(sigv4_hmac_digest)
 
-    aws_secret_manager.decrypt_env_var()
+    # without an enterprise license the KMS client refuses to build, after the switch
+    with contextlib.suppress(ValueError):
+        decrypt_env_var()
 
-    assert seen == [True]
+    assert (before, _signs_with_hmac_digest(sigv4_hmac_digest)) == (False, True)
 
 
-def test_the_config_bucket_is_read_with_hmac_digest_when_the_fips_mode_environment_variable_is_on(
-    fips_mode_env_var: None, monkeypatch: pytest.MonkeyPatch, sigv4_hmac_digest: MagicMock
+def test_the_config_bucket_reader_turns_on_hmac_digest_when_the_fips_mode_environment_variable_is_on(
+    fips_mode_env_var: None, aws_environment: None, sigv4_hmac_digest: MagicMock
 ) -> None:
-    from litellm.proxy.common_utils import load_config_utils
+    from litellm.proxy.common_utils.load_config_utils import s3_object_reader
 
-    seen: Final[list[bool]] = []
+    before: Final = _signs_with_hmac_digest(sigv4_hmac_digest)
 
-    def credentials() -> Credentials:
-        seen.append(_signs_with_hmac_digest(sigv4_hmac_digest))
-        return Credentials("AKIDEXAMPLE", _AWS_SECRET_KEY)
+    s3_object_reader("bucket")
 
-    monkeypatch.setattr(load_config_utils._ConfigBucketAWS, "get_credentials", lambda self: credentials())
+    assert (before, _signs_with_hmac_digest(sigv4_hmac_digest)) == (False, True)
 
-    load_config_utils.s3_object_reader("bucket")
 
-    assert seen == [True]
+@pytest.mark.parametrize(
+    "general_settings, source",
+    [
+        ({}, "LITELLM_FIPS_MODE"),
+        ({"fips_mode": False}, "LITELLM_FIPS_MODE"),
+        ({"fips_mode": True}, "general_settings.fips_mode"),
+    ],
+)
+def test_a_fips_mode_refusal_names_what_turned_fips_mode_on(
+    fips_openssl_on_both_sides: None,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: Mapping[str, object],
+    source: str,
+) -> None:
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    with monkeypatch.context() as environment:
+        environment.setenv("LITELLM_FIPS_MODE", "true")
+
+        refusal: Final = fips_mode_refusal(general_settings)
+
+    assert refusal is not None
+    assert refusal.startswith(f"{source} is on but LITELLM_SALT_KEY is not set.")
+    assert refusal.endswith(f"or turn {source} off.")
 
 
 @pytest.mark.parametrize("general_settings", [{}, {"fips_mode": False}, {"fips_mode": "false"}])

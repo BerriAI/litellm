@@ -7,6 +7,7 @@ from litellm.llms.custom_httpx.http_handler import exclude_rsa_key_exchange_and_
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.fips_jwt import compute_jwt_hmac_in_fips_provider
 from litellm.proxy.common_utils.fips_sigv4 import (
+    FIPS_MODE_ENV_VAR,
     compute_sigv4_hmac_in_fips_provider,
     fips_mode_environment_variable_is_on,
 )
@@ -33,11 +34,17 @@ def key_derivation_key(salt_key: str) -> bytes | None:
     return key if len(key) >= _KEY_DERIVATION_KEY_MIN_BYTES else None
 
 
+def _config_fips_mode(general_settings: Mapping[str, object]) -> bool | None:
+    value: Final = general_settings.get(FIPS_MODE_SETTING, False)
+    if isinstance(value, bool):
+        return value
+    return str_to_bool(value) if isinstance(value, str) else None
+
+
 def fips_mode_setting(general_settings: Mapping[str, object]) -> bool | None:
     """Whether fips_mode is on: general_settings.fips_mode as a boolean, False when the key is absent and None when it
     is not a boolean, including a key with no value. LITELLM_FIPS_MODE=true turns on what the config leaves off."""
-    value: Final = general_settings.get(FIPS_MODE_SETTING, False)
-    setting: Final = value if isinstance(value, bool) else str_to_bool(value) if isinstance(value, str) else None
+    setting: Final = _config_fips_mode(general_settings)
     return True if setting is False and fips_mode_environment_variable_is_on() else setting
 
 
@@ -89,27 +96,28 @@ def fips_mode_refusal(general_settings: Mapping[str, object]) -> str | None:
         return f"{_SETTING}={value!r} is not a boolean. Set it to true or false, or remove it."
     if not setting:
         return None
+    on: Final = _SETTING if _config_fips_mode(general_settings) else FIPS_MODE_ENV_VAR
     if not openssl_enforces_fips():
         return (
-            f"{_SETTING} is on but OpenSSL does not enforce FIPS. Run the proxy on an OpenSSL with its FIPS "
-            f"provider active and default_properties = fips=yes, or turn {_SETTING} off."
+            f"{on} is on but OpenSSL does not enforce FIPS. Run the proxy on an OpenSSL with its FIPS "
+            f"provider active and default_properties = fips=yes, or turn {on} off."
         )
     if not cryptography_enforces_fips():
         return (
-            f"{_SETTING} is on but the cryptography library's OpenSSL has no working FIPS provider. Build it "
+            f"{on} is on but the cryptography library's OpenSSL has no working FIPS provider. Build it "
             "against the system OpenSSL (pip install --no-binary cryptography cryptography), or turn "
-            f"{_SETTING} off."
+            f"{on} off."
         )
     salt_key: Final = os.getenv(SALT_KEY_ENV_VAR)
     if salt_key is None:
         return (
-            f"{_SETTING} is on but {SALT_KEY_ENV_VAR} is not set. fips_mode derives its encryption keys from it and "
-            f"never from the master key, which also signs tokens. Set {_NEW_SALT_KEY}, or turn {_SETTING} off."
+            f"{on} is on but {SALT_KEY_ENV_VAR} is not set. fips_mode derives its encryption keys from it and "
+            f"never from the master key, which also signs tokens. Set {_NEW_SALT_KEY}, or turn {on} off."
         )
     if key_derivation_key(salt_key) is None:
         return (
-            f"{_SETTING} is on but {SALT_KEY_ENV_VAR} is too short. fips_mode derives its encryption keys from it, "
-            f"so it must be {KEY_DERIVATION_KEY_RULE}. Set {_NEW_SALT_KEY}, or turn {_SETTING} off."
+            f"{on} is on but {SALT_KEY_ENV_VAR} is too short. fips_mode derives its encryption keys from it, "
+            f"so it must be {KEY_DERIVATION_KEY_RULE}. Set {_NEW_SALT_KEY}, or turn {on} off."
         )
     return None
 

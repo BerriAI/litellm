@@ -510,7 +510,7 @@ async fn resolve_with_stored(
 pub(crate) enum Unkeyed {
     #[error("general_settings.fips_mode is not a boolean")]
     FipsModeNotABoolean,
-    #[error("general_settings.fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("fips_mode is on and LITELLM_SALT_KEY is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),

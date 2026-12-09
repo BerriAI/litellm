@@ -6981,13 +6981,21 @@ class SigV4RecordingSecretManager(CustomSecretManager):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fips_mode, sign_module",
-    [("true", "litellm.proxy.common_utils.fips_sigv4"), ("false", "botocore.auth")],
-    ids=["fips-mode", "standard-mode"],
+    "fips_mode, env, sign_module",
+    [
+        ("true", None, "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", None, "botocore.auth"),
+        ("false", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("os.environ/LITELLM_FIPS_MODE", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", "false", "botocore.auth"),
+    ],
+    ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
 )
 async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
-    tmp_path, monkeypatch, fips_mode: str, sign_module: str
+    tmp_path, monkeypatch, fips_mode: str, env: str | None, sign_module: str
 ):
+    if env is not None:
+        monkeypatch.setenv("LITELLM_FIPS_MODE", env)
     config_file_path = _write_vault_backed_config(
         tmp_path,
         monkeypatch,
@@ -7003,6 +7011,7 @@ async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac
     try:
         await ProxyConfig().get_config(config_file_path=config_file_path)
     finally:
+        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
         enforce_fips_mode({})
 
     assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}
