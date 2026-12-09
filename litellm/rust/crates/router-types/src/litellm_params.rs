@@ -42,6 +42,8 @@ pub struct LitellmParams {
     pub rpd: Option<Spelled<f64>>,
     #[serde(default, deserialize_with = "crate::daily_reset_time::deserialize")]
     pub daily_reset_time: Option<Time>,
+    /// False leaves cache reads out of the deployment's per-minute tokens. Unset counts them.
+    pub tpm_counts_cached_tokens: Option<bool>,
     pub max_parallel_requests: Option<u64>,
     #[serde_as(as = "Option<OneOrMany<_, PreferMany>>")]
     pub organization: Option<Vec<String>>,

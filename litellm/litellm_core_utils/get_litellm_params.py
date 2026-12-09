@@ -89,6 +89,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "tpd",
             "rpd",
             "daily_reset_time",
+            "tpm_counts_cached_tokens",
             "use_xai_oauth",
             "chatgpt_auth_file",
             "github_copilot_auth_type",
