@@ -842,20 +842,25 @@ def test_openai_compatible_422_is_a_bad_request_whatever_text_it_echoes(echoed_t
 
 
 @pytest.mark.parametrize(
-    ("code", "expected"),
+    ("error_fields", "expected"),
     [
-        ("content_policy_violation", litellm.ContentPolicyViolationError),
-        ("invalid_tool", litellm.BadRequestError),
+        ({"code": "content_policy_violation"}, litellm.ContentPolicyViolationError),
+        (
+            {"code": "422", "provider_specific_fields": {"code": "content_policy_violation"}},
+            litellm.ContentPolicyViolationError,
+        ),
+        ({"code": "invalid_tool"}, litellm.BadRequestError),
+        ({"code": "422", "provider_specific_fields": {"code": "invalid_tool"}}, litellm.BadRequestError),
     ],
 )
 def test_openai_compatible_422_is_a_content_policy_violation_only_by_its_error_code(
-    code: str, expected: type[litellm.BadRequestError]
+    error_fields: dict[str, object], expected: type[litellm.BadRequestError]
 ) -> None:
     original_exception: Final = OpenAIError(
         status_code=422,
         message="Rejected the prompt: invalid_request_error content_policy_violation",
         headers={},
-        body={"error": {"code": code, "type": "invalid_request_error", "message": "Rejected the prompt"}},
+        body={"error": {**error_fields, "type": "invalid_request_error", "message": "Rejected the prompt"}},
     )
 
     with pytest.raises(litellm.BadRequestError) as excinfo:

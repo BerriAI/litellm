@@ -324,6 +324,18 @@ def _openai_error_body(original_exception: object) -> Mapping[str, object] | Non
         return None
 
 
+def _openai_error_codes(original_exception: object) -> tuple[object, ...]:
+    """The error's own code, and the provider code a LiteLLM proxy relays beside it."""
+    error: Final = _openai_error_body(original_exception)
+    if error is None:
+        return ()
+    try:
+        relayed: Final = _ERROR_BODY_ADAPTER.validate_python(error.get("provider_specific_fields"))
+    except ValidationError:
+        return (error.get("code"),)
+    return (error.get("code"), relayed.get("code"))
+
+
 def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
     error: Final = _openai_error_body(original_exception)
     return error if error is not None and error.get("code") == "cyber_policy" else None
@@ -510,8 +522,7 @@ def _map_openai_exception(
             litellm_debug_info=extra_information,
         )
     elif getattr(original_exception, "status_code", None) == 422:
-        error_body: Final = _openai_error_body(original_exception)
-        if error_body is not None and error_body.get("code") == "content_policy_violation":
+        if "content_policy_violation" in _openai_error_codes(original_exception):
             raise ContentPolicyViolationError(
                 message=f"ContentPolicyViolationError: {exception_provider} - {message}",
                 llm_provider=custom_llm_provider,

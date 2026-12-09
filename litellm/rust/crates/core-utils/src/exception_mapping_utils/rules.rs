@@ -93,8 +93,9 @@ pub(super) fn body_error_code(error_str: &str) -> Option<i64> {
     }
 }
 
-/// Whether a JSON error body names `code` as its own `error.code`, or as a top-level `code`
-/// when it has no `error` object. Text the provider echoes from the request never counts.
+/// Whether a JSON error body names `code` as its own `error.code`, as a top-level `code` when
+/// it has no `error` object, or as the provider code a LiteLLM proxy relays under
+/// `provider_specific_fields`. Text the provider echoes from the request never counts.
 pub(super) fn body_has_error_code(error_str: &str, code: &str) -> bool {
     let Ok(Value::Object(body)) = serde_json::from_str::<Value>(error_str) else {
         return false;
@@ -103,7 +104,13 @@ pub(super) fn body_has_error_code(error_str: &str, code: &str) -> bool {
         Some(Value::Object(error)) => error,
         _ => &body,
     };
-    error.get("code").and_then(Value::as_str) == Some(code)
+    let relayed = error
+        .get("provider_specific_fields")
+        .and_then(|fields| fields.get("code"));
+    [error.get("code"), relayed]
+        .into_iter()
+        .flatten()
+        .any(|found| found.as_str() == Some(code))
 }
 
 #[cfg(test)]
@@ -136,6 +143,14 @@ mod tests {
     #[case::nested(r#"{"error":{"code":"content_policy_violation"}}"#, true)]
     #[case::top_level(r#"{"code":"content_policy_violation"}"#, true)]
     #[case::another_code(r#"{"error":{"code":"invalid_tool"}}"#, false)]
+    #[case::relayed_by_a_litellm_proxy(
+        r#"{"error":{"code":"422","provider_specific_fields":{"code":"content_policy_violation"}}}"#,
+        true
+    )]
+    #[case::another_relayed_code(
+        r#"{"error":{"code":"422","provider_specific_fields":{"code":"invalid_tool"}}}"#,
+        false
+    )]
     #[case::echoed_in_the_message(r#"{"error":{"message":"content_policy_violation"}}"#, false)]
     #[case::not_json("content_policy_violation", false)]
     fn error_code_is_read_from_the_body_structure(#[case] body: &str, #[case] expected: bool) {
