@@ -26,6 +26,7 @@ class _Db:
     executed: list[str] = field(default_factory=list)
     probes: int = 0
     census_args: tuple[object, ...] = ()
+    transactions: int = 0
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
         if sql == STEP.pending_sql:
@@ -48,6 +49,7 @@ class _Db:
 
     @asynccontextmanager
     async def tx(self, timeout: object = None) -> AsyncIterator["_Db"]:
+        self.transactions += 1
         yield self
 
 
@@ -89,7 +91,8 @@ async def test_step_waits_and_stays_pending(census: dict[str, int]):
     db = _Db(census=census)
     contracts = DeferredContracts(steps=(STEP,))
     await contracts.tick(_Prisma(db))
-    assert _applied(db) == []
+    assert db.executed == []
+    assert db.transactions == 0
     assert contracts.contract_pending(STEP.name)
 
 

@@ -5,8 +5,9 @@ Every worker writes the number of the newest migration its build ships into its 
 together with the last time it saw a live worker reporting any other number. A worker that
 predates the column reports no number, which counts as another number. A step is applied only
 when every live row carries this build's number and none of them saw another number within the
-quiet window. The heartbeat table is locked for the check and the DDL, so another worker cannot
-register in between.
+quiet window. A worker reads that without any lock first, and only once it holds takes the advisory
+lock and locks the heartbeat table to check again and run the DDL, so another worker cannot register
+in between and nothing is locked while the fleet is still waiting.
 
 Request handling never queries for this. Writers read ``contract_pending`` from memory,
 which the heartbeat job refreshes, and a writer whose statement fails refreshes it once
@@ -35,6 +36,8 @@ from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
+    from prisma import Prisma
+
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
 
@@ -151,6 +154,8 @@ class DeferredContracts:
         """Apply the first pending step if the census allows it. One step per tick keeps each lock short."""
         db: Final = prisma_client.db
         primary: Final = db.writer if isinstance(db, RoutingPrismaWrapper) else db
+        if not await _settled(primary, ", ".join(sorted(self._pending))):
+            return False
         async with primary.tx(timeout=CONTRACT_TRANSACTION_TIMEOUT) as transaction:
             lock: Final = _LOCK_ROWS.validate_python(
                 await transaction.query_raw(
@@ -169,22 +174,28 @@ class DeferredContracts:
         return False
 
 
-async def _apply_if_settled(transaction: PrismaTransaction, step: ContractStep) -> bool:
+async def _settled(db: Prisma | PrismaTransaction, waiting_steps: str) -> bool:
     quiet: Final = quiet_seconds()
     census: Final = _CENSUS_ROWS.validate_python(
-        await transaction.query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+        await db.query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
     )[0]
-    if census["other_workers"] > 0 or census["unsettled_workers"] > 0 or census["same_workers"] == 0:
-        verbose_proxy_logger.warning(
-            "Contract step %s is waiting: %d live workers report another migration number, %d of %d workers "
-            "on migration number %s saw another number in the last %ds",
-            step.name,
-            census["other_workers"],
-            census["unsettled_workers"],
-            census["same_workers"],
-            SHIPPED_MIGRATION_NUMBER,
-            quiet,
-        )
+    if census["other_workers"] == 0 and census["unsettled_workers"] == 0 and census["same_workers"] > 0:
+        return True
+    verbose_proxy_logger.warning(
+        "Contract step %s is waiting: %d live workers report another migration number, %d of %d workers "
+        "on migration number %s saw another number in the last %ds",
+        waiting_steps,
+        census["other_workers"],
+        census["unsettled_workers"],
+        census["same_workers"],
+        SHIPPED_MIGRATION_NUMBER,
+        quiet,
+    )
+    return False
+
+
+async def _apply_if_settled(transaction: PrismaTransaction, step: ContractStep) -> bool:
+    if not await _settled(transaction, step.name):
         return False
     started: Final = time.perf_counter()
     async with db_span("apply_contract_step", None):
