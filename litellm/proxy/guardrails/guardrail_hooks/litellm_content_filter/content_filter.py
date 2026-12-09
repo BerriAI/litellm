@@ -269,6 +269,7 @@ class _PatternMatches:
 @dataclass(frozen=True, slots=True)
 class _PatternScan:
     masked: tuple[_RedactionSpan, ...] = ()
+    chained: tuple[_RedactionSpan, ...] = ()
     matches: tuple[_PatternMatches, ...] = ()
 
 
@@ -1538,17 +1539,28 @@ class ContentFilterGuardrail(CustomGuardrail):
                 earlier, matches=(*earlier.matches, _PatternMatches(pattern_index, pattern_name, action, (), True))
             )
         original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier.masked else ()
+        chained_matches: Final = (
+            redacted_matches
+            if earlier.chained == earlier.masked
+            else self._redacted_text_matches(text, earlier.chained, pattern_entry)
+        )
         spans: Final = tuple(
             _RedactionSpan(start, end, pattern_index, pattern_name)
             for start, end in (*original_matches, *redacted_matches)
         )
-        if not spans:
+        if not spans and not chained_matches:
             return earlier
         return _PatternScan(
             masked=_merge_redaction_spans((*earlier.masked, *spans)),
+            chained=_merge_redaction_spans(
+                (
+                    *earlier.chained,
+                    *(_RedactionSpan(start, end, pattern_index, pattern_name) for start, end in chained_matches),
+                )
+            ),
             matches=(
                 *earlier.matches,
-                _PatternMatches(pattern_index, pattern_name, action, spans, bool(redacted_matches)),
+                _PatternMatches(pattern_index, pattern_name, action, spans, bool(chained_matches)),
             ),
         )
 

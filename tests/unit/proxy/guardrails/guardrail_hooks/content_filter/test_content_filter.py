@@ -369,6 +369,19 @@ class TestContentFilterGuardrail:
                 {"us_phone": 1, "url": 1},
             ),
             (
+                (
+                    _mask("us_phone"),
+                    _mask("email"),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="host", pattern=r"example\.com", action=ContentFilterAction.MASK
+                    ),
+                    _mask("url"),
+                ),
+                "Open https://5551234567@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"us_phone": 1, "host": 1, "url": 1},
+            ),
+            (
                 (_mask("url"), _mask("credit_card")),
                 "Open https://pay.example.com/?card=4111 1111 1111 1111 now",
                 "Open [URL_REDACTED] now",
