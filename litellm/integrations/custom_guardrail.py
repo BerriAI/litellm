@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Proto
 import httpx
 from pydantic import BaseModel, TypeAdapter
 
-from litellm._internal_context import with_service_target
+from litellm._internal_context import in_judge_call, with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
@@ -1509,7 +1509,7 @@ class CustomGuardrail(CustomLogger):
         """
         Returns True if the guardrail should be run on the event_type
         """
-        if self._suppressed_by_auto_router_compression():
+        if self._suppressed_by_auto_router_compression() or in_judge_call():
             return False
 
         attached_data: Final = cast(object, data)  # cast-ok: untyped data param

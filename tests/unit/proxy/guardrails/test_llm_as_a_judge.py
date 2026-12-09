@@ -468,6 +468,176 @@ def test_client_supplied_judge_origin_does_not_bypass_enforcing_hooks(event_type
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_hook, overall_score, blocked",
+    [
+        (GuardrailEventHooks.pre_call, 100.0, False),
+        (GuardrailEventHooks.pre_call, 10.0, True),
+        (GuardrailEventHooks.post_call, 100.0, False),
+        (GuardrailEventHooks.post_call, 10.0, True),
+    ],
+    ids=["pre-call-passes", "pre-call-blocks", "post-call-passes", "post-call-blocks"],
+)
+async def test_default_on_judge_does_not_reenter_on_judge_call(
+    monkeypatch: pytest.MonkeyPatch,
+    event_hook: GuardrailEventHooks,
+    overall_score: float,
+    blocked: bool,
+):
+    """A default_on pre_call or post_call judge whose judge deployment lists `guardrails: []`
+    must not re-enter on its own judge call (#55581) and must suppress sibling default_on
+    guardrails on the internal judge call while enforcing normally on the client request."""
+    from litellm import Router
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    verdict: Final = json.dumps(_make_verdict_response(overall_score))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "main-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "mock_response": "hi",
+                    "guardrails": [],
+                },
+            },
+            {
+                "model_name": "judge-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "mock_response": verdict,
+                    "guardrails": [],
+                },
+            },
+        ]
+    )
+
+    judge_calls: Final[list[str]] = []
+    sibling_calls: Final[list[str]] = []
+
+    class _CountingJudge(LLMAsAJudgeGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            judge_calls.append(self.guardrail_name or "")
+            assert len(judge_calls) <= 2, f"judge recursed: {judge_calls}"
+            return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+    class _CountingSibling(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            sibling_calls.append(str(request_data.get("model", "")))
+            return inputs
+
+    first_judge: Final = _CountingJudge(
+        guardrail_name="first_judge",
+        judge_model="judge-model",
+        criteria=[{"name": "Safety", "weight": 100, "description": "Check safety"}],
+        overall_threshold=80.0,
+        on_failure="block",
+        event_hook=event_hook,
+        default_on=True,
+        router_provider=lambda: router,
+    )
+    second_judge: Final = _CountingJudge(
+        guardrail_name="second_judge",
+        judge_model="judge-model",
+        criteria=[{"name": "Safety", "weight": 100, "description": "Check safety"}],
+        overall_threshold=80.0,
+        on_failure="block",
+        event_hook=event_hook,
+        default_on=True,
+        router_provider=lambda: router,
+    )
+    sibling: Final = _CountingSibling(
+        guardrail_name="sibling_guardrail",
+        supported_event_hooks=[event_hook],
+        event_hook=event_hook,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [first_judge, second_judge, sibling])
+
+    request = router.acompletion(model="main-model", messages=[{"role": "user", "content": "hello"}])
+    if blocked:
+        with pytest.raises(HTTPException) as exc_info:
+            await request
+        assert exc_info.value.status_code == 422
+        assert judge_calls == ["first_judge"]
+        assert sibling_calls == []
+    else:
+        response = await request
+        assert response.choices[0].message.content == "hi"
+        assert judge_calls == ["first_judge", "second_judge"]
+        assert len(sibling_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_request_still_enforces_guardrail_while_judge_call_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The judge-call ContextVar is task-scoped, so an in-flight judge call for one request
+    must never disable guardrail enforcement for a concurrent sibling request."""
+    import asyncio
+
+    from litellm import Router
+
+    judge_started: Final = asyncio.Event()
+    release_judge: Final = asyncio.Event()
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "main-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "mock_response": "hi",
+                    "guardrails": [],
+                },
+            },
+            {
+                "model_name": "judge-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "mock_response": json.dumps(_make_verdict_response(10.0)),
+                    "guardrails": [],
+                },
+            },
+        ]
+    )
+
+    real_acompletion = router.acompletion
+
+    async def gated_acompletion(*args, **kwargs):
+        if kwargs.get("model") == "judge-model" and not judge_started.is_set():
+            judge_started.set()
+            await release_judge.wait()
+        return await real_acompletion(*args, **kwargs)
+
+    monkeypatch.setattr(router, "acompletion", gated_acompletion)
+    guardrail: Final = _make_guardrail(
+        guardrail_name="concurrent_judge",
+        judge_model="judge-model",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        router_provider=lambda: router,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    task1 = asyncio.create_task(router.acompletion(model="main-model", messages=[{"role": "user", "content": "first"}]))
+    await judge_started.wait()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await router.acompletion(model="main-model", messages=[{"role": "user", "content": "second"}])
+    assert exc_info.value.status_code == 422
+
+    release_judge.set()
+    with pytest.raises(HTTPException) as exc_info_1:
+        await task1
+    assert exc_info_1.value.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_response_prompt_unchanged():
     router: Final = _judge_router(90.0)
     guardrail: Final = _make_guardrail(router_provider=lambda: router)
