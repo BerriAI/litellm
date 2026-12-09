@@ -18,7 +18,7 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 ## One code path per pricing rule
 
 - A provider's token pricing rule lives in its file under `chat/providers/`, called from its branch in `cost_per_token`. Do not copy the rule into a route, into `completion_cost`, or into a provider's `litellm/llms/` folder
-- Rust prices completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` before Python does (`shared/rust_pricing.py`), for every model it accepts and not only Claude. `completion_cost` bills the Rust number and a direct `cost_per_token` call runs the Python file. A rule change for those providers is made in `litellm/rust/crates/cost` and in the Python fallback together, so both give the same number
+- Rust prices completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` before Python does (`shared/rust_pricing.py`), for every model it accepts. On `bedrock` and `azure_ai` that is more than Claude, and on `vertex_ai` it is only Claude. `completion_cost` bills the Rust number and a direct `cost_per_token` call runs the Python file. A rule change for those providers is made in `litellm/rust/crates/cost` and in the Python fallback together, so both give the same number
 - Code used by more than one route goes in `shared/`
 
 ## Import paths
@@ -28,5 +28,5 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 
 ## Tests
 
-- Unit tests live under `tests/unit/cost/`. Extend the file that maps to the module you touch. The Rust and Python parity suites live under `tests/integration/cost_calculation/`
+- Unit tests live under `tests/unit/cost/`. Extend the file that maps to the module you touch. The suites that check billed spend through a live gateway live under `tests/integration/cost_calculation/`
 - The Rust extension embeds the root `model_prices_and_context_window.json` at build time, so a cost map edit is not visible to it until the extension is rebuilt
