@@ -142,6 +142,13 @@ pub(crate) const VIDEO_COST_REQUEST_ID_SUFFIX: &str = "_video_cost";
 /// `BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX` from `litellm_core_utils/internal_call_metadata.py`.
 pub(crate) const BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: &str = "_background_cost";
 
+/// `_SETTLE_ONCE_COST_ROW_SUFFIXES` from `proxy/common_request_processing.py`.
+pub const SETTLE_ONCE_COST_ROW_SUFFIXES: [&str; 3] = [
+    BATCH_COST_REQUEST_ID_SUFFIX,
+    VIDEO_COST_REQUEST_ID_SUFFIX,
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+];
+
 /// `VIDEO_STATUS_CALL_TYPES` from `types/videos/utils.py`.
 pub const VIDEO_STATUS_CALL_TYPES: [&str; 2] = ["video_status", "avideo_status"];
 

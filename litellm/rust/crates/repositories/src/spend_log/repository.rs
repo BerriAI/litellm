@@ -429,39 +429,53 @@ mod tests {
     }
 
     #[rstest]
-    #[case::charged_before_the_ledger(0.25, "success", vec![])]
-    #[case::left_a_zero_cost_row(0.0, "success", vec!["job-1"])]
-    #[case::left_a_failed_row(0.25, "failure", vec!["job-1"])]
+    #[case::charged_before_the_ledger(None, 0.25, "success", false)]
+    #[case::left_a_zero_cost_row(None, 0.0, "success", true)]
+    #[case::left_a_failed_row(None, 0.25, "failure", true)]
+    #[case::another_request_charged_under_its_id(Some("aembedding"), 0.25, "success", true)]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_settle_once_job_keeps_its_delivery_unless_a_legacy_row_charged_it(
+        #[case] legacy_call_type: Option<&str>,
         #[case] legacy_spend: f64,
         #[case] legacy_status: &str,
-        #[case] expected_deliveries: Vec<&str>,
+        #[case] kept: bool,
+        #[values(
+            ("aretrieve_batch", "batch_1_batch_cost"),
+            ("pass_through_endpoint", "resp_1_background_cost")
+        )]
+        job: (&str, &str),
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
+        let (call_type, cost_row_id) = job;
         let pool = database_pool?;
         let mut tx = pool.begin().await?;
+        let cost_row = SpendLogRecord {
+            call_type: call_type.into(),
+            ..row(cost_row_id)
+        };
         let legacy = SpendLogRecord {
+            call_type: legacy_call_type.unwrap_or(call_type).into(),
             spend: legacy_spend,
             status: Some(legacy_status.to_owned()),
-            ..row("job-1")
+            ..row(cost_row_id)
         };
         queries::insert_spend_log_rows(Statements::new(&mut *tx, true), json_text(&[&legacy])?)
             .await?;
         let job = SpendLogWrite {
-            log: Some(row("job-1")),
+            log: Some(cost_row),
             delivery: Some(SpendLogDelivery {
-                delivery_id: "job-1".into(),
-                request_id: "job-1".into(),
+                delivery_id: cost_row_id.into(),
+                request_id: cost_row_id.into(),
                 accounting_payload: object(json!({"spend": 0.25})),
                 is_batch: true,
             }),
         };
+        let expected_deliveries = if kept { vec![cost_row_id] } else { vec![] };
         let accepted = write_ledger(&mut tx, true, &[&job]).await?;
         assert_eq!(accepted, expected_deliveries.len());
         assert_eq!(
-            ids(&mut *tx, DELIVERIES, &["job-1"]).await?,
+            ids(&mut *tx, DELIVERIES, &[cost_row_id]).await?,
             expected_deliveries
         );
         tx.rollback().await?;

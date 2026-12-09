@@ -5189,6 +5189,7 @@ dependencies = [
  "litellm-db-testing",
  "litellm-error",
  "litellm-python-compat",
+ "litellm-spend-log-row",
  "macro_rules_attribute",
  "rstest",
  "serde",

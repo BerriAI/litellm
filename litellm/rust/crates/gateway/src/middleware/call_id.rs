@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderName, request::Parts},
 };
 use litellm_gateway_inference::record::SentCallId;
+use litellm_spend_log_row::SETTLE_ONCE_COST_ROW_SUFFIXES;
 use tower::util::MapRequestLayer;
 use tower_http::request_id::{
     MakeRequestUuid, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
@@ -16,9 +17,10 @@ const MAX_CALL_ID_LENGTH: usize = 256;
 type DropUnusableCallId = MapRequestLayer<fn(Request) -> Request>;
 type RememberSentCallId = MapRequestLayer<fn(Request) -> Request>;
 
-/// `resolve_litellm_call_id`: a client's `x-litellm-call-id` of 1 to 256 characters is kept,
-/// anything else is replaced by a fresh UUID, and the response echoes the id. The id the client
-/// sent is kept as [`SentCallId`] for the logged and forwarded request headers.
+/// `resolve_litellm_call_id`: a client's `x-litellm-call-id` of 1 to 256 characters that does not
+/// end in a settle-once cost row's suffix is kept, anything else is replaced by a fresh UUID, and
+/// the response echoes the id. The id the client sent is kept as [`SentCallId`] for the logged
+/// and forwarded request headers.
 pub(super) fn layer() -> (
     RememberSentCallId,
     DropUnusableCallId,
@@ -57,14 +59,19 @@ fn remember_sent_call_id(mut request: Request) -> Request {
 }
 
 fn drop_unusable_call_id(mut request: Request) -> Request {
-    let usable = request
-        .headers()
-        .get(CALL_ID)
-        .is_none_or(|value| (1..=MAX_CALL_ID_LENGTH).contains(&value.len()));
+    let usable = request.headers().get(CALL_ID).is_none_or(|value| {
+        (1..=MAX_CALL_ID_LENGTH).contains(&value.len()) && !names_a_cost_row(value.as_bytes())
+    });
     if !usable {
         request.headers_mut().remove(CALL_ID);
     }
     request
+}
+
+fn names_a_cost_row(call_id: &[u8]) -> bool {
+    SETTLE_ONCE_COST_ROW_SUFFIXES
+        .iter()
+        .any(|suffix| call_id.ends_with(suffix.as_bytes()))
 }
 
 #[cfg(test)]
@@ -139,6 +146,9 @@ mod tests {
     #[case::missing(None)]
     #[case::empty(Some(String::new()))]
     #[case::too_long(Some("a".repeat(MAX_CALL_ID_LENGTH + 1)))]
+    #[case::batch_cost_row(Some("batch_abc_batch_cost".to_owned()))]
+    #[case::video_cost_row(Some("video_abc_video_cost".to_owned()))]
+    #[case::background_response_cost_row(Some("resp_abc_background_cost".to_owned()))]
     #[tokio::test]
     async fn an_unusable_call_id_is_replaced_by_a_uuid(#[case] call_id: Option<String>) {
         let (seen, echoed) = call(call_id.as_deref()).await;

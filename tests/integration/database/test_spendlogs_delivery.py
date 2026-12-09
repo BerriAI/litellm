@@ -150,19 +150,30 @@ async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(deliver
     )
 
 
-@pytest.mark.parametrize(("legacy_spend", "accepted"), [(0.5, 0), (0.0, 1)])
+@pytest.mark.parametrize(
+    ("legacy_call_type", "legacy_spend", "accepted"),
+    [(None, 0.5, 0), (None, 0.0, 1), ("aembedding", 0.5, 1)],
+    ids=["charged_before_the_ledger", "left_a_zero_cost_row", "another_request_charged_under_its_id"],
+)
+@pytest.mark.parametrize(
+    ("call_type", "cost_row_id"),
+    [("aretrieve_batch", "batch_legacy_batch_cost"), ("pass_through_endpoint", "resp_legacy_background_cost")],
+    ids=["batch", "background_response"],
+)
 @pytest.mark.asyncio
-async def test_batch_charged_before_the_ledger_is_not_charged_again(
-    delivery_database, delivery_client, legacy_spend, accepted
+async def test_a_job_charged_before_the_ledger_is_not_charged_again(
+    delivery_database, delivery_client, call_type, cost_row_id, legacy_call_type, legacy_spend, accepted
 ):
     from types import SimpleNamespace
 
     from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
-    batch: Final = {**_row("batch_legacy"), "call_type": "aretrieve_batch", "status": "success"}
-    _insert(delivery_database, ({**batch, "spend": legacy_spend},), ledger=False)
+    job: Final = {**_row(cost_row_id), "call_type": call_type, "status": "success"}
+    _insert(
+        delivery_database, ({**job, "call_type": legacy_call_type or call_type, "spend": legacy_spend},), ledger=False
+    )
     repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
-    assert await repository.insert_with_deliveries((_with_payload({**batch, "spend": 1.0}),)) == accepted
+    assert await repository.insert_with_deliveries((_with_payload({**job, "spend": 1.0}),)) == accepted
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (accepted,)
     assert delivery_database.execute('SELECT spend FROM "LiteLLM_SpendLogs"').fetchall() == [(legacy_spend,)]
 

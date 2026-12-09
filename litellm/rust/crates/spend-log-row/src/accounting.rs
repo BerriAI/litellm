@@ -210,23 +210,25 @@ fn integer(value: i64) -> Value {
     Value::Int(value.into())
 }
 
+/// `_is_settle_once_cost_row` without its status check: a row of `call_type` under `request_id`
+/// carries a batch's, a video's, or a pass-through background response's cost.
+pub fn is_settle_once_cost_row(call_type: &str, request_id: &str) -> bool {
+    match call_type {
+        "aretrieve_batch" => request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
+        "pass_through_endpoint" => request_id.ends_with(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX),
+        kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
+            request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
+        }
+        _ => false,
+    }
+}
+
 impl SpendLogRow {
     /// `_is_settle_once_cost_row(payload)`: a successful poll that carries a batch's, a video's, or a
     /// pass-through background response's cost, which is charged once by the first poll that sees it.
     pub fn settles_once(&self) -> bool {
-        if self.status != SpendLogStatus::Success {
-            return false;
-        }
-        match self.call_type.as_str() {
-            "aretrieve_batch" => self.request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
-            "pass_through_endpoint" => self
-                .request_id
-                .ends_with(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX),
-            kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
-                self.request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
-            }
-            _ => false,
-        }
+        self.status == SpendLogStatus::Success
+            && is_settle_once_cost_row(&self.call_type, &self.request_id)
     }
 
     /// The row's columns the accounting payload keeps, after the ledger set its spend and the

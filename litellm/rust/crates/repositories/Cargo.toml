@@ -16,6 +16,7 @@ litellm-budget-scopes.workspace = true
 litellm-db.workspace = true
 litellm-error.workspace = true
 litellm-python-compat.workspace = true
+litellm-spend-log-row.workspace = true
 macro_rules_attribute.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
