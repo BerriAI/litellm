@@ -412,6 +412,29 @@ class TestContentFilterGuardrail:
                 "Text me at [EMAIL_REDACTED]",
                 {"us_phone": 1, "email": 1, "path": 1, "handle": 1},
             ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", pattern=r"https?://\S+", action=ContentFilterAction.MASK),
+                    ContentFilterPattern(
+                        pattern_type="regex", pattern=r"\S+@example\.com", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "Open https://ops@example.com/inbox now",
+                "Open [CUSTOM_REGEX_REDACTED] now",
+                {"custom_regex": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", pattern=r"foo\d+", action=ContentFilterAction.MASK),
+                    _mask("url"),
+                    ContentFilterPattern(
+                        pattern_type="regex", pattern=r"ops@example\.com", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "foo123 Open https://ops@example.com/inbox now",
+                "[CUSTOM_REGEX_REDACTED] Open [URL_REDACTED] now",
+                {"custom_regex": 1, "url": 1},
+            ),
         ],
     )
     async def test_apply_guardrail_counts_each_mask_pattern_the_masked_text_hides(
@@ -431,6 +454,25 @@ class TestContentFilterGuardrail:
         entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
         assert guardrailed_inputs.get("texts") == [expected_text]
         assert entry["masked_entity_count"] == expected_count
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_counts_many_nested_mask_matches_quickly(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-many-nested-mask-matches", patterns=[_mask("url"), _mask("email")]
+        )
+        links: Final = 20_000
+        request_data: Final = {"metadata": {}}
+        started: Final = time.perf_counter()
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [" ".join(f"https://user{n}@example.com/p" for n in range(links))]},
+            request_data=request_data,
+            input_type="request",
+        )
+        elapsed: Final = time.perf_counter() - started
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert guardrailed_inputs.get("texts") == [" ".join(["[URL_REDACTED]"] * links)]
+        assert entry["masked_entity_count"] == {"url": 1}
+        assert elapsed < 4
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_rejects_on_a_block_pattern_before_later_patterns_scan(self):

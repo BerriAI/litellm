@@ -253,13 +253,15 @@ class _StreamedScanPlan:
 class _RedactionSpan:
     start: int
     end: int
+    pattern_index: int
     pattern_name: str
 
 
 @dataclass(frozen=True, slots=True)
 class _PatternMatches:
+    pattern_index: int
     pattern_name: str
-    spans: tuple[tuple[int, int], ...]
+    spans: tuple[_RedactionSpan, ...]
     matched_redacted_text: bool
 
 
@@ -269,12 +271,39 @@ class _PatternScan:
     matches: tuple[_PatternMatches, ...] = ()
 
 
-def _inside_another_pattern(span: tuple[int, int], pattern_name: str, scan: _PatternScan) -> bool:
-    start, end = span
-    other_spans: Final = itertools.chain.from_iterable(
-        matches.spans for matches in scan.matches if matches.pattern_name != pattern_name
+@dataclass(frozen=True, slots=True)
+class _Reach:
+    end: int = -1
+    pattern_index: int = -1
+    other_end: int = -1
+
+    def extend(self, span: _RedactionSpan) -> "_Reach":
+        if span.pattern_index == self.pattern_index:
+            return replace(self, end=max(self.end, span.end))
+        if span.end > self.end:
+            return _Reach(span.end, span.pattern_index, self.end)
+        return replace(self, other_end=max(self.other_end, span.end))
+
+    def by_other_patterns(self, pattern_index: int) -> int:
+        return self.other_end if pattern_index == self.pattern_index else self.end
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchCover:
+    starts: tuple[int, ...]
+    reaches: tuple[_Reach, ...]
+
+    def covers(self, span: _RedactionSpan) -> bool:
+        reach: Final = self.reaches[bisect.bisect_right(self.starts, span.start)]
+        return reach.by_other_patterns(span.pattern_index) >= span.end
+
+
+def _match_cover(spans: Iterable[_RedactionSpan]) -> _MatchCover:
+    ordered: Final = sorted(spans, key=lambda span: span.start)
+    return _MatchCover(
+        tuple(span.start for span in ordered),
+        tuple(itertools.accumulate(ordered, _Reach.extend, initial=_Reach())),
     )
-    return any(other_start <= start and end <= other_end for other_start, other_end in other_spans)
 
 
 def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionSpan, ...]:
@@ -1504,8 +1533,9 @@ class ContentFilterGuardrail(CustomGuardrail):
         text: str,
         detections: list[ContentFilterDetection] | None,
         earlier: _PatternScan,
-        pattern_entry: CompiledPatternEntry,
+        indexed_entry: tuple[int, CompiledPatternEntry],
     ) -> _PatternScan:
+        pattern_index, pattern_entry = indexed_entry
         pattern_name: Final = pattern_entry["pattern_name"]
         redacted_matches: Final = self._redacted_text_matches(text, earlier.masked, pattern_entry)
         if redacted_matches:
@@ -1513,14 +1543,15 @@ class ContentFilterGuardrail(CustomGuardrail):
         if pattern_entry["action"] != ContentFilterAction.MASK:
             return earlier
         original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier.masked else ()
-        spans: Final = (*original_matches, *redacted_matches)
+        spans: Final = tuple(
+            _RedactionSpan(start, end, pattern_index, pattern_name)
+            for start, end in (*original_matches, *redacted_matches)
+        )
         if not spans:
             return earlier
         return _PatternScan(
-            masked=_merge_redaction_spans(
-                (*earlier.masked, *(_RedactionSpan(start, end, pattern_name) for start, end in spans))
-            ),
-            matches=(*earlier.matches, _PatternMatches(pattern_name, spans, bool(redacted_matches))),
+            masked=_merge_redaction_spans((*earlier.masked, *spans)),
+            matches=(*earlier.matches, _PatternMatches(pattern_index, pattern_name, spans, bool(redacted_matches))),
         )
 
     def _count_masks_hidden_by_earlier_masks(
@@ -1528,13 +1559,12 @@ class ContentFilterGuardrail(CustomGuardrail):
     ) -> None:
         if detections is None:
             return
-        tagged_patterns: Final = frozenset(span.pattern_name for span in scan.masked)
+        tagged_patterns: Final = frozenset(span.pattern_index for span in scan.masked)
+        cover: Final = _match_cover(itertools.chain.from_iterable(matches.spans for matches in scan.matches))
         for matches in scan.matches:
             if matches.matched_redacted_text:
                 continue
-            if matches.pattern_name in tagged_patterns or not all(
-                _inside_another_pattern(span, matches.pattern_name, scan) for span in matches.spans
-            ):
+            if matches.pattern_index in tagged_patterns or not all(cover.covers(span) for span in matches.spans):
                 self._handle_pattern_match(matches.pattern_name, ContentFilterAction.MASK, detections)
 
     def _redacted_text_matches(
@@ -1633,7 +1663,9 @@ class ContentFilterGuardrail(CustomGuardrail):
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
-        scan: Final = reduce(partial(self._apply_pattern, text, detections), self.compiled_patterns, _PatternScan())
+        scan: Final = reduce(
+            partial(self._apply_pattern, text, detections), enumerate(self.compiled_patterns), _PatternScan()
+        )
         self._count_masks_hidden_by_earlier_masks(scan, detections)
         text = _redacted_text(scan.masked, self.pattern_redaction_format).render(text)
 
