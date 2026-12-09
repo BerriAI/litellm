@@ -3,7 +3,6 @@ import json
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import reduce
 from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
@@ -50,6 +49,7 @@ TRANSCRIPT_LINE_CHAR_LIMIT: Final = 2_000
 TOOL_RESULT_CHAR_LIMIT: Final = 500
 _TRUNCATION_MARKER: Final = " [truncated]"
 _USER_TEXT_TRUNCATION_MARKER: Final = " [middle truncated] "
+_JSON_STRING_ENCODER: Final = json.JSONEncoder(ensure_ascii=False)
 _CLAUDE_CODE_REMINDER_PREFIX: Final = "<system-reminder>"
 _CLASSIFIER_CONTEXT_KEYS: Final = (
     "permission_mode",
@@ -402,14 +402,8 @@ def render_transcript(
 ) -> str:
     fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
     opening: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[:1]))
-    later_by_message: Final = tuple(_transcript_lines(message, fitting) for message in messages[1:])
-    newest_turn_start: Final = max(
-        (index for index, message in enumerate(messages[1:]) if message.get("role") == "assistant"),
-        default=max(len(later_by_message) - 1, 0),
-    )
-    later: Final = tuple(chain.from_iterable(later_by_message))
-    newest_turn: Final = tuple(chain.from_iterable(later_by_message[newest_turn_start:]))
-    return "\n".join(_lines_within_budget(opening, later, newest_turn, fitting.char_budget))
+    later: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[1:]))
+    return "\n".join(_lines_within_budget(opening, later, fitting.char_budget))
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -424,44 +418,27 @@ def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> Transc
 
 
 def _lines_within_budget(
-    opening: Sequence[_TranscriptLine],
-    later: Sequence[_TranscriptLine],
-    newest_turn: Sequence[_TranscriptLine],
-    budget: int,
+    opening: Sequence[_TranscriptLine], later: Sequence[_TranscriptLine], budget: int
 ) -> Sequence[str]:
-    """Keep the opening message's newest lines within half the budget. Of what is left, the newest turn may
-    claim up to three quarters, and the user's own later messages get half or whatever the newest turn leaves,
-    newest first, skipping any that do not fit. The newest other lines fill the rest, any room they leave goes
-    to the user's messages that were skipped, and a marker goes wherever lines were dropped. Claude Code puts the
-    user's request after its reminders, so the opening message is cut from its start. The newest turn led to the
-    call under review and the user's messages carry what the user approved, so both outlive the agent's older
-    turns."""
+    """Keep the opening message's newest lines within half the budget, then the user's own later messages
+    within half of what is left, then the newest other lines that fit, with a marker wherever lines were
+    dropped. Claude Code puts the user's request after its reminders, so the opening message is cut from its
+    start. The user's messages outlive the agent's turns because they carry what the user approved."""
     if _rendered_size(opening) + _rendered_size(later) <= budget:
         return tuple(line.text for line in (*opening, *later))
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
     marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
-    newest_turn_room: Final = min(
-        _rendered_size(tuple(line for line in newest_turn if not line.from_user)),
-        budget_for_later - budget_for_later // 4,
+    user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
+    user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
+    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
+    kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
+    budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
+    rest_sizes: Final = (
+        0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later)))
     )
-    user_share: Final = min(budget_for_later // 2, budget_for_later - newest_turn_room)
-    user_sizes: Final = MappingProxyType(
-        {index: len(line.text) + 1 + marker_size for index, line in enumerate(later) if line.from_user}
-    )
-    kept_user: Final = _newest_that_fit(user_sizes, user_share)
-    budget_for_rest: Final = budget_for_later - sum(user_sizes[index] for index in kept_user)
-    rest_totals: Final = tuple(
-        accumulate(0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later))))
-    )
-    rest_count: Final = sum(1 for total in rest_totals if total <= budget_for_rest)
-    newest_start: Final = len(later) - rest_count
-    skipped_user: Final = MappingProxyType(
-        {index: size for index, size in user_sizes.items() if index < newest_start and index not in kept_user}
-    )
-    room_left: Final = budget_for_rest - (rest_totals[rest_count - 1] if rest_count else 0)
-    kept_user_lines: Final = kept_user | _newest_that_fit(skipped_user, room_left)
-    kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user_lines)
+    newest_start: Final = len(later) - sum(1 for size in accumulate(rest_sizes) if size <= budget_for_rest)
+    kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user)
     opening_or_first_turns_dropped: Final = len(kept_opening) < len(opening) or kept[:1] != (0,)
     leading_marker: Final = (_TRANSCRIPT_OMISSION_MARKER,) if opening_or_first_turns_dropped else ()
     kept_later: Final = chain.from_iterable(
@@ -474,14 +451,6 @@ def _lines_within_budget(
         *(later[index].text for index in kept[:1]),
         *kept_later,
     )
-
-
-def _newest_that_fit(sizes: Mapping[int, int], budget: int) -> frozenset[int]:
-    def keep_if_it_fits(kept: tuple[int, frozenset[int]], index: int) -> tuple[int, frozenset[int]]:
-        room, indexes = kept
-        return (room - sizes[index], indexes | {index}) if sizes[index] <= room else kept
-
-    return reduce(keep_if_it_fits, sorted(sizes, reverse=True), (budget, frozenset[int]()))[1]
 
 
 def _newest_lines_within(lines: Sequence[_TranscriptLine], budget: int) -> Sequence[_TranscriptLine]:
@@ -545,9 +514,8 @@ def _clipped_input(tool_input: object, limit: int) -> object:
 
 
 def _clipped(text: str, limit: int) -> str:
-    if _escaped_length(text[: limit + 1]) <= limit:
-        return text
-    return _escaped_prefix(text, limit) + _TRUNCATION_MARKER
+    kept: Final = _escaped_prefix(text, limit)
+    return text if len(kept) == len(text) else kept + _TRUNCATION_MARKER
 
 
 def _clipped_in_the_middle(text: str, limit: int) -> str:
@@ -561,14 +529,22 @@ def _clipped_in_the_middle(text: str, limit: int) -> str:
 
 def _escaped_prefix(text: str, limit: int) -> str:
     """The longest start of the text that stays within the limit once JSON escapes it, since a control
-    character takes six characters in the transcript."""
+    character takes six characters in the transcript. Every character escapes to at least one, so only the
+    last characters, one per character of overflow, need a search."""
     candidate: Final = text[:limit]
-    end: Final = bisect_right(range(len(candidate) + 1), limit, key=lambda length: _escaped_length(candidate[:length]))
-    return candidate[: end - 1]
+    escaped: Final = _escaped_length(candidate)
+    if escaped <= limit:
+        return candidate
+    fits: Final = max(len(candidate) - (escaped - limit), 0)
+    room: Final = limit - escaped + _escaped_length(candidate[fits:])
+    kept_after_fits: Final = bisect_right(
+        range(fits, len(candidate) + 1), room, key=lambda end: _escaped_length(candidate[fits:end])
+    )
+    return candidate[: fits + kept_after_fits - 1]
 
 
 def _escaped_length(text: str) -> int:
-    return len(_prompt_json(text)) - len('""')
+    return len(_JSON_STRING_ENCODER.encode(text)) - len('""')
 
 
 def _content_text(content: object) -> str:

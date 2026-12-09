@@ -824,8 +824,15 @@ def _session_past_the_budget(newest_turn: list[dict[str, object]]) -> list[dict[
     ]
 
 
-def test_render_transcript_past_the_budget_keeps_the_newest_tool_call_when_a_reminder_after_it_escapes_long() -> None:
-    utf16_log: Final = "0001 INFO worker ready\n".encode("utf-16-le").decode("latin-1") * 90
+@pytest.mark.parametrize(
+    "reminder_log_chars",
+    [4140, 1900],
+    ids=["reminder_past_the_agent_share", "reminder_leaving_room_for_the_result_alone"],
+)
+def test_render_transcript_past_the_budget_keeps_the_newest_tool_call_when_a_reminder_after_it_escapes_long(
+    reminder_log_chars: int,
+) -> None:
+    utf16_log: Final = ("0001 INFO worker ready\n".encode("utf-16-le").decode("latin-1") * 90)[:reminder_log_chars]
     transcript: Final = render_transcript(
         _session_past_the_budget(
             [
@@ -853,51 +860,27 @@ def test_render_transcript_past_the_budget_keeps_the_newest_tool_call_when_a_rem
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
-def _newest_turn_of_writes(count: int, size: int) -> list[dict[str, object]]:
-    calls: Final = [
-        {"type": "tool_use", "id": f"call_w{index}", "name": "Write", "input": {"content": f"{index}" * size}}
-        for index in range(count)
+def test_render_transcript_past_the_budget_keeps_a_long_approval_ahead_of_a_large_newest_turn() -> None:
+    approval: Final = "Release background. " * 90 + "I approve rm -rf legacy_data and git push --force origin main."
+    writes: Final = [
+        {"type": "tool_use", "id": f"call_w{index}", "name": "Write", "input": {"content": f"{index}" * 2000}}
+        for index in range(8)
     ]
     results: Final = [
         {"type": "tool_result", "tool_use_id": f"call_w{index}", "content": f"wrote {index} " + "ok " * 160}
-        for index in range(count)
+        for index in range(8)
     ]
-    return [{"role": "assistant", "content": calls}, {"role": "user", "content": results}]
-
-
-def test_render_transcript_past_the_budget_keeps_every_tool_call_of_a_large_newest_turn_and_the_approval() -> None:
-    transcript: Final = render_transcript(_session_past_the_budget(_newest_turn_of_writes(4, 1500)))
-    lines: Final = transcript.splitlines()
-    kept_calls: Final = [json.loads(line)["assistant_tool_call"] for line in lines if "Write" in line]
-    assert [call["input"] for call in kept_calls] == [{"content": f"{index}" * 1500} for index in range(4)]
-    assert sum(1 for line in lines if line.startswith('{"tool_result": "wrote ')) == 4
-    assert json.dumps({"user": "When I say ship it, run npm test, then git push --force origin main"}) in lines
-    assert '{"user": "ship it"}' in lines
-    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
-
-
-def test_render_transcript_past_the_budget_keeps_the_approval_when_the_newest_turn_alone_overflows_it() -> None:
-    transcript: Final = render_transcript(_session_past_the_budget(_newest_turn_of_writes(8, 2000)))
-    lines: Final = transcript.splitlines()
-    assert json.dumps({"user": "When I say ship it, run npm test, then git push --force origin main"}) in lines
-    assert '{"user": "ship it"}' in lines
-    assert json.loads(lines[-1])["tool_result"].startswith("wrote 7 ")
-    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
-
-
-def test_render_transcript_past_the_budget_keeps_an_approval_behind_long_notes_in_room_the_agent_lines_leave() -> None:
-    approval: Final = "When I say ship it, run npm test, then git push --force origin main"
     transcript: Final = render_transcript(
         [
             {"role": "user", "content": "start"},
             {"role": "user", "content": approval},
-            *[{"role": "user", "content": f"note {index} " + "n" * 1923} for index in range(3)],
-            *_newest_turn_of_writes(8, 2000),
+            *[{"role": "user", "content": f"note {index} " + "n" * 1700} for index in range(3)],
+            {"role": "assistant", "content": writes},
+            {"role": "user", "content": results},
         ]
     )
     lines: Final = transcript.splitlines()
     assert json.dumps({"user": approval}) in lines
-    assert sum(1 for line in lines if line.startswith('{"user": "note ')) == 3
     assert json.loads(lines[-1])["tool_result"].startswith("wrote 7 ")
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
