@@ -1,3 +1,4 @@
+import copy
 import asyncio
 import contextvars
 import json
@@ -3890,6 +3891,53 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
 
     assert request_data["litellm_metadata"]["tags"] == ["tenant:acme"]
     assert "metadata" not in request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_centralized_common_checks_drops_caller_sent_system_tags_before_budget_checks():
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    route = "/v1/chat/completions"
+    request = Request(scope={"type": "http", "method": "POST", "headers": [], "query_string": b""})
+    request._url = URL(url=route)
+    request_data: dict = {
+        "model": "gpt-5",
+        "tags": ["litellm:ai-tool:claude-code", "tenant:acme"],
+        "metadata": {"tags": ["litellm:ai-tool:cursor", "app:a"]},
+    }
+    seen_by_common_checks: dict = {}
+
+    async def record_request_body(*_args, **kwargs):
+        seen_by_common_checks.update(copy.deepcopy(kwargs["request_body"]))
+
+    attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
+    try:
+        for k, v in attrs.items():
+            setattr(_proxy_server_mod, k, v)
+        with (
+            patch("litellm.proxy.auth.user_api_key_auth.common_checks", side_effect=record_request_body),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                new_callable=AsyncMock,
+            ),
+        ):
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+                request=request,
+                request_data=request_data,
+                route=route,
+            )
+    finally:
+        for k, v in originals.items():
+            setattr(_proxy_server_mod, k, v)
+
+    assert seen_by_common_checks["tags"] == ["tenant:acme"]
+    assert seen_by_common_checks["metadata"]["tags"] == ["app:a"]
 
 
 @pytest.mark.asyncio
