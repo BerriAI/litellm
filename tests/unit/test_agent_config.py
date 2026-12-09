@@ -1,3 +1,4 @@
+import asyncio
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +11,7 @@ from click.testing import CliRunner
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.agent_config import AgentConfig, AgentPrompt
+from litellm.agent_config import AgentConfig, AgentConfigError, AgentPrompt
 from litellm.cli.agent_prompts import prompts
 
 _URL: Final = "https://gateway.example/lens/agents/config"
@@ -118,7 +119,7 @@ def test_cache_copies_configs_expires_and_is_scoped_to_key(
     config.params.max_tokens = 256
 
     assert litellm.get_agent_config("support/eu", api_key="first").params.max_tokens == 128
-    with pytest.raises(httpx.HTTPStatusError, match="403"):
+    with pytest.raises(AgentConfigError, match="403"):
         litellm.get_agent_config("support/eu", api_key="second")
     clock.now += 5
     assert litellm.get_agent_config("support/eu", api_key="first").version == 4
@@ -134,15 +135,49 @@ async def test_refresh_bypasses_cache_and_fallback_never_masks_authorization(
             httpx.Response(200, json=_REVISION),
             httpx.Response(200, json=_REVISION | {"version": 2}),
             httpx.Response(503),
-            httpx.Response(403),
+            httpx.Response(403, json={"detail": "No access to this team"}),
         ]
     )
     assert litellm.get_agent_config(name="support").version == 3
     assert (await litellm.aget_agent_config(name="support", refresh=True)).version == 2
     assert litellm.get_agent_config(name="support", refresh=True, fallback=True, timeout=2).version == 2
     assert route.calls.last.request.extensions["timeout"]["read"] == 2
-    with pytest.raises(httpx.HTTPStatusError, match="403"):
+    with pytest.raises(AgentConfigError, match="No access to this team") as error:
         await litellm.aget_agent_config(name="support", refresh=True, fallback=True)
+    assert (error.value.status_code, error.value.reason) == (403, "No access to this team")
+
+
+@pytest.mark.asyncio
+async def test_cold_fetch_coalesces_and_scopes_team_overrides(configure: None, transport: respx.MockRouter) -> None:
+    parameters = {"name": "coalesced", "label": "production"}
+    alpha = transport.get("/lens/agents/config", params=parameters | {"team": "alpha"}).respond(json=_REVISION)
+    beta = transport.get("/lens/agents/config", params=parameters | {"team": "beta"}).respond(
+        json=_REVISION | {"version": 4}
+    )
+
+    first, second, other_team = await asyncio.gather(
+        litellm.aget_agent_config(name="coalesced", team="alpha"),
+        litellm.aget_agent_config(name="coalesced", team="alpha"),
+        litellm.aget_agent_config(name="coalesced", team="beta"),
+    )
+
+    assert (alpha.call_count, beta.call_count) == (1, 1)
+    assert (first.version, second.version, other_team.version) == (3, 3, 4)
+    assert first.prompts is not second.prompts
+
+
+def test_completion_kwargs_applies_named_prompt_output_schema() -> None:
+    schema = {"type": "object", "properties": {"status": {"type": "string"}}}
+    config = AgentConfig(
+        **{key: value for key, value in _REVISION.items() if key != "config"},
+        model="chat",
+        params={},
+        prompts={"summary-v1": {"template": "Summarize.", "output_schema": schema}},
+    )
+    assert config.completion_kwargs("summary-v1")["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "summary-v1", "schema": schema},
+    }
 
 
 @pytest.mark.parametrize(

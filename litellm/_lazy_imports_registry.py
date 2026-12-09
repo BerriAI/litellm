@@ -11,6 +11,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "completion_cost": (".cost.entry", "completion_cost"),
                 "Router": (".router", "Router"),
                 "get_agent_config": (".agent_config", "get_agent_config"),
+                "AgentConfigError": (".agent_config", "AgentConfigError"),
                 "aget_agent_config": (".agent_config", "aget_agent_config"),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
                 "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),

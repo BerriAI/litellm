@@ -528,6 +528,7 @@ public_model_groups_links: dict[str, str | dict[str, object]] = {}
 priority_reservation: Optional[Dict[str, Union[float, "PriorityReservationDict"]]] = None
 if TYPE_CHECKING:
     from .agent_config import (
+        AgentConfigError as AgentConfigError,
         aget_agent_config as aget_agent_config,
         get_agent_config as get_agent_config,
     )

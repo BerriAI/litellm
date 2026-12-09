@@ -3,9 +3,8 @@ from pathlib import Path
 from typing import Final
 
 import click
-import httpx
 
-from litellm.agent_config import AgentConfig, EnumVariable, Label, Variable, get_agent_config
+from litellm.agent_config import AgentConfig, AgentConfigError, EnumVariable, Label, Variable, get_agent_config
 
 _IDENTIFIER: Final = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
 
@@ -72,17 +71,18 @@ def prompts() -> None:
 @click.argument("prompt_name", metavar="PROMPT_NAME")
 @click.option("--label", type=click.Choice(["production", "staging"]), default="production", show_default=True)
 @click.option("--version", type=click.IntRange(min=1))
+@click.option("--team", help="Resolve prompts in this team instead of the gateway key's team.")
 @click.option(
     "--output", type=click.Path(dir_okay=False, path_type=Path), default=Path("agent_prompts.py"), show_default=True
 )
 @click.option("--force", is_flag=True, help="Overwrite an existing output file.")
-def pull(prompt_name: str, label: Label, version: int | None, output: Path, force: bool) -> None:
+def pull(prompt_name: str, label: Label, version: int | None, team: str | None, output: Path, force: bool) -> None:
     """Generate typed render functions for PROMPT_NAME."""
     try:
-        config = get_agent_config(name=prompt_name, label=label, version=version, refresh=True)
+        config = get_agent_config(name=prompt_name, label=label, version=version, team=team, refresh=True)
         module = generate_prompt_module(config)
         with output.open("w" if force else "x", encoding="utf-8") as stream:
             stream.write(module)
-    except (OSError, ValueError, httpx.HTTPError) as exc:
+    except (OSError, ValueError, AgentConfigError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Wrote typed prompts for {prompt_name} v{config.version} to {output}")

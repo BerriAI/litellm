@@ -62,8 +62,8 @@ class Connection:
         except ValueError:
             return None
 
-    def identity_token(self, identity: Identity, now: int) -> str | None:
-        return self._signed(identity, now, _REQUEST_AUDIENCE, 30)
+    def identity_token(self, identity: Identity, now: int, user_name: str | None = None) -> str | None:
+        return self._signed(identity, now, _REQUEST_AUDIENCE, 30, user_name)
 
     def login_token(self, identity: Identity, user_name: str | None, now: int) -> str | None:
         return self._signed(identity, now, _LOGIN_AUDIENCE, _LOGIN_TOKEN_SECONDS, user_name)

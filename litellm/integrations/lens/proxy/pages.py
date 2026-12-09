@@ -233,6 +233,7 @@ async def forward(
     now: int,
     *,
     budget: BufferBudget = FORWARD_BUFFER_BUDGET,
+    user_name: str | None = None,
 ) -> Response:
     if connection is None:
         raise HTTPException(503, "Configure LITELLM_LENS_URL and LENS_GATEWAY_SECRET for the Lens service")
@@ -244,7 +245,7 @@ async def forward(
         raise HTTPException(400, "Invalid Lens path")
     if len(request.headers.getlist("x-lens-contract")) > 1:
         return JSONResponse({"detail": "contract_version", "code": "contract_version"}, status_code=409)
-    token: Final = connection.identity_token(identity, now)
+    token: Final = connection.identity_token(identity, now, user_name)
     if token is None:
         raise HTTPException(403, "Lens requires an authenticated user or key")
     headers: Final = {
@@ -333,6 +334,17 @@ def allow_page(path: str, auth: UserAPIKeyAuth) -> None:
 
     Lens still tells the two apart: several of its admin reads are POSTs, so it refuses a viewer's writes itself.
     """
+    prompt_root = "admin/agents/config"
+    if (
+        auth.team_id
+        and auth.team_id != "litellm-dashboard"
+        and auth.user_role in {LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.ORG_ADMIN, LitellmUserRoles.TEAM}
+        and (
+            path in {prompt_root, f"{prompt_root}/list", f"{prompt_root}/teams", f"{prompt_root}/detected"}
+            or path.startswith(f"{prompt_root}/versions/")
+        )
+    ):
+        return
     if admin_page(path) and auth.user_role not in _ADMIN_ROLES:
         raise HTTPException(403, "Only LiteLLM admins can use this Lens page")
 
@@ -346,4 +358,7 @@ async def lens_request(request: Request, log_team_lookup: LogTeamLookupDependenc
     auth: Final = await page_auth(request)
     allow_page(path, auth)
     identity: Final = await delegated_identity(auth, log_team_lookup)
-    return await forward(request, identity, path, connection, connection.remote.control_client(), int(time.time()))
+    user_name = auth.user_email if path.startswith("admin/agents/config") and auth.user_email != "unknown" else None
+    return await forward(
+        request, identity, path, connection, connection.remote.control_client(), int(time.time()), user_name=user_name
+    )

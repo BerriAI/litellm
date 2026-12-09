@@ -1,11 +1,13 @@
+import asyncio
 import hashlib
 import math
 import os
 import re
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from threading import Lock
-from typing import TYPE_CHECKING, Annotated, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -93,6 +95,21 @@ class AgentParams(BaseModel):
     max_tokens: int | None = None
     top_p: float | None = None
     tools: list[dict[str, object]] | None = None
+    reasoning_effort: str | None = None
+    stop: str | list[str] | None = None
+    seed: int | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+
+
+class _JsonSchema(TypedDict):
+    name: str
+    schema: dict[str, object]
+
+
+class _ResponseFormat(TypedDict):
+    type: Literal["json_schema"]
+    json_schema: _JsonSchema
 
 
 class CompletionKwargs(TypedDict):
@@ -103,6 +120,12 @@ class CompletionKwargs(TypedDict):
     max_tokens: NotRequired[int]
     top_p: NotRequired[float]
     tools: NotRequired[list[dict[str, object]]]
+    response_format: NotRequired[_ResponseFormat]
+    reasoning_effort: NotRequired[str]
+    stop: NotRequired[str | list[str]]
+    seed: NotRequired[int]
+    presence_penalty: NotRequired[float]
+    frequency_penalty: NotRequired[float]
 
 
 class AgentConfig(BaseModel):
@@ -132,9 +155,10 @@ class AgentConfig(BaseModel):
 
     def completion_kwargs(self, prompt_name: str = "system", /, **variables: VariableValue) -> CompletionKwargs:
         """Render a system message and return model, parameters, and Lens linkage for completion."""
+        prompt = self.prompt(prompt_name)
         kwargs: CompletionKwargs = {
             "model": self.model,
-            "messages": [{"role": "system", "content": self.prompt(prompt_name).render(**variables)}],
+            "messages": [{"role": "system", "content": prompt.render(**variables)}],
             "metadata": self.metadata,
         }
         if self.params.temperature is not None:
@@ -145,6 +169,21 @@ class AgentConfig(BaseModel):
             kwargs["top_p"] = self.params.top_p
         if self.params.tools is not None:
             kwargs["tools"] = self.params.tools
+        if self.params.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.params.reasoning_effort
+        if self.params.stop is not None:
+            kwargs["stop"] = self.params.stop
+        if self.params.seed is not None:
+            kwargs["seed"] = self.params.seed
+        if self.params.presence_penalty is not None:
+            kwargs["presence_penalty"] = self.params.presence_penalty
+        if self.params.frequency_penalty is not None:
+            kwargs["frequency_penalty"] = self.params.frequency_penalty
+        if prompt.output_schema is not None:
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": prompt_name, "schema": prompt.output_schema},
+            }
         return kwargs
 
 
@@ -181,9 +220,23 @@ class _RuntimeRevision(BaseModel):
         )
 
 
-_CacheKey = tuple[str, bytes, str, str, Label | int]
+class AgentConfigError(Exception):
+    """A Lens configuration request failed."""
+
+    def __init__(self, status_code: int | None, reason: str) -> None:
+        self.status_code = status_code
+        self.reason = reason
+        super().__init__(
+            f"Lens configuration request failed{f' (HTTP {status_code})' if status_code else ''}: {reason}"
+        )
+
+
+_CacheKey = tuple[str, bytes, str, str, Label | int, str | None]
+_FlightKey = tuple[_CacheKey, float]
 _cache: Final[OrderedDict[_CacheKey, tuple[float, AgentConfig]]] = OrderedDict()
 _lock: Final = Lock()
+_flights: Final[dict[_FlightKey, Future[AgentConfig]]] = {}
+_fetch_tasks: Final[set[asyncio.Task[AgentConfig]]] = set()
 
 
 def _request_args(
@@ -193,6 +246,7 @@ def _request_args(
     version: int | None,
     api_base: str | None,
     api_key: str | None,
+    team: str | None,
 ) -> tuple[_CacheKey, dict[str, str | int], str]:
     base = (api_base if api_base is not None else os.getenv("LITELLM_PROXY_API_BASE", "")).strip().rstrip("/")
     key = (api_key if api_key is not None else os.getenv("LITELLM_PROXY_API_KEY", "")).strip()
@@ -214,6 +268,8 @@ def _request_args(
         raise ValueError("label must be production or staging")
     selector: Label | int = label if version is None else version
     params: dict[str, str | int] = {"name" if name is not None else "agent": identifier}
+    if team is not None:
+        params["team"] = team
     if version is None:
         params["label"] = label
     else:
@@ -225,22 +281,35 @@ def _request_args(
             "name" if name is not None else "agent",
             identifier,
             selector,
+            team,
         ),
         params,
         key,
     )
 
 
-def _cached(key: _CacheKey, *, stale: bool = False) -> AgentConfig | None:
+def _start_fetch(flight_key: _FlightKey, refresh: bool) -> tuple[Future[AgentConfig], bool]:
     with _lock:
-        entry = _cache.get(key)
-        if entry is None:
-            return None
-        deadline, config = entry
-        if not stale and deadline <= time.monotonic():
-            return None
-        _cache.move_to_end(key)
-    return config.model_copy(deep=True)
+        key = flight_key[0]
+        if not refresh and (entry := _cache.get(key)) is not None and entry[0] > time.monotonic():
+            _cache.move_to_end(key)
+            cached: Future[AgentConfig] = Future()
+            cached.set_result(entry[1])
+            return cached, False
+        if (pending := _flights.get(flight_key)) is not None:
+            return pending, False
+        fetch: Future[AgentConfig] = Future()
+        _flights[flight_key] = fetch
+        return fetch, True
+
+
+def _finish_fetch(flight_key: _FlightKey, fetch: Future[AgentConfig], result: AgentConfig | BaseException) -> None:
+    with _lock:
+        del _flights[flight_key]
+        if isinstance(result, BaseException):
+            fetch.set_exception(result)
+        else:
+            fetch.set_result(result)
 
 
 def _remember(key: _CacheKey, response: httpx.Response, started: float) -> AgentConfig:
@@ -257,14 +326,38 @@ def _remember(key: _CacheKey, response: httpx.Response, started: float) -> Agent
     return config
 
 
-def _fallback(cache_key: _CacheKey, error: httpx.HTTPError, enabled: bool) -> AgentConfig | None:
+def _recover(cache_key: _CacheKey, error: httpx.HTTPError, enabled: bool) -> AgentConfig:
     if enabled and (
         isinstance(error, httpx.TransportError)
         or isinstance(error, httpx.HTTPStatusError)
         and error.response.status_code >= 500
     ):
-        return _cached(cache_key, stale=True)
-    return None
+        with _lock:
+            if (entry := _cache.get(cache_key)) is not None:
+                _cache.move_to_end(cache_key)
+                return entry[1].model_copy(deep=True)
+    if isinstance(error, httpx.HTTPStatusError):
+        reason = error.response.reason_phrase
+        try:
+            payload = cast(object, error.response.json())
+        except ValueError:
+            pass
+        else:
+            if isinstance(payload, dict) and isinstance(
+                detail := cast("dict[str, object]", payload).get("detail"), str
+            ):
+                reason = detail
+        raise AgentConfigError(error.response.status_code, reason) from None
+    reason = "Gateway request timed out" if isinstance(error, httpx.TimeoutException) else "Could not reach the gateway"
+    raise AgentConfigError(None, reason) from None
+
+
+async def _fetch_async(flight_key: _FlightKey, params: dict[str, str | int], key: str) -> AgentConfig:
+    cache_key, timeout = flight_key
+    started = time.monotonic()
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"})
+    return _remember(cache_key, response, started)
 
 
 def get_agent_config(
@@ -273,6 +366,7 @@ def get_agent_config(
     version: int | None = None,
     *,
     name: str | None = None,
+    team: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
     timeout: float = 10.0,
@@ -286,22 +380,28 @@ def get_agent_config(
     `refresh=True` to bypass the cache after a promotion or rollback. HTTP operations
     time out after 10 seconds by default. Set `fallback=True` to allow a last-known-good
     result on transport errors or 5xx responses, regardless of its age while cached.
+    By default Lens searches the gateway key's team; pass `team=` to select a
+    different team if the key is authorized. Request failures raise `AgentConfigError`.
 
     Example: `litellm.completion(**litellm.get_agent_config(name="support").completion_kwargs())`.
     """
-    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
-    cached = None if refresh else _cached(cache_key)
-    if cached is not None:
-        return cached
-    started = time.monotonic()
+    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key, team)
+    flight_key = (cache_key, timeout)
+    fetch, leader = _start_fetch(flight_key, refresh)
+    if leader:
+        started = time.monotonic()
+        try:
+            response = httpx.get(
+                cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"}, timeout=timeout
+            )
+            result: AgentConfig | BaseException = _remember(cache_key, response, started)
+        except BaseException as error:
+            result = error
+        _finish_fetch(flight_key, fetch, result)
     try:
-        response = httpx.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
-        return _remember(cache_key, response, started)
+        return fetch.result().model_copy(deep=True)
     except httpx.HTTPError as error:
-        cached = _fallback(cache_key, error, fallback)
-        if cached is not None:
-            return cached
-        raise
+        return _recover(cache_key, error, fallback)
 
 
 async def aget_agent_config(
@@ -310,6 +410,7 @@ async def aget_agent_config(
     version: int | None = None,
     *,
     name: str | None = None,
+    team: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
     timeout: float = 10.0,
@@ -317,17 +418,27 @@ async def aget_agent_config(
     fallback: bool = False,
 ) -> AgentConfig:
     """Fetch a Lens prompt asynchronously with the same cache and options as get_agent_config."""
-    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
-    cached = None if refresh else _cached(cache_key)
-    if cached is not None:
-        return cached
-    started = time.monotonic()
+    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key, team)
+    flight_key = (cache_key, timeout)
+    fetch, leader = _start_fetch(flight_key, refresh)
+    if leader:
+
+        def publish(task: asyncio.Task[AgentConfig]) -> None:
+            _fetch_tasks.discard(task)
+            try:
+                result: AgentConfig | BaseException = task.result()
+            except BaseException as error:
+                result = error
+            _finish_fetch(flight_key, fetch, result)
+
+        task = asyncio.create_task(_fetch_async(flight_key, params, key))
+        _fetch_tasks.add(task)
+        task.add_done_callback(publish)
+    waiting = asyncio.wrap_future(fetch)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.get(cache_key[0], params=params, headers={"Authorization": f"Bearer {key}"})
-        return _remember(cache_key, response, started)
-    except httpx.HTTPError as error:
-        cached = _fallback(cache_key, error, fallback)
-        if cached is not None:
-            return cached
+        return (await asyncio.shield(waiting)).model_copy(deep=True)
+    except asyncio.CancelledError:
+        waiting.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         raise
+    except httpx.HTTPError as error:
+        return _recover(cache_key, error, fallback)
