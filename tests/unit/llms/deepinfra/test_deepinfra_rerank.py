@@ -4,6 +4,7 @@ Tests for DeepInfra rerank functionality following repository patterns.
 
 import asyncio
 import json
+from decimal import Decimal
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -288,9 +289,7 @@ def test_deepinfra_rerank_error_handling(mock_post):
     )
 
     # Verify that the response contains error information
-    assert (
-        response._hidden_params["status"] == "unknown"
-    )  # Default status when error occurs
+    assert response._hidden_params["status"] == "unknown"  # Default status when error occurs
 
 
 def test_deepinfra_rerank_models():
@@ -412,7 +411,10 @@ def test_deepinfra_rerank_keeps_input_order_for_tied_scores() -> None:
     assert [r["index"] for r in response.results] == [1, 0, 2]
 
 
-@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, 0.0, "0", "-2", "2.5", "Request timed out"])
+@pytest.mark.parametrize(
+    "top_n",
+    [0, -1, True, 1.5, 0.0, "0", "-2", "2.5", "Request timed out", pytest.param("9" * 5000, id="5000 digits")],
+)
 def test_deepinfra_rerank_rejects_invalid_top_n_before_calling_provider(top_n: object) -> None:
     client: Final = _deepinfra_client(True, [0.5, 0.9])
 
@@ -470,7 +472,7 @@ def test_deepinfra_rerank_applies_valid_top_n_when_drop_params_is_set() -> None:
 
 
 @pytest.mark.parametrize("drop_params", [True, False])
-@pytest.mark.parametrize("top_n", [2.0, "2", np.int64(2)])
+@pytest.mark.parametrize("top_n", [2.0, "2", "2.0", " 2", "+2", Decimal(2), np.int64(2), np.float32(2.0)])
 def test_deepinfra_rerank_applies_a_whole_number_top_n_of_any_type(top_n: object, drop_params: bool) -> None:
     client: Final = _deepinfra_client(True, [0.01, 0.95, 0.40])
 

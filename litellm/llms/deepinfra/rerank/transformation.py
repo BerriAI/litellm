@@ -5,11 +5,10 @@ Translate between Cohere's `/rerank` format and Deepinfra's `/rerank` format.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import isnan
-from operator import index
-from typing import Final, Protocol, SupportsIndex
+from typing import Final, Protocol
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import PositiveInt, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
@@ -67,25 +66,18 @@ class _InvalidTopN:
     pass
 
 
-def _whole_number(value: object) -> int | None:
-    match value:
-        case bool():
-            return None
-        case str() if value.isascii() and value.isdigit():
-            return int(value)
-        case float() if value.is_integer():
-            return int(value)
-        case SupportsIndex():
-            return index(value)
-        case _:
-            return None
+_POSITIVE_INT: Final[TypeAdapter[int]] = TypeAdapter(PositiveInt)
 
 
 def _parse_top_n(top_n: object) -> int | None | _InvalidTopN:
     if top_n is None:
         return None
-    count: Final = _whole_number(top_n)
-    return _InvalidTopN() if count is None or count < 1 else count
+    if isinstance(top_n, bool):
+        return _InvalidTopN()
+    try:
+        return _POSITIVE_INT.validate_python(top_n)
+    except ValidationError:
+        return _InvalidTopN()
 
 
 class DeepinfraRerankConfig(BaseRerankConfig):
