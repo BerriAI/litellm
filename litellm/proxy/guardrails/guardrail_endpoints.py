@@ -563,7 +563,7 @@ async def create_guardrail(
     ```
     """
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(
@@ -585,6 +585,7 @@ async def create_guardrail(
         try:
             IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
                 guardrail=result,
+                llm_router=llm_router,
                 source="db",
                 reject_invalid_logging_only_scope=True,
             )
