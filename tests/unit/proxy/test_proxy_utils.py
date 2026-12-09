@@ -4426,6 +4426,44 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
 
 
 @pytest.mark.asyncio
+async def test_refused_chat_stream_failure_hook_sees_the_usage_and_cost_its_spend_row_bills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+    hook_payloads: Final[list[tuple[str, int, int, float]]] = []
+
+    class FailureHook(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            hook_payloads.append(_SpendRows()._row("failure", request_data))
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHook()])
+    spend_rows: Final = _SpendRows()
+    _ = await _read_all(
+        _relayed_chat_stream(
+            _deferred_chat_stream_logging_obj(spend_rows),
+            UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+        )
+    )
+    await _eventually(lambda: bool(spend_rows.rows))
+
+    assert hook_payloads == spend_rows.rows
+    assert spend_rows.rows[0][3] > 0
+
+
+@pytest.mark.asyncio
 async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5046,6 +5084,7 @@ class _BridgedMessagesStreamRefusal:
     failure_hooks: list[tuple[str, bool]]
     slot_freed_once_the_provider_finished: list[bool]
     failure_spend_rows: list[tuple[bool, object]]
+    failure_hook_payloads: list[tuple[str, int, int, float]]
 
 
 def _bridged_messages_stream_refused_at_its_fourth_read(
@@ -5078,6 +5117,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
                     yield chunk
 
     failure_hooks: Final[list[tuple[str, bool]]] = []
+    failure_hook_payloads: Final[list[tuple[str, int, int, float]]] = []
 
     class FailureHook(CustomLogger):
         async def async_post_call_failure_hook(
@@ -5088,6 +5128,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             traceback_str: str | None = None,
         ) -> HTTPException | None:
             failure_hooks.append((type(original_exception).__name__, provider_finished.is_set()))
+            failure_hook_payloads.append(_SpendRows()._row("failure", request_data))
             return failure_hook_answer
 
     slot_freed_once_the_provider_finished: Final[list[bool]] = []
@@ -5170,7 +5211,12 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
         proxy_logging_obj=SlotRecordingProxyLogging(user_api_key_cache=DualCache()),
     )
     return _BridgedMessagesStreamRefusal(
-        relayed, spend_rows, failure_hooks, slot_freed_once_the_provider_finished, failure_spend_rows
+        relayed,
+        spend_rows,
+        failure_hooks,
+        slot_freed_once_the_provider_finished,
+        failure_spend_rows,
+        failure_hook_payloads,
     )
 
 
@@ -5259,6 +5305,18 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
     assert (answer.status_code, answer.detail) == (403, "Blocked by company policy")
     assert not drained_before_the_provider_finished
     assert refused.failure_hooks == [(type(refusal).__name__, False)]
+    assert [payload[:2] for payload in refused.failure_hook_payloads] == [("failure", 30)]
+    assert refused.failure_hook_payloads[0][3] == pytest.approx(
+        sum(
+            litellm.cost_per_token(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                prompt_tokens=30,
+                completion_tokens=refused.failure_hook_payloads[0][2],
+            )
+        )
+    )
+    assert refused.failure_hook_payloads[0][2] < 20
     assert refused.failure_spend_rows == [(True, 20)]
     assert [row[:3] for row in rows_once_shutdown_drained] == [("failure", 30, 20)]
     assert rows_once_shutdown_drained[0][3] == pytest.approx(_all_upstream_tokens_cost(model, custom_llm_provider))

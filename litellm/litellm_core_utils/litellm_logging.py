@@ -1402,6 +1402,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._failure_log_held_for: asyncio.Future[None] | None = None
+        self._failure_priced_so_far: asyncio.Future[None] | None = None
+        self._failure_payload_before_billing: bool = False
         self._stream_success_refused: bool = False
         self._refusal_closes_stream: bool = False
         self._refused_stream_relayed: tuple[bytes, ...] = ()
@@ -3779,14 +3781,27 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
-    def hold_failure_log_for(self, billing: "asyncio.Future[None]") -> None:
-        """The failure hook answers the client right away but logs the failure and writes its spend row only once
-        ``billing`` ends, so the row carries every token the provider charges for."""
+    def hold_failure_log_for(self, billing: "asyncio.Future[None]", *, priced_so_far: "asyncio.Future[None]") -> None:
+        """The failure hook answers the client once ``priced_so_far`` ends but logs the failure and writes its spend
+        row only once ``billing`` ends, so the row carries every token the provider charges for."""
         self._failure_log_held_for = billing
+        self._failure_priced_so_far = priced_so_far
 
     @property
     def failure_log_held_for(self) -> "asyncio.Future[None] | None":
         return self._failure_log_held_for
+
+    @property
+    def failure_priced_so_far(self) -> "asyncio.Future[None] | None":
+        return self._failure_priced_so_far
+
+    async def build_failure_payload_before_billing(self, exception: Exception, traceback_exception: str | None) -> None:
+        """Build the failure payload from what the request has billed so far, for the hooks that answer the client
+        while the billing runs. The failure log rebuilds it once the billing ends."""
+        _ = self._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
+        if self._should_estimate_failed_prompt():
+            self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = await self._offloaded_prompt_token_estimate()
+        self._failure_payload_before_billing = True
 
     def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
@@ -5859,9 +5874,14 @@ class Logging(LiteLLMLoggingBaseClass):
             if self._failure_exception_ref is not None
             else self.model_call_details.get("exception")
         )
-        if previous_exception is exception and self.model_call_details.get("standard_logging_object") is not None:
+        if (
+            previous_exception is exception
+            and self.model_call_details.get("standard_logging_object") is not None
+            and not self._failure_payload_before_billing
+        ):
             self.model_call_details["exception"] = exception
             return start_time, self.model_call_details["end_time"]
+        self._failure_payload_before_billing = False
 
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
