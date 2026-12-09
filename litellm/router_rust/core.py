@@ -291,7 +291,10 @@ from litellm.router_utils.kubernetes_pod_discovery import (
     resolve_pods_after_bound,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import release_io_token_reservation
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    io_token_refund_failure,
+    release_io_token_reservation,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
     get_deployment_failures_for_current_minute,
@@ -4216,6 +4219,13 @@ def _total_timeout_error(driver: "_Driver") -> BaseException:
     )
 
 
+def _cut_off_by_total_timeout(error: BaseException) -> bool:
+    """A sync attempt waits on its provider no longer than its total_timeout has left, so a timeout once that time is
+    gone is the caller's budget running out, never the deployment's failure, as the proxy cancels that attempt."""
+    deadline: Final = current_total_deadline()
+    return isinstance(error, Timeout) and deadline is not None and deadline.remaining() == 0
+
+
 def _sleep_seconds(step: Mapping[str, object]) -> float:
     """A retry's sleep: ``_time_to_sleep_before_retry`` returns a plain ``0`` when another
     deployment is healthy, else a backoff in float seconds."""
@@ -5973,6 +5983,7 @@ class _Driver:
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             bounded: Final = within_total_timeout(call.kwargs)
             if bounded is None:
+                io_token_refund_failure(self._core._usage, call.kwargs)  # pyright: ignore[reportPrivateUsage]  # see above
                 return _total_timeout_error(self)
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
@@ -5996,7 +6007,11 @@ class _Driver:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
             failed: Final = self._failed(step, deployment, call, error)
-            return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
+            return {
+                **failed,
+                "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
+                **({"outside_deployment": True} if _cut_off_by_total_timeout(error) else {}),
+            }
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:

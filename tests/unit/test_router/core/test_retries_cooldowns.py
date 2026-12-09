@@ -587,6 +587,22 @@ def test_a_sync_call_whose_total_timeout_runs_out_while_its_first_attempt_is_set
     assert host.calls_to("completion") == []
 
 
+def test_a_sync_call_whose_total_timeout_runs_out_after_its_token_reservation_hands_the_tokens_back(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", otpm=150)], optional_pre_call_checks=["enforce_model_rate_limits"]
+    )
+    host.lists["callbacks"].append(_SlowSetup(host))
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    timed_out: Final = attempt_sync(core, max_tokens=100, total_timeout=5)
+    answered: Final = attempt_sync(core, max_tokens=100)
+
+    assert isinstance(timed_out, litellm.Timeout)
+    assert isinstance(answered, litellm.ModelResponse)
+
+
 def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -653,6 +669,31 @@ def test_a_sync_attempt_keeps_an_httpx_timeout_under_a_total_timeout_keyword(
     _ = attempt_sync(core, timeout=configured, total_timeout=20)
 
     assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [configured]
+
+
+def _fails_after(host: ScriptedHost, seconds: float, error: ErrorBuilder) -> Callable[..., Exception]:
+    def answer(**_: object) -> Exception:
+        host.sleep_sync(seconds)
+        return error()
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("total_timeout", "error", "cools_down"),
+    [(5, timeout, False), (30, timeout, True), (None, timeout, True), (5, server_error, True)],
+    ids=["the_budget_ran_out", "the_budget_had_time_left", "no_budget", "a_server_error_once_the_budget_ran_out"],
+)
+def test_a_sync_attempt_that_times_out_only_once_its_total_timeout_ran_out_never_cools_the_deployment_down(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: float | None, error: ErrorBuilder, cools_down: bool
+) -> None:
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("*", _fails_after(host, 10, error))
+
+    outcome: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert type(outcome) is type(error())
+    assert set(cooled_down(core, ["a", "b"])) == (set(host.deployments_called("completion")) if cools_down else set())
 
 
 @pytest.mark.asyncio
