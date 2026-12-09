@@ -17,7 +17,7 @@
     "noRules": "No exceptions. The gateway default applies.",
     "chooseScope": "Add a rule",
     "contentLocked": "Your deployment manages this setting.",
-    "contentHelp": "When enabled, people with trace access can read the messages.",
+    "contentHelp": "When enabled, people with trace access can read the messages. This covers what the gateway collects, not telemetry an app uploads itself.",
     "contentNeedsDefault": "Choose a gateway default under Trace collection before changing this.",
     "yourCollection": "Your collection settings",
     "scopes": {

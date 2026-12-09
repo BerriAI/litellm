@@ -276,6 +276,25 @@ describe("Lens field on the create forms", () => {
     expect(screen.getByRole("status")).toHaveTextContent("true");
   });
 
+  it("keeps the switch off limits until the gateway has said whether collection is managed", async () => {
+    const answer = Promise.withResolvers<Response>();
+    const slow = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
+      return path === "/lens/collection/me" ? answer.promise : jsonResponse(service);
+    });
+    vi.stubGlobal("fetch", slow);
+    renderWithProviders(<Field />);
+    const toggle = await screen.findByRole("switch", { name: "Lens" });
+    await waitFor(() => expect(slow).toHaveBeenCalledTimes(2));
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(toggle);
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+    const locked = { enabled: true, source: "gateway", gateway_default: "everyone", can_change_switches: false };
+    answer.resolve(jsonResponse(locked));
+    expect(await screen.findByText("Lens collection follows the gateway's Lens settings.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+  });
+
   it.each([
     ["selected", "true"],
     ["everyone", "false"],

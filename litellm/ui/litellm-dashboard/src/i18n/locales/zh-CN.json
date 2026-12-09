@@ -17,7 +17,7 @@
     "noRules": "没有例外，所有请求均使用网关默认设置。",
     "chooseScope": "添加规则",
     "contentLocked": "此选项由部署配置管理。",
-    "contentHelp": "启用后，有权查看跟踪记录的人员可以阅读消息。",
+    "contentHelp": "启用后，有权查看跟踪记录的人员可以阅读消息。此设置适用于网关收集的内容，不适用于应用自行上传的遥测数据。",
     "contentNeedsDefault": "请先在“跟踪收集”中选择网关默认设置，然后再更改此选项。",
     "yourCollection": "你的收集设置",
     "scopes": {

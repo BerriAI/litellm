@@ -79,8 +79,9 @@ function useGatewayCollection(kind?: "team" | "key", entityId?: string | null) {
     /** Whether Lens collects with these switches: the gateway's answer for a saved key or team, else a prediction. */
     enabled: (policy: LensPolicy, teamPolicy: LensPolicy) =>
       decision?.enabled ?? (mode !== "paused" && effectiveLensEnabled(policy, teamPolicy, byDefault)),
-    /** A paused gateway collects nothing, and once a default is saved only an administrator changes a switch. */
-    locked: mode === "paused" || mine.data?.can_change_switches === false,
+    /** A paused gateway collects nothing, and once a default is saved only an administrator changes a switch.
+     * Until the gateway has answered, nobody does. */
+    locked: mine.isLoading || mode === "paused" || mine.data?.can_change_switches === false,
   };
 }
 
@@ -326,7 +327,7 @@ export function LensCreateField({
         aria-label={t("lensControls.title")}
         checked={enabled}
         onCheckedChange={onChange}
-        disabled={isPending || isError}
+        disabled={isPending || isError || gateway.locked}
       />
     </div>
   );
