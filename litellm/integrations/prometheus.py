@@ -7,7 +7,7 @@ import asyncio
 import math
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -1831,12 +1831,10 @@ class PrometheusLogger(CustomLogger):
         return PrometheusLogger._guardrail_mode_values(info) == frozenset((GuardrailEventHooks.pre_call.value,))
 
     @staticmethod
-    def _get_guardrail_overhead_seconds(
+    def _additive_guardrail_entries(
         standard_logging_payload: StandardLoggingPayload,
-        overhead_starts_at_proxy_receive: bool = False,
-        llm_call_started_at: float | None = None,
-    ) -> float:
-        """Seconds of additive guardrail time (pre/post-call only) on the payload.
+    ) -> tuple[StandardLoggingGuardrailInformation, ...]:
+        """Pre/post-call guardrail runs on the payload.
 
         during_call guardrails run concurrently with the LLM call, so their
         wall-clock overlaps the provider call and is not additive overhead;
@@ -1846,9 +1844,6 @@ class PrometheusLogger(CustomLogger):
 
         guardrail_information is typed as a list, but some guardrails assign a
         single dict directly, so normalize that shape to a one-item list.
-
-        An overhead that starts at proxy receive time already spans the guardrails
-        that ran before the LLM call, so those are left out.
         """
         guardrail_information: Final = standard_logging_payload.get("guardrail_information")
         entries: Final[list[StandardLoggingGuardrailInformation]] = (
@@ -1856,17 +1851,42 @@ class PrometheusLogger(CustomLogger):
             if isinstance(guardrail_information, dict)
             else guardrail_information or []
         )
-        return sum(
-            (
-                float(info.get("duration") or 0.0)
-                for info in entries
-                if PrometheusLogger._guardrail_is_additive(info)
-                and not (
-                    overhead_starts_at_proxy_receive
-                    and PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
-                )
-            ),
-            0.0,
+        return tuple(info for info in entries if PrometheusLogger._guardrail_is_additive(info))
+
+    @staticmethod
+    def _guardrail_seconds(entries: Iterable[StandardLoggingGuardrailInformation]) -> float:
+        return sum((float(info.get("duration") or 0.0) for info in entries), 0.0)
+
+    @staticmethod
+    def _get_guardrail_overhead_seconds(
+        standard_logging_payload: StandardLoggingPayload,
+        overhead_starts_at_proxy_receive: bool = False,
+        llm_call_started_at: float | None = None,
+    ) -> float:
+        """Seconds of additive guardrail time (pre/post-call only) on the payload.
+
+        An overhead that starts at proxy receive time already spans the guardrails
+        that ran before the LLM call, so those are left out.
+        """
+        return PrometheusLogger._guardrail_seconds(
+            info
+            for info in PrometheusLogger._additive_guardrail_entries(standard_logging_payload)
+            if not (
+                overhead_starts_at_proxy_receive
+                and PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
+            )
+        )
+
+    @staticmethod
+    def _get_pre_call_guardrail_seconds(
+        standard_logging_payload: StandardLoggingPayload,
+        llm_call_started_at: float | None = None,
+    ) -> float:
+        """Seconds of guardrail time that an overhead starting at proxy receive time spans."""
+        return PrometheusLogger._guardrail_seconds(
+            info
+            for info in PrometheusLogger._additive_guardrail_entries(standard_logging_payload)
+            if PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
         )
 
     def _set_overhead_with_guardrails_metric(
@@ -4015,29 +4035,37 @@ class PrometheusLogger(CustomLogger):
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
             remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
 
+            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+                "api_call_start_time"
+            )
+            llm_call_started_at_seconds: Final = (
+                llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
+            )
+            overhead_starts_at_proxy_receive: Final = isinstance(
+                _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
+            )
+
             if litellm_overhead_time_ms := standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms"):
+                pre_call_guardrail_seconds: Final = (
+                    self._get_pre_call_guardrail_seconds(standard_logging_payload, llm_call_started_at_seconds)
+                    if overhead_starts_at_proxy_receive
+                    else 0.0
+                )
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_overhead_latency_metric"),
                     enum_values=enum_values,
                     label_context=label_context,
                 )
                 self.litellm_overhead_latency_metric.labels(**_labels).observe(
-                    litellm_overhead_time_ms / 1000
-                )  # set as seconds
+                    max(litellm_overhead_time_ms / 1000 - pre_call_guardrail_seconds, 0.0)
+                )
 
-            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
-                "api_call_start_time"
-            )
             self._set_overhead_with_guardrails_metric(
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
                 label_context=label_context,
-                overhead_starts_at_proxy_receive=isinstance(
-                    _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
-                ),
-                llm_call_started_at=(
-                    llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
-                ),
+                overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive,
+                llm_call_started_at=llm_call_started_at_seconds,
             )
 
             gauge_context: Final = gauge_label_context if gauge_label_context is not None else label_context
