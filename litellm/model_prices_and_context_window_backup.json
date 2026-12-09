@@ -134644,5 +134644,67 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "fal_ai/blackforestlabs/flux-3.1/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.06 per second base price that the page does not state"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.12,
+        "output_cost_per_second_1080p": 0.22,
+        "output_cost_per_second_2k": 0.28,
+        "output_cost_per_second_4k": 0.41,
+        "output_cost_per_second_720p": 0.12,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.06 per second base price that the page does not state"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.12,
+        "output_cost_per_second_1080p": 0.22,
+        "output_cost_per_second_2k": 0.28,
+        "output_cost_per_second_4k": 0.41,
+        "output_cost_per_second_720p": 0.12,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.065 per second base price that the page does not state"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.13,
+        "output_cost_per_second_1080p": 0.23,
+        "output_cost_per_second_2k": 0.3,
+        "output_cost_per_second_4k": 0.44,
+        "output_cost_per_second_720p": 0.13,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
