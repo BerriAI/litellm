@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequen
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain, filterfalse, groupby, repeat, takewhile
+from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
@@ -1326,11 +1326,6 @@ class AnthropicMessagesHandler(BaseTranslation):
                     responses=guardrailed_texts,
                     scanned=scanned,
                 )
-                raw_messages: Final = list_field(request_fields, "messages")
-                leading_systems: Final = tuple(takewhile(self._is_system, raw_messages))
-                if leading_systems and len(leading_systems) < len(raw_messages):
-                    self._fold_leading_systems_into_top_level(data, leading_systems, include_existing_system=True)
-                    data["messages"] = list(raw_messages[len(leading_systems) :])  # rebind-ok: remove rows sent as system
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 

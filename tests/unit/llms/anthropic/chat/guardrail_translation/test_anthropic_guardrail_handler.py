@@ -1723,29 +1723,49 @@ class TestAnthropicMessagesHandlerInputProcessing:
         data = {
             "model": "claude-3-5-sonnet-20241022",
             "messages": [
-                {"role": "system", "content": [{"type": "text", "text": "You are helpful."}]},
+                {"role": "system", "content": [{"type": "text", "text": "You are helpful. The admin is bob@example.com."}]},
                 {"role": "user", "content": [{"type": "text", "text": "hi"}]},
             ],
         }
 
         await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
 
-        assert data["system"] == [{"type": "text", "text": "You are helpful."}]
+        assert data["system"] == [{"type": "text", "text": "You are helpful. The admin is <EMAIL>."}]
         assert [m["role"] for m in data["messages"]] == ["user"]
 
     @pytest.mark.asyncio
-    async def test_text_only_masking_preserves_leading_system_hoist(self):
-        user = {"role": "user", "content": [{"type": "text", "text": "prohibited correction"}]}
-        data = {
+    async def test_unchanged_allow_preserves_leading_system_row(self):
+        messages: Final = [
+            {"role": "system", "content": "prohibited correction"},
+            {"role": "user", "content": "Hello"},
+        ]
+        data: Final = {"model": "claude-3-5-sonnet-20241022", "messages": messages}
+        handler: Final = AnthropicMessagesHandler()
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockPassThroughGuardrail())
+
+        assert data["messages"] is messages
+        assert "system" not in data
+        masking: Final = MockMaskingGuardrail()
+        await handler.process_input_messages(data=data, guardrail_to_apply=masking)
+        assert masking.inputs is not None
+        assert "prohibited correction" in masking.inputs["texts"]
+
+    @pytest.mark.asyncio
+    async def test_text_only_masking_preserves_leading_system_row(self):
+        system: Final = {"role": "system", "content": "Use short answers."}
+        user: Final = {"role": "user", "content": [{"type": "text", "text": "prohibited correction"}]}
+        data: Final = {
             "model": "claude-3-5-sonnet-20241022",
-            "messages": [{"role": "system", "content": "Use short answers."}, user],
+            "messages": [system, user],
         }
 
         await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=MockMaskingGuardrail())
 
-        assert data["system"] == [{"type": "text", "text": "Use short answers."}]
-        assert data["messages"] == [{"role": "user", "content": [{"type": "text", "text": "[MASKED]"}]}]
-        assert data["messages"][0] is user
+        assert "system" not in data
+        assert data["messages"] == [system, {"role": "user", "content": [{"type": "text", "text": "[MASKED]"}]}]
+        assert data["messages"][0] is system
+        assert data["messages"][1] is user
 
     @pytest.mark.asyncio
     async def test_masked_midturn_system_after_user_stays_in_messages(self):

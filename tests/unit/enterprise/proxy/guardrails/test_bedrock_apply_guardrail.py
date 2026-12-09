@@ -2,6 +2,7 @@
 Test the Bedrock guardrail apply_guardrail functionality
 """
 
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -571,6 +572,8 @@ async def test_bedrock_masking_writes_back_to_user_message_through_handler():
         ],
     }
 
+    original_user: Final = data["messages"][1].copy()
+
     async def _fake_api(*args, **kwargs):
         # Mask every text actually scanned (the handler/fix should only send the
         # latest user message), one masked output per scanned message.
@@ -592,7 +595,7 @@ async def test_bedrock_masking_writes_back_to_user_message_through_handler():
     # Only the latest user message was scanned...
     assert mock_api.called
     _, kwargs = mock_api.call_args
-    assert kwargs["messages"] == [data["messages"][1]]
+    assert kwargs["messages"] == [original_user]
 
     # ...and the mask landed on the user message only — nothing else clobbered.
     msgs = result["messages"]
