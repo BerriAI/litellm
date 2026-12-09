@@ -144,12 +144,14 @@ _CATALOG_METADATA_OVERRIDES: Final[Mapping[str, _CatalogMetadataOverride]] = Map
         SupportedGuardrailIntegrations.MCP_END_USER_PERMISSION.value: {
             "display_name": "MCP End User Permission",
             "description": "Enforce end-user permission checks before invoking MCP tools.",
+            "default_on": True,
             "logo_key": "LiteLLM Content Filter",
             "tags": ("MCP", "Access Control"),
         },
         SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value: {
             "display_name": "MCP JWT Signer",
             "description": "Sign and attach verified JWT identity headers to outbound MCP server requests.",
+            "default_on": True,
             "logo_key": "LiteLLM Content Filter",
             "tags": ("MCP", "Authentication"),
         },

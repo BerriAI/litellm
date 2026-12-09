@@ -64,12 +64,16 @@ def initialize_guardrail(
             "SemanticGuard requires llm_router for embeddings. Configure a model_list with an embedding model."
         )
 
+    raw_similarity_threshold: Final = getattr(litellm_params, "similarity_threshold", None)
+    similarity_threshold: Final = (
+        DEFAULT_SEMANTIC_GUARD_SIMILARITY_THRESHOLD if raw_similarity_threshold is None else raw_similarity_threshold
+    )
+
     semantic_guardrail: Final = SemanticGuardrail(
         guardrail_name=guardrail_name,
         llm_router=llm_router,
         embedding_model=getattr(litellm_params, "embedding_model", None) or DEFAULT_SEMANTIC_GUARD_EMBEDDING_MODEL,
-        similarity_threshold=getattr(litellm_params, "similarity_threshold", None)
-        or DEFAULT_SEMANTIC_GUARD_SIMILARITY_THRESHOLD,
+        similarity_threshold=similarity_threshold,
         route_templates=_normalize_route_templates(getattr(litellm_params, "route_templates", None)),
         custom_routes_file=getattr(litellm_params, "custom_routes_file", None),
         custom_routes=getattr(litellm_params, "custom_routes", None),
