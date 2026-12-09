@@ -8,6 +8,7 @@ more key metadata than that on the proxy.
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from typing import Final
 
@@ -173,3 +174,37 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
                     assert native.status_code == 403
                     assert result["isError"] is True
                     assert team not in result["content"][0]["text"]
+
+
+def _tool_names(candidate: Gateway, key: str) -> frozenset[str]:
+    listed: Final = candidate.request(
+        "POST",
+        "/admin/mcp",
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        key=key,
+        headers={"Accept": "application/json, text/event-stream"},
+    )
+    assert listed.status_code == 200, listed.text[:500]
+    return frozenset(tool["name"] for tool in listed.json()["result"]["tools"])
+
+
+def test_admin_mcp_holds_a_personal_key_of_an_admin_to_the_tools_of_an_internal_user(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    suffix: Final = uuid.uuid4().hex
+    owners: Final = {"admin": "proxy_admin", "member": "internal_user"}
+    with owned_proxy(gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}) as candidate:
+        for name, role in owners.items():
+            candidate.post("/user/new", {"user_id": f"{name}-{suffix}", "user_role": role, "auto_create_key": False})
+        tools: Final = {
+            (name, scope): _tool_names(
+                candidate,
+                str(candidate.post("/key/generate", {"user_id": f"{name}-{suffix}", "allowed_scope": scope})["key"]),
+            )
+            for name, scope in product(owners, (None, "personal"))
+        }
+
+        assert tools["admin", "personal"] == tools["member", "personal"]
+        assert "read_admin_result" not in tools["admin", "personal"]
+        assert "read_admin_result" in tools["admin", None]
+        assert tools["admin", None] > tools["admin", "personal"]

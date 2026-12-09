@@ -3082,3 +3082,103 @@ def test_transient_refresh_failure_preserves_the_grant_and_is_retryable(gateway:
 
         recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
         assert recovered.status_code == 200, recovered.text
+
+
+def _mint_clientless_bridge_envelope(
+    gateway: Gateway, scenario: Scenario, auth: AuthorizationServer, alias: str, key: str
+) -> httpx.Response:
+    registered: Final = gateway.client.post(
+        f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+    )
+    assert registered.status_code == 200, registered.text
+    client_id: Final = str(_response_object(registered)["client_id"])
+    pkce: Final = _Pkce(secrets.token_urlsafe(48))
+    with httpx.Client(
+        base_url=str(gateway.client.base_url),
+        cookies=_ui_session_cookie(scenario, scenario.user()),
+        trust_env=False,
+    ) as browser:
+        started: Final = browser.get(
+            f"/{alias}/authorize",
+            params={
+                "client_id": client_id,
+                "redirect_uri": CLIENT_REDIRECT,
+                "response_type": "code",
+                "state": "client-state",
+                "code_challenge": pkce.challenge,
+                "code_challenge_method": "S256",
+            },
+        )
+    assert started.status_code == 307, started.text
+    consent: Final = httpx.get(started.headers["location"], follow_redirects=False, trust_env=False)
+    assert consent.status_code == 302, consent.text
+    code: Final = parse_qs(urlsplit(consent.headers["location"]).query)["code"][0]
+    return _redeem(gateway, alias, key, client_id, code, pkce)
+
+
+def test_bridge_token_minted_under_a_personal_key_is_refused_on_mcp_routes(clientless_dcr_gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, clientless_dcr_gateway.scenario() as scenario:
+        alias: Final = "ps" + uuid.uuid4().hex[:8]
+        _register_oauth(scenario, peer, auth, alias, auth_type="oauth_delegate", dcr_bridge=True, allow_all_keys=True)
+        keys: Final = {
+            "unscoped": scenario.key(user_id=scenario.user()),
+            "personal": scenario.key(user_id=scenario.user(), allowed_scope="personal"),
+        }
+        minted: Final = {
+            name: _mint_clientless_bridge_envelope(clientless_dcr_gateway, scenario, auth, alias, key)
+            for name, key in keys.items()
+        }
+        assert {name: response.status_code for name, response in minted.items()} == {
+            "unscoped": 200,
+            "personal": 200,
+        }, {name: response.text[:300] for name, response in minted.items()}
+        peer.drain()
+        admitted: Final = {
+            name: McpCaller(
+                clientless_dcr_gateway,
+                None,
+                "server_mcp",
+                alias,
+                headers={"Authorization": f"Bearer {_issued_token(_response_object(response))}"},
+            ).rpc("tools/call", {"name": f"{alias}-add", "arguments": ADD})
+            for name, response in minted.items()
+        }
+
+        assert admitted["unscoped"].status_code == 200, admitted["unscoped"].text
+        assert admitted["personal"].status_code == 403, admitted["personal"].text
+        assert "a personal key cannot call" in admitted["personal"].text, admitted["personal"].text
+        assert len(tool_calls(peer.drain())) == 1
+
+
+def test_personal_key_cannot_store_an_oauth_user_credential_for_an_mcp_server(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "pc" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "ac-client", "client_secret": "ac-secret", "scopes": ["tools.call"]},
+        )
+        user_id: Final = scenario.user()
+        grant: Final = {"user_id": user_id, "object_permission": {"mcp_servers": [identity]}}
+        unscoped: Final = scenario.key(**grant)
+        personal: Final = scenario.key(**grant, allowed_scope="personal")
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+
+        refused_pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        refused_code, _ = _authorize_through_gateway(gateway, auth, alias, unscoped, client_id, refused_pkce)
+        refused: Final = _redeem(gateway, alias, personal, client_id, refused_code, refused_pkce)
+        assert _user_credential_row_count(user_id, identity) == 0, (refused.status_code, refused.text[:300])
+
+        stored_pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        stored_code, _ = _authorize_through_gateway(gateway, auth, alias, unscoped, client_id, stored_pkce)
+        stored: Final = _redeem(gateway, alias, unscoped, client_id, stored_code, stored_pkce)
+        assert stored.status_code == 200, stored.text
+        assert _user_credential_row_count(user_id, identity) == 1

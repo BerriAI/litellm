@@ -506,3 +506,92 @@ def test_service_account_key_stays_unscoped_when_an_update_replaces_its_metadata
             None,
             True,
         )
+
+
+_CUSTOM_AUTH_DOUBLE: Final = """
+import os
+
+from fastapi import Request
+
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+
+async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+    admin = LitellmUserRoles.PROXY_ADMIN
+    model = os.environ["INTEGRATION_SCOPE_MODEL"]
+    if api_key == os.environ["LITELLM_MASTER_KEY"]:
+        return UserAPIKeyAuth(api_key=api_key, user_role=admin)
+    if api_key == os.environ["INTEGRATION_SCOPE_KEYED"]:
+        return UserAPIKeyAuth(api_key=api_key, user_role=admin, models=[model], allowed_scope="personal")
+    if api_key == os.environ["INTEGRATION_SCOPE_BARE"]:
+        return UserAPIKeyAuth(user_id="integration-scope-bare", user_role=admin, models=[model], allowed_scope="personal")
+    if api_key == os.environ["INTEGRATION_SCOPE_UNSCOPED"]:
+        return UserAPIKeyAuth(api_key=api_key, user_role=admin, models=[model])
+    raise Exception("unknown caller")
+"""
+
+
+def _custom_auth_proxy_config(directory: Path) -> Path:
+    (directory / "scope_custom_auth_double.py").write_text(_CUSTOM_AUTH_DOUBLE)
+    base: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    path: Final = directory / "personal-scope-custom-auth.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "general_settings": {
+                    **base["general_settings"],
+                    "custom_auth": "scope_custom_auth_double.user_api_key_auth",
+                },
+            }
+        )
+    )
+    return path
+
+
+def test_custom_auth_identity_with_personal_scope_is_held_to_it_with_or_without_an_api_key(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    callable_model: Final = f"integration-{uuid.uuid4().hex}"
+    callers: Final = {name: f"custom-{name}-{uuid.uuid4().hex}" for name in ("keyed", "bare", "unscoped")}
+    overrides: Final = {
+        "INTEGRATION_SCOPE_MODEL": callable_model,
+        **{f"INTEGRATION_SCOPE_{name.upper()}": caller for name, caller in callers.items()},
+    }
+    with (
+        owned_proxy(gateway, tmp_path, overrides, config=_custom_auth_proxy_config(tmp_path)) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        scenario.model(name=callable_model)
+        other_model: Final = scenario.model()
+
+        outside: Final = {name: candidate.request("GET", "/user/list", key=caller) for name, caller in callers.items()}
+        assert {name: _denied_by_scope(response) for name, response in outside.items()} == {
+            "keyed": True,
+            "bare": True,
+            "unscoped": False,
+        }, {name: (response.status_code, response.text[:300]) for name, response in outside.items()}
+        assert outside["unscoped"].status_code == 200, outside["unscoped"].text[:300]
+
+        inside: Final = {
+            name: candidate.request("GET", "/v1/models", params={"scope": "expand"}, key=caller)
+            for name, caller in callers.items()
+        }
+        assert {name: response.status_code for name, response in inside.items()} == dict.fromkeys(callers, 200), {
+            name: response.text[:300] for name, response in inside.items()
+        }
+        listed: Final = {name: {model["id"] for model in response.json()["data"]} for name, response in inside.items()}
+        assert listed["keyed"] == {callable_model}
+        assert listed["bare"] == {callable_model}
+        assert {callable_model, other_model} <= listed["unscoped"]
+
+        called: Final = {
+            name: candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": callable_model, "messages": [{"role": "user", "content": "custom auth scope"}]},
+                key=caller,
+            ).status_code
+            for name, caller in callers.items()
+        }
+        assert called == dict.fromkeys(callers, 200)
