@@ -3,6 +3,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain, groupby, islice, repeat
+from os.path import commonprefix
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -103,7 +104,16 @@ def _one_contains_the_other(left: object, right: object) -> bool:
     return isinstance(left, str) and isinstance(right, str) and (left in right or right in left)
 
 
-Difference: TypeAlias = tuple[int, int]
+def _unrecognized_length(edited: object, original: object) -> int:
+    if not isinstance(edited, str) or not isinstance(original, str):
+        return 0
+    prefix: Final = len(commonprefix((edited, original)))
+    suffix: Final = len(commonprefix((edited[prefix:][::-1], original[prefix:][::-1])))
+    shared: Final = prefix + suffix
+    return len(edited) - shared if 2 * shared > len(original) else len(edited)
+
+
+Difference: TypeAlias = tuple[int, int, int]
 
 
 def _difference(left: Tool, right: Tool) -> Difference:
@@ -117,6 +127,7 @@ def _difference(left: Tool, right: Tool) -> Difference:
     return (
         len(changed),
         sum(not _one_contains_the_other(left_value, right_value) for left_value, right_value in changed),
+        sum(_unrecognized_length(left_value, right_value) for left_value, right_value in changed),
     )
 
 

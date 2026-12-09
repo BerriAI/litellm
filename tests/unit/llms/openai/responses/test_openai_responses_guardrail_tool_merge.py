@@ -301,10 +301,10 @@ def test_editing_the_kept_one_of_two_namespace_members_that_differ_only_in_descr
     assert merged == ({**namespace, "tools": [edited_member]}, original[1])
 
 
-def _members_differing_in_a_hidden_field():
+def _members_differing_in_a_hidden_field(first="Look up a record", second="Fetch a record"):
     return [
-        {**_function("lookup", "Look up a record"), "output_schema": {"type": "object"}},
-        _function("lookup", "Fetch a record"),
+        {**_function("lookup", first), "output_schema": {"type": "object"}},
+        _function("lookup", second),
     ]
 
 
@@ -313,12 +313,32 @@ def _shortened(chat_tool):
     return {**chat_tool, "function": {**function, "description": function["description"].removesuffix(" a record")}}
 
 
+def _masked(chat_tool):
+    function = chat_tool["function"]
+    return {**chat_tool, "function": {**function, "description": function["description"].replace("customer", "<ENTITY>")}}
+
+
 @pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
-@pytest.mark.parametrize("edit", [_scanned, _shortened], ids=["text_appended", "text_cut"])
+@pytest.mark.parametrize(
+    ("members", "edit"),
+    [
+        pytest.param(_members_differing_in_a_hidden_field(), _scanned, id="text_appended"),
+        pytest.param(_members_differing_in_a_hidden_field(), _shortened, id="text_cut"),
+        pytest.param(
+            _members_differing_in_a_hidden_field("Look up a record by id", "Look up a record"),
+            _scanned,
+            id="text_appended_to_descriptions_that_contain_one_another",
+        ),
+        pytest.param(
+            _members_differing_in_a_hidden_field("Look up a customer record by id", "Fetch a customer record by id"),
+            _masked,
+            id="word_masked",
+        ),
+    ],
+)
 def test_editing_the_kept_one_of_two_namespace_members_that_also_differ_in_a_hidden_field_applies_the_edit_to_it(
-    edit, dropped
+    members, edit, dropped
 ):
-    members = _members_differing_in_a_hidden_field()
     namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
     original = [namespace, _function("other")]
     groups = _groups(original)
@@ -333,12 +353,15 @@ def test_editing_the_kept_one_of_two_namespace_members_that_also_differ_in_a_hid
 
 
 @pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
-def test_rewriting_the_kept_one_of_two_members_that_differ_in_a_hidden_field_beyond_recognition_is_refused(dropped):
+@pytest.mark.parametrize("rewrite", ["Records", "CRM\n\nLook it up"], ids=["unrelated_text", "first_word_kept"])
+def test_rewriting_the_kept_one_of_two_members_that_differ_in_a_hidden_field_beyond_recognition_is_refused(
+    rewrite, dropped
+):
     namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": _members_differing_in_a_hidden_field()}
     original = [namespace, _function("other")]
     groups = _groups(original)
     flat = _flat(groups)
-    rewritten = {**flat[1 - dropped], "function": {**flat[1 - dropped]["function"], "description": "Records"}}
+    rewritten = {**flat[1 - dropped], "function": {**flat[1 - dropped]["function"], "description": rewrite}}
 
     assert merge_guardrailed_tools(original, groups, [rewritten, flat[2]]) is None
 
