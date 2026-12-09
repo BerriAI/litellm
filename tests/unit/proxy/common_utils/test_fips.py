@@ -6,8 +6,13 @@ from traceback import walk_tb
 from typing import Final
 from unittest.mock import MagicMock, Mock
 
+import botocore.auth
+import botocore.session
 import jwt
 import pytest
+from botocore.auth import BaseSigner, S3SigV4Auth, S3SigV4QueryAuth, SigV4Auth, SigV4QueryAuth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from cryptography.exceptions import InternalError
 from cryptography.hazmat.bindings._rust import openssl as rust_openssl
 from cryptography.hazmat.primitives import hashes
@@ -343,6 +348,96 @@ def test_turning_fips_mode_off_gives_jwt_its_own_hmac_back(fips_mode: None, hmac
 
     assert jwt.decode(token, _SHORT_HMAC_KEY, algorithms=["HS256"]) == {"sub": "u"}
     hmac_digest.assert_not_called()
+
+
+_AWS_SECRET_KEY: Final = "s" * 40
+_SHORT_AWS_SECRET_KEY: Final = "nine-char"
+_SIGV4_STRING_TO_SIGN: Final = (
+    "AWS4-HMAC-SHA256\n20261208T000000Z\n20261208/us-east-1/bedrock/aws4_request\n" + "0" * 64
+)
+
+
+def _sigv4_signature(secret_key: str) -> str:
+    request: Final = AWSRequest(method="POST", url="https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke")
+    request.context["timestamp"] = "20261208T000000Z"
+    signer: Final = SigV4Auth(Credentials("AKIDEXAMPLE", secret_key), "bedrock", "us-east-1")
+    return signer.signature(_SIGV4_STRING_TO_SIGN, request)
+
+
+@pytest.fixture
+def sigv4_hmac_digest(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    digest: Final = MagicMock(wraps=hmac.digest)
+    monkeypatch.setattr("litellm.proxy.common_utils.fips_sigv4.hmac", MagicMock(digest=digest))
+    return digest
+
+
+def test_fips_mode_computes_every_sigv4_hmac_with_hmac_digest_and_the_same_signature(
+    fips_mode: None, sigv4_hmac_digest: MagicMock
+) -> None:
+    signature: Final = _sigv4_signature(_AWS_SECRET_KEY)
+    enforce_fips_mode({})
+
+    assert signature == _sigv4_signature(_AWS_SECRET_KEY)
+    assert [call.args[2] for call in sigv4_hmac_digest.call_args_list] == ["sha256"] * 5
+
+
+def test_fips_mode_refuses_a_sigv4_secret_key_under_112_bits(fips_mode: None) -> None:
+    with pytest.raises(ValueError, match="at least 10 characters"):
+        _sigv4_signature(_SHORT_AWS_SECRET_KEY)
+
+
+_V4_SIGNER_NAMES: Final = ("v4", "v4-query", "s3v4", "s3v4-query")
+
+
+class _CrtSigner(BaseSigner):
+    """Stands in for botocore's CRT signers, which botocore maps v4 and s3v4 to when awscrt is installed."""
+
+
+class _SentRequest(Exception):
+    def __init__(self, request: AWSRequest) -> None:
+        super().__init__()
+        self.request: Final = request
+
+
+@pytest.fixture
+def crt_signers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _V4_SIGNER_NAMES:
+        monkeypatch.setitem(botocore.auth.AUTH_TYPE_MAPS, name, _CrtSigner)
+
+
+def _send(request: AWSRequest, **_: object) -> None:
+    raise _SentRequest(request)
+
+
+def test_fips_mode_signs_boto3_requests_with_hmac_digest_where_botocore_picked_crt(
+    crt_signers: None, fips_mode: None, sigv4_hmac_digest: MagicMock
+) -> None:
+    client: Final = botocore.session.get_session().create_client(
+        "sts", region_name="us-east-1", aws_access_key_id="AKIDEXAMPLE", aws_secret_access_key=_AWS_SECRET_KEY
+    )
+    client.meta.events.register("before-send", _send)
+
+    with pytest.raises(_SentRequest) as sent:
+        client.get_caller_identity()
+
+    assert b"Signature=" in sent.value.request.headers["Authorization"]
+    assert [botocore.auth.AUTH_TYPE_MAPS[name] for name in _V4_SIGNER_NAMES] == [
+        SigV4Auth,
+        SigV4QueryAuth,
+        S3SigV4Auth,
+        S3SigV4QueryAuth,
+    ]
+    assert [call.args[2] for call in sigv4_hmac_digest.call_args_list] == ["sha256"] * 5
+
+
+def test_turning_fips_mode_off_gives_botocore_its_crt_signers_and_its_own_hmac_back(
+    crt_signers: None, fips_mode: None, sigv4_hmac_digest: MagicMock
+) -> None:
+    enforce_fips_mode({})
+
+    assert [botocore.auth.AUTH_TYPE_MAPS[name] for name in _V4_SIGNER_NAMES] == [_CrtSigner] * 4
+    assert len(_sigv4_signature(_SHORT_AWS_SECRET_KEY)) == 64
+    sigv4_hmac_digest.assert_not_called()
 
 
 class _OperatorHS256(HMACAlgorithm):
