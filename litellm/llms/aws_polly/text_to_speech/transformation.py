@@ -61,9 +61,11 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
     }
 
     # Response format mappings from OpenAI to Polly
+    OPUS_OUTPUT_FORMAT = "ogg_opus"  # the SynthesizeSpeech API reference gives 48000 as its only valid SampleRate
+
     FORMAT_MAPPINGS = {
         "mp3": "mp3",
-        "opus": "ogg_opus",
+        "opus": OPUS_OUTPUT_FORMAT,
         "aac": "mp3",  # Polly doesn't support AAC, use MP3
         "flac": "mp3",  # Polly doesn't support FLAC, use MP3
         "wav": "pcm",
@@ -194,7 +196,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
             mapped_params["LanguageCode"] = kwargs["language_code"]
         if "lexicon_names" in kwargs:
             mapped_params["LexiconNames"] = kwargs["lexicon_names"]
-        if "sample_rate" in kwargs:
+        if "sample_rate" in kwargs and mapped_params["output_format"] != self.OPUS_OUTPUT_FORMAT:
             mapped_params["SampleRate"] = kwargs["sample_rate"]
 
         return mapped_voice, mapped_params
