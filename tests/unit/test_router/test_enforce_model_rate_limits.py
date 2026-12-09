@@ -1259,6 +1259,15 @@ async def test_cache_reads_above_the_prompt_tokens_take_nothing_off_the_tpm_of_a
             },
             id="no-prompt-or-output-count",
         ),
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": -50,
+                "total_tokens": _CACHED_RESPONSE_TOKENS,
+                "prompt_tokens_details": {"cached_tokens": _CACHED_RESPONSE_TOKENS},
+            },
+            id="negative-output-count",
+        ),
     ],
 )
 async def test_a_total_that_already_leaves_cache_reads_out_is_counted_whole_by_a_deployment_that_excludes_them(

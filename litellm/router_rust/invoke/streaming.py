@@ -447,7 +447,13 @@ def _first_usage_with_tokens(*usages: object) -> object:
 def _usage_cache_read_tokens(usage: object) -> int:
     from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
 
-    return cache_read_tokens({"standard_logging_object": usage}, {"usage": usage})
+    return cache_read_tokens({}, {"usage": usage})
+
+
+def _logged_cache_read_tokens(logged: object) -> int:
+    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
+
+    return cache_read_tokens({"standard_logging_object": logged}, None)
 
 
 def _chat_usage(last: object) -> object:
@@ -1185,12 +1191,12 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
         else:
             # a drain that began after the last chunk was returned reaches the end without an item,
             # and one stopped early has only the usage its partial spend was billed on
-            usage: Final = _first_usage_with_tokens(
-                _chat_usage(last),
-                self._source_stream.final_usage(),
-                self._source_stream.logging_obj.model_call_details.get("standard_logging_object"),
-            )
-            self._attempt.report_success(_usage_total_tokens(usage), last, _usage_cache_read_tokens(usage))
+            usage: Final = _first_usage_with_tokens(_chat_usage(last), self._source_stream.final_usage())
+            logged: Final = self._source_stream.logging_obj.model_call_details.get("standard_logging_object")
+            if usage is None:
+                self._attempt.report_success(_usage_total_tokens(logged), last, _logged_cache_read_tokens(logged))
+            else:
+                self._attempt.report_success(_usage_total_tokens(usage), last, _usage_cache_read_tokens(usage))
 
     async def aclose(self) -> None:
         await super().aclose()

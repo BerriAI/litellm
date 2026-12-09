@@ -16,6 +16,7 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     _chat_cache_read_tokens,
     _chat_total_tokens,
+    _logged_cache_read_tokens,
     _responses_usage,
     _until_first_output,
     _usage_cache_read_tokens,
@@ -271,4 +272,33 @@ def test_a_drained_stream_reports_the_cache_reads_of_the_logged_payload_its_tota
         },
     }
 
-    assert (_usage_total_tokens(logged), _usage_cache_read_tokens(logged)) == (50, 30)
+    assert (_usage_total_tokens(logged), _logged_cache_read_tokens(logged)) == (50, 30)
+
+
+def test_a_provider_usage_record_cannot_pass_a_nested_usage_object_off_as_its_cache_reads() -> None:
+    impersonating: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 45},
+            }
+        },
+    }
+
+    assert _usage_cache_read_tokens(impersonating) == 0
+
+
+def test_a_usage_record_the_normalizer_cannot_read_takes_no_cache_reads_off() -> None:
+    malformed: Final = {
+        "input_tokens": 15,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 30,
+        "cache_creation_input_tokens": "many",
+    }
+
+    assert _usage_cache_read_tokens(malformed) == 0

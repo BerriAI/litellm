@@ -332,7 +332,9 @@ def _prompt_tokens_holding_cache_reads(usage: object) -> object:
 
 def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
     logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
-    usage: Final = _openai_shaped_usage(logged if logged is not None else _extract_response_usage(response_obj))
+    usage: Final = _readable_openai_shaped_usage(
+        logged if logged is not None else _extract_response_usage(response_obj)
+    )
     cached: Final = _cached_prompt_tokens(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
     if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
@@ -340,19 +342,27 @@ def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int
     return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
 
 
-def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
-    total: Final = _usage_field(usage, "total_tokens")
-    output: Final = next(
-        (
-            tokens
-            for tokens in (_usage_field(usage, "completion_tokens"), _usage_field(usage, "output_tokens"))
-            if isinstance(tokens, int | float)
-        ),
+def _readable_openai_shaped_usage(usage: object) -> object:
+    try:
+        return _openai_shaped_usage(usage)
+    except (TypeError, ValueError):
+        return None
+
+
+def _token_count(usage: object, *fields: str) -> int | None:
+    return next(
+        (tokens for tokens in (_usage_field(usage, field) for field in fields) if type(tokens) is int and tokens >= 0),
         None,
     )
-    if not isinstance(total, int | float) or not isinstance(prompt_tokens, int | float) or output is None:
+
+
+def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
+    total: Final = _token_count(usage, "total_tokens")
+    output: Final = _token_count(usage, "completion_tokens", "output_tokens")
+    prompt: Final = _token_count({"prompt_tokens": prompt_tokens}, "prompt_tokens")
+    if total is None or output is None or prompt is None:
         return False
-    return total >= prompt_tokens + output
+    return total >= prompt + output
 
 
 def _leaves_cache_reads_out(model_info: object) -> bool:
