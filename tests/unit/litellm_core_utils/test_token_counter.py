@@ -179,7 +179,7 @@ def test_token_counter_text_over_chunk_boundary_stays_close_to_tiktoken():
 @pytest.mark.parametrize("model", ["gpt-4", "chat-latest"])
 @pytest.mark.parametrize(
     "separator",
-    [" ", "\n", "\t", "  ", ". ", ".\n", ":\r\n", "\r", ".\r", " \n ", "\n\n    "],
+    [" ", "\n", "\t", "  ", ". ", ".\n", ":\r\n", "\r", ".\r", " \n ", "\n\n    ", "\r\n\r\n", ";\r\n\r\n"],
 )
 def test_token_counter_long_text_with_whitespace_counts_the_same_as_the_whole_text(model: str, separator: str):
     words: Final = ("tokenization", "boundary", "MAX_INPUT_TOKENS", "x", "provider's", "42", "naïve", "日本語")
@@ -189,6 +189,24 @@ def test_token_counter_long_text_with_whitespace_counts_the_same_as_the_whole_te
     assert token_counter_new(model=model, text=long_text) == len(
         openai_tokenizer_encoding(model).encode(long_text, disallowed_special=())
     )
+
+
+@pytest.mark.parametrize("model", ["gpt-4", "chat-latest"])
+@pytest.mark.parametrize(
+    "long_text",
+    [
+        ("Section " + "=" * 3000 + "\n") * 20,
+        ("word " + "%" * 2300) * 3,
+        ("\n" + "." * 2048 + "/") * 4,
+        ("word\n" + ";" * 1024 + "\n") * 3,
+    ],
+    ids=["divider-lines", "run-after-a-space", "run-after-a-line-break", "run-between-line-breaks"],
+)
+def test_token_counter_long_symbol_runs_count_at_or_one_token_per_chunk_over_the_whole_text(model: str, long_text: str):
+    whole_text_count: Final = len(openai_tokenizer_encoding(model).encode(long_text, disallowed_special=()))
+    chunks: Final = len(long_text) // litellm.constants.TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS + 1
+
+    assert whole_text_count <= token_counter_new(model=model, text=long_text) <= whole_text_count + chunks
 
 
 @pytest.mark.parametrize(

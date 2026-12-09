@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
-from itertools import accumulate, chain, islice
+from itertools import accumulate, chain, islice, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -881,23 +881,33 @@ def _get_tiktoken_count_function(
 
 
 def _chunks_cut_at_whitespace(text: str, chunk_size: int) -> Iterator[str]:
-    """``text`` in pieces of at most ``chunk_size`` characters, each ended at its last run of whitespace:
-    after the line breaks that open the run, which the tokenizer joins to punctuation before them, and before
-    the rest, which it joins to the word after. A cut there counts the same as the whole text, where a cut
-    inside a word adds a token. A piece with no such run is cut at ``chunk_size``."""
-    start = 0  # rebind-ok: cursor that advances by each cut, whose length depends on the text
-    while start < len(text):
-        window = text[start : start + chunk_size]
-        length = len(window) if start + chunk_size >= len(text) else _whitespace_cut(window)
-        yield window[:length]
-        start += length
+    """``text`` cut every ``chunk_size`` characters, each cut moved to whitespace when there is any within an eighth
+    of a chunk before it, so no piece is longer than five quarters of ``chunk_size``. A cut inside a word adds a
+    token to the count and a cut at whitespace does not. Text with no whitespace near a cut is cut where it always
+    was."""
+    lookback: Final = chunk_size // 8
+    cuts: Final = (_cut_near(text, boundary, lookback) for boundary in range(chunk_size, len(text), chunk_size))
+    return (text[start:end] for start, end in pairwise((0, *cuts, len(text))))
 
 
-def _whitespace_cut(window: str) -> int:
+def _cut_near(text: str, boundary: int, lookback: int) -> int:
+    """Before the last single space between two words at or before ``boundary``. Without one, in the last run of
+    whitespace: after the line breaks that open it, which the tokenizer joins to the punctuation before them, and
+    before the rest, which it joins to the word after."""
+    window_start: Final = boundary - lookback
+    spaces_between_words: Final = tuple(_WORD_BEFORE_A_SPACE.finditer(text, window_start, boundary + 1))
+    if spaces_between_words:
+        return spaces_between_words[-1].end()
+    window: Final = text[window_start:boundary]
     last_whitespace: Final = max(window.rfind(" "), window.rfind("\n"), window.rfind("\r"), window.rfind("\t"))
-    run_start: Final = len(window[: last_whitespace + 1].rstrip())
-    line_breaks: Final = len(window) - run_start - len(window[run_start:].lstrip("\r\n"))
-    return run_start + line_breaks or len(window)
+    if last_whitespace < 0:
+        return boundary
+    run_start: Final = window_start + len(window[: last_whitespace + 1].rstrip())
+    return _LINE_BREAKS.match(text, run_start, boundary + lookback).end()
+
+
+_WORD_BEFORE_A_SPACE: Final = re.compile(r"\S(?= \S)")
+_LINE_BREAKS: Final = re.compile(r"[\r\n]*")
 
 
 class _MessageCountParams:
