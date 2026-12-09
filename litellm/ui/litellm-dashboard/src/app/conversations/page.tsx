@@ -206,7 +206,9 @@ function ToolsPicker({
       <DropdownMenuTrigger className="chat-picker-trigger" aria-label={t("conversationChat.tools")} disabled={disabled}>
         {selectedServers.length ? (
           <span className="flex max-w-24 flex-wrap gap-1">
-            {selectedServers.map((server) => <MCPServerIcon key={server.id} server={server} />)}
+            {selectedServers.map((server) => (
+              <MCPServerIcon key={server.id} server={server} />
+            ))}
           </span>
         ) : (
           <MCPServerIcon />
@@ -333,7 +335,9 @@ function Thread({
                   let statusLabel = t("conversationChat.toolRunning");
                   if (part.state === "output-available") statusLabel = t("conversationChat.toolDone");
                   if (part.state === "output-error") statusLabel = t("conversationChat.toolFailed");
-                  const server = catalog.mcpServers.find(({ id }) => id === part.callProviderMetadata?.litellm?.mcpServerId);
+                  const server = catalog.mcpServers.find(
+                    ({ id }) => id === part.callProviderMetadata?.litellm?.mcpServerId,
+                  );
                   return (
                     <div key={part.toolCallId} className="chat-picker-trigger w-fit max-w-full text-xs" role="status">
                       <MCPServerIcon server={server} />
