@@ -181,7 +181,7 @@ async def total_timeout_held() -> AsyncGenerator[None, None]:
 
 def enforce_total_timeout_scope(call: Mapping[str, object]) -> None:
     """Raise ``TotalTimeoutNotApplicable`` for a body ``total_timeout`` on a streaming or background call,
-    and stop bounding it for a header one."""
+    and stop bounding it for a header or SDK keyword one."""
     deadline: Final = _CURRENT.get()
     if deadline is None or deadline._released or bounded_by_total_timeout(call):  # pyright: ignore[reportPrivateUsage]  # same module
         return
@@ -189,7 +189,7 @@ def enforce_total_timeout_scope(call: Mapping[str, object]) -> None:
         raise TotalTimeoutNotApplicable(
             "total_timeout applies only to non-streaming, non-background requests; drop it or the stream/background flag"
         )
-    verbose_router_logger.debug("x-litellm-total-timeout ignored: the request streams or runs in the background")
+    verbose_router_logger.debug("total_timeout ignored: the request streams or runs in the background")
     deadline.release()
 
 
@@ -221,7 +221,7 @@ async def total_deadline(
 def sync_total_deadline(seconds: float, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
     """Bound a sync block by ``seconds``. Nothing can interrupt a sync provider call, so the deadline only stops
     the block from starting a retry or fallback that cannot finish in time."""
-    token: Final = _CURRENT.set(TotalDeadline(clock() + seconds, clock, None, 0.0, from_body=True))
+    token: Final = _CURRENT.set(TotalDeadline(clock() + seconds, clock, None, 0.0, from_body=False))
     try:
         yield
     finally:
