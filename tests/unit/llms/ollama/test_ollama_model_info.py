@@ -1499,6 +1499,20 @@ def test_a_price_registered_on_a_mapped_model_never_asks_the_server(
 
 
 @pytest.mark.respx(assert_all_called=False)
+def test_a_mapped_model_named_in_another_case_never_asks_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    mapped_window: Final = litellm.get_model_info("ollama/llama2")["max_input_tokens"]
+
+    model_info: Final = litellm.get_model_info("ollama/LLAMA2", api_base=_CALL_API_BASE)
+
+    assert not show.called
+    assert model_info["max_input_tokens"] == mapped_window
+
+
+@pytest.mark.respx(assert_all_called=False)
 def test_a_priced_router_deployment_is_never_looked_up_on_the_server_at_request_time(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

@@ -239,10 +239,16 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _cost_map_keys(model: str) -> tuple[str, ...]:
-        from litellm.utils import get_model_cost_key
+        from litellm.utils import live_model_cost_rows
 
+        rows: Final = live_model_cost_rows()
         names: Final = OllamaModelInfo._potential_model_names(model)
-        return tuple(dict.fromkeys(key for key in map(get_model_cost_key, names) if key is not None))
+        missed: Final = frozenset(name.casefold() for name in names if name not in rows)
+        by_casefold: Final = MappingProxyType(
+            {key.casefold(): key for key in rows if missed and key.casefold() in missed}
+        )
+        found: Final = (name if name in rows else by_casefold.get(name.casefold()) for name in names)
+        return tuple(dict.fromkeys(key for key in found if key is not None))
 
     @staticmethod
     def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
