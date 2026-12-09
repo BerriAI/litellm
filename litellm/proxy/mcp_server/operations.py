@@ -2249,22 +2249,23 @@ async def _list_tools_before_first_call(
     oauth2_headers: dict[str, str] | None,
     raw_headers: dict[str, str] | None,
     client_ip: str | None = None,
-) -> None:
+) -> ServerOutcome | None:
     """List ``server`` with the caller's own credentials when it does not yet expose ``tool_name`` here.
 
     The startup fill skips a server whose upstream wants the caller's token, and mcp 2 no
     longer lists before an uncached tools/call, so a worker that has not served tools/list
     for this caller would otherwise answer 404 for a tool the caller can see. Gating on the
     requested tool, not on any prior listing, keeps callers with different upstream catalogs
-    from masking each other.
+    from masking each other. Returns the server's listing outcome when available so cold-catalog
+    auth failures are not masked as unknown-tool errors.
     """
     if server is None or global_mcp_server_manager.server_exposes_tool(server, tool_name):
-        return
+        return None
     if not _admits(allowed_mcp_servers, server):
-        return
+        return None
     await verify_profile_token(server, user_api_key_auth)
     try:
-        await _get_tools_from_mcp_servers(
+        listing: Final = await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_servers=[server.server_id],
@@ -2276,10 +2277,14 @@ async def _list_tools_before_first_call(
             enforce_rate_limits=False,
             use_tool_list_cache=False,
         )
+        if isinstance(listing, AggregateToolListing):
+            return listing.outcomes.get(_aggregate_server_key(server))
+        return None
     except ProfileUnavailable:
         raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        return None
 
 
 async def execute_mcp_tool(
@@ -2416,7 +2421,7 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
     )
-    await _list_tools_before_first_call(
+    first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,
         allowed_mcp_servers=allowed_mcp_servers,
@@ -2471,6 +2476,15 @@ async def _execute_mcp_tool(
                 mcp_server = requested_server
                 server_name = requested_server.name
                 original_tool_name = resolve_native_tool_name_for_server(name, requested_server, allowed_mcp_servers)
+
+    if (
+        mcp_server is None
+        and first_call_target is not None
+        and _admits(allowed_mcp_servers, first_call_target)
+        and isinstance(first_call_outcome, ServerListFault)
+        and first_call_outcome.tag in ("auth_required", "forbidden")
+    ):
+        server_name = first_call_target.name
 
     # Only enforce server-level permissions when we can resolve a server
     if server_name:
@@ -2675,6 +2689,33 @@ async def _execute_mcp_tool(
                 start_time=start_time,
                 server_guardrails=call_guardrails,
             )
+        )
+
+    # Surface pre-call upstream auth/forbidden faults before falling into the
+    # deprecated local tool registry so an unauthenticated remote server tool
+    # is neither masked as 404 nor shadowed by a same-named local tool (#57442).
+    elif (
+        first_call_target is not None
+        and _admits(allowed_mcp_servers, first_call_target)
+        and isinstance(first_call_outcome, ServerListFault)
+        and first_call_outcome.tag in ("auth_required", "forbidden")
+    ):
+        auth_status: Final = first_call_outcome.status_code or (
+            403 if first_call_outcome.tag == "forbidden" else 401
+        )
+        single_server_scope: Final = requested_server is not None or len(allowed_mcp_servers) == 1
+        raise MCPUpstreamAuthError(
+            status_code=auth_status,
+            www_authenticate=None,
+            server_name=first_call_target.name,
+            server_id=first_call_target.server_id,
+            managed_reauth=(
+                first_call_outcome.tag == "auth_required"
+                and auth_status == 401
+                and single_server_scope
+                and first_call_target.reauthorizes_in_client
+            ),
+            display_server_name=_aggregate_server_key(first_call_target),
         )
 
     # Fall back to local tool registry with original name (legacy support)
@@ -3970,10 +4011,17 @@ async def _execute_mcp_server_tool_call(
         # Streamable HTTP headers commit. Other auth failures retain the existing
         # explicit tool error, including failures after streaming has begun.
         verbose_logger.info("Upstream auth failure calling MCP tool: HTTP %s", e.status_code)
+        server_label: Final = e.display_server_name
+        auth_error_text: Final = (
+            f"Error: upstream authentication required for MCP server '{server_label}' "
+            f"to call tool '{params.name}' (HTTP {e.status_code})"
+            if server_label
+            else f"Error: upstream authentication required (HTTP {e.status_code})"
+        )
         return CallToolResult(
             content=[
                 TextContent(
-                    text=f"Error: upstream authentication required (HTTP {e.status_code})",
+                    text=auth_error_text,
                     type="text",
                 )
             ],
