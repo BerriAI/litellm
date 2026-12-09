@@ -86,7 +86,12 @@ from litellm.litellm_core_utils.url_utils import (
     provider_url_destination_candidates,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
-from litellm.llms.anthropic.messages.utils import MESSAGES_PROMPT_CACHE_KEY_HINT, prompt_cache_key_from_user_id
+from litellm.llms.anthropic.messages.utils import (
+    MESSAGES_KEY_HASH_STAMP,
+    MESSAGES_PROMPT_CACHE_KEY_HINT,
+    MessagesKeyHashStamp,
+    prompt_cache_key_from_user_id,
+)
 from litellm.proxy._types import (
     AddTeamCallback,
     CommonProxyErrors,
@@ -3721,6 +3726,7 @@ async def add_litellm_data_to_request(
         if cache_key_hint is not None:
             data[MESSAGES_PROMPT_CACHE_KEY_HINT] = cache_key_hint  # rebind-ok: data is an out-param
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
+        data[MESSAGES_KEY_HASH_STAMP] = MessagesKeyHashStamp(stampable_hash)  # rebind-ok: data is an out-param
 
     end_time: Final = time.time()
     asyncio.create_task(

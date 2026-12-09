@@ -58,9 +58,11 @@ from litellm.llms.anthropic.messages.safeguards import (
 )
 from litellm.llms.anthropic.messages.utils import (
     KNOWN_REASONING_EFFORTS,
+    MESSAGES_KEY_HASH_STAMP,
     MESSAGES_PROMPT_CACHE_KEY_HINT,
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
+    MessagesKeyHashStamp,
     ProxySubCallLoggingKwargs,
     drops_off_switch,
     is_reasoning_auto_summary_enabled,
@@ -70,6 +72,11 @@ from litellm.llms.anthropic.messages.utils import (
     proxy_sub_call_logging_kwargs,
     proxy_sub_call_trace_id,
     requested_reasoning_summary,
+)
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_CONVERSE_ROUTE_PREFIX,
+    bedrock_capability_model,
+    get_bedrock_base_model,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -955,7 +962,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
-            | {MESSAGES_PROMPT_CACHE_KEY_HINT}
+            | {MESSAGES_KEY_HASH_STAMP, MESSAGES_PROMPT_CACHE_KEY_HINT}
             | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
             | (
                 {"reasoning_effort"}
@@ -976,6 +983,25 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 setattr(value, "stream_options", completion_kwargs.get("stream_options"))
             if key not in excluded_keys and key not in completion_kwargs and value is not None:
                 completion_kwargs[key] = value
+
+        stamp: Final = provider_kwargs.get(MESSAGES_KEY_HASH_STAMP)
+        if (
+            isinstance(stamp, MessagesKeyHashStamp)
+            and target_provider == "bedrock"
+            and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
+            and get_bedrock_base_model(
+                bedrock_capability_model(
+                    model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+                )
+            ).startswith("anthropic.claude")
+        ):
+            extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body")) or {}
+            extra_metadata: Final = as_str_mapping(extra_body.get("metadata")) or {}
+            completion_kwargs["extra_body"] = {
+                **extra_body,
+                "metadata": {**extra_metadata, "user_id": stamp.key_hash},
+            }
+            completion_kwargs.pop("user", None)
 
         if (
             "reasoning_effort" in openai_request

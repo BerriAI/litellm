@@ -12,7 +12,9 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from botocore.credentials import Credentials
 from fastapi import Request
 from fastapi.routing import APIRoute
@@ -7916,6 +7918,64 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
             model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
         )
     assert (outbound["user"], outbound.get("prompt_cache_key")) == (key_hash, explicit_cache_key or "caller-session")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "stamp", "expected_user"),
+    (
+        ("/v1/messages", True, "hash"),
+        ("/claude_code_gateway/v1/messages", True, "hash"),
+        ("/v1/messages", False, "extra-body-caller"),
+        ("/v1/chat/completions", True, "extra-body-caller"),
+    ),
+)
+async def test_converse_claude_stamps_only_authenticated_messages(
+    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, expected_user: str
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy._types import hash_token
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", stamp)
+    key_hash: Final = hash_token("proxy-key")
+    auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
+    chat: Final = path == "/v1/chat/completions"
+    data: Final = await add_litellm_data_to_request(
+        data={
+            "model": "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 128,
+            "drop_params": True,
+            "aws_access_key_id": "qa-access",
+            "aws_secret_access_key": "qa-secret",
+            "aws_region_name": "us-west-2",
+            "metadata": {"user_id": "messages-caller"},
+            "extra_body": {"metadata": {"user_id": "extra-body-caller"}, "top_k": 3},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type="acompletion" if chat else "anthropic_messages",
+    )
+    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport()) as client, respx.mock as aws:
+        converse: Final = aws.post(url__regex=r"/converse$").respond(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+        request: Final = litellm.acompletion if chat else litellm.anthropic_messages
+        await request(**data, client=AsyncHTTPHandler(client=client))
+
+    body: Final = json.loads(converse.calls.last.request.content)
+    assert body["additionalModelRequestFields"] == {
+        "metadata": {"user_id": key_hash if expected_user == "hash" else expected_user},
+        "top_k": 3,
+    }
 
 
 @pytest.mark.asyncio

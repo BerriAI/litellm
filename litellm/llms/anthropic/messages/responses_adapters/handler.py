@@ -70,6 +70,7 @@ from ..deferred_tools import native_tool_search_name, usable_deferred_tools_mode
 from ..safeguards import with_safeguard_results
 from ..utils import (
     KNOWN_REASONING_EFFORTS,
+    MESSAGES_KEY_HASH_STAMP,
     MESSAGES_PROMPT_CACHE_KEY_HINT,
     REASONING_EFFORT_OFF,
     ClientEffort,
@@ -711,7 +712,14 @@ def _build_responses_kwargs(
     # Forward litellm-specific kwargs (api_key, api_base, logging obj, etc.)
     excluded: Final = (
         CONVERTED_STREAM_KEYS
-        | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo", MESSAGES_PROMPT_CACHE_KEY_HINT}
+        | {
+            "anthropic_messages",
+            "mcp_servers",
+            "cache_control",
+            "inference_geo",
+            MESSAGES_KEY_HASH_STAMP,
+            MESSAGES_PROMPT_CACHE_KEY_HINT,
+        }
         | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():

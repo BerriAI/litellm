@@ -214,6 +214,12 @@ class _ClaudeCodeUserId(LiteLLMBaseModel):
 
 
 MESSAGES_PROMPT_CACHE_KEY_HINT: Final = "_litellm_messages_prompt_cache_key_hint"
+MESSAGES_KEY_HASH_STAMP: Final = "_litellm_messages_key_hash_stamp"
+
+
+@dataclass(frozen=True, slots=True)
+class MessagesKeyHashStamp:
+    key_hash: str
 
 
 def prompt_cache_key_from_user_id(user_id: object) -> str | None:
