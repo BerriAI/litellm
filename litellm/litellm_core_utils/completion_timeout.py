@@ -35,22 +35,29 @@ class CompletionTimeout:
     def _fallback_when_no_explicit_timeout(
         global_timeout: float | str | None,
         custom_llm_provider: str,
-    ) -> float | httpx.Timeout:
+    ) -> float:
         """
         Used when ``model_timeout`` and kwargs timeouts are all unset.
 
         ``global_timeout`` is the explicitly-configured ``litellm.request_timeout``
         (numeric / string) or ``None`` when it was never set. Any explicit value
         (including ``6000``) is honored. ``None`` falls back to
-        :data:`~litellm.constants.COMPLETION_HTTP_FALLBACK_SECONDS`, except that an A2A agent
-        may stay silent between reads for :data:`~litellm.constants.DEFAULT_A2A_AGENT_TIMEOUT`,
-        the same default the native A2A route uses.
+        :data:`~litellm.constants.DEFAULT_A2A_AGENT_TIMEOUT` for an A2A agent, the same
+        default the native A2A route uses, and to
+        :data:`~litellm.constants.COMPLETION_HTTP_FALLBACK_SECONDS` for every other provider.
         """
         if global_timeout is not None:
             return float(global_timeout)
         if custom_llm_provider == LlmProviders.A2A.value:
-            return httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=DEFAULT_A2A_AGENT_TIMEOUT)
+            return DEFAULT_A2A_AGENT_TIMEOUT
         return COMPLETION_HTTP_FALLBACK_SECONDS
+
+    @staticmethod
+    def for_a2a_agent(timeout: float | str | httpx.Timeout | None) -> float | str | httpx.Timeout | None:
+        """An A2A agent may stay silent between reads for longer than connecting, writing, or pooling may take."""
+        if not isinstance(timeout, (float, int)) or timeout <= COMPLETION_HTTP_FALLBACK_SECONDS:
+            return timeout
+        return httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=timeout)
 
     @staticmethod
     def _longer_limit(first: float | None, second: float | None) -> float | None:
@@ -142,8 +149,8 @@ class CompletionTimeout:
         2. ``kwargs["timeout"]``
         3. ``kwargs["request_timeout"]``
         4. ``global_timeout`` (the explicitly-configured ``litellm.request_timeout``),
-           or, when nothing was configured, 600, with the read limit raised to
-           ``DEFAULT_A2A_AGENT_TIMEOUT`` for an A2A agent.
+           or, when nothing was configured, ``DEFAULT_A2A_AGENT_TIMEOUT`` for an A2A agent and 600
+           for every other provider.
 
         A stream then applies ``kwargs["stream_timeout"]`` per :meth:`for_stream`.
         Coerce :class:`httpx.Timeout` when the provider does not support it.

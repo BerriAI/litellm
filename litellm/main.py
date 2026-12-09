@@ -2695,7 +2695,7 @@ def _complete_a2a(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
         litellm_params=litellm_params,
         shared_session=shared_session,
         custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
+        timeout=CompletionTimeout.for_a2a_agent(timeout),
         headers=headers,
         encoding=_get_encoding(),
         api_key=api_key,
