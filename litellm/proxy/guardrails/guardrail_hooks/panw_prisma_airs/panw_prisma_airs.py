@@ -43,9 +43,11 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_payload,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_commentary,
     message_slot_texts,
     role_out_of_guardrail_scope,
 )
@@ -1501,6 +1503,19 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
             # Assemble complete response from chunks
             assembled_model_response = stream_chunk_builder(chunks=all_chunks)
+
+            if isinstance(assembled_model_response, ModelResponse) and any(
+                message_commentary(choice_payload(choice)) for choice in assembled_model_response.choices
+            ):
+                from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+                chat_chunks: Final = [chunk for chunk in all_chunks if isinstance(chunk, ModelResponseStream)]
+                checked_chunks: Final = await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                    chat_chunks, self, request_data=request_data, deliver_ended_stream_rewrites=True
+                )
+                for checked_chunk in checked_chunks:
+                    yield checked_chunk
+                return
 
             if isinstance(assembled_model_response, ModelResponse):
                 # Scan and process the assembled response

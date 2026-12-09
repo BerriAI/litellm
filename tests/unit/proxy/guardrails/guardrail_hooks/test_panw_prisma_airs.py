@@ -12,7 +12,7 @@ This test file follows LiteLLM's testing patterns and covers:
 import copy
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Final
@@ -6755,6 +6755,100 @@ class TestPanwAirsServerToolCalls:
             ]
         }
         assert message.tool_calls is None
+
+
+def _airs_flagging_card_numbers(request: httpx.Request) -> httpx.Response:
+    text: Final = json.loads(request.content)["contents"][0]["response"]
+    if "4111" not in text:
+        return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1"})
+    return httpx.Response(
+        200,
+        json={
+            "action": "block",
+            "category": "dlp",
+            "scan_id": "s1",
+            "response_masked_data": {"data": text.replace("4111", "****")},
+        },
+    )
+
+
+async def _answer_then_note() -> AsyncIterator[ModelResponseStream]:
+    yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Paris", role="assistant"))])
+    yield ModelResponseStream(
+        choices=[StreamingChoices(delta=Delta(content="", provider_specific_fields={"commentary": "card 4111 noted"}))]
+    )
+    yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(), finish_reason="stop")])
+
+
+class TestPanwAirsCommentary:
+    @staticmethod
+    def _proxy(monkeypatch: pytest.MonkeyPatch, http_client: AsyncHTTPHandler, mask: bool) -> ProxyLogging:
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [make_handler(event_hook="post_call", mask_response_content=mask, http_client=http_client)],
+        )
+        return ProxyLogging(user_api_key_cache=DualCache())
+
+    @staticmethod
+    def _request_data() -> dict[str, object]:
+        return {"model": "gpt-5.4", "litellm_call_id": "call-note", "metadata": {}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mask", [False, True])
+    async def test_streamed_note_flagged_by_airs_is_blocked_or_masked_in_its_own_field(
+        self, monkeypatch: pytest.MonkeyPatch, mask: bool
+    ) -> None:
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_airs_flagging_card_numbers))
+        try:
+            delivered: Final = [
+                chunk
+                async for chunk in self._proxy(monkeypatch, http_client, mask).async_post_call_streaming_iterator_hook(
+                    response=_answer_then_note(), user_api_key_dict=UserAPIKeyAuth(), request_data=self._request_data()
+                )
+            ]
+        finally:
+            await http_client.client.aclose()
+
+        if not mask:
+            assert [
+                json.loads(chunk.removeprefix("data: "))["error"]["code"] if isinstance(chunk, str) else chunk
+                for chunk in delivered
+            ] == [400]
+            return
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Paris"
+        assert [fields for chunk in delivered if (fields := chunk.choices[0].delta.provider_specific_fields)] == [
+            {"commentary": "card **** noted"}
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mask", [False, True])
+    async def test_non_streamed_note_flagged_by_airs_is_blocked_or_masked_in_its_own_field(
+        self, monkeypatch: pytest.MonkeyPatch, mask: bool
+    ) -> None:
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_airs_flagging_card_numbers))
+        checked: Final = self._proxy(monkeypatch, http_client, mask).post_call_success_hook(
+            data=self._request_data(),
+            response=ModelResponse(
+                choices=[
+                    Choices(
+                        message=Message(content="Paris", provider_specific_fields={"commentary": "card 4111 noted"})
+                    )
+                ]
+            ),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        try:
+            if not mask:
+                with pytest.raises(HTTPException) as exc_info:
+                    await checked
+                assert exc_info.value.status_code == 400
+                return
+            message: Final = (await checked).choices[0].message
+        finally:
+            await http_client.client.aclose()
+
+        assert (message.content, message.provider_specific_fields) == ("Paris", {"commentary": "card **** noted"})
 
 
 if __name__ == "__main__":

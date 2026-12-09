@@ -11,7 +11,7 @@ Tests 40 different sentences to validate the conditional matching logic:
 import importlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -19,6 +19,7 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.content_filter_data import POLICY_TEMPLATES_DIR
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
@@ -27,7 +28,7 @@ from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFi
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
 )
-from litellm.types.utils import Choices, Message, ModelResponse
+from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 # Test cases: (sentence, expected_result, reason)
@@ -2033,3 +2034,73 @@ async def test_logging_only_scan_does_not_relax_another_filter_called_during_it(
     await _log_call(_observing_filter(image_describer=describer), prompt, Message(role="assistant", content="ok"))
 
     assert describer.enforcer_blocked == [True]
+
+
+async def _answer_then_note(note: str, note_ends_the_stream: bool) -> AsyncIterator[ModelResponseStream]:
+    yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Paris is the capital."))])
+    yield ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                delta=Delta(
+                    content="",
+                    provider_specific_fields={
+                        "commentary": note,
+                        "commentary_annotations": [{"start_index": 0, "end_index": 7}],
+                    },
+                ),
+                finish_reason="stop" if note_ends_the_stream else None,
+            )
+        ]
+    )
+    if not note_ends_the_stream:
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(), finish_reason="stop")])
+
+
+@pytest.mark.asyncio
+async def test_streaming_blocks_a_blocked_word_in_a_note_released_after_the_answer() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-note",
+        event_hook=GuardrailEventHooks.post_call,
+        blocked_words=[BlockedWord(keyword=FORBIDDEN_WORD, action=ContentFilterAction.BLOCK)],
+    )
+    request_data: Final = {"metadata": {}}
+
+    with pytest.raises(HTTPException) as exc_info:
+        async for _ in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_answer_then_note(f"Checking {FORBIDDEN_WORD} first", note_ends_the_stream=False),
+            request_data=request_data,
+        ):
+            pass
+
+    assert exc_info.value.status_code == 400
+    assert [
+        (entry["guardrail_status"], _detections(entry))
+        for entry in request_data["metadata"]["standard_logging_guardrail_information"]
+    ] == [("guardrail_intervened", (FORBIDDEN_WORD,))]
+
+
+@pytest.mark.parametrize("note_ends_the_stream", [True, False])
+@pytest.mark.asyncio
+async def test_streaming_masks_a_pattern_in_a_note_released_after_the_answer(note_ends_the_stream: bool) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-note",
+        event_hook=GuardrailEventHooks.post_call,
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
+        ],
+    )
+
+    delivered: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_answer_then_note("Mailing first@example.com now", note_ends_the_stream),
+            request_data={},
+        )
+    ]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Paris is the capital."
+    assert [fields for chunk in delivered if (fields := chunk.choices[0].delta.provider_specific_fields)] == [
+        {"commentary": "Mailing [EMAIL_REDACTED] now"}
+    ]
