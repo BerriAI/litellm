@@ -921,7 +921,6 @@ def _token_signed_by(
 
 
 async def _sign_in_outcome(token: str, keys: list[dict[str, object]], source: str) -> str:
-    """``accepted``, or the refusal's status, code and description, for keys pinned inline or served at ``jwks_url``."""
     jwks_url: Final = f"https://idp.example.com/jwks-{secrets.token_hex(8)}"
     response: Final = MagicMock()
     response.json.return_value = {"keys": keys}
@@ -1153,8 +1152,6 @@ async def test_no_key_verifying_the_signature_is_reported_like_any_other_id_toke
 
 
 async def _fetched_set_outcome(keys: list[object], mode: str, kid: str | None = None) -> str | None:
-    """``accepted``, the refusal, or what audit mode returned, for a token naming ``kid`` against a fetched set."""
-
     async def fetched(_binding: MCPOAuthIdentityBinding) -> list[object]:
         return keys
 

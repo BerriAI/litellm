@@ -34,7 +34,6 @@ interface OAuthFlowStatus {
 interface OAuthFormFieldsProps {
   isM2M: boolean;
   isEditing?: boolean;
-  /** The saved server has an OAuth identity binding, whose inline signing keys this form can replace. */
   hasIdentityBinding?: boolean;
   oauthFlow?: OAuthFlowStatus;
   initialFlowType?: string;

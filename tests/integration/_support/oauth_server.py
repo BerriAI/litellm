@@ -1,6 +1,5 @@
 """OAuth 2.1 authorization-server double: metadata, DCR, PKCE authorization code, refresh, client credentials,
-token exchange and revocation, every request recorded. With ``id_token`` it is also an OIDC provider whose
-keys endpoint refuses anonymous callers."""
+token exchange and revocation, every request recorded."""
 
 import base64
 import hashlib
@@ -8,7 +7,7 @@ import json
 import secrets
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Final
@@ -37,6 +36,7 @@ class AuthorizationServer:
     authorization_code_expires_in: int | None = 3600
     invalid_grant_status: int = 400
     id_token: Callable[[str], str] | None = None
+    served_jwks: Sequence[object] | None = None
 
     @property
     def issuer(self) -> str:
@@ -126,11 +126,10 @@ def oauth_server(
     authorization_code_expires_in: int | None = 3600,
     invalid_grant_status: int = 400,
     id_token: Callable[[str], str] | None = None,
+    served_jwks: Sequence[object] | None = None,
 ) -> Iterator[AuthorizationServer]:
     """``mint(grant)``, when given, chooses each issued access token instead of a random one.
-    ``granted_scope(requested)``, when given, is the ``scope`` the token response reports.
-    ``id_token(nonce)``, when given, signs the ID token every authorization-code response carries, and
-    discovery then names a ``/jwks`` endpoint that answers 401."""
+    ``granted_scope(requested)``, when given, is the ``scope`` the token response reports."""
     holder: list[AuthorizationServer] = []
 
     def respond(request: Request) -> Reply:
@@ -161,6 +160,8 @@ def oauth_server(
                     **({"jwks_uri": server.issuer + "/jwks"} if server.id_token is not None else {}),
                 },
             )
+        if path == "/jwks" and server.served_jwks is not None:
+            return _json(200, {"keys": list(server.served_jwks)})
         if path == "/jwks" and server.id_token is not None:
             return _json(401, {"error": "unauthorized", "error_description": "signing keys need authentication"})
         if path == "/register" and request.method == "POST":
@@ -275,6 +276,7 @@ def oauth_server(
                 authorization_code_expires_in=authorization_code_expires_in,
                 invalid_grant_status=invalid_grant_status,
                 id_token=id_token,
+                served_jwks=served_jwks,
             )
         )
         yield holder[0]

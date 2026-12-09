@@ -3150,9 +3150,17 @@ class _PinnedKeysRig:
 
 
 @contextmanager
-def _pinned_keys_rig(gateway: Gateway, scenario: Scenario, pinned: tuple[_IdTokenKey, ...]) -> Iterator[_PinnedKeysRig]:
+def _pinned_keys_rig(
+    gateway: Gateway,
+    scenario: Scenario,
+    pinned: tuple[_IdTokenKey, ...],
+    served_jwks: tuple[object, ...] | None = None,
+) -> Iterator[_PinnedKeysRig]:
     next_id_token: Final[queue.SimpleQueue[_ScriptedIdToken]] = queue.SimpleQueue()
-    with mcp_peer() as peer, oauth_server(id_token=lambda nonce: next_id_token.get_nowait().signed(nonce)) as auth:
+    with (
+        mcp_peer() as peer,
+        oauth_server(id_token=lambda nonce: next_id_token.get_nowait().signed(nonce), served_jwks=served_jwks) as auth,
+    ):
         alias: Final = "pin" + uuid.uuid4().hex[:8]
         binding: Final = {
             "mode": "enforce",
@@ -3160,7 +3168,7 @@ def _pinned_keys_rig(gateway: Gateway, scenario: Scenario, pinned: tuple[_IdToke
             "audiences": ["pinned-keys"],
             "principal_claim": "sub",
             "caller_field": "user_id",
-            "jwks": {"keys": [key.public_jwk for key in pinned]},
+            **({"jwks": {"keys": [key.public_jwk for key in pinned]}} if served_jwks is None else {}),
         }
         identity: Final = _register_oauth(
             scenario,
@@ -3335,3 +3343,28 @@ def test_pinned_inline_jwks_sharing_a_kid_are_all_tried_while_both_are_pinned(ga
         assert _user_credential_row_count(third_id, rig.identity) == 0
         assert rig.sign_in(gateway, third, _ScriptedIdToken(incoming, rig.claims(third_id))).status_code == 200
         assert rig.key_requests() == ()
+
+
+def test_fetched_jwks_with_entries_that_are_not_keys_still_verify_the_id_token_by_the_key_sharing_its_kid(
+    gateway: Gateway,
+) -> None:
+    first: Final = _id_token_key("k")
+    second: Final = _id_token_key("k")
+    served: Final = (None, first.public_jwk, second.public_jwk)
+    with gateway.scenario() as scenario, _pinned_keys_rig(gateway, scenario, (), served_jwks=served) as rig:
+        user_id, key = rig.granted_user(scenario)
+        stranger_id, stranger = rig.granted_user(scenario)
+        rig.auth.drain()
+
+        signed_in: Final = rig.sign_in(gateway, key, _ScriptedIdToken(second, rig.claims(user_id)))
+
+        assert signed_in.status_code == 200, signed_in.text
+        assert _user_credential_row_count(user_id, rig.identity) == 1
+        assert "/jwks" in rig.key_requests()
+
+        refused: Final = rig.sign_in(gateway, stranger, _ScriptedIdToken(_id_token_key("k"), rig.claims(stranger_id)))
+
+        assert refused.status_code == 403, refused.text
+        detail: Final = TypeAdapter(dict[str, object]).validate_python(_response_object(refused)["detail"])
+        assert detail["error"] == "oauth_identity_binding_failed", refused.text
+        assert _user_credential_row_count(stranger_id, rig.identity) == 0
