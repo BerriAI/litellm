@@ -281,6 +281,7 @@ def _fake_pooler(
     port: int,
     exit_immediately: bool = False,
     port_file: Path | None = None,
+    pid_file: Path | None = None,
     bind_delay_seconds: float = 0.0,
     version_banner: str = "PgBouncer 1.25.2\nlibevent 2.1.13-stable",
     auth_log: Path | None = None,
@@ -316,6 +317,9 @@ def _fake_pooler(
             port = ini.getint("pgbouncer", "listen_port", fallback={port})
             if not {port_file is None!r}:
                 port = int(pathlib.Path({str(port_file)!r}).read_text())
+            if not {pid_file is None!r}:
+                with pathlib.Path({str(pid_file)!r}).open("a") as started:
+                    started.write(f"{{os.getpid()}}\\n")
             socket_dir = ini.get("pgbouncer", "unix_socket_dir", fallback={str(directory)!r})
             socket_path = f"{{socket_dir}}/.s.PGSQL.{{port}}"
             time.sleep({bind_delay_seconds!r})
@@ -370,6 +374,97 @@ class TestPgBouncerProcess:
         assert _wait_until(lambda: not _listening(port))
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+    def test_start_retries_after_transient_unix_socket_creation_error(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),), port=port, socket_path=unix_socket_path(socket_dir, port)
+        )
+        original_socket: Final = socket.socket
+        fail_probe: bool = True
+
+        def fail_one_unix_probe(family=socket.AF_INET, *args, **kwargs):
+            nonlocal fail_probe
+            if family == socket.AF_UNIX and fail_probe:
+                fail_probe = False
+                raise OSError("transient unix socket creation failure")
+            return original_socket(family, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "socket", fail_one_unix_probe)
+        try:
+            assert pooler.start() is None
+            assert _listening(port)
+        finally:
+            pooler.stop()
+        assert _wait_until(lambda: not _listening(port))
+
+    def test_start_stops_child_when_readiness_is_interrupted(self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),), port=port, socket_path=unix_socket_path(socket_dir, port)
+        )
+        original_socket: Final = socket.socket
+
+        def interrupt_unix_probe(family=socket.AF_INET, *args, **kwargs):
+            if family == socket.AF_UNIX:
+                raise KeyboardInterrupt
+            return original_socket(family, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "socket", interrupt_unix_probe)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                pooler.start()
+            pid: Final = pooler.pid
+            assert pid is not None
+            assert _wait_until(lambda: not _listening(port))
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            pooler.stop()
+
+    def test_an_unexpected_readiness_error_does_not_kill_restart_supervision(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        port: Final = _free_port()
+        pid_file: Final = socket_dir / "started-pids"
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port, pid_file=pid_file)),),
+            port=port,
+            socket_path=unix_socket_path(socket_dir, port),
+            restart_delay_seconds=0.1,
+        )
+        assert pooler.start() is None
+        first_pid: Final = pooler.pid
+        assert first_pid is not None
+        original_socket: Final = socket.socket
+        fail_probe: bool = True
+
+        def fail_one_unix_probe(family=socket.AF_INET, *args, **kwargs):
+            nonlocal fail_probe
+            if family == socket.AF_UNIX and fail_probe:
+                fail_probe = False
+                raise RuntimeError("transient readiness probe failure")
+            return original_socket(family, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "socket", fail_one_unix_probe)
+        try:
+            os.kill(first_pid, signal.SIGKILL)
+            assert _wait_until(lambda: len(pid_file.read_text().splitlines()) >= 2)
+            replacement_pid: Final = int(pid_file.read_text().splitlines()[1])
+            assert _wait_until(
+                lambda: (
+                    len(pid_file.read_text().splitlines()) >= 3
+                    and pooler.pid not in (None, replacement_pid)
+                    and _listening(port)
+                )
+            )
+            with pytest.raises(ProcessLookupError):
+                os.kill(replacement_pid, 0)
+        finally:
+            pooler.stop()
+        assert _wait_until(lambda: not _listening(port))
 
     def test_a_crashed_pooler_is_restarted_with_a_new_pid(self, socket_dir: Path):
         port: Final = _free_port()
