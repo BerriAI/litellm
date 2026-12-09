@@ -84,7 +84,7 @@ def _client_tool(item: object) -> Mapping[str, object] | None:
             "role": "tool",
             "tool_call_id": call_id,
             "content": [
-                {"type": "tool_call_response", "id": call_id, "result": {"content": content, "is_error": is_error}}
+                {"type": "tool_call_response", "id": call_id, "response": {"content": content, "is_error": is_error}}
             ]
             if isinstance(is_error, bool)
             else content,

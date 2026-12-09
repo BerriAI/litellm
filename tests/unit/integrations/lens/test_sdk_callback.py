@@ -730,7 +730,7 @@ def test_gateway_keeps_anthropic_tool_result_error_flags(
                 {
                     "type": "tool_call_response",
                     "id": result["tool_use_id"],
-                    "result": {"content": content, "is_error": result["is_error"]},
+                    "response": {"content": content, "is_error": result["is_error"]},
                 }
             ],
         )
