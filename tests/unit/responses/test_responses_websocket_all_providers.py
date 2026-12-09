@@ -5162,9 +5162,10 @@ class TestNativeWebSocketGuardrails:
 
         await handler.backend_to_client()
 
-        # The delta event must be suppressed without ever invoking Presidio,
-        # so check_pii is called exactly once (for the completed event only).
-        assert guardrail.check_pii_calls == ["alice@example.com"]
+        # The delta event must be suppressed without ever invoking Presidio.
+        # check_pii runs twice for the completed event: once for the client
+        # copy, once for the separately masked logging copy.
+        assert guardrail.check_pii_calls == ["alice@example.com", "alice@example.com"]
         client_ws.send_text.assert_called_once()
         sent_payload = client_ws.send_text.call_args[0][0]
         assert json.loads(sent_payload)["type"] == "response.completed"
@@ -5261,13 +5262,124 @@ class TestNativeWebSocketGuardrails:
 
         # Text-bearing done events carry the full output before response.completed
         # arrives; they must be suppressed so unmasked PII never reaches the
-        # client, and Presidio is only invoked for response.completed.
-        assert guardrail.check_pii_calls == ["alice@example.com"]
+        # client, and Presidio is only invoked for response.completed, once for
+        # the client copy and once for the separately masked logging copy.
+        assert guardrail.check_pii_calls == ["alice@example.com", "alice@example.com"]
         client_ws.send_text.assert_called_once()
         sent_payload = client_ws.send_text.call_args[0][0]
         assert json.loads(sent_payload)["type"] == "response.completed"
         assert "alice@example.com" not in sent_payload
         assert "<EMAIL_ADDRESS>" in sent_payload
+
+    @pytest.mark.asyncio
+    async def test_success_logs_remask_restored_pii_while_client_keeps_it(self):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import websockets.exceptions
+
+        from litellm.responses.streaming_iterator import (
+            ResponsesWebSocketStreaming,
+            drain_logging_tasks,
+        )
+
+        class RestoringGuardrail:
+            def __init__(self):
+                self.mask_map = {"alice@example.com": "<EMAIL_ADDRESS_1>"}
+
+            def get_presidio_settings_from_request_data(self, request_data):
+                return None
+
+            def _unmask_pii_text(self, text, pii_tokens):
+                for token, original in pii_tokens.items():
+                    text = text.replace(token, original)
+                return text
+
+            async def check_pii(
+                self, text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False
+            ):
+                metadata = request_data.get("metadata") or {}
+                restored = set((metadata.get("pii_tokens") or {}).values())
+                masked = text
+                for original, token in self.mask_map.items():
+                    if exclude_restored_values and original in restored:
+                        continue
+                    masked = masked.replace(original, token)
+                return masked
+
+        class FakeBackendWS:
+            def __init__(self, events):
+                self._events = list(events)
+
+            async def recv(self, decode=False):
+                if self._events:
+                    return self._events.pop(0)
+                raise websockets.exceptions.ConnectionClosed(None, None)
+
+        async def _noop():
+            return None
+
+        guardrail = RestoringGuardrail()
+        client_ws = MagicMock()
+        client_ws.send_text = AsyncMock()
+        logged = []
+
+        def _dispatch(result, **kwargs):
+            logged.append(result)
+            return _noop()
+
+        turn_logging_obj = MagicMock()
+        turn_logging_obj.dispatch_success_handlers = _dispatch
+        logging_obj = MagicMock()
+        logging_obj.copy_for_new_call.return_value = turn_logging_obj
+
+        completed_event = json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "output": [
+                        {
+                            "content": [
+                                {"type": "output_text", "text": "contact <EMAIL_ADDRESS_1>"}
+                            ]
+                        },
+                        {
+                            "type": "function_call",
+                            "name": "send_email",
+                            "arguments": '{"to": "alice@example.com"}',
+                        },
+                        {
+                            "type": "reasoning",
+                            "summary": [
+                                {
+                                    "type": "summary_text",
+                                    "text": "user is alice@example.com",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            }
+        )
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=client_ws,
+            backend_ws=FakeBackendWS([completed_event]),
+            logging_obj=logging_obj,
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}},
+            guardrail_callbacks=[guardrail],
+            output_guardrail_callbacks=[guardrail],
+        )
+
+        await handler.backend_to_client()
+        await drain_logging_tasks()
+
+        sent_payload = client_ws.send_text.call_args[0][0]
+        assert sent_payload.count("alice@example.com") == 3, sent_payload
+        assert len(logged) == 1
+        logged_text = json.dumps(logged[0])
+        assert "alice@example.com" not in logged_text, logged_text
+        assert logged_text.count("<EMAIL_ADDRESS_1>") == 3, logged_text
 
 
 class _FakeWSGuardrail:

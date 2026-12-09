@@ -3252,9 +3252,11 @@ class ResponsesWebSocketStreaming:
                 output_masked_str = await self._mask_response_completed(unmasked_str)
                 wrapped_str = self._wrap_response_event(output_masked_str)
 
-                # Log the output-masked form so PII redacted by apply_to_output
-                # guardrails does not appear in success logs.
-                await self._record_backend_event(wrapped_str)
+                # Success logs get a separate copy masked without the
+                # restored-value exemption, so values restored for the client
+                # never reach the logs.
+                logging_masked_str = await self._mask_response_completed(unmasked_str, exclude_restored_values=False)
+                await self._record_backend_event(self._wrap_response_event(logging_masked_str))
 
                 await self.websocket.send_text(wrapped_str)
 
@@ -3452,7 +3454,7 @@ class ResponsesWebSocketStreaming:
         unmask_pii_text: Final = _required_attribute(cb, _UNMASK_PII_TEXT_ATTR)
         return _unmask_responses_event(response_str, pii_tokens, unmask_pii_text)
 
-    async def _mask_response_completed(self, response_str: str) -> str:
+    async def _mask_response_completed(self, response_str: str, exclude_restored_values: bool = True) -> str:
         """
         Apply Presidio output masking (apply_to_output=True) to the terminal
         ``response.completed`` or ``response.incomplete`` event before it is
@@ -3493,7 +3495,7 @@ class ResponsesWebSocketStreaming:
                         output_parse_pii=False,
                         presidio_config=presidio_config,
                         request_data=self.request_data,
-                        exclude_restored_values=True,
+                        exclude_restored_values=exclude_restored_values,
                     )
                     if masked_args != arguments:
                         output_item["arguments"] = masked_args
@@ -3510,7 +3512,7 @@ class ResponsesWebSocketStreaming:
                                 output_parse_pii=False,
                                 presidio_config=presidio_config,
                                 request_data=self.request_data,
-                                exclude_restored_values=True,
+                                exclude_restored_values=exclude_restored_values,
                             )
                             if masked_summary != summary_text:
                                 summary_block["text"] = masked_summary
@@ -3530,7 +3532,7 @@ class ResponsesWebSocketStreaming:
                             output_parse_pii=False,
                             presidio_config=presidio_config,
                             request_data=self.request_data,
-                            exclude_restored_values=True,
+                            exclude_restored_values=exclude_restored_values,
                         )
                         if masked != text:
                             content_block[text_field] = masked
