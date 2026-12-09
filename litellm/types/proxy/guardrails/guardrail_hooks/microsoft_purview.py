@@ -3,7 +3,9 @@ from pydantic import ConfigDict, Field
 from .base import GuardrailConfigModel
 
 
-class MicrosoftPurviewGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[reportMissingTypeArgument]  # parameterizing adds an optional_params field to the UI form
+class MicrosoftPurviewGuardrailConfigModel(
+    GuardrailConfigModel  # pyright: ignore[reportMissingTypeArgument]  # unparameterized UI model
+):
     model_config = ConfigDict(frozen=True)
 
     tenant_id: str = Field(

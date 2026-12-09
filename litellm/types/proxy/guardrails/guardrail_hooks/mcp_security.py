@@ -5,12 +5,17 @@ from pydantic import ConfigDict, Field
 from .base import GuardrailConfigModel
 
 
-class MCPSecurityGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[reportMissingTypeArgument]  # parameterizing adds an optional_params field to the UI form
+class MCPSecurityGuardrailConfigModel(
+    GuardrailConfigModel  # pyright: ignore[reportMissingTypeArgument]  # unparameterized UI model
+):
     model_config = ConfigDict(frozen=True)
 
     on_violation: Literal["block", "alert"] | None = Field(
         default="block",
-        description="Action when a request references an unregistered MCP server: 'block' rejects the request and 'alert' logs a warning.",
+        description=(
+            "Action when a request references an unregistered MCP server: "
+            "'block' rejects the request and 'alert' logs a warning."
+        ),
     )
 
     @staticmethod

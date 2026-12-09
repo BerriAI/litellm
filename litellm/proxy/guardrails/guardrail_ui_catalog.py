@@ -125,7 +125,9 @@ _CATALOG_METADATA_OVERRIDES: Final[Mapping[str, _CatalogMetadataOverride]] = Map
         },
         SupportedGuardrailIntegrations.HIDE_SECRETS.value: {
             "display_name": "Hide Secrets",
-            "description": "Automatically detect and mask API keys, tokens, and secrets before prompts leave the proxy.",
+            "description": (
+                "Automatically detect and mask API keys, tokens, and secrets before prompts leave the proxy."
+            ),
             "logo_key": "Hide Secrets",
             "tags": ("Secrets", "DLP", "LiteLLM"),
         },

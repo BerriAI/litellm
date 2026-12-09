@@ -3,7 +3,9 @@ from pydantic import ConfigDict
 from .base import GuardrailConfigModel
 
 
-class ToolPolicyGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[reportMissingTypeArgument]  # parameterizing adds an optional_params field to the UI form
+class ToolPolicyGuardrailConfigModel(
+    GuardrailConfigModel  # pyright: ignore[reportMissingTypeArgument]  # unparameterized UI model
+):
     model_config = ConfigDict(frozen=True)
 
     @staticmethod

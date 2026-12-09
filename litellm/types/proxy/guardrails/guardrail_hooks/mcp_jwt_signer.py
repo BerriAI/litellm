@@ -3,7 +3,9 @@ from pydantic import ConfigDict, Field
 from .base import GuardrailConfigModel
 
 
-class MCPJWTSignerGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[reportMissingTypeArgument]  # parameterizing adds an optional_params field to the UI form
+class MCPJWTSignerGuardrailConfigModel(
+    GuardrailConfigModel  # pyright: ignore[reportMissingTypeArgument]  # unparameterized UI model
+):
     model_config = ConfigDict(frozen=True)
 
     issuer: str | None = Field(
