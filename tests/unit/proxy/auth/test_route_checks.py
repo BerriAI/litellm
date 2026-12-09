@@ -59,6 +59,9 @@ def test_inference_session_allows_only_relay_methods_and_routes(method: str, rou
     ("route", "tool_config"),
     [
         ("/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
+        ("/v1/chat/completions", {"tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}),
+        ("/v1/chat/completions", {"tools": [{"type": "url"}]}),
+        ("/v1/chat/completions", {"extra_body": {"mcp_servers": [{}]}}),
         ("/v1/responses", {"tools": [{"type": "mcp"}]}),
         ("/v1/messages", {"tools": [{"type": "mcp"}]}),
         ("/v1/messages", {"tools": [{"type": "mcp_toolset"}]}),
@@ -84,6 +87,8 @@ async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(
     ("is_inference_session", "route", "tool_config"),
     [
         (True, "/v1/chat/completions", {"tools": [{"type": "function"}]}),
+        (True, "/v1/chat/completions", {"tools": [{"type": "namespace", "tools": [{"type": "function"}]}]}),
+        (True, "/v1/chat/completions", {"extra_body": {"temperature": 0.5}}),
         (True, "/v1/messages", {"tools": [{"name": "answer"}], "mcp_servers": []}),
         (False, "/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
         (False, "/v1/messages", {"mcp_servers": [{}]}),

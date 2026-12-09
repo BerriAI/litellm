@@ -203,7 +203,7 @@ def relay(monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker) 
         "resource": f"{_OAUTH_BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
     }
     marker: Final = local_proxy._state_marker()
-    marker.parent.mkdir()
+    marker.parent.mkdir(mode=0o700)
     marker.touch()
     vault: Final = _MemoryVault(json.dumps(record))
     key_vault: Final = _MemoryVault(key)
@@ -517,6 +517,37 @@ def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Rel
     assert response.startswith(b"HTTP/1.1 401 ")
     assert b"sign in again" in response
     assert len(requests) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The relay requires POSIX directory ownership")
+@pytest.mark.parametrize("unsafe_state", ["group", "other", "wrong owner", "symlink"])
+def test_local_proxy_refuses_untrusted_state_directory(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, unsafe_state: str
+) -> None:
+    directory: Final = relay.state.marker.parent
+    if unsafe_state == "symlink":
+        target: Final = directory.rename(directory.with_name("relocated-state"))
+        directory.symlink_to(target, target_is_directory=True)
+    elif unsafe_state == "wrong owner":
+        uid: Final = directory.stat().st_uid
+        monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+    else:
+        directory.chmod(0o770 if unsafe_state == "group" else 0o707)
+
+    response: Final = relay.send("GET", "/v1/models")
+    assert response.startswith(b"HTTP/1.1 503 ")
+    assert b"private directory owned by the current user" in response
+    assert not relay.state.requests
+
+    runner: Final = CliRunner()
+    started: Final = runner.invoke(cli, ["local-proxy", "--allow-http-listener"])
+    signed_out: Final = runner.invoke(logout)
+    assert started.exit_code == signed_out.exit_code == 1
+    assert "private directory owned by the current user" in started.output
+    assert "private directory owned by the current user" in signed_out.output
+    assert relay.state.marker.read_bytes() == b""
+    assert not (directory / "state.lock").exists()
+    assert not relay.state.oauth_requests
 
 
 def test_local_proxy_requires_sign_in_when_a_timed_out_refresh_was_redeemed(relay: _Relay) -> None:
@@ -1021,7 +1052,7 @@ def test_file_only_logout_ignores_an_unused_relay_path(
     if relay_path == "file":
         state.write_text("unrelated file")
     elif relay_path in ("directory", "read-only directory"):
-        state.mkdir()
+        state.mkdir(mode=0o700)
     if relay_path == "read-only directory":
         if directory_entry is not None:
             (state / directory_entry).write_text("existing file")
@@ -1058,7 +1089,7 @@ def test_logout_reports_unchecked_relay_state_when_a_read_only_state_lock_cannot
 ) -> None:
     monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
     directory: Final = local_proxy._state_directory()
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / entry).touch()
 
     def refuse_lock(_lock: FileLock) -> None:
@@ -1079,7 +1110,7 @@ def test_failed_relay_start_does_not_strand_an_empty_keychain(
 ) -> None:
     path: Final = local_proxy._state_directory()
     if previous_logout:
-        path.mkdir()
+        path.mkdir(mode=0o700)
         (path / "run.lock").touch()
         local_proxy._logout_complete_marker().touch()
     args: Final = ["--base-url", _BASE, "local-proxy", "--allow-http-listener"]

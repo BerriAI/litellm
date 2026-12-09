@@ -9,6 +9,7 @@ import os
 import secrets
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -62,6 +63,7 @@ _RECOVER: Final = "To recover sign-in, run lite --base-url URL local-proxy --rec
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _RESTORE_KEYCHAIN: Final = "Unlock or restore the OS keychain used to sign in."
+_PRIVATE_STATE: Final = "The local proxy state must be a private directory owned by the current user, without symlinks."
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _MAX_BUFFERED_BODY_BYTES: Final = 64 * 1024 * 1024
 _MAX_CONNECTIONS: Final = 32
@@ -107,6 +109,20 @@ def _state_directory() -> Path:
     return Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
 
 
+def _has_private_state_directory(directory: Path) -> bool:
+    try:
+        info: Final = directory.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        raise click.ClickException(_PRIVATE_STATE)
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise click.ClickException(_PRIVATE_STATE)
+    return True
+
+
 def _state_keychain_id() -> Path:
     return _state_directory() / "keychain-id"
 
@@ -123,6 +139,8 @@ _PENDING_REVOCATIONS: Final[SecretVault] = _system_vault("local-proxy-pending-re
 def _lock(name: str, timeout: float) -> FileLock:
     directory: Final = _state_directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not _has_private_state_directory(directory):
+        raise click.ClickException(_PRIVATE_STATE)
     return FileLock(directory / f"{name}.lock", timeout=timeout, mode=0o600)
 
 
@@ -388,7 +406,9 @@ def clear_local_proxy_login() -> bool:
     directory: Final = _state_directory()
     vaults: Final = (_GATEWAY_LOGIN, _LOCAL_KEY, _PENDING_REVOCATIONS)
     try:
-        if not directory.is_dir() and not any(isinstance(vault.read(), SecretFound) for vault in vaults):
+        if not _has_private_state_directory(directory) and not any(
+            isinstance(vault.read(), SecretFound) for vault in vaults
+        ):
             return True
         with _lock("state", 15):
             complete: Final = _logout_complete_marker()
@@ -817,7 +837,9 @@ def local_proxy(
     try:
         # Keep an existing legacy lock, but a fresh lock must not imply that older
         # credentials were saved if this start fails before the keychain can be read.
-        lock_name: Final = "run" if (_state_directory() / "run.lock").exists() else "relay"
+        directory: Final = _state_directory()
+        has_legacy_lock: Final = _has_private_state_directory(directory) and (directory / "run.lock").exists()
+        lock_name: Final = "run" if has_legacy_lock else "relay"
         with _lock(lock_name, 0):
             with _lock("state", 15):
                 if recover_login:

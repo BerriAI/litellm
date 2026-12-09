@@ -180,13 +180,33 @@ def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
     )
 
 
-def _includes_mcp_configuration(request_data: Mapping[str, object]) -> bool:
-    if as_object_list(request_data.get("mcp_servers")):
-        return True
-    tools: Final = as_object_list(request_data.get("tools"))
-    return tools is not None and any(
-        tool is not None and tool.get("type") in ("mcp", "mcp_toolset") for tool in map(as_str_mapping, tools)
+def _is_mcp_tool(tool: Mapping[str, object]) -> bool:
+    return tool.get("type") in ("mcp", "mcp_toolset", "url")
+
+
+def _tool_includes_mcp(tool: Mapping[str, object]) -> bool:
+    if tool.get("type") != "namespace":
+        return _is_mcp_tool(tool)
+    members: Final = as_object_list(tool.get("tools"))
+    return members is not None and any(
+        member is not None and _is_mcp_tool(member) for member in map(as_str_mapping, members)
     )
+
+
+def _includes_mcp_fields(fields: Mapping[str, object]) -> bool:
+    if as_object_list(fields.get("mcp_servers")):
+        return True
+    tools: Final = as_object_list(fields.get("tools"))
+    return tools is not None and any(
+        tool is not None and _tool_includes_mcp(tool) for tool in map(as_str_mapping, tools)
+    )
+
+
+def _includes_mcp_configuration(request_data: Mapping[str, object]) -> bool:
+    if _includes_mcp_fields(request_data):
+        return True
+    extra_body: Final = as_str_mapping(request_data.get("extra_body"))
+    return extra_body is not None and _includes_mcp_fields(extra_body)
 
 
 class RouteChecks:
