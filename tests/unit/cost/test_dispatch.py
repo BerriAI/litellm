@@ -187,6 +187,20 @@ def test_cost_per_token_duplicate_openai_prefix_matches_model_cost(monkeypatch):
     assert prompt_usd + completion_usd > 0
 
 
+def test_a_str_enum_model_with_no_repeated_provider_prefix_is_looked_up_as_the_enum_itself():
+    from enum import Enum
+
+    from litellm.cost.dispatch import _without_repeated_provider_prefix
+
+    class Deployment(str, Enum):
+        SOL = "gpt-5.6-sol"
+        REPEATED = "azure_ai/azure_ai/gpt-5.6-sol"
+
+    assert _without_repeated_provider_prefix(Deployment.SOL, "azure_ai/") is Deployment.SOL
+    deduped = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
+    assert (type(deduped), deduped) == (str, "azure_ai/gpt-5.6-sol")
+
+
 def test_cost_per_token_non_string_model_does_not_hang():
     """
     The provider-prefix dedup loop must not spin forever when `model` is a

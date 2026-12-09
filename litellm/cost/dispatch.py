@@ -334,7 +334,9 @@ def _override_row_cost(
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
     """Router deployments may repeat the provider segment, as in "openai/openai/gpt-5.5". Keep one."""
-    return re.sub(rf"^(?:{re.escape(provider_prefix)})+", lambda _: provider_prefix, model)
+    deduped: Final = re.sub(rf"^(?:{re.escape(provider_prefix)})+", lambda _: provider_prefix, model)
+    # `re.sub` returns a plain str. A str Enum with nothing repeated stays itself, since an f-string formats it by name.
+    return model if deduped == model else deduped
 
 
 def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: object) -> _CostMapKey:
