@@ -19,7 +19,7 @@ pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
 
-pub use database_url::DatabaseUrl;
+pub use database_url::{DatabaseUrl, InvalidIpv6Url};
 use settings::PoolSettings;
 
 const TOKEN_AUTH_FLAGS: [&str; 2] = ["IAM_TOKEN_DB_AUTH", "AZURE_POSTGRESQL_AUTH"];

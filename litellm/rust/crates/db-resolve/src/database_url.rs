@@ -2,7 +2,7 @@
 
 use litellm_secret_value::SecretValue;
 use percent_encoding::percent_decode_str;
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, net::Ipv6Addr, path::PathBuf};
 use url::{Host, Url};
 
 use crate::{
@@ -36,6 +36,7 @@ pub struct DatabaseUrl {
     pub(crate) query: Query,
     pub(crate) tls: Requested,
     authority: Result<Authority, Error>,
+    pub(crate) tcp: Server,
     pub(crate) text: Option<UrlText>,
 }
 
@@ -65,12 +66,27 @@ impl DatabaseUrl {
         let query = Query::parse(raw_query);
         let (with_host, hostless) = with_a_host(authority_text);
         let parsed = Url::parse(&with_host).map_err(|_| Error::Url { setting: source });
+        let tcp = match parsed.as_ref() {
+            Ok(url) => Server::Tcp {
+                host: url
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_matches(['[', ']'])
+                    .to_lowercase(),
+                port: url.port().unwrap_or(DEFAULT_PORT),
+            },
+            Err(_) => Server::Tcp {
+                host: String::new(),
+                port: DEFAULT_PORT,
+            },
+        };
         let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
         Self {
             source,
             tls: Requested::read(&query),
             query,
             authority,
+            tcp,
             text: Some(UrlText {
                 head: SecretValue::new(head),
                 has_query: !raw_query.is_empty(),
@@ -92,10 +108,42 @@ impl DatabaseUrl {
     pub(crate) fn from_fields(source: &'static str, authority: Authority, query: Query) -> Self {
         Self {
             source,
+            tcp: Server::Tcp {
+                host: authority.host.clone(),
+                port: authority.port,
+            },
             authority: Ok(authority),
             tls: Requested::read(&query),
             query,
             text: None,
+        }
+    }
+
+    /// `Err` where `urlsplit` raises for the brackets around the host: a bracket left unclosed, text beside
+    /// the brackets, or brackets around anything but an IPv6 address or an IPvFuture.
+    pub(crate) fn check_host(&self) -> Result<(), InvalidIpv6Url> {
+        let Some((_, rest)) = self
+            .text
+            .as_ref()
+            .and_then(|text| text.head.expose().split_once("//"))
+        else {
+            return Ok(());
+        };
+        let netloc = &rest[..rest.find('/').unwrap_or(rest.len())];
+        let host_and_port = netloc.rsplit_once('@').map_or(netloc, |(_, host)| host);
+        match (netloc.contains('['), netloc.contains(']')) {
+            (false, false) => Ok(()),
+            (true, true) => match host_and_port.split_once('[') {
+                Some(("", bracketed)) => {
+                    let (host, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+                    match port.is_empty() || port.starts_with(':') {
+                        true => bracketed_host(host),
+                        false => Err(InvalidIpv6Url),
+                    }
+                }
+                _ => Err(InvalidIpv6Url),
+            },
+            _ => Err(InvalidIpv6Url),
         }
     }
 
@@ -154,6 +202,27 @@ impl Authority {
             },
         })
     }
+}
+
+/// A bracketed host Python's `urlsplit` refuses. The message carries no part of the url, since the url may
+/// carry a password.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid IPv6 URL")]
+pub struct InvalidIpv6Url;
+
+fn bracketed_host(host: &str) -> Result<(), InvalidIpv6Url> {
+    let valid = match host.strip_prefix('v') {
+        Some(future) => future.split_once('.').is_some_and(|(version, rest)| {
+            !version.is_empty()
+                && version.chars().all(|c| c.is_ascii_hexdigit())
+                && !rest.is_empty()
+        }),
+        None => {
+            let address = host.split_once('%').map_or(host, |(address, _)| address);
+            address.parse::<Ipv6Addr>().is_ok()
+        }
+    };
+    valid.then_some(()).ok_or(InvalidIpv6Url)
 }
 
 // the url crate refuses credentials without a host, which is how a Unix socket url is written

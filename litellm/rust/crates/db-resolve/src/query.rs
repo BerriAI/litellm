@@ -46,9 +46,17 @@ pub(crate) enum Key {
     Gssencmode,
     Krbsrvname,
     TargetSessionAttrs,
+    ChannelBinding,
 }
 
 impl Key {
+    pub(crate) const fn spells_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Sslmode | Self::Sslaccept | Self::Sslcert | Self::Sslrootcert
+        )
+    }
+
     /// Whether libpq reads the key. It refuses a url that carries any other, so a url for a libpq client
     /// keeps only these.
     pub(crate) const fn read_by_libpq(self) -> bool {
@@ -66,7 +74,8 @@ impl Key {
             | Self::Service
             | Self::Gssencmode
             | Self::Krbsrvname
-            | Self::TargetSessionAttrs => true,
+            | Self::TargetSessionAttrs
+            | Self::ChannelBinding => true,
             Self::Schema
             | Self::Sslaccept
             | Self::LibpqSslmode

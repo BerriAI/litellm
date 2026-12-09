@@ -1708,6 +1708,27 @@ class TestStripPrismaQueryParams:
 
         return dict(parse_qsl(urlparse(url).query))
 
+    @pytest.mark.parametrize("answer,expected_sslmode", ((b"N", "disable"), (b"S", "verify-full")))
+    def test_a_check_only_if_tls_is_offered_follows_the_servers_answer(
+        self, answer: bytes, expected_sslmode: str
+    ) -> None:
+        import socket
+
+        with socket.create_server(("127.0.0.1", 0)) as server:
+
+            def answer_once() -> None:
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(8)
+                    connection.sendall(answer)
+
+            responder: Final = threading.Thread(target=answer_once, daemon=True)
+            responder.start()
+            url: Final = f"postgresql://u@127.0.0.1:{server.getsockname()[1]}/db?sslmode=prefer&sslaccept=strict"
+
+            assert self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))["sslmode"] == expected_sslmode
+            responder.join(timeout=5)
+
     @pytest.mark.parametrize(
         "url,expected_user,expected_password,expected_host,expected_port,expected_sslmode",
         (
@@ -1829,6 +1850,36 @@ class TestStripPrismaQueryParams:
             "sslkey": "/client.key",
         }
 
+    @pytest.mark.parametrize("sslmode", ["", "sslmode=prefer&", "sslmode=require&"])
+    def test_a_libpq_root_cert_under_a_mode_that_does_not_verify_checks_chain_and_hostname_like_prisma(
+        self, sslmode: str
+    ) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(
+            f"postgresql://writer/db?{sslmode}sslrootcert=/certs/ca.pem&connection_limit=5"
+        )
+
+        assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}
+
+    @pytest.mark.parametrize(
+        ("tls", "expected"),
+        [
+            ("sslmode=verify-ca&sslrootcert=/certs/ca.pem", {"sslmode": "verify-ca", "sslrootcert": "/certs/ca.pem"}),
+            ("sslmode=verify-full&sslrootcert=/certs/ca.pem", {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}),
+            ("sslmode=disable&sslrootcert=/certs/ca.pem", {"sslmode": "disable"}),
+        ],
+    )
+    def test_a_libpq_spelled_url_keeps_what_it_verifies(self, tls: str, expected: dict[str, str]) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(f"postgresql://writer/db?{tls}")
+
+        assert self._query(cleaned) == expected
+
+    def test_a_libpq_root_cert_the_operator_told_prisma_not_to_check_checks_nothing(self) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(
+            "postgresql://writer/db?sslmode=require&sslrootcert=/certs/ca.pem&sslaccept=accept_invalid_certs"
+        )
+
+        assert self._query(cleaned) == {"sslmode": "require"}
+
     def test_a_unix_socket_host_query_param_reaches_libpq(self) -> None:
         url: Final = "postgresql://u:p@localhost/litellm?host=/cloudsql/project:region:instance&connection_limit=10"
 
@@ -1837,12 +1888,20 @@ class TestStripPrismaQueryParams:
         assert conninfo["host"] == "/cloudsql/project:region:instance"
         assert "connection_limit" not in conninfo
 
-    def test_an_explicit_sslrootcert_wins_over_the_prisma_sslcert(self):
+    def test_the_prisma_sslcert_wins_over_an_explicit_sslrootcert_as_it_does_for_prisma(self):
         url = "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslcert=/pinned.pem&sslaccept=strict"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
-        assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/ca.pem"}
+        assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/pinned.pem"}
+
+    def test_without_litellm_only_a_url_without_a_query_passes_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "postgresql://postgres@127.0.0.1:5432/sql_work_budget"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        with pytest.raises(ImportError):
+            ProxyExtrasDBManager._strip_prisma_query_params(f"{url}?sslmode=require")
 
     def test_prisma_only_params_are_dropped_and_plain_urls_pass_through(self):
         url = "postgresql://u:p@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3"
