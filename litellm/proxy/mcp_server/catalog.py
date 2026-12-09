@@ -617,8 +617,13 @@ def catalog_operation(
         @wraps(function)
         async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
 
-            async with manager().catalog.operation():
-                return await function(*args, **kwargs)
+            from litellm.proxy.mcp_server.auth_profile_selection import (  # noqa: PLC0415  # lazy: catalog cycle
+                shared_grant_memo,
+            )
+
+            with shared_grant_memo():
+                async with manager().catalog.operation():
+                    return await function(*args, **kwargs)
 
         return wrapped
 
@@ -868,18 +873,23 @@ async def prepare_tool_listing_headers(
     return server_auth_header, extra_headers, catalog_auth_header
 
 
-def challenge_rejected_credential(server: MCPServer, outcome: ServerOutcome, listed: Sequence[MCPServer]) -> None:
-    """Answer a listing of this one server with the gateway's 401 when the caller can fix the rejection."""
+def challenge_rejected_credential(
+    server: MCPServer,
+    outcome: ServerOutcome,
+    listed: Sequence[MCPServer],
+    error: BaseException | None = None,
+) -> None:
+    """Answer a listing of this one server with the gateway's 401/403 when the caller can fix the rejection."""
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.legacy_callbacks import get_listing_scope_response
 
     scope_response: Final = get_listing_scope_response()
-    if (
-        scope_response is not None
-        and len(listed) == 1
-        and outcome.tag == "auth_required"
-        and server.reauthorizes_in_client
-    ):
+    if scope_response is None or len(listed) != 1:
+        return
+    if outcome.tag == "auth_required" and server.reauthorizes_in_client:
         scope_response.deny_reauth()
+    elif isinstance(error, MCPUpstreamAuthError) and outcome.tag == "forbidden":
+        scope_response.deny(error)
 
 
 async def get_filtered_server_tools(
@@ -895,6 +905,7 @@ async def get_filtered_server_tools(
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
@@ -959,11 +970,12 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        filtered_tools = await filter_tools_by_key_team_permissions(
-            tools=filtered_tools,
-            server_id=server.server_id,
-            user_api_key_auth=user_api_key_auth,
-        )
+        with CatalogEntitlements.without_snapshot():
+            filtered_tools = await filter_tools_by_key_team_permissions(
+                tools=filtered_tools,
+                server_id=server.server_id,
+                user_api_key_auth=user_api_key_auth,
+            )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix
@@ -1005,7 +1017,7 @@ async def get_filtered_server_tools(
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)
         outcome: Final = classify_list_exception(e)
-        challenge_rejected_credential(server, outcome, allowed_mcp_servers)
+        challenge_rejected_credential(server, outcome, allowed_mcp_servers, e)
         return ListToolsResult(tools=[]), outcome
     except Exception as e:
         verbose_logger.exception("Error getting tools from server %s: %s", server.name, e)
@@ -1022,6 +1034,9 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         | frozenset({"authorization"})
         | frozenset(map(str.lower, chain.from_iterable(server.extra_headers or () for server in servers)))
     )
+    profile_ids: Final = tuple(
+        sorted((server.server_id, server.auth_profile_id) for server in servers if server.auth_profile_id is not None)
+    )
     material: Final = (
         caller.model_dump(include={"api_key", "user_id", "team_id", "org_id", "end_user_id", "user_role"}, mode="json")
         if caller is not None
@@ -1033,6 +1048,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         {key.lower(): value for key, value in headers.items() if key.lower() in credential_names},
         context.protocol_version,
         context.mcp_proxy_mode,
+        *((profile_ids,) if profile_ids else ()),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -1194,7 +1210,14 @@ async def list_gateway_catalog(
     )
 
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
+    from litellm.proxy.mcp_server.auth_profile_selection import (
+        ProfileUnavailable,
+        raise_unusable_profile,
+        resolve_effective_servers,
+        verify_profile_token,
+    )
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
         global_mcp_server_manager,
@@ -1204,20 +1227,26 @@ async def list_gateway_catalog(
     context = replace(context, _caller=await MCPRequestHandler.refresh_catalog_authority(context.user_api_key_auth))
     params: Final = request.params or PaginatedRequestParams()
     if isinstance(request, ListToolsRequest):
-        return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
+        with CatalogEntitlements().bind():
+            return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
     caller: Final = context.user_api_key_auth
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip
     async with global_mcp_server_manager.catalog.operation() as snapshot:
-        allowed: Final = await _get_allowed_mcp_servers(
+        all_allowed: Final = await _get_allowed_mcp_servers(
             user_api_key_auth=caller, mcp_servers=scope, client_ip=client_ip
         )
-        if scope and not allowed:
+        if scope and not all_allowed:
             await raise_denied_scoped_mcp_access(
                 requested_names=list(scope), user_api_key_auth=caller, client_ip=client_ip
             )
+        resolutions: Final = await resolve_effective_servers(all_allowed, caller, preflight_token=False)
+        if resolutions.left_out and not resolutions.usable:
+            raise_unusable_profile(resolutions.left_out[0][1])
+        allowed: Final = resolutions.usable
         servers: Final = {server.server_id: server for server in allowed}
         rejections: Final[list[ProxyRateLimitError]] = []  # mutable-ok: concurrent fetches share first-page errors
+        token_failures: Final[list[ProfileUnavailable]] = []  # mutable-ok: concurrent fetches share first-page errors
 
         async def fetch(server_id: str, cursor: str | None) -> CatalogListResult:
             server: Final = servers[server_id]
@@ -1250,14 +1279,26 @@ async def list_gateway_catalog(
                 )
 
             try:
-                page: Final = await fetch_optional_catalog_page(context, request, server, allowed, cursor)
+                await verify_profile_token(server, caller)
+                page: Final = await fetch_optional_catalog_page(context, request, server, all_allowed, cursor)
                 page_meta: Final[Mapping[str, object]] = page.meta or {}
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
                 )
+            except ProfileUnavailable as profile_error:
+                if cursor is not None:
+                    raise
+                token_failures.append(profile_error)
+                token_outcome: Final = ServerListFault(tag="internal", status_code=profile_error.status_code)
+                return combine_optional_catalog(
+                    request,
+                    (),
+                    None,
+                    {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): token_outcome.model_dump(mode="json")}},
+                )
             except Exception as error:
                 outcome: Final = classify_list_exception(error)
-                challenge_rejected_credential(server, outcome, allowed)
+                challenge_rejected_credential(server, outcome, allowed, error)
                 if cursor is not None:
                     raise MCPError(
                         code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing"
@@ -1280,13 +1321,20 @@ async def list_gateway_catalog(
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
+        if params.cursor is None and servers and len(token_failures) == len(servers):
+            raise token_failures[0]
         from litellm.proxy.mcp_server.faults.list_outcomes import (
             SERVER_OUTCOMES_META_KEY,
             ServerOutcome,
             outcome_wire_value,
         )
+        from litellm.proxy.mcp_server.operations import unusable_profile_list_outcomes
 
-        typed_outcomes: Final = TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes)
+        left_out_outcomes: Final = unusable_profile_list_outcomes(resolutions.left_out)
+        typed_outcomes: Final = {
+            **TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes),
+            **left_out_outcomes,
+        }
         return combine_optional_catalog(
             request,
             pages,
@@ -1294,7 +1342,7 @@ async def list_gateway_catalog(
             _OUTCOME_VALUES.validate_python(
                 {SERVER_OUTCOMES_META_KEY: {key: outcome_wire_value(value) for key, value in typed_outcomes.items()}}
             )
-            if outcomes
+            if typed_outcomes
             else None,
         )
 

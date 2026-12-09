@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt, ops::Deref};
 
+use crate::CacheControlInjectionPoints;
 use jiff::civil::Time;
 use litellm_auth_types::{AwsParams, ClaudePlatformParams, ParamSpec, VertexParams};
 use litellm_secret_value::SecretValue;
@@ -42,6 +43,8 @@ pub struct LitellmParams {
     pub rpd: Option<Spelled<f64>>,
     #[serde(default, deserialize_with = "crate::daily_reset_time::deserialize")]
     pub daily_reset_time: Option<Time>,
+    /// False leaves cache reads out of the deployment's per-minute tokens. Unset counts them.
+    pub tpm_counts_cached_tokens: Option<bool>,
     pub max_parallel_requests: Option<u64>,
     #[serde_as(as = "Option<OneOrMany<_, PreferMany>>")]
     pub organization: Option<Vec<String>>,
@@ -56,6 +59,9 @@ pub struct LitellmParams {
     pub use_chat_completions_api: Option<bool>,
     pub litellm_credential_name: Option<String>,
     pub provider_affinity_header: Option<String>,
+    /// Where LiteLLM adds prompt cache breakpoints to a call.
+    #[serde(default)]
+    pub cache_control_injection_points: CacheControlInjectionPoints,
     /// The Bedrock Mantle workspace a call is billed to, sent as `anthropic-workspace-id`.
     pub aws_bedrock_project_id: Option<String>,
     #[serde(flatten)]

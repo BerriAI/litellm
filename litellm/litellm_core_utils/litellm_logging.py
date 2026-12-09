@@ -49,7 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
-from litellm.batches.batch_utils import handle_completed_batch
+from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
@@ -212,6 +212,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
 )
+from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.tool_fields import (
     BRIDGED_TOOL_NAMES_KWARG,
@@ -252,6 +253,7 @@ from litellm.types.llms.vertex_ai import GenerateContentResponseBody, UsageMetad
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse, get_rerank_usage
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReserver
 from litellm.types.router import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -698,7 +700,7 @@ def resolve_vertex_location_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     optional_params: Mapping[str, object] | None,
-    model: str,
+    model: str | None,
 ) -> str | None:
     """
     The Vertex AI location a request was served from, resolved the same way
@@ -723,7 +725,7 @@ def resolve_vertex_location_for_cost(
     return VertexBase.get_vertex_region(configured_location, model)
 
 
-def _resolve_mantle_region_for_cost(
+def resolve_mantle_region_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     model: str | None = None,
@@ -1003,6 +1005,38 @@ async def _run_callbacks(
             _ = await started
 
 
+async def _deliver_attempt_ended(
+    callbacks: Sequence[object],
+    kwargs: object,
+    binding: LegacyBinding,
+    include_v2: bool,
+    owner: "Logging",
+    args: HookArgs,
+) -> None:
+    if not settles_socket_turn():
+        await _run_callbacks(
+            Hook.attempt_ended, callbacks, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        return
+    reservers: Final = tuple(callback for callback in callbacks if isinstance(callback, ResponsesWsTurnTokenReserver))
+    try:
+        await _run_callbacks(
+            Hook.attempt_ended, reservers, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        await flush_post_call_redis_batches()
+    finally:
+        socket_turn_settled()
+    await _run_callbacks(
+        Hook.attempt_ended,
+        tuple(callback for callback in callbacks if not isinstance(callback, ResponsesWsTurnTokenReserver)),
+        kwargs,
+        binding,
+        include_v2=include_v2,
+        owner=owner,
+        args=args,
+    )
+
+
 @dataclass(slots=True, eq=False)
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
@@ -1079,7 +1113,7 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
-def _priced_router_model_id(litellm_params: object) -> str | None:
+def priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
         return None
@@ -1088,6 +1122,12 @@ def _priced_router_model_id(litellm_params: object) -> str | None:
     if model_id in litellm.model_cost or not isinstance(original_model_id, str):
         return model_id
     return original_model_id if original_model_id in litellm.model_cost else model_id
+
+
+def router_pricing_provider(litellm_params: object) -> str | None:
+    """The deployment's ``model_info.pricing_provider``, the provider its cost-map lookups run under."""
+    providers: Final = (info.get("pricing_provider") for info in _router_model_infos(litellm_params))
+    return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
 class Logging(LiteLLMLoggingBaseClass):
@@ -1216,6 +1256,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.recorded_batch_cost: RecordedBatchCost | None = None
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -1608,7 +1649,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         if not hasattr(self, "litellm_params"):
             return None
-        return _priced_router_model_id(
+        return priced_router_model_id(
             self.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped
         )
 
@@ -1618,18 +1659,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def get_router_pricing_provider(self) -> str | None:
         """The deployment's ``model_info.pricing_provider``, the provider its cost-map lookups run under."""
-        litellm_params: Final = cast(  # cast-ok: callback metadata is caller-provided
-            Mapping[str, object] | None, getattr(self, "litellm_params", None)
-        )
-        if not litellm_params:
-            return None
-        candidates: Final = (
-            _METADATA_MAPPING.validate_python(
-                _METADATA_MAPPING.validate_python(litellm_params.get(key) or {}).get("model_info") or {}
-            ).get("pricing_provider")
-            for key in ("litellm_metadata", "metadata")
-        )
-        return next((provider for provider in candidates if isinstance(provider, str) and provider), None)
+        return router_pricing_provider(getattr(self, "litellm_params", None))
 
     def routed_deployment_model(self) -> str | None:
         litellm_params: Final = self._model_call_details_view.get("litellm_params")
@@ -2839,9 +2869,7 @@ class Logging(LiteLLMLoggingBaseClass):
             elif router_model_id is None and "model_id" in hidden_params:  # use model_id if not already set
                 router_model_id = hidden_params["model_id"]
 
-        if isinstance(priced_result, LiteLLMBatch) and (
-            not batch_cost_is_final(priced_result) or self._is_batch_poll_without_logging(priced_result)
-        ):
+        if isinstance(priced_result, LiteLLMBatch) and not self._batch_is_priced_by_this_call(priced_result):
             return 0.0
 
         # Fallback: extract router_model_id from litellm_params when not available
@@ -3169,7 +3197,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.price_region = region
 
     def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
-        mantle_region: Final = _resolve_mantle_region_for_cost(
+        mantle_region: Final = resolve_mantle_region_for_cost(
             custom_llm_provider=custom_llm_provider,
             litellm_params=self.model_call_details.get("litellm_params"),
             model=model,
@@ -4698,9 +4726,34 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
-    def _is_batch_poll_without_logging(self, result: object) -> bool:
+    def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
-        return isinstance(result, LiteLLMBatch) and litellm_metadata.get("batch_ignore_default_logging", False) is True
+        return litellm_metadata.get(key, False) is True
+
+    def _attribute_batch_without_a_model(self, batch_models: Sequence[str]) -> None:
+        if self.get_deployment_model_for_cost() or not batch_models:
+            return
+        self.model = batch_models[0]
+        self.model_call_details["model"] = batch_models[0]
+
+    def _batch_apart_from_the_response_sent_to_the_client(self, result: object) -> object:
+        if (
+            self.call_type != CallTypes.aretrieve_batch.value
+            or not isinstance(result, LiteLLMBatch)
+            or self.recorded_batch_cost is None
+        ):
+            return result
+        return result.model_copy(deep=True)
+
+    def _is_batch_poll_without_logging(self, result: object) -> bool:
+        return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
+
+    def _batch_is_priced_by_this_call(self, batch: LiteLLMBatch) -> bool:
+        return (
+            batch_cost_is_final(batch)
+            and not self._is_batch_poll_without_logging(batch)
+            and self.recorded_batch_cost is None
+        )
 
     def _success_handler_body(
         self,
@@ -5276,7 +5329,11 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return await self._async_success_handler_body(
-                    result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
+                    result=self._batch_apart_from_the_response_sent_to_the_client(result),
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_hit=cache_hit,
+                    **kwargs,
                 )
         finally:
             self._restore_correlation_context()
@@ -5303,11 +5360,16 @@ class Logging(LiteLLMLoggingBaseClass):
             if self._is_batch_poll_without_logging(result):
                 return
 
-            batch_cost: Final = kwargs.get("batch_cost", None)
-            batch_usage = kwargs.get("batch_usage", None)
-            batch_models = kwargs.get("batch_models", None)
-            batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
-            batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
+            recorded_cost: Final = self.recorded_batch_cost
+            batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
+            batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
+            batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
+            batch_successful_requests: Final = (
+                recorded_cost.successful_requests if recorded_cost else kwargs.get("batch_successful_requests", None)
+            )
+            batch_failed_requests: Final = (
+                recorded_cost.failed_requests if recorded_cost else kwargs.get("batch_failed_requests", None)
+            )
             has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
             should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
             if has_explicit_batch_data:
@@ -5316,8 +5378,13 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_successful_requests", batch_successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_failed_requests)
                 result.usage = batch_usage
-                batch_prompt_cost: Final = kwargs.get("batch_prompt_cost", None)
-                batch_completion_cost: Final = kwargs.get("batch_completion_cost", None)
+                self._attribute_batch_without_a_model(recorded_cost.models if recorded_cost else ())
+                batch_prompt_cost: Final = (
+                    recorded_cost.prompt_cost if recorded_cost else kwargs.get("batch_prompt_cost", None)
+                )
+                batch_completion_cost: Final = (
+                    recorded_cost.completion_cost if recorded_cost else kwargs.get("batch_completion_cost", None)
+                )
                 if (
                     isinstance(batch_prompt_cost, float)
                     and isinstance(batch_completion_cost, float)
@@ -5352,6 +5419,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_result.failed_requests)
                 result.usage = batch_result.usage
+                self._attribute_batch_without_a_model(batch_result.models)
                 self.set_cost_breakdown(
                     input_cost=batch_result.prompt_cost,
                     output_cost=batch_result.completion_cost,
@@ -5510,14 +5578,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self.mark_logging_complete(event_type="async_success")
 
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             delivery_callbacks,
             self.model_call_details,
             functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
-            include_v2=include_v2,
-            owner=self,
-            args=HookArgs(
+            include_v2,
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 result=result,
                 start_time=start_time,
@@ -6241,8 +6308,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self._stash_failure_logged = True
         self.mark_logging_complete(event_type="async_failure")
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             callbacks,
             self.model_call_details,
             functools.partial(
@@ -6250,9 +6316,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
             ),
-            include_v2=self.claim_v2_failure(True),
-            owner=self,
-            args=HookArgs(
+            self.claim_v2_failure(True),
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 start_time=start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time=end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
@@ -7555,12 +7621,18 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(dynamic_rate_limiter_obj)
         return dynamic_rate_limiter_obj
     elif logging_integration == "dynamic_rate_limiter_v3":
-        from litellm.proxy.hooks.model_capacity_native import native_dynamic_rate_limiter
+        from litellm.proxy.hooks.model_capacity_native import (
+            native_dynamic_rate_limiter,
+            registered_native_dynamic_rate_limiter,
+        )
 
-        if internal_usage_cache is None:
+        if internal_usage_cache is not None:
+            return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
+
+        registered_native: Final = registered_native_dynamic_rate_limiter()
+        if registered_native is None:
             raise Exception(f"Internal Error: Cache cannot be empty - internal_usage_cache={internal_usage_cache}")
-
-        return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
+        return registered_native  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
     elif logging_integration == "langtrace":
         if "LANGTRACE_API_KEY" not in os.environ:
             raise ValueError("LANGTRACE_API_KEY not found in environment variables")
@@ -8292,7 +8364,7 @@ def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mappi
     return MappingProxyType({})
 
 
-def use_custom_pricing_for_model(litellm_params: dict | None) -> bool:
+def use_custom_pricing_for_model(litellm_params: object) -> bool:
     """
     Check if the model uses custom pricing
 
@@ -8300,28 +8372,13 @@ def use_custom_pricing_for_model(litellm_params: dict | None) -> bool:
     any custom pricing or deployment-scoped pricing field (such as
     ``off_peak_pricing``) is present in the metadata ``model_info``
     """
-    if litellm_params is None:
-        return False
-
-    # Check litellm_params using set intersection (only check keys that exist in both)
-    matching_keys = _CUSTOM_PRICING_KEYS & litellm_params.keys()
-    for key in matching_keys:
-        if litellm_params.get(key) is not None:
-            return True
-
-    # Check model_info from metadata or litellm_metadata (generic_api_call routes
-    # like /responses and /messages store model_info under litellm_metadata)
-    for metadata_key in ("metadata", "litellm_metadata"):
-        metadata: dict = litellm_params.get(metadata_key, {}) or {}
-        model_info: dict = metadata.get("model_info", {}) or {}
-
-        if model_info:
-            matching_keys = _MODEL_INFO_CUSTOM_PRICING_KEYS & model_info.keys()
-            for key in matching_keys:
-                if model_info.get(key) is not None:
-                    return True
-
-    return False
+    params: Final = as_str_mapping(litellm_params) or {}
+    if any(params.get(key) is not None for key in _CUSTOM_PRICING_KEYS):
+        return True
+    return any(
+        any(model_info.get(key) is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS)
+        for model_info in _router_model_infos(params)
+    )
 
 
 def is_valid_sha256_hash(value: str) -> bool:
