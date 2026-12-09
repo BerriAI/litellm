@@ -55,7 +55,13 @@ from litellm.litellm_core_utils.exception_mapping_utils import is_aws_credential
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.litellm_logging import (
+    priced_router_model_id,
+    resolve_mantle_region_for_cost,
+    resolve_vertex_location_for_cost,
+    router_pricing_provider,
+    use_custom_pricing_for_model,
+)
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
@@ -1717,22 +1723,24 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id."""
+    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
+    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
         return None
-    if logger.custom_pricing_for(None) or logger.get_router_pricing_provider() is not None:
+    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
     provider: Final = _resolved_provider(request)
-    litellm_params: Final = as_str_mapping(logger.model_call_details.get("litellm_params")) or {}
-    data_residency: Final = litellm_params.get("data_residency")
+    data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
     return PricingIdentity(
-        deployment_id=logger.get_router_model_id(),
-        base_model=get_base_model_from_metadata(model_call_details=logger.model_call_details),
-        region=logger.region_for_cost(provider, model),
+        deployment_id=priced_router_model_id(request),
+        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
+        or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
             custom_llm_provider=provider,
-            litellm_params=litellm_params,
+            litellm_params=request,
             optional_params=request,
             model=model,
         ),

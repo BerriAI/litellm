@@ -3,6 +3,14 @@
   "title": "LiteLLM chart values",
   "type": "object",
   "additionalProperties": true,
+  "definitions": {
+    "extraEnvMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    }
+  },
   "properties": {
     "image": {
       "type": "object",
@@ -65,6 +73,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -89,6 +98,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -106,6 +116,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -123,6 +134,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
