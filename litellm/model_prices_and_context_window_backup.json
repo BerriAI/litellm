@@ -94675,6 +94675,16 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
+    "synap/qwen3-embedding-0.6b": {
+        "input_cost_per_token": 9e-09,
+        "input_cost_per_token_batches": 4.5e-09,
+        "litellm_provider": "synap",
+        "max_input_tokens": 32768,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "output_vector_size": 1024,
+        "source": "https://synap402.com/v1/models"
+    },
     "synap/gpt-oss-20b": {
         "cache_read_input_token_cost": 8e-09,
         "input_cost_per_token": 1.7e-08,
@@ -94825,6 +94835,7 @@
         "supports_vision": false
     },
     "synap/qwen/qwen3-vl-30b-a3b-instruct": {
+        "cache_read_input_token_cost": 7e-08,
         "input_cost_per_token": 1.4e-07,
         "input_cost_per_token_batches": 7e-08,
         "litellm_provider": "synap",
@@ -94842,7 +94853,7 @@
             "text"
         ],
         "supports_function_calling": true,
-        "supports_prompt_caching": false,
+        "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -94892,6 +94903,29 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "synap/z-ai/glm-5.3-flash": {
+        "input_cost_per_token": 3.916e-08,
+        "litellm_provider": "synap",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 8.965e-08,
+        "source": "https://synap402.com/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "synap/deepseek/deepseek-v4-pro": {
         "input_cost_per_token": 9.79e-07,

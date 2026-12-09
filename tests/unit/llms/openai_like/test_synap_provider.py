@@ -11,6 +11,14 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
 _DEFAULT_API_BASE: Final = "https://synap402.com/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
+_EMBEDDINGS_URL: Final = f"{_DEFAULT_API_BASE}/embeddings"
+_EMBEDDING_MODEL: Final = "synap/qwen3-embedding-0.6b"
+_EMBEDDING: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+    "model": "qwen3-embedding-0.6b",
+    "usage": {"prompt_tokens": 5, "total_tokens": 5},
+}
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_synap",
     "object": "chat.completion",
@@ -29,7 +37,7 @@ _EXPECTED_ENDPOINTS: Final = {
     "chat_completions": True,
     "messages": True,
     "responses": True,
-    "embeddings": False,
+    "embeddings": True,
     "image_generations": False,
     "audio_transcriptions": False,
     "audio_speech": False,
@@ -38,6 +46,7 @@ _EXPECTED_ENDPOINTS: Final = {
     "rerank": False,
 }
 SYNAP_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("synap/")))
+SYNAP_CHAT_MODELS: Final = tuple(name for name in SYNAP_MODELS if litellm.model_cost[name]["mode"] == "chat")
 
 
 def test_synap_is_a_registered_provider():
@@ -111,7 +120,7 @@ def test_synap_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
     assert api_base == _DEFAULT_API_BASE
 
 
-@pytest.mark.parametrize("model", SYNAP_MODELS)
+@pytest.mark.parametrize("model", SYNAP_CHAT_MODELS)
 def test_synap_model_cost_and_capabilities(model: str):
     from litellm.cost.dispatch import cost_per_token
     from litellm.utils import (
@@ -228,6 +237,21 @@ def test_synap_chat_completion_request(reasoning_effort: str):
     assert body["reasoning_effort"] == reasoning_effort
     assert response.choices[0].message.content == "Hello from Synap402"
     assert response.choices[0].message.reasoning_content == "Say hi"
+
+
+def test_synap_embedding_request_and_cost():
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_EMBEDDINGS_URL).respond(200, json=_EMBEDDING)
+        response: Final = litellm.embedding(model=_EMBEDDING_MODEL, input=["Say hello"], api_key="synap-test-key")
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert route.call_count == 1
+    assert body["model"] == "qwen3-embedding-0.6b"
+    assert body["input"] == ["Say hello"]
+    assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
+    assert litellm.completion_cost(completion_response=response) == pytest.approx(
+        5 * litellm.model_cost[_EMBEDDING_MODEL]["input_cost_per_token"]
+    )
 
 
 def test_synap_responses_request_is_bridged_to_chat_completions():

@@ -401,7 +401,11 @@
     "api_base_env": "SYNAP_API_BASE",
     "provider_info": {
       "supports_function_calling": true
-    }
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/embeddings"
+    ]
   },
   "lyceum": {
     "base_url": "https://api.lyceum.technology/openai/v1",
