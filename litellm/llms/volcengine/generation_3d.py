@@ -211,9 +211,7 @@ def _hitem3d_payload(
 
 def _payload_builder(
     model: str,
-) -> Callable[
-    [str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object]
-]:
+) -> Callable[[str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object]]:
     if model.startswith("hyper3d-"):
         return _hyper3d_payload
     if model.startswith("hitem3d-"):
