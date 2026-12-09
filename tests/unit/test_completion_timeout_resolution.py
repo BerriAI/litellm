@@ -180,6 +180,48 @@ def test_a2a_agent_called_as_a_model_keeps_a_configured_timeout(
     )
 
 
+@pytest.mark.parametrize(
+    "kwargs, stream_kind, expected",
+    (
+        ({"timeout": 1200.0}, StreamKind.NOT_STREAMED, 1200.0),
+        ({"stream_timeout": 1200.0}, StreamKind.LIVE, 1200.0),
+        (
+            {"stream_timeout": httpx.Timeout(30.0)},
+            StreamKind.FAKED,
+            httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=DEFAULT_A2A_AGENT_TIMEOUT),
+        ),
+        (
+            {"stream_timeout": 900.0},
+            StreamKind.FAKED,
+            httpx.Timeout(900.0, read=max(900.0, DEFAULT_A2A_AGENT_TIMEOUT)),
+        ),
+    ),
+    ids=("request_above_fallback", "live_stream_above_fallback", "faked_stream_object", "faked_stream_number"),
+)
+def test_a2a_agent_called_as_a_model_connects_writes_and_pools_within_the_limits_any_provider_gets(
+    kwargs: dict[str, float | httpx.Timeout], stream_kind: StreamKind, expected: float | httpx.Timeout
+) -> None:
+    def transport_timeout(custom_llm_provider: str) -> float | httpx.Timeout:
+        return CompletionTimeout.resolve(
+            None,
+            kwargs,
+            custom_llm_provider,
+            global_timeout=None,
+            supports_httpx_timeout=_completion_supports_httpx_timeout,
+            stream_kind=stream_kind,
+            transport=True,
+        )
+
+    any_provider_limits: Final = httpx.Timeout(transport_timeout("groq"))
+    a2a_limits: Final = httpx.Timeout(transport_timeout("a2a"))
+    assert (transport_timeout("a2a"), a2a_limits.connect, a2a_limits.write, a2a_limits.pool) == (
+        expected,
+        any_provider_limits.connect,
+        any_provider_limits.write,
+        any_provider_limits.pool,
+    )
+
+
 def test_a2a_chat_completion_stream_waits_the_agent_timeout_only_between_reads_when_none_is_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

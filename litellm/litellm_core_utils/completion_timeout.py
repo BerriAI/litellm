@@ -53,13 +53,6 @@ class CompletionTimeout:
         return COMPLETION_HTTP_FALLBACK_SECONDS
 
     @staticmethod
-    def for_a2a_agent(timeout: float | str | httpx.Timeout | None) -> float | str | httpx.Timeout | None:
-        """An A2A agent may stay silent between reads for longer than connecting, writing, or pooling may take."""
-        if not isinstance(timeout, (float, int)) or timeout <= COMPLETION_HTTP_FALLBACK_SECONDS:
-            return timeout
-        return httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=timeout)
-
-    @staticmethod
     def _longer_limit(first: float | None, second: float | None) -> float | None:
         return None if first is None or second is None else max(first, second)
 
@@ -141,6 +134,7 @@ class CompletionTimeout:
         global_timeout: float | str | None,
         supports_httpx_timeout: Callable[[str], bool],
         stream_kind: StreamKind,
+        transport: bool = False,
     ) -> float | httpx.Timeout:
         """
         Request timeout resolution order (first non-None wins):
@@ -154,7 +148,39 @@ class CompletionTimeout:
 
         A stream then applies ``kwargs["stream_timeout"]`` per :meth:`for_stream`.
         Coerce :class:`httpx.Timeout` when the provider does not support it.
+
+        ``transport`` asks for the limits the HTTP client gets. They differ only where an A2A agent's own default
+        applies: it lets the agent stay silent between reads for longer, while connecting, writing, and waiting
+        for a pooled connection keep the limits every other provider gets.
         """
+        resolve: Final = partial(
+            CompletionTimeout._resolve,
+            model_timeout,
+            kwargs,
+            custom_llm_provider,
+            supports_httpx_timeout=supports_httpx_timeout,
+            stream_kind=stream_kind,
+        )
+        fallback: Final = CompletionTimeout._fallback_when_no_explicit_timeout
+        timeout: Final = resolve(fallback=fallback(global_timeout, custom_llm_provider))
+        any_provider_timeout: Final = resolve(fallback=fallback(global_timeout, ""))
+        if not transport or timeout == any_provider_timeout:
+            return timeout
+        limits: Final = httpx.Timeout(any_provider_timeout)
+        return httpx.Timeout(
+            connect=limits.connect, read=httpx.Timeout(timeout).read, write=limits.write, pool=limits.pool
+        )
+
+    @staticmethod
+    def _resolve(
+        model_timeout: float | str | httpx.Timeout | SDKTimeout | None,
+        kwargs: Mapping[str, object],
+        custom_llm_provider: str,
+        *,
+        fallback: float,
+        supports_httpx_timeout: Callable[[str], bool],
+        stream_kind: StreamKind,
+    ) -> float | httpx.Timeout:
         coerce: Final = partial(
             CompletionTimeout._coerce,
             custom_llm_provider=custom_llm_provider,
@@ -162,11 +188,7 @@ class CompletionTimeout:
         )
         non_stream_candidates: Final = (model_timeout, kwargs.get("timeout"), kwargs.get("request_timeout"))
         explicit: Final = next((candidate for candidate in non_stream_candidates if candidate is not None), None)
-        request_timeout: Final = coerce(
-            explicit
-            if explicit is not None
-            else CompletionTimeout._fallback_when_no_explicit_timeout(global_timeout, custom_llm_provider)
-        )
+        request_timeout: Final = coerce(explicit if explicit is not None else fallback)
         stream_timeout: Final = None if stream_kind is StreamKind.NOT_STREAMED else kwargs.get("stream_timeout")
         return CompletionTimeout.for_stream(
             stream_kind, request_timeout, None if stream_timeout is None else coerce(stream_timeout)
