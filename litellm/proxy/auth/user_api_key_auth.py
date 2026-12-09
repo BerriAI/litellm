@@ -177,6 +177,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_rewrite_request_model,
+    get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -3469,7 +3470,21 @@ async def _reserve_budget_after_common_checks(
             request=request,
         )
         if deferred and request is not None:
-            request.state.reserve_chat_budget = reserve  # rebind-ok: the turn supplies its server-owned payload
+            tags: Final = tuple(
+                dict.fromkeys(
+                    (
+                        *get_tags_from_request_body(request_data),
+                        *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_auth_obj),
+                    )
+                )
+            )
+
+            async def reserve_chat(
+                *, request_body: Mapping[str, object]
+            ) -> dict[str, object] | None:  # mutable-ok: native settlement tracks finalization
+                return await reserve(request_body={**request_body, "tags": list(tags)} if tags else request_body)
+
+            request.state.reserve_chat_budget = reserve_chat  # rebind-ok: the turn supplies its server-owned payload
         else:
             native_hold: Final = await reserve(request_body=request_data)
             user_api_key_auth_obj.budget_reservation = native_hold  # rebind-ok: stamp the native hold on auth
