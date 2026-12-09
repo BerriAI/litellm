@@ -3003,6 +3003,15 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description="sends alerts if requests hang for 5min+",
     )
     ui_access_mode: Literal["admin_only", "all"] | None = Field("all", description="Control access to the Proxy UI")
+    ui_login_allowed_origins: tuple[str, ...] | None = Field(
+        None,
+        description=(
+            "Explicit list of full origins (scheme://host[:port]) allowed to submit browser sign-in requests "
+            "to the proxy's session-setting login endpoints (/login, /v2/login, /v3/login/exchange). "
+            "The proxy's own origin (PROXY_BASE_URL, trusted reverse-proxy forwarded origin, or request URL) "
+            "and control_plane_url are always allowed."
+        ),
+    )
     max_failed_login_attempts_per_source: int | None = Field(
         None,
         ge=1,

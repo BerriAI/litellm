@@ -20579,9 +20579,15 @@ async def fallback_login(request: Request):
 @router.post("/login", include_in_schema=False)  # hidden since this is a helper for UI sso login
 async def login(request: Request):
     global premium_user, general_settings, master_key
-    from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
+    from litellm.proxy.auth.login_utils import (
+        authenticate_user,
+        create_ui_token_object,
+        encode_ui_session_jwt,
+        reject_cross_site_sign_in,
+    )
     from litellm.proxy.utils import get_custom_url
 
+    reject_cross_site_sign_in(request, json_body=False, general_settings=general_settings_view())
     form: Final = await request.form()
     username: Final = str(form.get("username"))
     password: Final = str(form.get("password"))
@@ -20700,10 +20706,16 @@ async def login_resume(request: Request) -> RedirectResponse:
 @router.post("/v2/login", include_in_schema=False)  # hidden helper for UI logins via API
 async def login_v2(request: Request):
     global premium_user, general_settings, master_key
-    from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
+    from litellm.proxy.auth.login_utils import (
+        authenticate_user,
+        create_ui_token_object,
+        encode_ui_session_jwt,
+        reject_cross_site_sign_in,
+    )
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
     from litellm.proxy.utils import get_custom_url
 
+    reject_cross_site_sign_in(request, json_body=True, general_settings=general_settings_view())
     try:
         body: Final = _LOGIN_REQUEST_BODY.validate_python(await request.json())
         username: Final = str(body.get("username"))
@@ -20840,6 +20852,7 @@ async def login_v3(request: Request):
 
 @router.post("/v3/login/exchange", include_in_schema=False)  # exchange single-use opaque code for JWT
 async def login_v3_exchange(request: Request):
+    from litellm.proxy.auth.login_utils import reject_cross_site_sign_in
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
 
     try:
@@ -20851,6 +20864,7 @@ async def login_v3_exchange(request: Request):
                 code=status.HTTP_404_NOT_FOUND,
             )
 
+        reject_cross_site_sign_in(request, json_body=True, general_settings=general_settings_view())
         body: Final = _LOGIN_EXCHANGE_REQUEST_BODY.validate_python(await request.json())
         code: Final = body.get("code")
         if not code:
