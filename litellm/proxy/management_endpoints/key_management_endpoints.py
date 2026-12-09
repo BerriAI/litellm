@@ -53,6 +53,7 @@ from litellm.constants import (
 )
 from litellm.integrations.lens.policy import (
     LENS_ENABLED_METADATA_KEY,
+    keeping_lens_switch,
     lens_logging_metadata_error,
     lens_switch_changed,
 )
@@ -3569,10 +3570,17 @@ async def prepare_key_update_data(
             **(as_str_mapping(requested_metadata) or {}),
             LENS_ENABLED_METADATA_KEY: data.lens_enabled,
         }
-    if user_api_key_dict is not None and "metadata" in data_json:
-        raise_on_lens_switch_change(
-            _StoredKeyMetadata.model_validate(data_json).metadata, existing_key_row, user_api_key_dict
+    if (
+        user_api_key_dict is not None
+        and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        and "metadata" in data_json
+    ):
+        kept_metadata: Final = keeping_lens_switch(
+            as_str_mapping(_StoredKeyMetadata.model_validate(data_json).metadata),
+            as_str_mapping(_StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata),
         )
+        data_json["metadata"] = None if kept_metadata is None else dict(kept_metadata)
+        raise_on_lens_switch_change(kept_metadata, existing_key_row, user_api_key_dict)
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column

@@ -3138,6 +3138,9 @@ class _PreRouteStep(_Step):
     model: str
     fallback_depth: int
     retry: int
+    excluded_ids: list[str]
+    skipped_ids: list[str]
+    target_order: int | None
 
 # One deployment's per-minute usage counters: `model` is the model its usage is counted under,
 # `minute` is `HH-MM` in UTC.
