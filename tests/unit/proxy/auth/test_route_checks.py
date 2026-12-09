@@ -5205,6 +5205,8 @@ def test_a_decoded_query_or_fragment_mark_ends_the_path_checked_against_an_exact
         "/svc/public/x%2Fy/%2e%2e/%2e%2e/admin/users",
         "/svc/public/x%5Cy/..\\..\\admin/users",
         "/svc/admin\\%2e%2e\\public",
+        "/svc/%2523/%252e%252e/admin%23/%2e%2e",
+        "/svc/%2Fadmin/%2F/..%2F/users",
     ],
     ids=[
         "double-encoded-dot-dot",
@@ -5219,6 +5221,8 @@ def test_a_decoded_query_or_fragment_mark_ends_the_path_checked_against_an_exact
         "encoded-dot-dot-resolved-before-an-encoded-slash-is-decoded",
         "backslash-dot-dot-resolved-before-an-encoded-backslash-is-decoded",
         "backslash-split-before-an-encoded-dot-dot-is-decoded",
+        "path-cut-at-a-fragment-mark-between-decodes",
+        "dot-dot-resolved-before-repeated-slashes-merge",
     ],
 )
 def test_a_path_the_upstream_may_decode_or_split_further_cannot_reach_a_denied_route(route: str) -> None:
@@ -5256,8 +5260,22 @@ def test_a_path_the_upstream_may_decode_or_split_further_cannot_leave_the_allowe
 
 @pytest.mark.parametrize(
     "route",
-    ["/svc/public/a%20b", "/svc/public/a%2Fb", "/svc/public/a\\b", "/svc/public/100%", "/svc/public/x/%2e%2e/y"],
-    ids=["double-encoded-space", "double-encoded-slash", "backslash", "bare-percent", "dot-dot-inside-allowed"],
+    [
+        "/svc/public/a%20b",
+        "/svc/public/a%2Fb",
+        "/svc/public/a\\b",
+        "/svc/public/100%",
+        "/svc/public/x/%2e%2e/y",
+        "/svc/%70ublic/items",
+    ],
+    ids=[
+        "double-encoded-space",
+        "double-encoded-slash",
+        "backslash",
+        "bare-percent",
+        "dot-dot-inside-allowed",
+        "double-encoded-allowed-name",
+    ],
 )
 def test_an_encoded_path_that_stays_inside_the_allowed_route_is_still_allowed(route: str) -> None:
     valid_token: Final = UserAPIKeyAuth(

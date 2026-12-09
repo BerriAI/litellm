@@ -154,20 +154,34 @@ _ENCODED_DOT_SEGMENTS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+_EMPTY_SEGMENT: Final = re.compile("/(?=/)")
+
+
+def _dot_segment_or_itself(segment: str) -> str:
+    return _ENCODED_DOT_SEGMENTS.get(segment.lower(), segment)
+
+
 def _encoded_dot_segments_resolved(subpath: str) -> str:
-    return _dot_segments_resolved(
-        "/".join(_ENCODED_DOT_SEGMENTS.get(segment.lower(), segment) for segment in subpath.split("/"))
+    return _dot_segments_resolved("/".join(_dot_segment_or_itself(segment) for segment in subpath.split("/")))
+
+
+def _dot_segments_resolved_before_slashes_merge(subpath: str) -> str:
+    kept: Final = _EMPTY_SEGMENT.sub(
+        "/\x00", "/".join(_dot_segment_or_itself(segment) for segment in subpath.split("/"))
     )
+    return _dot_segments_resolved(_dot_segments_resolved(kept).replace("\x00", ""))
 
 
 def _next_hop_readings(path: str) -> tuple[str, ...]:
+    truncated: Final = _url_path(path)
     resolved: Final = (
         resolve(reading)
         for reading, resolve in product(
-            dict.fromkeys((path, path.replace("\\", "/"))), (_dot_segments_resolved, _encoded_dot_segments_resolved)
+            dict.fromkeys((path, path.replace("\\", "/"), truncated, truncated.replace("\\", "/"))),
+            (_dot_segments_resolved, _encoded_dot_segments_resolved, _dot_segments_resolved_before_slashes_merge),
         )
     )
-    return tuple(map(unquote, dict.fromkeys((path, *resolved))))
+    return tuple(map(unquote, dict.fromkeys((path, truncated, *resolved))))
 
 
 def _readings_one_hop_on(forwarded: tuple[str, ...], _: int) -> tuple[str, ...]:
@@ -936,7 +950,8 @@ class RouteChecks:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
             )
-        decodings: Final = tuple(dict.fromkeys((forwarded, *chain.from_iterable(hops))))
+        split: Final = forwarded.replace("\\", "/")
+        decodings: Final = tuple(dict.fromkeys((*((split,) if split != forwarded else ()), *chain.from_iterable(hops))))
         paths: Final = (*decodings, *(_url_path(decoded) for decoded in decodings))
         readings: Final = tuple(dict.fromkeys((*paths, *(path.replace("\\", "/") for path in paths))))
         resolved: Final = tuple(
