@@ -473,7 +473,6 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_PROMPT_FIELDS: Final = frozenset(ModelParamHelper.get_exclude_params_for_model_parameters())
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
     {
         "failed_attempts_billed_on_success",
@@ -1053,12 +1052,6 @@ class _LogHookRun:
     result: object
 
 
-@dataclass(frozen=True, slots=True)
-class _MaskedPrompt:
-    fields_before_masking: frozenset[str]
-    masked: Mapping[str, object]
-
-
 @dataclass(slots=True, eq=False)
 class _SyncSuccessRun:
     call_details: dict[str, object]  # mutable-ok: legacy loggers take the live call details
@@ -1412,7 +1405,6 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failure_log_held_for: asyncio.Future[None] | None = None
         self._failure_priced_so_far: asyncio.Future[None] | None = None
         self._failure_payload_before_billing: bool = False
-        self._refused_stream_masked_prompt: _MaskedPrompt | None = None
         self._stream_success_refused: bool = False
         self._refusal_closes_stream: bool = False
         self._refused_stream_relayed: tuple[bytes, ...] = ()
@@ -3804,13 +3796,27 @@ class Logging(LiteLLMLoggingBaseClass):
 
     async def build_failure_payload_before_billing(self, exception: Exception, traceback_exception: str | None) -> None:
         """Build the failure payload from what the request has billed so far, for the hooks that answer the client
-        while the billing runs, masked by the logging-only guardrails as the failure log is. The failure log rebuilds it
-        once the billing ends."""
-        await self.mask_refused_stream_failure_log()
+        while the billing runs. The logging-only guardrails mask the failure log once the billing ends, so these hooks
+        get the prompt redacted when one of them would mask it. The failure log rebuilds the payload."""
         _ = self._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
         if self._should_estimate_failed_prompt():
             self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = await self._offloaded_prompt_token_estimate()
+        built: Final = self._model_call_details_view.get("standard_logging_object")
+        if isinstance(built, Mapping) and self._logging_only_guardrail_would_mask():
+            self.model_call_details["standard_logging_object"] = redacted_standard_logging_payload(
+                _METADATA_MAPPING.validate_python(built)
+            )
         self._failure_payload_before_billing = True
+
+    def _logging_only_guardrail_would_mask(self) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        return any(
+            isinstance(callback, CustomGuardrail)
+            and callback.should_run_guardrail(data=self.model_call_details, event_type=GuardrailEventHooks.logging_only)
+            is True
+            for callback in self._async_failure_callbacks()
+        )
 
     def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
@@ -3835,46 +3841,12 @@ class Logging(LiteLLMLoggingBaseClass):
         return self._refused_stream_relayed
 
     async def mask_refused_stream_failure_log(self) -> None:
-        """Runs the logging-only guardrails once per refused stream. A later failure log, rebuilt from the raw request,
-        gets the prompt they masked instead of a second guardrail call."""
         if should_redact_message_logging(self.model_call_details):
             return
-        if self._refused_stream_masked_prompt is not None:
-            self._restore_masked_prompt(self._refused_stream_masked_prompt)
-            return
-        guardrails: Final = tuple(
-            callback for callback in self._async_failure_callbacks() if isinstance(callback, CustomGuardrail)
-        )
-        if not guardrails:
-            return
-        fields_before_masking: Final = _PROMPT_FIELDS.intersection(self.model_call_details)
         prepared: Final = _LogHookRun(details=self.model_call_details, result=None)
-        for guardrail in guardrails:
-            await self._async_logging_hook(prepared, guardrail)
-        self._refused_stream_masked_prompt = _MaskedPrompt(
-            fields_before_masking=fields_before_masking,
-            masked=MappingProxyType(
-                {
-                    field: self._model_call_details_view[field]
-                    for field in _PROMPT_FIELDS
-                    if field in self._model_call_details_view
-                }
-            ),
-        )
-
-    def _restore_masked_prompt(self, masked_prompt: _MaskedPrompt) -> None:
-        with_masked_prompt: Final = {
-            **{
-                key: value
-                for key, value in self._model_call_details_view.items()
-                if key not in masked_prompt.fields_before_masking
-            },
-            **masked_prompt.masked,
-        }
-        if not self.logging_only_guardrail_masked:
-            self.model_call_details = with_masked_prompt
-            return
-        _, self.model_call_details, _ = logs_without_prompt_fields_once_masked(True, None, with_masked_prompt, None)
+        for callback in self._async_failure_callbacks():
+            if isinstance(callback, CustomGuardrail):
+                await self._async_logging_hook(prepared, callback)
 
     def claim_stream_success(self) -> bool:
         """The stream's success log is about to run, so a later refusal keeps it instead of billing a second row.

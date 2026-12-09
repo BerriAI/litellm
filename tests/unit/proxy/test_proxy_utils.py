@@ -5299,29 +5299,49 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
 
 
 @pytest.mark.asyncio
-async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_before_the_provider_finishes(
+async def test_refused_messages_stream_failure_hooks_see_the_prompt_redacted_and_its_failure_log_masked_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.litellm_core_utils import logging_worker
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     masked_messages: Final = [{"role": "user", "content": "Repeat my <PHONE_NUMBER>"}]
+    masked_request: Final = {"body": {"messages": masked_messages}}
     masking_runs: Final[list[str]] = []
-    failure_logged_messages: Final[list[object]] = []
+    failure_logs: Final[list[tuple[object, object, object]]] = []
+
+    def masked(value: object) -> object:
+        return json.loads(json.dumps(value).replace("415-555-0100", "<PHONE_NUMBER>"))
 
     class PhoneNumberLogMasking(CustomGuardrail):
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
         ) -> tuple[dict[str, object], object]:
             masking_runs.append(call_type)
-            return {**kwargs, "messages": masked_messages}, result
+            litellm_params: Final = kwargs.get("litellm_params")
+            return {
+                **kwargs,
+                "messages": masked(kwargs.get("messages")),
+                "input": masked(kwargs.get("input")),
+                "litellm_params": {
+                    **(litellm_params if isinstance(litellm_params, dict) else {}),
+                    "proxy_server_request": masked_request,
+                },
+            }, result
 
     class FailureLogRecorder(CustomLogger):
         async def async_log_failure_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             logged: Final = kwargs.get("standard_logging_object")
-            failure_logged_messages.append(logged.get("messages") if isinstance(logged, dict) else None)
+            litellm_params: Final = kwargs.get("litellm_params")
+            failure_logs.append(
+                (
+                    logged.get("messages") if isinstance(logged, dict) else None,
+                    kwargs.get("input"),
+                    litellm_params.get("proxy_server_request") if isinstance(litellm_params, dict) else None,
+                )
+            )
 
     GracefulShutdownManager.reset()
     worker: Final = logging_worker.LoggingWorker()
@@ -5354,8 +5374,8 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_befor
     GracefulShutdownManager.reset()
 
     assert refused.failure_hooks == [("BlockedPiiEntityError", False)]
-    assert refused.failure_hook_logged_messages == [masked_messages]
-    assert failure_logged_messages == [masked_messages]
+    assert refused.failure_hook_logged_messages == [[{"role": "user", "content": "redacted-by-litellm"}]]
+    assert failure_logs == [(masked_messages, masked_messages, masked_request)]
     assert len(masking_runs) == 1
 
 
