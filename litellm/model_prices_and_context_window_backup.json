@@ -108915,13 +108915,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.0665,
-        "output_cost_per_second_1080p": 0.084,
-        "output_cost_per_second_2k": 0.133,
-        "output_cost_per_second_4k": 0.273,
-        "output_cost_per_second_720p": 0.0665,
+        "output_cost_per_second": 0.095,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.19,
+        "output_cost_per_second_4k": 0.39,
+        "output_cost_per_second_720p": 0.095,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -108936,13 +108936,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.0665,
-        "output_cost_per_second_1080p": 0.084,
-        "output_cost_per_second_2k": 0.133,
-        "output_cost_per_second_4k": 0.273,
-        "output_cost_per_second_720p": 0.0665,
+        "output_cost_per_second": 0.095,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.19,
+        "output_cost_per_second_4k": 0.39,
+        "output_cost_per_second_720p": 0.095,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
