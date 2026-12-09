@@ -601,7 +601,7 @@ class BaseResponsesAPIStreamingIterator:
                         self._generated_tool_arguments += _args_delta
                 elif _event_type in _REASONING_DELTA_EVENTS:
                     _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_reasoning_delta, str):
+                    if isinstance(_reasoning_delta, str) and not self._replays_stored_stream:
                         self._generated_reasoning += _reasoning_delta
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
@@ -1247,7 +1247,7 @@ class BaseResponsesAPIStreamingIterator:
             self.request_data,
             self._generated_content + self._generated_tool_arguments,
             generated_reasoning=self._generated_reasoning,
-            use_default_image_token_count=False,
+            use_default_image_token_count=not (self._generated_content or self._generated_tool_arguments),
         )
         if usage is None:
             return None

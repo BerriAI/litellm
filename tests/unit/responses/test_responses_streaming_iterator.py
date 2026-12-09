@@ -663,6 +663,39 @@ def test_partial_response_on_disconnect_bills_a_stream_that_relayed_only_reasoni
     )
 
 
+def test_partial_response_on_disconnect_never_fetches_image_dimensions_for_a_reasoning_only_stream() -> None:
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_make_logging_obj(),
+        request_data={"model": "gpt-5.4-nano", "input": _UNREACHABLE_IMAGE_INPUT},
+        custom_llm_provider="openai",
+    )
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", "Looking at the picture.", 1),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None, "the estimate must not depend on reaching the caller's image URL"
+    assert incomplete_event.response.usage.input_tokens == litellm.token_counter(
+        model="gpt-5.4-nano",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this picture."},
+                    {"type": "image_url", "image_url": {"url": "http://images.invalid/photo.png", "detail": "high"}},
+                ],
+            }
+        ],
+        use_default_image_token_count=True,
+    )
+
+
 def test_partial_response_on_disconnect_bills_relayed_reasoning_on_top_of_the_relayed_text() -> None:
     iterator: Final = _live_iterator(_make_logging_obj())
     for event in (
