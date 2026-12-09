@@ -15217,6 +15217,15 @@ def test_a2a_and_mcp_calls_with_no_model_to_resolve_still_raise(call_type: str, 
         completion_cost(completion_response=response, model=None, call_type=call_type, litellm_logging_obj=logging_obj)
 
 
+@pytest.mark.parametrize("call_type", ["asend_message", "call_mcp_tool"])
+@pytest.mark.parametrize("completion", [("ok", "then"), b"ok", {"a": 1}, 5])
+def test_a2a_and_mcp_calls_count_the_completion_as_given_and_raise_on_an_unsupported_type(
+    call_type: str, completion: object
+) -> None:
+    with pytest.raises(UnboundLocalError, match="text_to_count"):
+        completion_cost(model="gpt-4o", call_type=call_type, completion=completion)  # pyright: ignore[reportArgumentType]  # an unsupported type is the case
+
+
 @pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
 def test_anthropic_refusal_with_no_output_stays_unbilled_on_a2a_and_mcp_calls(call_type: str) -> None:
     refusal: Final = {
