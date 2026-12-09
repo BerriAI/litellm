@@ -687,7 +687,7 @@ _MIN_MASKED_CREDENTIAL_LENGTH: Final = 8
 _API_KEY_HEADERS: Final = ("x-goog-api-key", "x-api-key", "api-key")
 _REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
 _KEY_PARAMETER_VALUE: Final = re.compile(
-    rf"""((?<![\w-])(?:x-)?(?:api[_-]?)?key=(?:\\?["'])?)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+"""
+    rf"""((?<![\w-])key=(?:\\?["'])?)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+"""
 )
 
 

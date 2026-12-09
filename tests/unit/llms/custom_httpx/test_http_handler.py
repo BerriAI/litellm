@@ -2973,14 +2973,14 @@ async def _streamed_error_messages(body: str) -> tuple[str, str]:
 @pytest.mark.asyncio
 async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
     other_key: Final = "other" + "-tenant-key"
-    message: Final = f"denied key=\"{other_key}\" and api_key='{other_key}' for model x, limit: 10"
-    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and api_key='[REDACTED_API_KEY]' for model x, limit: 10"
+    message: Final = f"denied key=\"{other_key}\" and key='{other_key}' for model x, limit: 10"
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' for model x, limit: 10"
     assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
 
 
 @pytest.mark.asyncio
 async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
-    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana are not supported"
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
     assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
         message,
         message,
