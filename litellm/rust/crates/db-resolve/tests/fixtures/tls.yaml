@@ -1,0 +1,85 @@
+# Relative CA paths stand for files beside the client. The live runner substitutes its temporary CA.
+- name: TLS disabled
+  query: sslmode=disable
+  mode: disable
+  prisma: sslmode=disable
+  libpq: sslmode=disable
+  pgbouncer: disable
+- name: opportunistic TLS
+  query: sslmode=prefer
+  mode: prefer
+  prisma: sslmode=prefer
+  libpq: sslmode=prefer
+  pgbouncer: prefer
+- name: TLS required
+  query: sslmode=require
+  mode: require
+  prisma: sslmode=require
+  libpq: sslmode=require
+  pgbouncer: require
+- name: chain verification with a CA
+  query: sslmode=verify-ca&sslrootcert=ca.pem
+  mode: verify-ca
+  root: ca.pem
+  prisma: sslmode=require&sslcert=ca.pem&sslaccept=strict
+  prisma_mode: verify-full
+  libpq: sslrootcert=ca.pem&sslmode=verify-ca
+  pgbouncer: verify-ca
+- name: hostname verification with a CA
+  query: sslmode=verify-full&sslrootcert=ca.pem
+  mode: verify-full
+  root: ca.pem
+  prisma: sslmode=require&sslcert=ca.pem&sslaccept=strict
+  libpq: sslrootcert=ca.pem&sslmode=verify-full
+  pgbouncer: verify-full
+- name: require and a root verify the hostname
+  query: sslmode=require&sslrootcert=ca.pem
+  mode: verify-full
+  root: ca.pem
+  prisma: sslmode=require&sslcert=ca.pem&sslaccept=strict
+  libpq: sslrootcert=ca.pem&sslmode=verify-full
+  pgbouncer: verify-full
+- name: legacy CA override
+  query: sslmode=verify-full&sslrootcert=ignored.pem&sslcert=ca.pem
+  mode: verify-full
+  root: ca.pem
+  prisma: sslmode=require&sslcert=ca.pem&sslaccept=strict
+  libpq: sslrootcert=ca.pem&sslmode=verify-full
+  pgbouncer: verify-full
+- name: channel binding leaves a shared CA in Prisma spelling
+  query: sslmode=verify-full&sslcert=ca.pem&channel_binding=prefer
+  mode: verify-full
+  root: ca.pem
+  prisma: channel_binding=prefer&sslmode=require&sslcert=ca.pem&sslaccept=strict
+  libpq: channel_binding=prefer&sslrootcert=ca.pem&sslmode=verify-full
+  pgbouncer: verify-full
+- name: system roots include hostname verification
+  query: sslmode=verify-ca
+  mode: verify-full
+  prisma: sslmode=require&sslaccept=strict
+  libpq: sslrootcert=system&sslmode=verify-full
+- name: optional verification when TLS is offered
+  query: sslrootcert=ca.pem
+  offered: true
+  mode: verify-full
+  root: ca.pem
+  prisma: sslmode=prefer&sslcert=ca.pem&sslaccept=strict
+  libpq: sslrootcert=ca.pem&sslmode=verify-full
+  pgbouncer: verify-full
+- name: optional verification when TLS is refused
+  query: sslmode=prefer&sslaccept=strict&sslcert=ca.pem
+  offered: false
+  mode: disable
+  prisma: sslmode=prefer&sslaccept=strict&sslcert=ca.pem
+  libpq: sslmode=disable
+  pgbouncer: disable
+- name: libpq client certificate with its default key
+  query: sslmode=verify-full&sslrootcert=ca.pem&sslcert=client.crt&sslsni=1
+  libpq: sslmode=verify-full&sslrootcert=ca.pem&sslcert=client.crt&sslsni=1
+- name: explicit client certificate and key
+  query: sslmode=verify-full&sslrootcert=ca.pem&sslcert=client.crt&sslkey=client.key
+  libpq: sslmode=verify-full&sslrootcert=ca.pem&sslcert=client.crt&sslkey=client.key
+- name: mandatory channel binding
+  query: sslmode=verify-full&sslrootcert=ca.pem&channel_binding=require
+  prisma: channel_binding=require&sslmode=require&sslcert=ca.pem&sslaccept=strict
+  libpq: channel_binding=require&sslrootcert=ca.pem&sslmode=verify-full

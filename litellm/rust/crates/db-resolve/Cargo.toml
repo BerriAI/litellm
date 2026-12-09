@@ -24,3 +24,5 @@ veil.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+serde.workspace = true
+serde_yaml_ng = "0.10.0"
