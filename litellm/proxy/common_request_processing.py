@@ -4468,7 +4468,7 @@ class ProxyBaseLLMRequestProcessing:
                 # request's max_parallel_requests slot through the limiter's
                 # own success callback. Release the slot explicitly when no such
                 # event fires, or when the stream was refused and its success
-                # log may be slow. The limiter's release is idempotent per request.
+                # log may be slow. The v3 limiter's release is idempotent per request.
                 success_event_owns_slot_release = deferred_stream_logging_armed or drained_to_provider_usage
                 if not success_event_owns_slot_release:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(

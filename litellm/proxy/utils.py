@@ -250,6 +250,7 @@ from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # l
     _PROXY_CacheControlCheck,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.parallel_request_limiter import (  # noqa: F401, RUF100  # legacy module exports
+    SLOT_RELEASED_BY_SUCCESS_LOG,
     PROXY_MaxParallelRequestsHandler,
     _PROXY_MaxParallelRequestsHandler,  # pyright: ignore[reportPrivateUsage]  # backwards-compatible package export
 )
@@ -4326,6 +4327,10 @@ class ProxyLogging:
             original_exception
         )
         traceback_str: Final = traceback.format_exc() if include_traceback else ""
+        if litellm_logging_obj.async_success_log_enqueued or litellm_logging_obj.stream_success_claimed:
+            litellm_logging_obj.model_call_details |= {  # rebind-ok: the limiter's failure callback reads these details
+                SLOT_RELEASED_BY_SUCCESS_LOG: True,
+            }
         await litellm_logging_obj.async_failure_handler(
             exception=original_exception,
             traceback_exception=traceback_str,
@@ -5435,18 +5440,13 @@ class ProxyLogging:
     ) -> None:
         """
         Release the api-key max_parallel_requests slot when a streaming
-        response is cancelled mid-flight (client disconnect) and no logging
-        callback fired for it. Neither the success nor failure callback runs on
-        the resulting CancelledError / GeneratorExit, so the pre-call +1 would
-        otherwise leak.
+        response is cancelled mid-flight (client disconnect). Neither the
+        success nor failure callback runs on the resulting CancelledError /
+        GeneratorExit, so the pre-call +1 would otherwise leak.
 
-        Awaited from the shielded streaming cleanup rather than scheduled
-        fire-and-forget, so the caller can make it the single owner of the
-        release: when a disconnect-time success event does fire (partial-spend
-        billing or a deferred-guardrail flush), that event's own limiter
-        callback releases the slot and this is not called at all. Two
-        concurrent releases of the same acquisition would otherwise race and
-        double-decrement under the limiter's in-memory fallback.
+        Awaited from the shielded streaming cleanup. A refused stream calls it
+        even when its success event fires later, since the v3 limiter releases
+        each request's slot at most once.
         """
         await self.arelease_request_parallel_slot()
 
