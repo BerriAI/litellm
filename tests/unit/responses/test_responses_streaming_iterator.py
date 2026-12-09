@@ -696,6 +696,24 @@ def test_partial_response_on_disconnect_never_fetches_image_dimensions_for_a_rea
     )
 
 
+def test_partial_response_on_disconnect_bills_at_most_a_million_characters_of_relayed_reasoning() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    oversized_reasoning: Final = "fox " * 300_000
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", oversized_reasoning, 1),
+        _reasoning_delta("response.reasoning_summary_text.delta", "one more thought", 2),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None
+    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text=oversized_reasoning[:1_000_000]
+    )
+
+
 def test_partial_response_on_disconnect_bills_relayed_reasoning_on_top_of_the_relayed_text() -> None:
     iterator: Final = _live_iterator(_make_logging_obj())
     for event in (

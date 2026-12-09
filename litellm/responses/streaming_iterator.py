@@ -481,7 +481,8 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
-        self._generated_reasoning = ""
+        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
+        self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -601,8 +602,8 @@ class BaseResponsesAPIStreamingIterator:
                         self._generated_tool_arguments += _args_delta
                 elif _event_type in _REASONING_DELTA_EVENTS:
                     _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_reasoning_delta, str) and not self._replays_stored_stream:
-                        self._generated_reasoning += _reasoning_delta
+                    if isinstance(_reasoning_delta, str):
+                        self.record_relayed_reasoning(_reasoning_delta)
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
@@ -1215,10 +1216,18 @@ class BaseResponsesAPIStreamingIterator:
 
     @property
     def _relayed_billable_output(self) -> bool:
-        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning)
+        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning_chars)
+
+    @property
+    def _generated_reasoning(self) -> str:
+        return "".join(self._generated_reasoning_parts)
 
     def record_relayed_reasoning(self, reasoning: str) -> None:
-        self._generated_reasoning += reasoning
+        kept: Final = reasoning[: _MAX_BUFFERED_REASONING_CHARS - self._generated_reasoning_chars]
+        if self._replays_stored_stream or not kept:
+            return
+        self._generated_reasoning_parts.append(kept)
+        self._generated_reasoning_chars += len(kept)
 
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
@@ -2093,6 +2102,7 @@ _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS: Final = frozenset(
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS | {
     ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA
 }
+_MAX_BUFFERED_REASONING_CHARS: Final = 1_000_000
 _REASONING_DELTA_EVENTS: Final = frozenset(
     {ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value, "response.reasoning_text.delta"}
 )
