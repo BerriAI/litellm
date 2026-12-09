@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
@@ -27,7 +27,24 @@ class _ForcedChoice(BaseModel):
     function: _ForcedFunction | None = None
 
 
+class _SendableFunction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    description: str | None = None
+    strict: StrictBool | None = None
+
+
+class _SendableTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    function: _SendableFunction
+
+
 _CHOICE_ADAPTER: Final = TypeAdapter(_ForcedChoice)
+_SENDABLE_TOOL_ADAPTER: Final = TypeAdapter(_SendableTool)
+_INT64_LIMIT: Final = 2**63
 _UNFORCED_CHOICES: Final = frozenset({"auto", "none", "required"})
 
 
@@ -46,10 +63,12 @@ def _forced_choice(tool_choice: object) -> _ForcedChoice | None:
 
 
 def _function_name(tool: Mapping[str, object]) -> str | None:
-    parsed: Final = _forced_choice(tool)
-    if parsed is None or parsed.type != "function" or parsed.function is None:
+    """Name of a function tool every Nscale model accepts, None for any other tool."""
+    try:
+        parsed: Final = _SENDABLE_TOOL_ADAPTER.validate_python(tool)
+    except ValidationError:
         return None
-    return parsed.function.name or None
+    return parsed.function.name if parsed.type == "function" else None
 
 
 def _without_tool_params(params: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: returned as optional_params
@@ -78,17 +97,22 @@ def _droppable_tool_params_dropped(
     return _without_tool_params(params)
 
 
-def _is_integer(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _is_int64(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -_INT64_LIMIT <= value < _INT64_LIMIT
 
 
-def _is_positive_integer(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+def _is_positive_int64(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value < _INT64_LIMIT
+
+
+def _is_boolean(value: object) -> bool:
+    return isinstance(value, bool)
 
 
 _ACCEPTED_VALUE: Final[Mapping[str, Callable[[object], bool]]] = {
-    "seed": _is_integer,
-    "max_completion_tokens": _is_positive_integer,
+    "seed": _is_int64,
+    "max_completion_tokens": _is_positive_int64,
+    "parallel_tool_calls": _is_boolean,
 }
 
 
