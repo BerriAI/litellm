@@ -12,7 +12,7 @@ All /tag management endpoints
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload
 
@@ -172,7 +172,7 @@ async def _get_internal_user_api_keys(
     if user_role is None or not user_role.is_internal_user_role:
         return []
 
-    user_api_keys: Final = set()
+    user_api_keys: Final[set[str]] = set()
     if user_api_key_dict.api_key and user_api_key_dict.impersonated_by is None:
         user_api_keys.add(user_api_key_dict.api_key)
 
@@ -332,7 +332,7 @@ async def new_tag(
 
         # Update models with new tag
         if tag.models:
-            tasks: Final = []
+            tasks: Final[list[Awaitable[object]]] = []
             for model in tag.models:
                 deployments = await get_deployments_by_model(model, llm_router)
                 tasks.extend(
@@ -491,14 +491,12 @@ async def update_tag(
             cleared_budget_fields=frozenset(field for field in tag.model_fields_set if getattr(tag, field) is None),
         )
 
-        # Get model names for model_info
-        model_info: Final = await _get_model_names(prisma_client, tag.models or [])
+        models: Final = (tag.models or []) if "models" in tag.model_fields_set else (existing_tag.models or [])
+        model_info: Final = await _get_model_names(prisma_client, models)
 
-        # Prepare update data
         update_data: Final = {
-            "description": tag.description,
-            "models": tag.models or [],
-            "model_info": json.dumps(model_info),
+            **({"description": tag.description} if "description" in tag.model_fields_set else {}),
+            **({"models": models, "model_info": json.dumps(model_info)} if "models" in tag.model_fields_set else {}),
             **({"spend": tag.spend} if tag.spend is not None else {}),
             **({"budget_id": budget_id} if budget_id != existing_tag.budget_id else {}),
         }
@@ -568,7 +566,7 @@ async def info_tag(
             raise HTTPException(status_code=404, detail=f"Tags not found: {missing_tags}")
 
         # Build response
-        requested_tags: Final = {}
+        requested_tags: Final[dict[str, Mapping[str, object]]] = {}
         for tag_record in tag_records:
             # Parse model_info from JSON
             model_info: object = {}
@@ -689,8 +687,8 @@ async def list_tags(
             include={"litellm_budget_table": True},
         )
 
-        stored_tag_names: Final = set()
-        list_of_tags: Final = []
+        stored_tag_names: Final[set[str]] = set()
+        list_of_tags: Final[list[Mapping[str, object]]] = []
         for tag_record in tag_records:
             stored_tag_names.add(tag_record.tag_name)
             # Parse model_info from JSON

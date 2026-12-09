@@ -223,6 +223,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/backend-api/codex/",),
     ),
     LazyFeature(
+        name="antigravity_subscription",
+        module_path="litellm.proxy.pass_through_endpoints.antigravity_subscription",
+        path_prefixes=("/antigravity/code-assist/",),
+    ),
+    LazyFeature(
         name="cursor_cli_passthrough",
         module_path="litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
         path_prefixes=("/cursor-cli/",),
@@ -253,7 +258,6 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
             "/openai_passthrough/",
             "/tinyfish/",
             "/transcribe",
-            "/typesafe/",
             "/eu_jev/",
             "/laya/",
             "/bespoke/",
@@ -268,6 +272,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="realtime",
         module_path="litellm.proxy.realtime_endpoints.endpoints",
         path_prefixes=("/openai/v1/realtime", "/v1/realtime", "/realtime"),
+    ),
+    LazyFeature(
+        name="live_sessions",
+        module_path="litellm.proxy.realtime_endpoints.live_endpoints",
+        path_prefixes=("/openai/v1/live", "/v1/live", "/live"),
     ),
     LazyFeature(
         name="anthropic_passthrough",

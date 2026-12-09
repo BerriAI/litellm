@@ -1,7 +1,9 @@
+from collections.abc import Mapping
 from typing import Final, Protocol
 
-from litellm.constants import VLLM_CHOICE_FIELDS
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, json_contains, require_attributes, subscript
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
 
@@ -14,10 +16,13 @@ def _text_choice(chat_choice: object) -> TextChoices:
     choice_fields: Final = decoded_json_object(
         {field: subscript(chat_choice, field) for field in VLLM_CHOICE_FIELDS if json_contains(chat_choice, field)}
     )
-    text_choices: Final = TextChoices(index=0, **choice_fields)
-    delta: Final = subscript(chat_choice, "delta")
+    delta: Final = require_attributes(subscript(chat_choice, "delta"), _SupportsGet, "get")
+    reasoning_details: Final = delta.get("reasoning_details")
+    text_choices: Final = TextChoices(
+        index=0, **choice_fields, **({"reasoning_details": reasoning_details} if reasoning_details else {})
+    )
     text_choices["text"] = subscript(delta, "content")
-    text_choices["reasoning_content"] = require_attributes(delta, _SupportsGet, "get").get("reasoning_content")
+    text_choices["reasoning_content"] = delta.get("reasoning_content")
     text_choices["index"] = subscript(chat_choice, "index")
     text_choices["finish_reason"] = subscript(chat_choice, "finish_reason")
     return text_choices
@@ -27,8 +32,8 @@ class TextCompletionStreamWrapper:
     def __init__(
         self,
         completion_stream,
-        model,
-        stream_options: dict | None = None,
+        model: object,
+        stream_options: Mapping[str, object] | None = None,
         custom_llm_provider: str | None = None,
         usage_injected_by_proxy: bool = False,
     ):
@@ -62,10 +67,13 @@ class TextCompletionStreamWrapper:
             response["choices"] = [_text_choice(chat_choice) for chat_choice in chunk.choices]
 
             if self.include_usage:
-                response.usage = chunk.get("usage", None)
+                response["usage"] = chunk.get("usage", None)
             else:
                 response.usage = None
 
+            model_prefix: Final = recorded_model_prefix(chunk)
+            if model_prefix is not None:
+                set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
             return response
         except Exception as e:
             raise Exception(f"Error occurred converting to text completion object - chunk: {chunk}; Error: {e}")

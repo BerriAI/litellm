@@ -1,8 +1,10 @@
+import json
 import os
 import sys
 import time
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
+from threading import Lock
 from typing import Final, Protocol, TypeVar
 from urllib.parse import urlencode
 
@@ -41,8 +43,9 @@ from litellm.litellm_core_utils.cli_token_utils import (
     load_cli_token_left_in_keychain,
     save_cli_token,
 )
-from litellm.litellm_core_utils.core_helpers import joined, length_of, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import as_object_list, joined, length_of, require_get, subscript
 
+from ..presentation import interactive_terminal
 from .claude_settings import (
     STARTING_MODEL_ROLE,
     ApiKeyHelper,
@@ -67,6 +70,7 @@ from .pkce_login import (
     pkce_token_record,
     revoke_stored_credential,
     run_pkce_login,
+    same_credential_scope,
 )
 
 
@@ -145,7 +149,7 @@ class CliAuthResult(TypedDict):
     team_id: str | None
 
 
-_TeamMapping: Final = TypeVar("_TeamMapping", bound=Mapping[str, object])
+_TeamMapping = TypeVar("_TeamMapping", bound=Mapping[str, object])
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -319,6 +323,26 @@ def get_stored_api_key(
         return None
     if expected_base_url is not None and token_data.get("base_url") != expected_base_url.rstrip("/"):
         return None
+    return _fresh_stored_key(token_data, vault)
+
+
+def stored_pkce_key_provider(base_url: str, key: str, vault: SecretVault) -> Callable[[], str | None] | None:
+    login: Final = load_token(vault=vault)
+    if login is None or login.get("key") != key or not is_pkce_login(login, base_url):
+        return None
+    lock: Final = Lock()
+
+    def current_key() -> str | None:
+        with lock:
+            current: Final = load_token(vault=vault)
+            if current is None or not is_pkce_login(current, base_url) or not same_credential_scope(login, current):
+                return None
+            return _fresh_stored_key(current, vault)
+
+    return current_key
+
+
+def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> str | None:
     http: Final = requests.Session()
     return fresh_api_key(
         token_data,
@@ -632,17 +656,19 @@ def _normalize_teams(teams: object, team_details: object) -> list[CliTeam]:
     Returns:
         _type_: _description_
     """
-    if isinstance(team_details, list) and team_details:
+    team_detail_list: Final = as_object_list(team_details)
+    if team_detail_list:
         return [
             {
                 "team_id": i.get("team_id") or i.get("id"),
                 "team_alias": i.get("team_alias"),
             }
-            for i in team_details
+            for i in team_detail_list
             if isinstance(i, dict) and (i.get("team_id") or i.get("id"))
         ]
-    if isinstance(teams, list):
-        return [{"team_id": str(t), "team_alias": None} for t in teams]
+    team_list: Final = as_object_list(teams)
+    if team_list is not None:
+        return [{"team_id": str(t), "team_alias": None} for t in team_list]
     return []
 
 
@@ -916,18 +942,37 @@ def _configure_claude_code(base_url: str, credential: ClaudeCredential, renews: 
     )
 
 
-def _finish_login(base_url: str, api_key: str, config_claude: bool, stored: SecretSave, *, renews: bool) -> None:
+def _finish_login(
+    base_url: str,
+    api_key: str,
+    config_claude: bool,
+    stored: SecretSave,
+    *,
+    renews: bool,
+    guided: bool,
+    vault: SecretVault,
+) -> None:
     """Claude Code is configured from the key in hand, so it does not wait on the CLI's own store: a login whose
     token file or keychain refused it still has a usable key, and `--config-claude` asked for exactly that
     key to be written into settings.json."""
     from litellm.proxy.client.cli.interface import show_commands
 
     click.echo("\nLogin successful!")
-    click.echo(f"JWT Token: {api_key[:20]}...")
-    click.echo(storage_notice(stored))
+    if not guided or not isinstance(stored, SecretStored):
+        click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    if isinstance(stored, (CredentialNotSaved, CredentialNotRecorded)):
+    saved: Final = not isinstance(stored, (CredentialNotSaved, CredentialNotRecorded))
+    if guided:
+        from .login_setup import guide_login
+
+        try:
+            key_provider: Final = stored_pkce_key_provider(base_url, api_key, vault) if renews and saved else None
+            guide_login(base_url, api_key, stored=saved, key_provider=key_provider)
+        except (KeyboardInterrupt, EOFError):
+            click.echo("\nSkipped tool setup.")
+        return
+    if not saved:
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
         return
@@ -955,14 +1000,14 @@ def _revoke_the_replaced_login(login: Mapping[str, object], http: Http, report: 
         )
 
 
-def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault) -> None:
+def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guided: bool) -> None:
     http: Final = requests.Session()
     credential: Final = run_pkce_login(base_url, http, echo=click.echo)
     if isinstance(credential, PkceFailure):
         click.echo(f"Authentication failed: {credential.reason}")
         return
     stored: Final = _replace_stored_token(pkce_token_record(base_url, credential), http, vault)
-    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True)
+    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True, guided=guided, vault=vault)
 
 
 @click.command(name="login")
@@ -992,6 +1037,11 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     ctx_obj: Final = cli_context_obj(ctx)
     base_url: Final = ctx_obj["base_url"]
+    guided: Final = (
+        not config_claude
+        and (ctx.parent is None or isinstance(ctx.parent.command, click.Group))
+        and interactive_terminal()
+    )
     if config_claude:
         settings_path: Final = claude_settings_path(os.environ)
         try:
@@ -1001,7 +1051,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     try:
         if pkce if pkce is not None else pkce_default():
-            _pkce_login(base_url, config_claude, context_secret_vault(ctx))
+            _pkce_login(base_url, config_claude, context_secret_vault(ctx), guided=guided)
             return
         cli_sso_flow: Final = _start_cli_sso_flow(base_url=base_url)
         key_id: Final = cli_sso_flow["login_id"]
@@ -1040,6 +1090,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
             # Save token data. base_url is stored so we can verify origin
             # before reusing the key on a subsequent CLI invocation.
+            vault: Final = context_secret_vault(ctx)
             stored: Final = _replace_stored_token(
                 {
                     "base_url": base_url.rstrip("/"),
@@ -1052,10 +1103,10 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
                     "timestamp": time.time(),
                 },
                 requests.Session(),
-                context_secret_vault(ctx),
+                vault,
             )
 
-            _finish_login(base_url, api_key, config_claude, stored, renews=False)
+            _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided, vault=vault)
             return
         else:
             click.echo("Authentication timed out. Please try again.")
@@ -1152,8 +1203,13 @@ def _renewing_login_command(ctx_obj: CliContextObj | None) -> str:
 
 
 @click.command(name="print-token")
+@click.option(
+    "--otel-headers",
+    is_flag=True,
+    help="Print the token as the JSON headers Claude Code's `otelHeadersHelper` expects.",
+)
 @click.pass_context
-def print_token(ctx: click.Context):
+def print_token(ctx: click.Context, otel_headers: bool = False):
     """Print a valid API token for this proxy.
 
     Designed to be used as Claude Code's `apiKeyHelper`
@@ -1206,7 +1262,7 @@ def print_token(ctx: click.Context):
         click.echo(f"Key expired. Run '{_renewing_login_command(ctx_obj)}' again.", err=True)
         sys.exit(1)
 
-    click.echo(api_key)
+    click.echo(json.dumps({"Authorization": f"Bearer {api_key}"}) if otel_headers else api_key)
 
 
 @click.command(name="whoami")

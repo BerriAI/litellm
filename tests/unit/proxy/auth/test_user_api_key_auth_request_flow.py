@@ -25,7 +25,8 @@ from starlette.routing import Route
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustTeamMembershipRepository
+from litellm.repositories.database import Database
+from litellm.rust_bridge._rust import RustTeamMembershipRepository
 from tests.unit.proxy.rust_auth_stores import (
     FakeTeamMembershipStore,
     FakeTeamStore,
@@ -39,6 +40,7 @@ from starlette.datastructures import UploadFile
 
 import litellm
 import litellm.proxy.proxy_server
+from litellm.integrations.custom_logger import CustomLogger
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
@@ -75,6 +77,8 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.deps.database import get_database
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
     TeamNotFoundError,
@@ -85,7 +89,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.http_parsing_utils import get_client_requested_model
+from litellm.proxy.common_utils.http_parsing_utils import cache_form_as_served_body, get_client_requested_model
 from litellm.proxy.auth.user_api_key_auth import (
     check_key_model_budget_with_fallback,
     _check_team_member_model_budget_with_fallback,
@@ -593,6 +597,29 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
         "user_custom_auth": user_custom_auth,
         "litellm_proxy_admin_name": "admin",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ("/v1/models", "/key/info", "/v1/traces"))
+async def test_authenticating_a_custom_owner_does_not_read_lens_privacy(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    owner: Final = UserAPIKeyAuth(user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER)
+    database: Final = prisma_with_empty_config()
+    query: Final = AsyncMock(side_effect=AssertionError("Unexpected writer read during authentication"))
+    database.writer_db.query_raw = query
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))
+    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    request: Final = Request(
+        {"type": "http", "method": "GET", "path": path, "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"", "more_body": False}),
+    )
+    admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
+    assert admitted.user_id == owner.user_id
+    query.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1509,6 +1536,76 @@ async def test_cached_virtual_key_applies_proxy_default_budget_to_new_end_user(
         assert result.end_user_id == end_user_id
 
 
+GOOGLE_MODEL_ROUTES: Final = tuple(route for route in LiteLLMRoutes.google_routes.value if "{model_name:path}" in route)
+
+
+@pytest.mark.parametrize(
+    "model_in_url",
+    ["", "gemini-text", "gemini-text:v1"],
+    ids=["model-only-in-body", "model-in-url", "model-with-a-colon-in-url"],
+)
+@pytest.mark.parametrize("template", GOOGLE_MODEL_ROUTES)
+@pytest.mark.asyncio
+async def test_zero_budget_key_is_refused_on_google_model_routes(
+    monkeypatch: pytest.MonkeyPatch, template: str, model_in_url: str
+) -> None:
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    from litellm.proxy.proxy_server import hash_token
+
+    api_key: Final = "sk-zero-budget-google-route-test"
+    cached_token: Final = UserAPIKeyAuth(
+        api_key=api_key,
+        token=hash_token(api_key),
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["gemini-text", "gemini-text:v1"],
+        allowed_routes=["/v1beta/*", "/models/*"],
+        max_budget=0.0,
+        spend=0.0,
+    )
+
+    mock_proxy_logging_obj: Final = MagicMock()
+    mock_proxy_logging_obj.internal_usage_cache = MagicMock()
+    mock_proxy_logging_obj.internal_usage_cache.dual_cache = AsyncMock()
+    mock_proxy_logging_obj.budget_alerts = AsyncMock()
+    mock_proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    monkeypatch.setattr(_proxy_server_mod, "prisma_client", MagicMock())
+    key_cache: Final = UserApiKeyCache()
+    await key_cache.async_set_cache(
+        key=AuthObject.virtual_key(hash_token(api_key)), value=cached_token, model_type=UserAPIKeyAuth
+    )
+    monkeypatch.setattr(_proxy_server_mod, "user_api_key_cache", key_cache)
+    monkeypatch.setattr(_proxy_server_mod, "proxy_logging_obj", mock_proxy_logging_obj)
+    monkeypatch.setattr(_proxy_server_mod, "master_key", "sk-master-key")
+    monkeypatch.setattr(_proxy_server_mod, "general_settings", {})
+    monkeypatch.setattr(_proxy_server_mod, "llm_model_list", [])
+    monkeypatch.setattr(_proxy_server_mod, "llm_router", None)
+    monkeypatch.setattr(_proxy_server_mod, "open_telemetry_logger", None)
+    monkeypatch.setattr(_proxy_server_mod, "model_max_budget_limiter", MagicMock())
+    monkeypatch.setattr(_proxy_server_mod, "user_custom_auth", None)
+    monkeypatch.setattr(_proxy_server_mod, "litellm_proxy_admin_name", "admin")
+
+    request: Final = Request(scope={"type": "http", "method": "POST", "headers": []})
+    request._url = URL(url=template.replace("{model_name:path}", model_in_url))
+
+    with pytest.raises(ProxyException) as refused:
+        await user_api_key_auth_builder(
+            request=request,
+            api_key=f"Bearer {api_key}",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={"model": "gemini-text", "contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+
+    assert refused.value.type == "budget_exceeded"
+
+
 @pytest.mark.asyncio
 async def test_master_key_auth_sets_via_virtual_key_marker():
     """Master-key requests must also be stamped by overwrite_user_with_key_hash;
@@ -1755,27 +1852,26 @@ async def test_auth_prefetches_referenced_objects_before_central_model_authoriza
 
 
 @pytest.mark.asyncio
-async def test_return_user_api_key_auth_obj_user_spend_and_budget():
-    """
-    Test that return_user_api_key_auth_obj correctly sets user_spend and user_max_budget
-    from user_obj attributes.
-    """
+@pytest.mark.parametrize(("cap", "credit", "expected_budget"), [(None, None, 1000.0), (1300.0, 200.0, 1200.0)])
+async def test_return_user_api_key_auth_obj_user_spend_and_budget(
+    cap: float | None, credit: float | None, expected_budget: float
+) -> None:
     from datetime import datetime
 
-    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import return_user_api_key_auth_obj
 
-    user_obj = type(
-        "LiteLLM_UserTable",
-        (),
-        {
-            "tpm_limit": 1000,
-            "rpm_limit": 100,
-            "user_email": "test@example.com",
-            "spend": 250.0,
-            "max_budget": 1000.0,
-            "user_role": "internal_user",
-        },
+    user_obj = LiteLLM_UserTable(
+        user_id="test-user",
+        tpm_limit=1000,
+        rpm_limit=100,
+        user_email="test@example.com",
+        spend=250.0,
+        max_budget=1000.0,
+        budget_duration="monthly",
+        rollover_max_budget=cap,
+        rollover_credit=credit,
+        user_role="internal_user",
     )
 
     api_key = "sk-test-key"
@@ -1805,7 +1901,7 @@ async def test_return_user_api_key_auth_obj_user_spend_and_budget():
 
     assert isinstance(result, UserAPIKeyAuth)
     assert result.user_spend == 250.0
-    assert result.user_max_budget == 1000.0
+    assert result.user_max_budget == expected_budget
     assert result.user_tpm_limit == 1000
     assert result.user_rpm_limit == 100
     assert result.user_email == "test@example.com"
@@ -2024,6 +2120,8 @@ async def test_customer_headers_follow_authenticated_policy(
             assert (auth.team_id, auth.customer_hierarchy) == (
                 None if credential == "jwt-admin" else "header-team", None,
             )
+            if credential == "introspection":
+                assert auth.api_key == hash_token(bearer)
         else:
             with pytest.raises(ProxyException) as rejected:
                 await user_api_key_auth(request=request, api_key=f"Bearer {bearer}")
@@ -7585,9 +7683,12 @@ async def test_burst_against_a_stalled_db_fails_fast_with_503_and_turns_readines
 
     app.include_router(health_endpoints.router)
     app.add_exception_handler(ProxyException, _proxy_server_mod.openai_exception_handler)
+    prisma = _StalledKeyLookupPrisma()
+    database = Database(prisma=prisma, native=None)  # pyright: ignore[reportArgumentType]  # stand-in Prisma client
+    app.dependency_overrides[get_database] = lambda: database
 
     install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore()))
-    attrs = {**_proxy_attrs_for_db_lookup(), "prisma_client": _StalledKeyLookupPrisma()}
+    attrs = {**_proxy_attrs_for_db_lookup(), "prisma_client": prisma}
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     health_endpoints.db_health_cache = {"status": "unknown", "last_updated": datetime.now() - timedelta(seconds=60)}
     db_lookup_stall_tracker.clear()
@@ -8747,6 +8848,39 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         assert [
             call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
         ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6"])
+
+    @pytest.mark.asyncio
+    async def test_multipart_body_served_from_its_parsed_form_reaches_the_member_fallback(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["claude-sonnet-4-6", "claude-haiku-4-5"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6", "state": {"photo": "photo-1"}}
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "path_params": {},
+                "headers": [(b"content-type", b"multipart/form-data; boundary=test")],
+            }
+        )
+        cache_form_as_served_body(request, request_data)
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+        )
+
+        assert request_data["model"] == "claude-haiku-4-5"
+        assert request.scope["parsed_body"][1] == {"model": "claude-haiku-4-5", "state": {"photo": "photo-1"}}
 
     @pytest.mark.asyncio
     async def test_provider_scoped_resource_keeps_member_budget_error_without_fallback(self) -> None:
@@ -12371,7 +12505,7 @@ async def test_early_rate_limit_check_uses_the_team_limits_full_auth_would_apply
         {"model": "gpt-5.6", "messages": []},
         "acompletion",
     )
-    user_api_key_cache: Final = DualCache()
+    user_api_key_cache: Final = UserApiKeyCache()
     writes: Final = MappingProxyType(
         {
             "key": partial(
@@ -12395,7 +12529,7 @@ async def test_early_rate_limit_check_uses_the_team_limits_full_auth_would_apply
                 proxy_logging_obj=None,
             ),
             "unreadable_team": partial(
-                user_api_key_cache.async_set_cache, key=f"team_id:{team_id}", value="not a team"
+                user_api_key_cache.async_set_cache, key=AuthObject.team(team_id), value="not a team"
             ),
         }
     )
@@ -12488,6 +12622,141 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
         getattr(rejection, "code", None),
         getattr(rejection, "headers", {}).get("rate_limited_by"),
     ) == ((True, None, None) if limited_by is None else (False, "429", limited_by))
+
+
+class _FailureCallbackRequestRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_event_logged: Final = asyncio.Event()
+        self.seen: Final[dict[str, object]] = {}  # mutable-ok: filled by the callbacks under test
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.seen["async_post_call_failure_hook"] = request_data.get("proxy_server_request")
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        litellm_params: Final = kwargs.get("litellm_params")
+        self.seen["async_log_failure_event"] = (
+            litellm_params.get("proxy_server_request") if isinstance(litellm_params, Mapping) else None
+        )
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        self.seen["trace_id"] = (
+            standard_logging_object.get("trace_id") if isinstance(standard_logging_object, Mapping) else None
+        )
+        metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, Mapping) else None
+        self.seen["caller_trace_fields"] = (
+            {key: metadata.get(key) for key in ("trace_name", "trace_user_id", "tags")}
+            if isinstance(metadata, Mapping)
+            else None
+        )
+        self.seen["caller_session"] = caller_session_for_accounting(kwargs)
+        self.failure_event_logged.set()
+
+
+@pytest.mark.parametrize("request_correlation_in_logs", [False, True])
+@pytest.mark.asyncio
+async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_headers_in_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch, request_correlation_in_logs: bool
+) -> None:
+    from litellm.proxy.utils import ProxyLogging, hash_token
+
+    api_key: Final = "-".join(("sk", "header", "logging"))
+    cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), rpm_limit=1),
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "requested-model", "messages": []},
+        "acompletion",
+    )
+    body: Final = json.dumps(
+        {
+            "model": "requested-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "proxy_server_request": {"headers": {"x-request-source": "forged-in-body"}},
+            "litellm_metadata": {
+                "trace_name": "caller-trace-name",
+                "trace_user_id": "caller-trace-user",
+                "tags": ["caller-tag"],
+                "session_id": "caller-session",
+                "litellm_caller_session_id": "forged-session",
+            },
+        }
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "server": ("proxy.test", 80),
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {api_key}".encode()),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (b"x-request-source", b"nightly-batch"),
+                (b"x-litellm-trace-id", b"caller-trace"),
+            ],
+        },
+        receive=receive,
+    )
+    recorder: Final = _FailureCallbackRequestRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", request_correlation_in_logs)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=cache)
+    proxy_logging.proxy_hook_mapping["parallel_request_limiter"] = limiter
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging),
+        pytest.raises(ProxyException) as refusal,
+    ):
+        await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
+    await asyncio.wait_for(recorder.failure_event_logged.wait(), timeout=5)
+
+    assert refusal.value.code == "429", refusal.value.message
+    logged_request: Final = {
+        "url": "http://proxy.test/v1/chat/completions",
+        "method": "POST",
+        "headers": {
+            "content-type": "application/json",
+            "content-length": str(len(body)),
+            "x-request-source": "nightly-batch",
+            "x-litellm-trace-id": "caller-trace",
+        },
+    }
+    assert recorder.seen == {
+        "async_post_call_failure_hook": logged_request,
+        "async_log_failure_event": logged_request,
+        "trace_id": "caller-trace",
+        "caller_trace_fields": {
+            "trace_name": "caller-trace-name",
+            "trace_user_id": "caller-trace-user",
+            "tags": ["caller-tag"],
+        },
+        "caller_session": "caller-session",
+    }
 
 
 @pytest.mark.asyncio

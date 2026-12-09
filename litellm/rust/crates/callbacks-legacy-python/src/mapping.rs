@@ -85,7 +85,7 @@ const TRANSFORM: Binding<Transform> = Binding {
 
 const SUCCESS: Binding<Success> = Binding {
     boundary: CallBoundary::Succeeded,
-    invoke: LegacyLogging::succeeded,
+    invoke: LegacyLogging::success_handler,
     callbacks: &[
         "log_success_event",
         "async_log_success_event",
@@ -99,7 +99,7 @@ const SUCCESS: Binding<Success> = Binding {
 
 const FAILURE: Binding<Failure> = Binding {
     boundary: CallBoundary::Failed,
-    invoke: LegacyLogging::failed,
+    invoke: LegacyLogging::failure_handler,
     callbacks: &[
         "async_post_call_failure_deployment_hook",
         "log_failure_event",

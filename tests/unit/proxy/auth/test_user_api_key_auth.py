@@ -946,6 +946,39 @@ async def test_aaauser_personal_budgets(key_ownership, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        ({"metadata": {"user.id": "named-caller"}}, []),
+        ({"user": "named-caller"}, []),
+        ({}, [(b"x-litellm-customer-id", b"named-caller")]),
+    ],
+    ids=["metadata", "user-field", "customer-header"],
+)
+async def test_auth_names_the_caller_for_the_spans_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], headers: list[tuple[bytes, bytes]]
+) -> None:
+    from fastapi import Request
+
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.integrations.otel.plumbing.context import request_user_id
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    is_otel_v2_enabled.cache_clear()
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", None)
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": headers})
+    request._url = URL(url="/chat/completions")
+    request._body = json.dumps(body).encode()
+
+    await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+    is_otel_v2_enabled.cache_clear()
+
+    assert request_user_id() == "named-caller"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("oauth", [False, True])
 @pytest.mark.parametrize("spend,expect_refusal", [(5.0, True), (1.0, True), (0.5, False)])
 async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, spend, expect_refusal, oauth):
@@ -1903,6 +1936,33 @@ async def test_a_pass_through_route_registered_after_startup_joins_openai_routes
     assert result["is_proxy_admin"] is True
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.asyncio
+async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_method(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JWT route list matches by path alone, so a group that grants a path for one HTTP method is
+    not one it can name: naming the Skills Hub reading group opens no route, the delete on a
+    skill's path included."""
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(
+            admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["skill_hub_catalog_routes"]
+        ),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    with pytest.raises(Exception, match="Admin not allowed to access this route"):
+        await proxy_jwt.authorize(
+            core.proxy_settings(), token, "/skill-hub/skills/release-notes", method, provisioning=True
+        )
+
+
 def test_user_api_key_auth_end_user_str():
     from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -2750,7 +2810,7 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
     )
     user_model_budget_check: Final = AsyncMock()
 
-    with patch("litellm.proxy.auth.host.steps.budgets.check_user_model_budget", user_model_budget_check):
+    with patch("litellm.proxy.auth.host.steps.budgets.enforce_user_model_budget", user_model_budget_check):
         result: Final = await user_api_key_auth_builder(
             request=request,
             api_key=f"Bearer {token}",

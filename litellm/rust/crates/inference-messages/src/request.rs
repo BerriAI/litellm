@@ -20,18 +20,20 @@
 
 use std::time::Duration;
 
-use litellm_auth::AuthServices;
+use litellm_auth::{AuthServices, CredentialPlacement};
 use litellm_core_utils::{
-    dot_notation_indexing::delete_nested_value,
+    dot_notation_indexing::{OverlappingPaths, delete_nested_values},
     get_provider_specific_headers::get_provider_specific_headers,
 };
 use litellm_env::Lookup;
 use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
+use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
-        AzureAdTokenHosts, Headers, LoggedIn, ValidatedEnvironment, prepare_auth, resolve_auth,
+        AuthScheme, AzureAdTokenHosts, Headers, LoggedIn, ValidatedEnvironment, prepare_auth,
+        resolve_auth,
     },
     messages::{
         context::MessagesTransformContext,
@@ -40,8 +42,9 @@ use litellm_llms::base_llm::{
     },
 };
 use litellm_llms_types::{
-    formats::messages::{MessagesOptionalParams, MessagesRequest},
+    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed},
     headers::ProviderSpecificHeaders,
+    recognized::Recognized,
 };
 use litellm_router_types::LitellmParams;
 use litellm_secret_value::SecretValue;
@@ -51,6 +54,7 @@ use serde_json::{Map, Value};
 use super::{
     Error, MessagesCall, MessagesShaping, WorkloadIdentity,
     common_utils::{MessagesProvider, merge_messages_header_sources, string_headers},
+    pricing::RequestedPricing,
     types::invalid_request,
 };
 
@@ -71,12 +75,7 @@ pub(super) struct ProviderCall {
     pub(super) unencodable_request_header: Option<Vec<u8>>,
     pub(super) ascii_request_headers: bool,
     pub(super) connect_retry: bool,
-}
-
-impl ProviderCall {
-    pub(super) fn cacheable(&self) -> bool {
-        self.signer.is_none()
-    }
+    pub(super) requested_pricing: RequestedPricing,
 }
 
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
@@ -100,13 +99,13 @@ pub(super) struct NativeOutputFallback {
 
 impl NativeOutputFallback {
     pub(super) fn body(&self, config: &dyn BaseMessagesConfig) -> Result<Value, Error> {
-        let transformed = self
-            .transform
-            .transformed(config, self.input.clone(), &self.context)?;
+        let transformed =
+            self.transform
+                .transform_request(config, self.input.clone(), &self.context)?;
         let body = self
             .transform
             .sent_to(config, transformed, &self.headers, &self.url)?;
-        Ok(finalized(config, body, self.headers.clone(), &self.context)?.wire_body)
+        Ok(finalize_request(config, body, self.headers.clone(), &self.context)?.wire_body)
     }
 }
 
@@ -118,7 +117,7 @@ struct BodyTransform {
 }
 
 impl BodyTransform {
-    fn transformed(
+    fn transform_request(
         self,
         config: &dyn BaseMessagesConfig,
         request: MessagesRequest,
@@ -154,6 +153,7 @@ pub(super) async fn provider_call(
     model: String,
     call: MessagesCall,
     secrets: &(dyn Lookup + Send + Sync),
+    host_transport: bool,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<ProviderCall, Error> {
     let MessagesCall {
@@ -178,15 +178,28 @@ pub(super) async fn provider_call(
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
 
-    let effective = effective_request(
-        provider,
-        MessagesRequest { model, ..body },
-        &shaping,
-        &transform_context,
+    let request = MessagesRequest { model, ..body };
+    let (system_paths, remaining_paths) = if shaping.settings.drops_unsupported_params {
+        split_indexed_system_paths(&shaping.settings.additional_drop_params)
+    } else {
+        (Vec::new(), shaping.settings.additional_drop_params.clone())
+    };
+    let request = without_additional_drop_params(request, &system_paths)?;
+    let effective = apply_request_transforms(
+        request,
+        &TransformInputs {
+            provider,
+            shaping: &shaping,
+            context: &transform_context,
+        },
     )?;
     let logged_params = logged_params(config, &effective, &transform_context)?;
-    let trimmed =
-        without_additional_drop_params(effective, &shaping.settings.additional_drop_params)?;
+    let requested_pricing = RequestedPricing {
+        service_tier: effective.params.service_tier.clone(),
+        fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
+        inject_stream_cost: false,
+    };
+    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -197,6 +210,7 @@ pub(super) async fn provider_call(
         config,
         credentials,
         CallAuthInput {
+            provider,
             request: &trimmed,
             forwarded: forwarded_headers(
                 provider,
@@ -214,6 +228,10 @@ pub(super) async fn provider_call(
     )
     .await?;
     let env_lookup = secret_lookup(secrets, deferred.as_ref());
+    let transform_context = MessagesTransformContext {
+        keeps_unsigned_thinking: !config.checks_claude_signatures(api_base.as_deref(), &env_lookup),
+        ..transform_context
+    };
 
     let connection_params = config.select_endpoint(
         connection_params,
@@ -232,7 +250,7 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
-    let transformed = transform.transformed(
+    let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
         &transform_context,
@@ -262,7 +280,7 @@ pub(super) async fn provider_call(
         transform,
     });
 
-    let finalized = finalized(config, body, headers, &transform_context)?;
+    let finalized = finalize_request(config, body, headers, &transform_context)?;
 
     let request_context = RequestContext {
         model: config.logged_model(&finalized.body.model),
@@ -270,12 +288,13 @@ pub(super) async fn provider_call(
         optional_params: logged_params,
         secret_fields: Vec::new(),
         api_key: api_key.map(SecretValue::new),
+        host_transport,
     };
     let authenticated = resolve_auth(
         auth_services,
         ValidatedEnvironment {
             headers: finalized.headers,
-            auth: validated.auth,
+            auth: validated.auth.signed_for_aws_host(&url),
         },
         &process_env,
     )
@@ -317,35 +336,62 @@ pub(super) async fn provider_call(
         unencodable_request_header: shaping.settings.unencodable_request_header,
         ascii_request_headers: shaping.settings.ascii_request_headers,
         connect_retry: shaping.settings.connect_retry,
+        requested_pricing,
     })
 }
 
-/// The request as it takes effect, before auth or any provider rewrite, and what the call logs:
-/// - Shape: the config cleans up the messages, validates `metadata` and sets the thinking
-///   auto-summary
-/// - Trim: the top-level `additional_drop_params` are dropped; nested paths go after logging
-/// - Gate: effort is clamped, and params the model or provider does not support are dropped or
-///   rejected
-fn effective_request(
+struct TransformInputs<'a> {
     provider: MessagesProvider,
+    shaping: &'a MessagesShaping,
+    context: &'a MessagesTransformContext,
+}
+
+type RequestTransform = fn(MessagesRequest, &TransformInputs<'_>) -> Result<MessagesRequest, Error>;
+
+/// The edits a request takes before it is logged, in Python's handler order.
+const REQUEST_TRANSFORMS: [RequestTransform; 3] =
+    [normalize, drop_top_level_params, gate_optional_params];
+
+fn apply_request_transforms(
     request: MessagesRequest,
-    shaping: &MessagesShaping,
-    context: &MessagesTransformContext,
+    inputs: &TransformInputs<'_>,
 ) -> Result<MessagesRequest, Error> {
-    let shaped = provider
+    REQUEST_TRANSFORMS
+        .into_iter()
+        .try_fold(request, |request, transform| transform(request, inputs))
+}
+
+fn normalize(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    Ok(inputs
+        .provider
         .config()
-        .shape_request(request, shaping.settings.shape_options())?;
-    requested_optional_params(
-        without_additional_drop_params(
-            shaped,
-            &top_level_paths(&shaping.settings.additional_drop_params),
-        )?,
-        provider,
-        context,
+        .shape_request(request, inputs.shaping.settings.shape_options())?)
+}
+
+fn drop_top_level_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    without_dropped_keys(
+        request,
+        &top_level_paths(&inputs.shaping.settings.additional_drop_params),
+        inputs.provider,
+        inputs.context,
     )
 }
 
+fn gate_optional_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    requested_optional_params(request, inputs.provider, inputs.context)
+}
+
 struct CallAuthInput<'a> {
+    provider: MessagesProvider,
     request: &'a MessagesRequest,
     forwarded: Headers,
     configured_key: Option<&'a str>,
@@ -428,6 +474,12 @@ fn top_level_paths(paths: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn split_indexed_system_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    paths.iter().cloned().partition(|path| {
+        litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system")
+    })
+}
+
 fn without_additional_drop_params(
     request: MessagesRequest,
     paths: &[String],
@@ -436,12 +488,31 @@ fn without_additional_drop_params(
         return Ok(request);
     }
     let params = serde_json::to_value(request.params).map_err(invalid_request)?;
-    let trimmed = paths
-        .iter()
-        .fold(params, |params, path| delete_nested_value(params, path));
+    let trimmed = delete_nested_values(params, paths.iter().map(String::as_str)).map_err(|_| {
+        Error::invalid_request(litellm_llms::ErrorDetail::Expected {
+            subject: "additional_drop_params",
+            expected: OverlappingPaths::EXPECTED,
+        })
+    })?;
     Ok(MessagesRequest {
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
+    })
+}
+
+fn without_dropped_keys(
+    request: MessagesRequest,
+    keys: &[String],
+    provider: MessagesProvider,
+    context: &MessagesTransformContext,
+) -> Result<MessagesRequest, Error> {
+    let drops_sent_thinking =
+        request.params.thinking.is_some() && keys.iter().any(|key| key == "thinking");
+    let trimmed = without_additional_drop_params(request, keys)?;
+    Ok(if drops_sent_thinking {
+        provider.config().without_dropped_thinking(trimmed, context)
+    } else {
+        trimmed
     })
 }
 
@@ -470,7 +541,7 @@ fn requested_optional_params(
         return Ok(request);
     }
     if request.params.service_tier.is_some() {
-        litellm_tracing::warn!(
+        tracing::warn!(
             "Dropping `service_tier` for model={} on provider={}. Only the Anthropic API routes accept it.",
             request.model,
             provider.as_str()
@@ -535,6 +606,52 @@ async fn resolve_environment(
     workload_identity: Option<&dyn WorkloadIdentity>,
     env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<ValidatedEnvironment, Error> {
+    if input.provider.as_str() == "anthropic"
+        && input
+            .connection_params
+            .extra
+            .get("oauth_client_credentials")
+            == Some(&Value::Bool(true))
+    {
+        let token = match workload_identity {
+            Some(identity) => {
+                identity
+                    .client_credentials_token(
+                        input.connection_params,
+                        input.api_base,
+                        &input.request.model,
+                    )
+                    .await?
+            }
+            None => None,
+        };
+        return token
+            .map(|secret| ValidatedEnvironment {
+                headers: without_headers(
+                    input.forwarded,
+                    &[
+                        "authorization",
+                        "x-api-key",
+                        "api-key",
+                        "x-goog-api-key",
+                        "ocp-apim-subscription-key",
+                        "x-litellm-api-key",
+                        "host",
+                    ],
+                ),
+                auth: AuthScheme::Credential {
+                    placement: CredentialPlacement::Bearer,
+                    secret,
+                },
+            })
+            .ok_or_else(|| {
+                litellm_auth::Error::MissingApiKey {
+                    provider: "Anthropic OAuth client credentials",
+                    environment_variable: "oauth_client_secret",
+                }
+                .into()
+            });
+    }
     let environment = config.validate_federated_environment(
         input.forwarded,
         input.configured_key,
@@ -608,7 +725,7 @@ fn with_requested_output_format(
     }
 }
 
-fn finalized(
+fn finalize_request(
     config: &dyn BaseMessagesConfig,
     body: MessagesRequest,
     headers: Headers,
@@ -777,6 +894,7 @@ mod tests {
             model,
             call,
             secrets,
+            false,
             &context,
         )
         .await
@@ -1103,7 +1221,8 @@ mod tests {
             detail.to_string(),
             "claude-test does not support temperature=1. anthropic-version 2026-10-21 removed \
              temperature, top_p and top_k. To drop unsupported params, set \
-             `litellm.drop_params = True`."
+             `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the \
+             proxy config."
         );
     }
 
@@ -1134,19 +1253,19 @@ mod tests {
 
     struct ScriptedIdentity {
         minted: Result<Option<&'static str>, ()>,
-        asked: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
+        requests_seen: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
     }
 
     impl ScriptedIdentity {
         fn new(minted: Result<Option<&'static str>, ()>) -> Self {
             Self {
                 minted,
-                asked: std::sync::Mutex::new(Vec::new()),
+                requests_seen: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn asked(&self) -> Vec<(Option<Value>, Option<String>)> {
-            self.asked.lock().unwrap().clone()
+        fn requests_seen(&self) -> Vec<(Option<Value>, Option<String>)> {
+            self.requests_seen.lock().unwrap().clone()
         }
     }
 
@@ -1157,7 +1276,7 @@ mod tests {
             api_base: Option<&'a str>,
         ) -> futures_util::future::BoxFuture<'a, Result<Option<SecretValue>, litellm_auth::Error>>
         {
-            self.asked.lock().unwrap().push((
+            self.requests_seen.lock().unwrap().push((
                 litellm_params
                     .extra
                     .get("anthropic_federation_rule_id")
@@ -1239,7 +1358,7 @@ mod tests {
         );
         sent.sort_unstable();
         assert_eq!(
-            (sent.as_slice(), identity.asked()),
+            (sent.as_slice(), identity.requests_seen()),
             (
                 expected,
                 vec![(Some(json!("fdrl_1")), Some("https://anthropic.test".into()))]
@@ -1272,7 +1391,7 @@ mod tests {
         assert_eq!(
             (
                 sent_headers(&call, &["authorization", "x-api-key"]),
-                identity.asked()
+                identity.requests_seen()
             ),
             (expected.to_vec(), Vec::new())
         );
@@ -1357,6 +1476,19 @@ mod tests {
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
         }),
     )]
+    #[case::dropped_thinking_takes_clear_thinking_edit_when_effort_is_none(
+        json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "none",
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        &["thinking"],
+        json!({
+            "max_tokens": 4096,
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
+        }),
+    )]
     #[case::no_paths(
         json!({"max_tokens": 16, "safeguards": [{"type": "dangerous_tool_use"}]}),
         &[],
@@ -1405,6 +1537,64 @@ mod tests {
             wire_body(with_messages(fields), shaping).await,
             Ok(with_messages(expected_fields))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_keep_their_original_system_target(shaping: MessagesShaping) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec!["system[1].cache_control".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [
+                {"type": "text", "text": 7},
+                {"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ]
+        });
+        let sent = wire_body(body, shaping).await.unwrap();
+
+        assert_eq!(
+            sent["system"],
+            json!([
+                {"type": "text", "text": "keep"},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_do_not_hide_invalid_system_text_without_drop_unsupported_params(
+        shaping: MessagesShaping,
+    ) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params: vec!["system[0]".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": 7}]
+        });
+
+        assert!(matches!(
+            wire_body(body, shaping).await,
+            Err(Error::Llm(litellm_llms::Error::InvalidRequest(_)))
+        ));
     }
 
     #[rstest]
@@ -1540,6 +1730,52 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn drop_paths_overlapping_past_the_cap_are_a_request_error(shaping: MessagesShaping) {
+        let depth = 7;
+        let additional_drop_params = (0..1usize << depth)
+            .map(|combo| {
+                let steps: String = (0..depth)
+                    .map(|level| {
+                        if combo >> level & 1 == 1 {
+                            "[*]"
+                        } else {
+                            "[0]"
+                        }
+                    })
+                    .collect();
+                format!("tools[0].input_schema.x{steps}[*].drop")
+            })
+            .collect();
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params,
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let nested = (0..depth).fold(json!([{"drop": 1}]), |inner, _| json!([inner]));
+        assert_eq!(
+            wire_body(
+                json!({
+                    "model": "claude-test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "tools": [{"name": "t", "input_schema": {"type": "object", "x": nested}}]
+                }),
+                shaping,
+            )
+            .await,
+            Err(Error::invalid_request(
+                litellm_llms::ErrorDetail::Expected {
+                    subject: "additional_drop_params",
+                    expected: OverlappingPaths::EXPECTED,
+                }
+            ))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn wire_body_rejects_invalid_metadata_before_the_call(shaping: MessagesShaping) {
         assert_eq!(
             wire_body(
@@ -1574,6 +1810,12 @@ mod tests {
         "https://aws-external-anthropic.us-west-2.api.aws",
         "/v1/messages",
         "aws-external-anthropic"
+    )]
+    #[case::invoke(
+        "bedrock/invoke/anthropic.claude-test",
+        "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "/model/anthropic.claude-test/invoke",
+        "bedrock"
     )]
     #[tokio::test]
     async fn explicit_endpoint_region_is_used_by_the_signer(
@@ -1619,6 +1861,73 @@ mod tests {
         let authorization = signed.headers()["authorization"].to_str().unwrap();
         assert!(
             authorization.contains(&format!("/us-west-2/{service}/aws4_request")),
+            "{authorization}"
+        );
+    }
+
+    #[rstest]
+    #[case::a_gateway_host_keeps_the_model_path_region(
+        "https://bedrock-gateway.internal.example",
+        &[("model_id", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123")],
+        "us-west-2"
+    )]
+    #[case::an_aws_host_beats_aws_region_name(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        &[("aws_region_name", "us-west-2")],
+        "us-east-1"
+    )]
+    #[case::an_api_gateway_host_keeps_aws_region_name(
+        "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+        &[("aws_region_name", "eu-central-1")],
+        "eu-central-1"
+    )]
+    #[tokio::test]
+    async fn the_invoke_signer_region_follows_the_aws_host_else_the_model_path(
+        shaping: MessagesShaping,
+        #[case] base: &str,
+        #[case] params: &[(&str, &str)],
+        #[case] signing_region: &str,
+    ) {
+        let model = "bedrock/invoke/us-west-2/us.anthropic.claude-test";
+        let call = provider_call_with_secrets(
+            MessagesCall {
+                body: body(json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})),
+                api_key: None,
+                api_base: Some(base.into()),
+                custom_llm_provider: None,
+                litellm_params: crate::litellm_params(Map::from_iter(
+                    [
+                        ("model".to_string(), json!(model)),
+                        ("aws_access_key_id".to_string(), json!("<AWS_ACCESS_KEY_ID>")),
+                        ("aws_secret_access_key".to_string(), json!("<AWS_SECRET_ACCESS_KEY>")),
+                    ]
+                    .into_iter()
+                    .chain(params.iter().map(|(name, value)| (name.to_string(), json!(value)))),
+                ))
+                .unwrap(),
+                extra_headers: None,
+                provider_specific_header: None,
+                timeout: None,
+                shaping,
+            },
+            &|_: &str| None,
+        )
+        .await
+        .unwrap();
+        assert!(call.wire.url.starts_with(base), "{}", call.wire.url);
+        let signed = serialized_outbound_request(
+            Authenticated {
+                headers: call.wire.headers,
+                signer: call.signer,
+            },
+            &call.wire.url,
+            raw_leaf_body(&call.wire.body).unwrap(),
+            None,
+        )
+        .unwrap();
+        let authorization = signed.headers()["authorization"].to_str().unwrap();
+        assert!(
+            authorization.contains(&format!("/{signing_region}/bedrock/aws4_request")),
             "{authorization}"
         );
     }

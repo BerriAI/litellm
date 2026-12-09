@@ -78,8 +78,14 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
         "black_forest_labs.image_generation.transformation.BlackForestLabsImageGenerationConfig": BuilderInputs(
             call={"model": "flux-pro-1.1"}
         ),
+        "elevenlabs.realtime.transformation.ElevenLabsRealtimeConfig": BuilderInputs(
+            call={"model": "scribe_v2_realtime"}
+        ),
         "elevenlabs.text_to_speech.transformation.ElevenLabsTextToSpeechConfig": BuilderInputs(
             call={"litellm_params": {ElevenLabsTextToSpeechConfig.ELEVENLABS_VOICE_ID_KEY: "voice-id"}}
+        ),
+        "litellm_proxy.search.transformation.LiteLLMProxySearchConfig": BuilderInputs(
+            call={"optional_params": {"search_tool_name": "web-search"}}
         ),
         "meta.realtime.transformation.MetaRealtimeConfig": BuilderInputs(call={"model": MUSE_MODEL}),
         "openai.evals.transformation.OpenAIEvalsConfig": BuilderInputs(call={"endpoint": "evals"}),

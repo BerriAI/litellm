@@ -230,6 +230,7 @@ migrationJob:
   # schema thrashing seen during rolling deploys). To opt back into the v1
   # resolver, append `- name: USE_V2_MIGRATION_RESOLVER` / `value: "false"`.
   extraEnv: []
+  extraEnvMap: {}
 
 # Master key used by the proxy to mint and verify virtual keys. Reference an
 # existing Secret through `secretName` / `secretKey`, or set `generate: true`
@@ -364,6 +365,7 @@ gateway:
   # launcher and by the proxy's --num_workers default. Default is 1.
   numWorkers: 1
   extraEnv: [] # Add extra environment variables to the gateway
+  extraEnvMap: {}
   envConfigMaps: [] # Add extra environment variables to the gateway from config maps
   envSecrets: [] # Add extra environment variables to the gateway from secrets
   # Additional volumes on the gateway Deployment (e.g. a ConfigMap holding
@@ -639,6 +641,7 @@ backend:
   logLevel: INFO
   gatewayUrl: ""
   extraEnv: []
+  extraEnvMap: {}
   envConfigMaps: []
   envSecrets: []
   # Additional volumes on the backend Deployment.
@@ -681,6 +684,19 @@ backend:
     targetCPUUtilizationPercentage: 70
     # Optional autoscaling/v2 scaling behavior; same shape as gateway.hpa.behavior.
     behavior: {}
+  # Same shape as gateway.keda, without `prometheus` since the request and token
+  # counters are gateway metrics. Mutually exclusive with backend.hpa.enabled.
+  keda:
+    enabled: false
+    minReplicaCount: 1
+    maxReplicaCount: 4
+    pollingInterval: 30
+    cooldownPeriod: 300
+    scaledObject:
+      annotations: {}
+    advanced: {}
+    fallback: {}
+    triggers: []
   # Same shape as gateway.pdb.
   pdb:
     enabled: false
@@ -709,6 +725,7 @@ ui:
   enabled: true
   logLevel: INFO
   extraEnv: []
+  extraEnvMap: {}
   envConfigMaps: []
   envSecrets: []
   # Additional volumes on the ui Deployment.
@@ -754,6 +771,19 @@ ui:
     targetCPUUtilizationPercentage: 80
     # Optional autoscaling/v2 scaling behavior; same shape as gateway.hpa.behavior.
     behavior: {}
+  # Same shape as gateway.keda, without `prometheus` since the request and token
+  # counters are gateway metrics. Mutually exclusive with ui.hpa.enabled.
+  keda:
+    enabled: false
+    minReplicaCount: 1
+    maxReplicaCount: 3
+    pollingInterval: 30
+    cooldownPeriod: 300
+    scaledObject:
+      annotations: {}
+    advanced: {}
+    fallback: {}
+    triggers: []
   # Same shape as gateway.pdb.
   pdb:
     enabled: false
