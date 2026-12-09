@@ -1,11 +1,22 @@
 import asyncio
 import os
+import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from litellm.chat.models import ChatDraft, ChatPatch, Message, StoredTurn, TextPart, TurnRequest, TurnReservation
+from litellm.chat.models import (
+    ChatDraft,
+    ChatPatch,
+    ChatSummary,
+    Message,
+    StoredTurn,
+    TextPart,
+    TurnRequest,
+    TurnReservation,
+)
 from litellm.chat.stores import ChatNotFound, ChatStore, InMemoryChatStore, SQLiteChatStore, TurnConflict
 
 
@@ -67,6 +78,22 @@ class TestSQLiteStore(ChatStoreConformance):
     @pytest.fixture
     def store(self, tmp_path: Path) -> ChatStore:
         return SQLiteChatStore(tmp_path / "chats.db")
+
+    async def test_listing_does_not_deserialize_the_transcript(self, tmp_path: Path) -> None:
+        path = tmp_path / "chats.db"
+        store = SQLiteChatStore(path)
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        await store.update_chat("owner", chat.id, ChatPatch(title="Renamed", pinned=True, archived=True))
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute(
+                "UPDATE litellm_chats SET state = json_set(state, '$.chat.messages', 'invalid transcript')"
+            )
+
+        page = await store.list_chats("owner")
+
+        assert page.items == (
+            ChatSummary(id=chat.id, title="Renamed", default_model="default", pinned=True, archived=True),
+        )
 
     async def test_reservation_survives_a_new_instance(self, tmp_path: Path) -> None:
         path = tmp_path / "durable.db"

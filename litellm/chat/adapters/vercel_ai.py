@@ -250,7 +250,7 @@ def create_chat_router(
     from fastapi import APIRouter, Depends, HTTPException, Query
     from fastapi.responses import Response, StreamingResponse
 
-    router: Final = APIRouter()
+    router: Final = APIRouter(strict_content_type=True)
     owner_dependency: Final = Depends(_checked_principal(principal))  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
 
     async def create(body: _NewChat, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:

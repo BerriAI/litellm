@@ -116,17 +116,27 @@ def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, ve
     assert client.get("/conversations").json()["items"] == []
 
 
-def _client(chat, authorize_model, *, max_message_chars=32_768) -> TestClient:
+def _client(chat, authorize_model, *, max_message_chars=32_768, strict_content_type=True) -> TestClient:
     async def principal() -> str:
         return "owner"
 
-    app = FastAPI()
+    app = FastAPI(strict_content_type=strict_content_type)
     app.include_router(
         create_chat_router(
             chat=chat, principal=principal, authorize_model=authorize_model, max_message_chars=max_message_chars
         )
     )
     return TestClient(app)
+
+
+def test_chat_router_requires_json_content_type_on_a_permissive_host() -> None:
+    authorize = AsyncMock(return_value=None)
+    chat = Chat(default_model="default", store=InMemoryChatStore())
+    with _client(chat, authorize, strict_content_type=False) as client:
+        response = client.post("/conversations", content=b"{}")
+        assert response.status_code == 422, response.text
+        authorize.assert_not_awaited()
+        assert client.post("/conversations", json={}).status_code == 201
 
 
 @pytest.mark.parametrize("decision", [False, True, {"allowed": True}])

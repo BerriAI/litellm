@@ -63,7 +63,7 @@ class _Store:
     async def _read(self, owner: str, chat_id: str) -> _State | None:
         raise NotImplementedError
 
-    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[_State, ...]:
+    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
         raise NotImplementedError
 
     async def create_chat(self, owner: str, draft: ChatDraft) -> ChatRecord:
@@ -78,18 +78,9 @@ class _Store:
     async def list_chats(self, owner: str, *, cursor: str | None = None, limit: int = 50) -> ChatPage:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
-        states: Final = await self._list(owner, cursor or "", limit + 1)
-        items: Final = tuple(
-            ChatSummary(
-                id=chat.id,
-                title=chat.title,
-                default_model=chat.default_model,
-                pinned=chat.pinned,
-                archived=chat.archived,
-            )
-            for chat in (state.chat for state in states[:limit])
-        )
-        return ChatPage(items=items, next_cursor=items[-1].id if len(states) > limit else None)
+        summaries: Final = await self._list(owner, cursor or "", limit + 1)
+        items: Final = summaries[:limit]
+        return ChatPage(items=items, next_cursor=items[-1].id if len(summaries) > limit else None)
 
     async def update_chat(self, owner: str, chat_id: str, patch: ChatPatch) -> ChatRecord:
         def update(state: _State | None) -> _State:
@@ -164,10 +155,19 @@ class InMemoryChatStore(_Store):
     async def _read(self, owner: str, chat_id: str) -> _State | None:
         return self._states.get((owner, chat_id))
 
-    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[_State, ...]:
+    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
         owned: Final = (key for key in self._states if key[0] == owner)
         keys: Final = sorted(key for key in owned if key[1] > cursor)
-        return tuple(self._states[key] for key in keys[:limit])
+        return tuple(
+            ChatSummary(
+                id=chat.id,
+                title=chat.title,
+                default_model=chat.default_model,
+                pinned=chat.pinned,
+                archived=chat.archived,
+            )
+            for chat in (self._states[key].chat for key in keys[:limit])
+        )
 
 
 class SQLiteChatStore(_Store):
@@ -222,17 +222,30 @@ class SQLiteChatStore(_Store):
 
         return await asyncio.to_thread(read)
 
-    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[_State, ...]:
-        def read() -> tuple[_State, ...]:
+    async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
+        def read() -> tuple[ChatSummary, ...]:
             with closing(self._connect()) as connection:
                 self._initialize(connection)
                 rows: Final = connection.execute(
-                    "SELECT state FROM litellm_chats WHERE owner = ? AND id > ? ORDER BY id LIMIT ?",
+                    "SELECT json_object("
+                    "'id', id, 'title', json_extract(state, '$.chat.title'), "
+                    "'default_model', json_extract(state, '$.chat.default_model'), "
+                    "'pinned', json_extract(state, '$.chat.pinned'), "
+                    "'archived', json_extract(state, '$.chat.archived')) "
+                    "FROM litellm_chats WHERE owner = ? AND id > ? ORDER BY id LIMIT ?",
                     (owner, cursor, limit),
                 ).fetchall()
-                return tuple(map(_state_from_row, rows))
+                return tuple(map(_summary_from_row, rows))
 
         return await asyncio.to_thread(read)
+
+
+def _summary_from_row(row: object) -> ChatSummary:
+    match row:
+        case (str(payload),):
+            return ChatSummary.model_validate_json(payload)
+        case _:
+            raise TypeError("Expected a SQLite chat summary")
 
 
 def _state_from_row(row: object) -> _State:
