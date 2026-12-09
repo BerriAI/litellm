@@ -20,6 +20,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
 from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
 from litellm.litellm_core_utils.batch_utils import (
@@ -1495,6 +1496,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             return
 
         if defers_batch_cost(kwargs, response_obj):
+            return
+        if _metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) is not None:
+            verbose_proxy_logger.debug("Batch cost is already recorded, so this retrieve charges no model budget")
             return
 
         job: Final = job_to_charge_once(kwargs=kwargs, response_obj=response_obj, response_cost=response_cost)
