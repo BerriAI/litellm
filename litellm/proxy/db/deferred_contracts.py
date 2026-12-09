@@ -19,10 +19,10 @@ from __future__ import annotations
 import os
 import time
 from datetime import timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
@@ -36,8 +36,6 @@ from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
-    from prisma import Prisma
-
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
 
@@ -57,6 +55,10 @@ SELECT
 FROM "LiteLLM_ProxyWorkerHeartbeat"
 WHERE last_heartbeat_at > NOW() - make_interval(secs => $3::int)
 """
+
+
+class _QueryRaw(Protocol):
+    async def __call__(self, query: LiteralString, *args: object) -> object: ...
 
 
 class _Census(TypedDict):
@@ -154,7 +156,7 @@ class DeferredContracts:
         """Apply the first pending step if the census allows it. One step per tick keeps each lock short."""
         db: Final = prisma_client.db
         primary: Final = db.writer if isinstance(db, RoutingPrismaWrapper) else db
-        if not await _settled(primary, ", ".join(sorted(self._pending))):
+        if not await _settled(primary.query_raw, ", ".join(sorted(self._pending))):
             return False
         async with primary.tx(timeout=CONTRACT_TRANSACTION_TIMEOUT) as transaction:
             lock: Final = _LOCK_ROWS.validate_python(
@@ -174,10 +176,10 @@ class DeferredContracts:
         return False
 
 
-async def _settled(db: Prisma | PrismaTransaction, waiting_steps: str) -> bool:
+async def _settled(query_raw: _QueryRaw, waiting_steps: str) -> bool:
     quiet: Final = quiet_seconds()
     census: Final = _CENSUS_ROWS.validate_python(
-        await db.query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+        await query_raw(CENSUS_SQL, SHIPPED_MIGRATION_NUMBER, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
     )[0]
     if census["other_workers"] == 0 and census["unsettled_workers"] == 0 and census["same_workers"] > 0:
         return True
@@ -195,7 +197,7 @@ async def _settled(db: Prisma | PrismaTransaction, waiting_steps: str) -> bool:
 
 
 async def _apply_if_settled(transaction: PrismaTransaction, step: ContractStep) -> bool:
-    if not await _settled(transaction, step.name):
+    if not await _settled(transaction.query_raw, step.name):
         return False
     started: Final = time.perf_counter()
     async with db_span("apply_contract_step", None):
