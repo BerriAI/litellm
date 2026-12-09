@@ -4294,8 +4294,13 @@ def test_list_files_reports_an_unexpected_file_store_error_as_a_500(
     assert response.json()["error"]["message"] == "managed file table is unreachable"
 
 
+@pytest.mark.parametrize(
+    "general_settings, expected_status",
+    [({}, 403), ({"apply_key_models_to_model_less_routes": False}, 200)],
+    ids=["default", "apply_key_models_to_model_less_routes false"],
+)
 def test_list_files_restricted_team_does_not_leak_global_openai_credentials(
-    mocker: MockerFixture, monkeypatch
+    mocker: MockerFixture, monkeypatch, general_settings, expected_status
 ):
     """
     A team whose allowlist only grants anthropic must NOT resolve a global
@@ -4325,6 +4330,7 @@ def test_list_files_restricted_team_does_not_leak_global_openai_credentials(
     )
 
     proxy_logging_obj = setup_proxy_logging_object(monkeypatch, router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
@@ -4356,7 +4362,7 @@ def test_list_files_restricted_team_does_not_leak_global_openai_credentials(
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == expected_status, response.text
     assert captured_kwargs.get("api_key") != "global-openai-key"
 
 
@@ -4870,7 +4876,7 @@ def _team_openai_plus_global_anthropic_router() -> Router:
 
 
 def _list_files_captured_kwargs(
-    mocker: MockerFixture, monkeypatch, router: Router, key_models: list
+    mocker: MockerFixture, monkeypatch, router: Router, key_models: list, expected_status: int = 200
 ) -> dict:
     import litellm.proxy.proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -4911,12 +4917,17 @@ def _list_files_captured_kwargs(
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == expected_status, response.text
     return captured_kwargs
 
 
+@pytest.mark.parametrize(
+    "general_settings, expected_status",
+    [({}, 403), ({"apply_key_models_to_model_less_routes": False}, 200)],
+    ids=["default", "apply_key_models_to_model_less_routes false"],
+)
 def test_list_files_key_restricted_to_other_provider_does_not_leak_team_openai_credentials(
-    mocker: MockerFixture, monkeypatch
+    mocker: MockerFixture, monkeypatch, general_settings, expected_status
 ):
     """
     Regression: a key restricted to an anthropic model on a team that also has
@@ -4924,8 +4935,9 @@ def test_list_files_key_restricted_to_other_provider_does_not_leak_team_openai_c
     provider-only openai files call; key-level model restrictions apply to
     credential resolution, not just completions.
     """
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
     captured_kwargs = _list_files_captured_kwargs(
-        mocker, monkeypatch, _team_openai_plus_global_anthropic_router(), ["claude-opus-4-6"]
+        mocker, monkeypatch, _team_openai_plus_global_anthropic_router(), ["claude-opus-4-6"], expected_status
     )
     assert captured_kwargs.get("api_key") != "team-openai-key"
 

@@ -9,6 +9,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
+from functools import reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1176,6 +1178,288 @@ def explicit_request_credentials(data: Mapping[str, object]) -> Mapping[str, str
     return MappingProxyType({"api_key": api_key, "api_base": api_base})
 
 
+_KEY_MODELS: Final = TypeAdapter(tuple[str, ...])
+
+
+def _environment_provider(custom_llm_provider: str) -> str:
+    from litellm.types.utils import OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS, LlmProviders
+
+    return (
+        LlmProviders.OPENAI.value
+        if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS
+        else custom_llm_provider
+    )
+
+
+async def _model_lists_reach_no_provider_deployment(
+    llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth", custom_llm_provider: str
+) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+    from litellm.proxy._types import LiteLLM_TeamTable, SpecialModelNames
+    from litellm.proxy.auth.auth_checks import (
+        get_authorized_resources_from_key_access_groups,
+        get_models_from_access_groups,
+        get_team_object,
+        model_matches_any_wildcard_pattern_in_list,
+        team_model_aliases_for_auth_check,
+    )
+    from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map
+
+    model_lists: Final = user_api_key_dict.model_dump(include={"models", "team_models"})
+    key_models: Final = _KEY_MODELS.validate_python(model_lists["models"])
+    team_models: Final = _KEY_MODELS.validate_python(model_lists["team_models"])
+    key_models_without_all_team_models: Final = (
+        () if key_models == (SpecialModelNames.all_team_models.value,) else key_models
+    )
+    if not key_models_without_all_team_models and not team_models:
+        return False
+    environment_provider: Final = _environment_provider(custom_llm_provider)
+    registry: Final = llm_router.registry()
+    provider_deployments: Final = tuple(
+        deployment
+        for deployment in map(registry.deployment, registry.names(kind="ids"))
+        if deployment is not None
+        and (deployment.litellm_params.custom_llm_provider or inferred_provider(deployment.litellm_params.model))
+        == environment_provider
+    )
+    provider_ids: Final = frozenset(deployment.model_info.id for deployment in provider_deployments)
+    provider_names: Final = frozenset(
+        chain.from_iterable(
+            (deployment.model_name, deployment.litellm_params.model) for deployment in provider_deployments
+        )
+    )
+    access_groups: Final = registry.access_groups()
+    team_aliases: Final = team_model_aliases_for_auth_check(user_api_key_dict) or MappingProxyType({})
+    rewrites: Final = tuple(
+        map(
+            alias_map,
+            CallerAliases(
+                user_api_key_dict.team_model_aliases,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # untyped token alias map
+                user_api_key_dict.aliases,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # untyped token alias map
+            ).rewrite,
+        )
+    )
+
+    def covers(pattern: str, name: str) -> bool:
+        return name == pattern or any(
+            model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=[allowed])
+            for model, allowed in ((name, pattern), (pattern, name))
+        )
+
+    def may_reach(entry: str) -> bool:
+        if entry == SpecialModelNames.no_default_models.value:
+            return False
+        routes: Final = frozenset(
+            registry.names(
+                reduce(lambda name, aliases: aliases.get(name, name), rewrites, entry),
+                kind="route_candidates",
+                team_id=user_api_key_dict.team_id,
+            )
+        )
+        group: Final = access_groups.get(entry)
+        if not routes and group is None and "*" not in entry:
+            return True
+        return (
+            not routes.isdisjoint(provider_ids)
+            or (group is not None and not provider_names.isdisjoint(group))
+            or (
+                "*" in entry
+                and (
+                    any(covers(entry, name) for name in provider_names)
+                    or model_matches_any_wildcard_pattern_in_list(
+                        model=f"{environment_provider}/_", allowed_model_list=[entry]
+                    )
+                )
+            )
+        )
+
+    async def group_models_reach(group_ids: Sequence[str]) -> bool:
+        if not group_ids:
+            return False
+        from litellm.proxy import proxy_server
+
+        resolved: Final = tuple(
+            await get_models_from_access_groups(
+                access_group_ids=list(group_ids),
+                prisma_client=proxy_server.prisma_client,
+                user_api_key_cache=proxy_server.user_api_key_cache,
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+        )
+        return any(map(may_reach, resolved))
+
+    if key_models_without_all_team_models and not any(
+        map(may_reach, (*key_models_without_all_team_models, *team_aliases))
+    ):
+        key_group_ids: Final = tuple(user_api_key_dict.access_group_ids or ())
+        if not await group_models_reach(key_group_ids):
+            return True
+
+    async def load_team_obj() -> LiteLLM_TeamTable | None:
+        if not user_api_key_dict.team_id:
+            return None
+        from litellm.proxy import proxy_server
+
+        try:
+            return await get_team_object(
+                team_id=user_api_key_dict.team_id,
+                prisma_client=proxy_server.prisma_client,
+                user_api_key_cache=proxy_server.user_api_key_cache,
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+        except Exception:  # noqa: BLE001  # missing team record falls back to direct team_models
+            return None
+
+    async def team_or_key_override_reaches() -> bool:
+        team_obj: Final = await load_team_obj()
+        team_group_ids: Final = tuple(team_obj.access_group_ids or ()) if team_obj is not None else ()
+        if await group_models_reach(team_group_ids):
+            return True
+        authorized_key_group_models: Final = tuple(
+            await get_authorized_resources_from_key_access_groups(
+                valid_token=user_api_key_dict,
+                team_object=team_obj,
+                resource_field="access_model_names",
+            )
+        )
+        return any(map(may_reach, authorized_key_group_models))
+
+    return bool(
+        team_models
+        and not any(map(may_reach, (*team_models, *team_aliases)))
+        and not await team_or_key_override_reaches()
+    )
+
+
+_COMMON_REQUEST_SECRET_FIELDS: Final = frozenset({"api_key"})
+
+_AWS_REQUEST_SECRET_FIELDS: Final = frozenset(
+    {
+        "aws_secret_access_key",
+        "aws_session_token",
+        "aws_web_identity_token",
+        "s3_secret_access_key",
+    }
+)
+_AZURE_REQUEST_SECRET_FIELDS: Final = frozenset({"azure_ad_token", "azure_password", "client_secret"})
+_VERTEX_REQUEST_SECRET_FIELDS: Final = frozenset({"vertex_credentials", "vertex_ai_credentials"})
+
+_PROVIDER_REQUEST_SECRET_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "anthropic": frozenset({"anthropic_identity_token"}),
+        "azure": _AZURE_REQUEST_SECRET_FIELDS,
+        "azure_ai": _AZURE_REQUEST_SECRET_FIELDS,
+        "bedrock": _AWS_REQUEST_SECRET_FIELDS,
+        "gemini": _VERTEX_REQUEST_SECRET_FIELDS,
+        "github_copilot": frozenset({"github_copilot_app_private_key"}),
+        "s3": _AWS_REQUEST_SECRET_FIELDS,
+        "s3_v2": _AWS_REQUEST_SECRET_FIELDS,
+        "s3_vectors": _AWS_REQUEST_SECRET_FIELDS,
+        "vertex_ai": _VERTEX_REQUEST_SECRET_FIELDS,
+        "vertex_ai_beta": _VERTEX_REQUEST_SECRET_FIELDS,
+    }
+)
+
+_AWS_CONFIGURED_CREDENTIAL_FIELDS: Final = frozenset(
+    {
+        "aws_access_key_id",
+        "aws_batch_role_arn",
+        "aws_profile_name",
+        "aws_role_name",
+        "s3_access_key_id",
+    }
+)
+
+_PROVIDER_CONFIGURED_CREDENTIAL_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "anthropic": frozenset(
+            {
+                "anthropic_federation_rule_id",
+                "anthropic_identity_token_file",
+                "anthropic_issuer_signing_key_ref",
+                "anthropic_keycloak_client_secret_ref",
+                "anthropic_organization_id",
+            }
+        ),
+        "bedrock": _AWS_CONFIGURED_CREDENTIAL_FIELDS,
+        "github_copilot": frozenset({"github_copilot_app_private_key_ref"}),
+        "openai": frozenset(
+            {
+                "openai_identity_provider_id",
+                "openai_identity_token_file",
+                "openai_service_account_id",
+            }
+        ),
+        "s3": _AWS_CONFIGURED_CREDENTIAL_FIELDS,
+        "s3_v2": _AWS_CONFIGURED_CREDENTIAL_FIELDS,
+        "s3_vectors": _AWS_CONFIGURED_CREDENTIAL_FIELDS,
+    }
+)
+
+
+def _request_secret_fields(custom_llm_provider: str) -> frozenset[str]:
+    return _COMMON_REQUEST_SECRET_FIELDS | _PROVIDER_REQUEST_SECRET_FIELDS.get(
+        _environment_provider(custom_llm_provider), frozenset()
+    )
+
+
+def _has_non_empty_field(params: Mapping[str, object], fields: frozenset[str]) -> bool:
+    return any(bool(value.strip()) if isinstance(value, str) else bool(value) for value in map(params.get, fields))
+
+
+def carries_credential_field(params: Mapping[str, object], custom_llm_provider: str) -> bool:
+    fields: Final = _request_secret_fields(custom_llm_provider) | _PROVIDER_CONFIGURED_CREDENTIAL_FIELDS.get(
+        _environment_provider(custom_llm_provider), frozenset()
+    )
+    return _has_non_empty_field(params, fields)
+
+
+def _named_credential_carries_credential_field(data: Mapping[str, object], custom_llm_provider: str) -> bool:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    named: Final = data.get("litellm_credential_name")
+    return isinstance(named, str) and carries_credential_field(
+        CredentialAccessor.get_credential_values(named), custom_llm_provider
+    )
+
+
+async def raise_if_provider_access_denied(
+    data: Mapping[str, object],
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped settings
+    )
+
+    if general_settings.get("apply_key_models_to_model_less_routes", True) is False or llm_router is None:  # pyright: ignore[reportUnknownMemberType]  # untyped settings
+        return
+    has_request_credentials: Final = _has_non_empty_field(
+        data, _request_secret_fields(custom_llm_provider)
+    ) or _named_credential_carries_credential_field(data, custom_llm_provider)
+    if has_request_credentials or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    from fastapi import HTTPException
+
+    try:
+        refused: Final = await _model_lists_reach_no_provider_deployment(
+            llm_router, user_api_key_dict, custom_llm_provider
+        )
+    except Exception:  # noqa: BLE001  # a check that cannot decide keeps the environment fallback
+        verbose_proxy_logger.debug("provider deployment access check could not decide", exc_info=True)
+        return
+    if refused:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": f"No {custom_llm_provider} deployment is authorized for your key or team, and no credentials "
+                "were supplied with the request."
+            },
+        )
+
+
 async def apply_team_provider_credentials(
     data: dict,  # mutable-ok: credentials are merged into the request payload in place, same contract as prepare_data_with_credentials
     llm_router: Optional["Router"],
@@ -1183,6 +1467,7 @@ async def apply_team_provider_credentials(
     custom_llm_provider: str,
     *,
     keep_request_buckets: bool = False,
+    files_settings: Mapping[str, object] = MappingProxyType({}),
 ) -> None:
     """
     Resolve credentials for a provider-only request (no model pinned) via
@@ -1195,6 +1480,15 @@ async def apply_team_provider_credentials(
     """
     credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
     if credentials is None:
+        if not carries_credential_field(
+            files_settings, custom_llm_provider
+        ) and not _named_credential_carries_credential_field(files_settings, custom_llm_provider):
+            await raise_if_provider_access_denied(
+                data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
+                llm_router,
+                user_api_key_dict,
+                custom_llm_provider,
+            )
         return
     prepare_data_with_credentials(
         data=data,

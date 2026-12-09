@@ -3801,3 +3801,84 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+from litellm.proxy._types import UserAPIKeyAuth
+
+
+_MODEL_LESS_ROUTER_MODELS: Final = (
+    {"model_name": "claude-shared", "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "a-key"}},
+    {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "o-key"}},
+)
+_CLAUDE_KEY: Final = UserAPIKeyAuth(api_key="k", user_id="u", models=["claude-shared"])
+_GPT_KEY: Final = UserAPIKeyAuth(api_key="k", user_id="u", models=["gpt-4o"])
+
+
+@pytest.mark.parametrize(
+    "route_type, data, caller, general_settings, refused",
+    [
+        ("avideo_list", {}, _CLAUDE_KEY, {}, True),
+        ("avideo_list", {}, _GPT_KEY, {}, False),
+        ("avideo_list", {}, None, {}, False),
+        ("avideo_list", {}, _CLAUDE_KEY, {"apply_key_models_to_model_less_routes": False}, False),
+        ("alist_skills", {}, _GPT_KEY, {}, True),
+        ("alist_skills", {}, _CLAUDE_KEY, {}, False),
+        ("avector_store_file_list", {"vector_store_id": "vs_1"}, _CLAUDE_KEY, {}, True),
+        (
+            "avector_store_file_list",
+            {"vector_store_id": "vs_1", "custom_llm_provider": "litellm_proxy"},
+            _CLAUDE_KEY,
+            {},
+            False,
+        ),
+        ("alist_containers", {}, _CLAUDE_KEY, {}, True),
+        ("alist_containers", {"model": "claude-shared"}, _CLAUDE_KEY, {}, True),
+        ("alist_containers", {"model": "claude-shared", "api_base": "https://api.example"}, _CLAUDE_KEY, {}, True),
+        ("alist_containers", {}, _GPT_KEY, {}, False),
+        ("alist_evals", {}, _CLAUDE_KEY, {}, True),
+        ("alist_evals", {"model": "claude-shared"}, _CLAUDE_KEY, {}, True),
+        ("alist_evals", {"model": "unknown-model"}, _CLAUDE_KEY, {}, True),
+        ("alist_evals", {}, _GPT_KEY, {}, False),
+    ],
+    ids=[
+        "videos, key limited to anthropic",
+        "videos, key reaches openai",
+        "videos, no caller token",
+        "videos, apply_key_models_to_model_less_routes false",
+        "skills default to anthropic, key limited to openai",
+        "skills, key reaches anthropic",
+        "vector store files, key limited to anthropic",
+        "vector store files on litellm_proxy",
+        "containers, key limited to anthropic",
+        "containers, unrelated model still refused",
+        "containers, unrelated model with api_base still refused",
+        "containers, key reaches openai",
+        "evals, key limited to anthropic",
+        "evals, registered unrelated model still refused before credential merge",
+        "evals, unresolved model still refused",
+        "evals, key reaches openai",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_model_less_route_follows_the_key_model_list_for_the_environment_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    data: dict[str, object],
+    caller: UserAPIKeyAuth | None,
+    general_settings: dict[str, object],
+    refused: bool,
+) -> None:
+    import litellm
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    router: Final = litellm.Router(model_list=[dict(model) for model in _MODEL_LESS_ROUTER_MODELS])
+    served: Final = MagicMock(return_value="served")
+    monkeypatch.setattr(litellm, route_type, served, raising=False)
+    monkeypatch.setattr(router, route_type, served, raising=False)
+
+    if refused:
+        with pytest.raises(HTTPException) as raised:
+            await route_request(dict(data), router, None, route_type, caller)
+        assert raised.value.status_code == 403
+        served.assert_not_called()
+        return
+    assert await route_request(dict(data), router, None, route_type, caller) == "served"

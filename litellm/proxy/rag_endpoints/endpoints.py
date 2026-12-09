@@ -51,12 +51,14 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     ManagedResourceAccessChecker,
     TeamProviderDeployment,
     authorize_managed_resource_id,
+    carries_credential_field,
     detect_content_type_from_filename,
     explicit_request_credentials,
     is_base64_encoded_unified_file_id,
     managed_file_copy_on_deployment,
     model_less_team_deployment,
     provider_file_id_from_managed_id,
+    raise_if_provider_access_denied,
     team_deployment_as_the_caller_reaches_it,
 )
 from litellm.proxy.rag_endpoints.upload_security import (
@@ -921,11 +923,12 @@ async def rag_ingest(
         managed_store: Final = (
             resolved_stores.get(requested_vector_store_id) if isinstance(requested_vector_store_id, str) else None
         )
+        store_overrides: Final = _managed_store_overrides(managed_store)
         requested_base: Final = {
             **_caller_vector_store_options(
                 require_attributes(request_vector_store_mapping, _VectorStoreOptions, "items"), managed_store
             ),
-            **_managed_store_overrides(managed_store),
+            **store_overrides,
         }
         vertex_target_checked: Final = _vertex_target_is_checked(
             requested_base, user_api_key_dict, general_settings_view()
@@ -952,6 +955,11 @@ async def rag_ingest(
             **forwarded_credentials,
             **base,
         }
+        store_provider: Final = merged_vector_store_config.get("custom_llm_provider") or "openai"
+        if isinstance(store_provider, str) and not carries_credential_field(store_overrides, store_provider):
+            await raise_if_provider_access_denied(
+                merged_vector_store_config, llm_router, user_api_key_dict, store_provider
+            )
         merged_ingest_options: Final = {
             **ingest_options,
             "vector_store": merged_vector_store_config,

@@ -614,14 +614,15 @@ async def route_create_file(
         return await _with_recorded_owner(
             loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
         )
+    llm_provider_config: Final = get_files_provider_config(custom_llm_provider=custom_llm_provider)
     await apply_team_provider_credentials(
         data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
         llm_router=llm_router,
         user_api_key_dict=user_api_key_dict,
         custom_llm_provider=custom_llm_provider,
         keep_request_buckets=True,
+        files_settings=llm_provider_config or {},  # pyright: ignore[reportUnknownArgumentType]  # files_settings entries are untyped
     )
-    llm_provider_config: Final = get_files_provider_config(custom_llm_provider=custom_llm_provider)
     if llm_provider_config is not None:
         _create_file_request.update(llm_provider_config)
     _create_file_request.pop("custom_llm_provider", None)

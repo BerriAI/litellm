@@ -3909,3 +3909,84 @@ async def test_cancel__executed_batch_rejects_key_without_model_grant(cancel_har
     factory.assert_not_called()
     runner.cancel.assert_not_called()
     cancel_harness.router_acancel.assert_not_called()
+
+
+_MODEL_LESS_BATCH_BODY: Final = {
+    "input_file_id": "file_1",
+    "endpoint": "/v1/chat/completions",
+    "completion_window": "24h",
+}
+
+
+@pytest.mark.parametrize(
+    "key_models, method, url, general_settings, expected_status",
+    [
+        (["gpt-4o"], "POST", "/anthropic/v1/batches", {}, 403),
+        (["gpt-4o"], "GET", "/anthropic/v1/batches/batch_1", {}, 403),
+        (["claude-shared"], "GET", "/v1/batches", {}, 403),
+        (["claude-shared"], "POST", "/v1/batches/batch_1/cancel", {}, 403),
+        (["claude-shared"], "GET", "/hosted_vllm/v1/batches", {}, 403),
+        (["gpt-4o"], "GET", "/v1/batches", {}, 200),
+        (["claude-shared"], "GET", "/v1/batches", {"apply_key_models_to_model_less_routes": False}, 200),
+    ],
+    ids=[
+        "anthropic create, key limited to openai",
+        "anthropic retrieve, key limited to openai",
+        "openai list, key limited to anthropic",
+        "openai cancel, key limited to anthropic",
+        "hosted_vllm list reads the openai environment key",
+        "openai list, key reaches openai",
+        "apply_key_models_to_model_less_routes false",
+    ],
+)
+def test_a_model_less_batch_request_follows_the_key_model_list_for_the_environment_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    key_models: list[str],
+    method: str,
+    url: str,
+    general_settings: dict[str, object],
+    expected_status: int,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from litellm.caching.caching import DualCache
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "openai-key"}},
+            {
+                "model_name": "claude-shared",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "shared-anthropic-key"},
+            },
+        ]
+    )
+    logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    logging_obj._add_proxy_hooks(router)
+    for provider in ("OPENAI", "ANTHROPIC"):
+        monkeypatch.setenv(f"{provider}_API_KEY", f"environment-{provider.lower()}-key")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://openai.test/v1")
+    monkeypatch.setenv("ANTHROPIC_API_BASE", "https://anthropic.test")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", logging_obj)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides,
+        proxy_server.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="test-key", user_id="test-user", models=key_models),
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        batch_route: Final = upstream.route(path__regex=r"/batches").mock(
+            return_value=httpx.Response(200, json={"object": "list", "data": [], "has_more": False})
+        )
+        upstream.route().mock(return_value=httpx.Response(404, json={"error": "not found"}))
+        response: Final = TestClient(proxy_server.app).request(
+            method,
+            url,
+            json=_MODEL_LESS_BATCH_BODY if method == "POST" and url.endswith("batches") else None,
+        )
+
+    assert (response.status_code, bool(batch_route.calls)) == (expected_status, expected_status == 200), response.text
