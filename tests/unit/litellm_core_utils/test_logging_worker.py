@@ -4,8 +4,10 @@ Tests for the LoggingWorker class to ensure graceful shutdown handling.
 
 import asyncio
 import contextvars
+import gc
 import io
 import logging
+import weakref
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -1162,6 +1164,29 @@ async def test_shutdown_that_discards_pending_work_drops_a_retry_still_waiting()
     await worker.stop(discard_pending=True)
     await asyncio.sleep(worker.timeout * 3)
     assert (callback.started, worker.pending_count) == (1, 0)
+
+
+def test_retry_left_waiting_on_a_closed_event_loop_is_released_when_the_worker_moves_loops() -> None:
+    worker: Final = LoggingWorker(timeout=0.05)
+    callbacks: Final = [_SlowAttempts(slow=1)]
+    released: Final = weakref.ref(callbacks[0])
+
+    async def time_out_on_first_loop() -> None:
+        worker.start()
+        worker.enqueue(retry_on_timeout(callbacks[0].attempt(), callbacks[0].attempt))
+        assert worker._queue is not None
+        await asyncio.wait_for(callbacks[0].started_at_least(1), timeout=5)
+        await asyncio.wait_for(worker._queue.join(), timeout=5)
+
+    async def move_to_second_loop() -> None:
+        worker.start()
+        await worker.stop(discard_pending=False)
+
+    asyncio.run(time_out_on_first_loop())
+    callbacks.clear()
+    asyncio.run(move_to_second_loop())
+    gc.collect()
+    assert released() is None
 
 
 @pytest.mark.asyncio

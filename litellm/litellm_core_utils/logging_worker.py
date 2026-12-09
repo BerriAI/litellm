@@ -197,6 +197,7 @@ class LoggingWorker:
             self._overflow_tasks.clear()
             self._timeout_summary_task = None
             self._timeout_burst_count = 0
+            self._drop_waiting_timeout_retries()
             self._queue = new_queue
             self._bound_loop = current_loop
             return
@@ -241,6 +242,11 @@ class LoggingWorker:
         finally:
             # Always release semaphore, even if queue is None
             sem.release()
+
+    def _drop_waiting_timeout_retries(self) -> None:
+        for timer in self._timeout_retry_timers:
+            timer.cancel()
+        self._timeout_retry_timers.clear()
 
     def _retry_timed_out(self, task: LoggingTask) -> None:
         retry: Final = task.get("retry")
@@ -536,9 +542,7 @@ class LoggingWorker:
         self._emit_timeout_summary()
 
         if discard_pending:
-            for timer in self._timeout_retry_timers:
-                timer.cancel()
-            self._timeout_retry_timers.clear()
+            self._drop_waiting_timeout_retries()
             rejected: Final = tuple(self._pending_enqueues.values())
             self._pending_enqueues.clear()
             for task in rejected:
