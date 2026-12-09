@@ -47,7 +47,7 @@ const markdownComponents: ComponentProps<typeof ReactMarkdown>["components"] = {
   p: ({ children }) => <p className="whitespace-pre-line">{children}</p>,
   ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
   ol: ({ children, start }) => (
-    <ol className="list-decimal space-y-1 pl-5" start={start}>
+    <ol className="list-decimal space-y-1 pl-[2.25em]" start={start}>
       {children}
     </ol>
   ),
