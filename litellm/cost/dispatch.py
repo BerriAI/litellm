@@ -231,7 +231,7 @@ class _PricedCall:
 
 def _caller_priced_cost(
     *,
-    model: str,
+    model: object,
     custom_llm_provider: str | None,
     usage_object: Usage | None,
     prompt_tokens: int,
