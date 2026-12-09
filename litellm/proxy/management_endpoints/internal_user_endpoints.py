@@ -87,8 +87,10 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     customer_key_actor,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
+    resolve_key_allowed_ips,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
@@ -137,6 +139,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     UserSearchWhere,
     UserUpdateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_DIRECTORY_METADATA_KEYS,
 )
@@ -686,6 +689,7 @@ async def new_user(
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+            raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
                 data.guardrails,
                 data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -702,6 +706,10 @@ async def new_user(
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
+        allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
+        effective_allowed_ips: Final = (
+            None if data_json.get("table_name") == "user" else resolve_key_allowed_ips(allowed_ips, actor)
+        )
         # Persist the requested grants as their own row and link it, mirroring key/team creation.
         # generate_key_helper_fn only forwards object_permission_id, so without this the entitlement
         # the caller sent would be dropped on the floor.
@@ -716,9 +724,11 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
+        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
         response: Final = await generate_key_helper_fn(
             request_type="user",
-            **data_json,
+            **key_params,
+            allowed_ips=effective_allowed_ips,
             llm_router=None,
             actor=actor,
             key_writer=None,
@@ -1195,7 +1205,7 @@ async def _check_user_info_v2_access(
     Access rules:
     1. Proxy admins / proxy admin viewers can access any user
     2. User can access their own info
-    3. Team admins can access info of users in their teams
+    3. Team admins can access info of users in their teams, listing only the teams the caller also belongs to
     4. Org admins can access info of users in their organizations
 
     Raises on unexpected DB errors so they surface as 500s, not silent 404s.
@@ -1237,7 +1247,15 @@ async def _check_user_info_v2_access(
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
                     # Check if target user is in this team
                     if team.team_id in (target_user.teams or []):
-                        return target_user
+                        if await _target_in_caller_admin_org(
+                            prisma_client=prisma_client,
+                            caller_user_id=user_api_key_dict.user_id,
+                            target_user_id=target_user_id,
+                        ):
+                            return target_user
+                        return target_user.model_copy(
+                            update={"teams": [team_id for team_id in target_user.teams if team_id in caller_user.teams]}
+                        )
 
     if user_api_key_dict.user_id is not None and await _target_in_caller_admin_org(
         prisma_client=prisma_client,

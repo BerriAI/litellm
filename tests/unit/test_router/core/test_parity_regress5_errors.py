@@ -223,18 +223,26 @@ async def test_a_depth_spent_before_any_hop_reads_the_primary_error(make_core: M
 # --- U11: an order chain ---------------------------------------------------------------------------
 
 
-async def test_every_order_level_failing_raises_the_last_levels_error_with_no_note(
-    make_core: MakeCore, host: EndpointHost
+@pytest.mark.parametrize("debug", [True, False], ids=["debug-on", "debug-off"])
+async def test_every_order_level_failing_attributes_the_error_to_the_last_level(
+    make_core: MakeCore, host: EndpointHost, debug: bool
 ) -> None:
     core: Final = make_core(
         model_list=[deployment("bb", "bb1", order=1), deployment("bb", "bb2", order=2)], num_retries=0
     )
-    show_router_debug(host)
+    host.set_dynamic(expose_router_debug_in_errors=debug)
     host.answer("openai/bb1", rate_limit(message="first"))
     host.answer("openai/bb2", rate_limit(message="second"))
     with pytest.raises(litellm.RateLimitError) as raised:
         await complete(core, "bb")
-    assert str(raised.value) == "litellm.RateLimitError: second"
+    if debug:
+        assert str(raised.value) == (
+            "litellm.RateLimitError: first\n\n"
+            "LiteLLM: model group 'bb' failed with the error above. "
+            "Deployment at order 2 in model group 'bb' also failed: litellm.RateLimitError: second"
+        )
+    else:
+        assert str(raised.value) == "litellm.RateLimitError: second"
     assert getattr(raised.value, "failed_deployment_id", None) == "bb2"
 
 
