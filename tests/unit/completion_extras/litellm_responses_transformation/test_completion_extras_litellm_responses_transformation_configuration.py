@@ -326,7 +326,10 @@ def test_history_trimmed_past_an_inline_change_sends_the_current_settings_at_req
 
 
 def test_an_azure_endpoint_behind_the_openai_provider_rewrites_a_format_change_instead_of_inlining_it() -> None:
-    azure_v1: Final = {"custom_llm_provider": "openai", "api_base": "https://example-resource.openai.azure.com/openai/v1"}
+    azure_v1: Final = {
+        "custom_llm_provider": "openai",
+        "api_base": "https://example-resource.openai.azure.com/openai/v1",
+    }
     plain: Final = {"reasoning_effort": "low", "tools": [_function_tool("get_weather")]}
     structured: Final = {**plain, "response_format": _SCHEMA_FORMAT}
     turn_1: Final = _bridged([_user("one")], plain, litellm_params=azure_v1)
