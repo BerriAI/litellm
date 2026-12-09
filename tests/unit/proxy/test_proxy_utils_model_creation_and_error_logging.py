@@ -351,7 +351,11 @@ async def test_proxy_only_error_log_keeps_the_prompt_out_of_optional_params(
         ("/v1/embeddings", {"input": ""}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/images/generations", {"prompt": "PROMPT-CANARY"}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": 7}, [{"role": "user", "content": "default-message-value"}]),
-        ("/v1/embeddings", {"input": {"text": "PROMPT-CANARY"}}, [{"role": "user", "content": "default-message-value"}]),
+        (
+            "/v1/embeddings",
+            {"input": {"text": "PROMPT-CANARY"}},
+            [{"role": "user", "content": "default-message-value"}],
+        ),
         ("/v1/completions", {"prompt": [15339, 1917]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/embeddings", {"input": [[15339, 1917], [1]]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": ["PROMPT-CANARY", 7]}, [{"role": "user", "content": "default-message-value"}]),
@@ -522,7 +526,11 @@ async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_mes
             {**_SYSTEMONE_REQUEST, "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}}},
         ),
         ("/v1/decisions", "adecisions", {**_DECISION_REQUEST, "metadata": {"turn_off_message_logging": True}}),
-        ("/v1/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}}),
+        (
+            "/v1/systemone",
+            "asystemone",
+            {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}},
+        ),
         ("/v1/responses", "aresponses", {"input": "PROMPT-CANARY", "turn_off_message_logging": True}),
         (
             "/v1/responses",
@@ -3425,23 +3433,29 @@ def test_a_failed_chat_request_counts_the_tools_its_extra_body_sent_instead():
     )
 
 
-def test_a_failed_chat_request_skips_extra_body_tools_its_provider_never_received():
-    def estimated_prompt_tokens(top_level_tools: list[dict[str, object]], provider_tools: list[object]) -> int:
+def test_a_failed_chat_request_counts_extra_body_tools_only_when_its_provider_request_carries_them():
+    big_tools: Final = [CHAT_TOOL] * 40
+
+    def estimated_prompt_tokens(top_level_tools: list[dict[str, object]], provider_request: dict[str, object]) -> int:
         return _failure_prompt_tokens(
             "acompletion",
             ONE_USER_MESSAGE,
             dispatched_tools=top_level_tools,
             requested_tools=[],
-            provider_request={"messages": ONE_USER_MESSAGE, **({"tools": provider_tools} if provider_tools else {})},
-            extra_body={"tools": [CHAT_TOOL] * 40},
+            provider_request={"messages": ONE_USER_MESSAGE, **provider_request},
+            extra_body={"tools": big_tools},
         )
 
-    assert estimated_prompt_tokens([], []) == _failure_prompt_tokens(
-        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[]
-    )
-    assert estimated_prompt_tokens([CHAT_TOOL], [{"name": "lookup"}]) == _failure_prompt_tokens(
-        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[CHAT_TOOL], requested_tools=[]
-    )
+    def sent_directly(tools: list[dict[str, object]]) -> int:
+        return _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=tools, requested_tools=[])
+
+    assert estimated_prompt_tokens([], {}) == sent_directly([])
+    assert estimated_prompt_tokens([CHAT_TOOL], {"tools": [{"name": "lookup"}]}) == sent_directly([CHAT_TOOL])
+    assert estimated_prompt_tokens([], {"extra_body": {"tools": big_tools}}) == sent_directly(big_tools)
+    assert estimated_prompt_tokens(
+        big_tools, {"tools": big_tools, "extra_body": {"tools": [CHAT_TOOL]}}
+    ) == sent_directly([CHAT_TOOL])
+    assert estimated_prompt_tokens(big_tools, {"tools": big_tools, "extra_body": {"tools": []}}) == sent_directly([])
 
 
 def test_a_failed_request_with_a_self_referencing_tool_schema_keeps_its_message_estimate():
@@ -6162,7 +6176,9 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     from mcp.types import CallToolResult, TextContent
 
     guardrail = guardrail_class(event_hook=GuardrailEventHooks.post_mcp_call)
-    litellm.callbacks = [guardrail]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
+    litellm.callbacks = [
+        guardrail
+    ]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
     proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
     result = CallToolResult(content=[TextContent(type="text", text="jane@example.com")], isError=False)
 

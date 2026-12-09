@@ -1314,6 +1314,8 @@ _PROVIDER_REQUEST_TOOL_FIELDS: Final = ("tools", "toolConfig")
 def count_request_input_tokens(
     model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
 ) -> int:
+    if litellm.disable_token_counter is True:
+        return 0
     system_text: Final = _system_prompt_text(system_input)
     system_tokens: Final = litellm.token_counter(model=model, text=system_text) if system_text else 0
     sent_tools: Final = (
@@ -1330,9 +1332,7 @@ def count_request_input_tokens(
         tool for tool, levels in tool_levels if list_fits and len(levels) <= _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
     ] or None
     unformatted_tool_tokens: Final = (
-        0
-        if litellm.disable_token_counter
-        else sum(
+        sum(
             _schema_text_chars(levels)
             for _, levels in tool_levels
             if not list_fits or len(levels) > _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
@@ -1559,20 +1559,20 @@ def _dispatched_tool_param(
 ) -> object:
     """Tools can be replaced or dropped after optional_params is recorded (extra_body, drop_params, a bridge to
     another provider), so the request the provider received decides when the call got far enough to record one.
-    A Responses request is read from it directly. Any other one is in its provider's own format, so it only says
-    whether tools were sent at all."""
+    A Responses request is read from it directly. Any other one is in its provider's own format, so only an
+    extra_body it still carries (sent over the top-level fields) and whether it has tools at all are read from it."""
     provider_request: Final = object_mapping(
         (object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict")
     )
     dispatched_params: Final = object_mapping(model_call_details.get("optional_params")) or {}
-    extra_body: Final = object_mapping(dispatched_params.get("extra_body")) or {}
-    if not provider_request:
-        return extra_body[name] if name in extra_body else dispatched_params.get(name)
-    if dispatched_call_type in _RESPONSES_CALL_TYPES:
+    if provider_request and dispatched_call_type in _RESPONSES_CALL_TYPES:
         return provider_request.get(name)
-    if not any(provider_request.get(field) for field in _PROVIDER_REQUEST_TOOL_FIELDS):
+    sent_extra_body: Final = object_mapping((provider_request or dispatched_params).get("extra_body")) or {}
+    if name in sent_extra_body:
+        return sent_extra_body[name]
+    if provider_request and not any(provider_request.get(field) for field in _PROVIDER_REQUEST_TOOL_FIELDS):
         return None
-    return dispatched_params.get(name) or extra_body.get(name)
+    return dispatched_params.get(name)
 
 
 def _dispatched_request_input(
