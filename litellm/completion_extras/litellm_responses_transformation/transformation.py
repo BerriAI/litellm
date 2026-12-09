@@ -863,11 +863,8 @@ def _shift_provider_annotation(annotation: object, offset: int) -> object:
 
 
 def _shifted_provider_annotations(groups: Iterable[Sequence[object]], offsets: Iterable[int]) -> Iterator[object]:
-    return (
-        _shift_provider_annotation(annotation, offset)
-        for annotations, offset in zip(groups, offsets)
-        for annotation in annotations
-    )
+    for annotations, offset in zip(groups, offsets):
+        yield from (_shift_provider_annotation(annotation, offset) for annotation in annotations)
 
 
 def _terminal_chat_annotations(
