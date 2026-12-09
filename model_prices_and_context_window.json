@@ -134574,5 +134574,58 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "thinking_always_on": true
+    },
+    "fal_ai/sand-ai/magi-2/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/sand-ai/magi-2/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/sand-ai/magi-2/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
