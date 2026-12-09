@@ -1855,8 +1855,10 @@ _BOOKING_TOOLS: Final = (
 )
 
 
-async def _billed_prompt_tokens(monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object]) -> int:
-    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((_USAGELESS_CHUNK,)))
+async def _billed_tokens(
+    monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object], chunk: Mapping[str, object] = _USAGELESS_CHUNK
+) -> tuple[int, int]:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((chunk,)))
     recorder: Final = StreamLogRecorder()
     stream: Final = await _open_custom_stream(
         True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
@@ -1864,9 +1866,38 @@ async def _billed_prompt_tokens(monkeypatch: pytest.MonkeyPatch, request: Mappin
     _ = await _read_frames(stream)
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     await _logs_flushed()
-    ((_, _, _, prompt_tokens, _, _),) = recorder.entries
+    ((_, _, _, prompt_tokens, completion_tokens, _),) = recorder.entries
     assert isinstance(prompt_tokens, int)
+    assert isinstance(completion_tokens, int)
+    return prompt_tokens, completion_tokens
+
+
+async def _billed_prompt_tokens(monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object]) -> int:
+    prompt_tokens, _ = await _billed_tokens(monkeypatch, request)
     return prompt_tokens
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bills_like_one_reporting_the_estimate(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    reported_usage: Final = {"candidatesTokenCount": 4, "thoughtsTokenCount": 2, "totalTokenCount": 4}
+    estimated: Final = await _billed_prompt_tokens(monkeypatch, request)
+    without_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, {**_USAGELESS_CHUNK, "usageMetadata": reported_usage}
+    )
+    with_estimated_prompt_count: Final = await _billed_tokens(
+        monkeypatch,
+        request,
+        {
+            **_USAGELESS_CHUNK,
+            "usageMetadata": {**reported_usage, "promptTokenCount": estimated, "totalTokenCount": 4 + estimated},
+        },
+    )
+    assert estimated > 0
+    assert without_prompt_count == with_estimated_prompt_count
+    assert without_prompt_count[0] == estimated
 
 
 @pytest.mark.asyncio

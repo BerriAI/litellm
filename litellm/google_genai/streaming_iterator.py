@@ -2,12 +2,12 @@ import asyncio
 import contextvars
 import json
 import traceback
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 import httpx
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -241,6 +241,36 @@ class Closable(Protocol):
     def close(self) -> object: ...
 
 
+_JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def _usage_metadata(chunk: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
+    usage: Final = chunk.get("usageMetadata")
+    return usage if isinstance(usage, dict) else None
+
+
+def _with_prompt_tokens(usage: Mapping[str, JsonValue], prompt_tokens: int) -> Mapping[str, JsonValue]:
+    total: Final = usage.get("totalTokenCount")
+    return {
+        **usage,
+        "promptTokenCount": prompt_tokens,
+        **({"totalTokenCount": total + prompt_tokens} if isinstance(total, int) else {}),
+    }
+
+
+def _bodies_billing_prompt_tokens(bodies: Sequence[str], count_prompt_tokens: Callable[[], int]) -> tuple[str, ...]:
+    chunks: Final = tuple(_JSON_OBJECT.validate_json(body) for body in bodies)
+    usages: Final = tuple(_usage_metadata(chunk) for chunk in chunks)
+    reported: Final = tuple(usage for usage in usages if usage is not None)
+    if not reported or any("promptTokenCount" in usage for usage in reported):
+        return tuple(bodies)
+    prompt_tokens: Final = count_prompt_tokens()
+    return tuple(
+        body if usage is None else json.dumps({**chunk, "usageMetadata": _with_prompt_tokens(usage, prompt_tokens)})
+        for body, chunk, usage in zip(bodies, chunks, usages)
+    )
+
+
 def _mapped_custom_stream_error(error: Exception, model: str, custom_llm_provider: str) -> Exception:
     try:
         return litellm.exception_type(model=model, original_exception=error, custom_llm_provider=custom_llm_provider)
@@ -276,7 +306,9 @@ class _CustomStreamFrames:
 
     def assembled_response(self) -> ModelResponse | TextCompletionResponse | None:
         return VertexPassthroughLoggingHandler.build_gemini_stream_response(
-            tuple(self.bodies), self.logging_obj, count_prompt_tokens=self.count_prompt_tokens
+            _bodies_billing_prompt_tokens(self.bodies, self.count_prompt_tokens),
+            self.logging_obj,
+            count_prompt_tokens=self.count_prompt_tokens,
         )
 
     def failure(self, error: Exception) -> tuple[Exception, str]:
