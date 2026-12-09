@@ -31,6 +31,9 @@ _PushedKind: TypeAlias = Literal["counter", "gauge", "histogram"]
 _LabelValues: TypeAlias = tuple[str, ...]
 
 DEFAULT_PUSH_INTERVAL_SECONDS: Final = 60.0
+# One push of a high-cardinality window is split into requests of this many data points, so it stays under the
+# 4 MiB message limit gRPC receivers apply by default
+MAX_DATA_POINTS_PER_EXPORT_REQUEST: Final = 2000
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,10 +527,10 @@ def build_otlp_metric_exporter() -> MetricsExporter:
     if protocol == "grpc":
         from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter as GrpcExporter
 
-        return GrpcExporter()
+        return GrpcExporter(max_export_batch_size=MAX_DATA_POINTS_PER_EXPORT_REQUEST)
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter as HttpExporter
 
-    return HttpExporter()
+    return HttpExporter(max_export_batch_size=MAX_DATA_POINTS_PER_EXPORT_REQUEST)
 
 
 def _milliseconds_as_seconds(configured: str) -> float | None:

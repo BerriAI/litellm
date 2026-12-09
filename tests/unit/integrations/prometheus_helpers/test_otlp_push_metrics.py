@@ -255,3 +255,20 @@ def test_negative_counter_increment_is_refused_like_prometheus():
 )
 def test_push_interval_reads_the_standard_variable_in_milliseconds(environ, seconds):
     assert push_interval_seconds(environ) == seconds
+
+
+@pytest.mark.parametrize("protocol", ["grpc", "http/protobuf"])
+def test_built_exporter_splits_a_large_push_into_bounded_requests(
+    monkeypatch: pytest.MonkeyPatch, protocol: str
+) -> None:
+    from litellm.integrations.prometheus_helpers import otlp_push_metrics
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", protocol)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", raising=False)
+
+    exporter = otlp_push_metrics.build_otlp_metric_exporter()
+
+    try:
+        assert exporter._max_export_batch_size == otlp_push_metrics.MAX_DATA_POINTS_PER_EXPORT_REQUEST  # pyright: ignore[reportAttributeAccessIssue]  # the SDK exposes the batch size only as a private field
+    finally:
+        exporter.shutdown()
