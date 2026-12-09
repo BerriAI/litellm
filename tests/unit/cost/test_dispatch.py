@@ -197,7 +197,7 @@ def test_a_str_enum_model_with_no_repeated_provider_prefix_is_looked_up_as_the_e
         REPEATED = "azure_ai/azure_ai/gpt-5.6-sol"
 
     assert _without_repeated_provider_prefix(Deployment.SOL, "azure_ai/") is Deployment.SOL
-    deduped = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
+    deduped: Final = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
     assert (type(deduped), deduped) == (str, "azure_ai/gpt-5.6-sol")
 
 
