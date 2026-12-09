@@ -218,10 +218,23 @@ async def _check_model(owner: str, model: str, authorize_model: Callable[[str, s
     await authorize_model(owner, model)
 
 
+def _checked_principal(principal: Callable[..., object]) -> Callable[..., Awaitable[str]]:
+    from fastapi import Depends, HTTPException
+
+    dependency: Final = Depends(principal)  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
+
+    async def require_owner(owner: Annotated[object, dependency]) -> str:
+        if not isinstance(owner, str) or not owner.strip():
+            raise HTTPException(401, "Authentication required")
+        return owner
+
+    return require_owner
+
+
 def create_chat_router(
     *,
     chat: Chat,
-    principal: "Callable[..., str | Awaitable[str]]",
+    principal: Callable[..., object],
     authorize_model: "Callable[[str, str], Awaitable[None]]",
     version: AISDKVersion = 5,
     max_message_chars: int = 32_768,
@@ -234,7 +247,7 @@ def create_chat_router(
     from fastapi.responses import Response, StreamingResponse
 
     router: Final = APIRouter()
-    owner_dependency: Final = Depends(principal)  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
+    owner_dependency: Final = Depends(_checked_principal(principal))  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
 
     async def create(body: _NewChat, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
         model: Final = chat.default_model if body.default_model is None else body.default_model

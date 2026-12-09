@@ -15,6 +15,27 @@ from litellm.types.utils import ModelResponseStream
 from .conftest import ProviderStream
 
 
+@pytest.mark.parametrize("owner", [None, "", " \t", 42])
+def test_router_rejects_an_invalid_principal(owner: object) -> None:
+    async def principal() -> object:
+        return owner
+
+    store = InMemoryChatStore()
+    authorize_model = AsyncMock()
+    app = FastAPI()
+    app.include_router(
+        create_chat_router(
+            chat=Chat(default_model="default", store=store), principal=principal, authorize_model=authorize_model
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/conversations")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Authentication required"}
+
+
 @pytest.mark.parametrize("version", [5, 6])
 def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, version) -> None:
     async def principal(owner: str = Header()) -> str:
