@@ -770,6 +770,40 @@ def test_only_approved_runtime_receives_signed_verified_token(
     assert marker[:500] not in caplog.text
 
 
+def test_verified_token_is_sigv4_signed_when_explicit_aws_keys_outrank_the_env_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import SecretStr
+    from starlette.requests import Request
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import (
+        TOKEN_HEADER_PREFIX,
+        bind_caller_token,
+        set_agentcore_caller_token,
+        validate_runtime_arns,
+    )
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-bearer")
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = {
+        "model": f"bedrock/agentcore/{arn}",
+        "custom_llm_provider": "bedrock",
+        "aws_access_key_id": "test-access",
+        "aws_secret_access_key": "test-material",
+        "aws_region_name": "us-west-2",
+    }
+    request: Final = Request({"type": "http", "headers": []})
+    set_agentcore_caller_token(request, SecretStr("synthetic-caller-token"))
+    params: Final = bind_caller_token(request, config, validate_runtime_arns([arn]))
+    headers: Final = BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)[1]
+
+    assert headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
+    assert "test-aws-bearer" not in json.dumps(headers)
+    chunks: Final = [v for k, v in headers.items() if k.lower().startswith(TOKEN_HEADER_PREFIX.lower())]
+    assert "".join(chunks) == "synthetic-caller-token"
+
+
 @pytest.mark.parametrize("value", ["arn:aws:*", ["*"], [""]])
 def test_caller_token_allowlist_requires_complete_runtime_arns(value: object) -> None:
     from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
