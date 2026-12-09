@@ -867,6 +867,12 @@ def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> fl
     return billable_cost
 
 
+def _charged_under_its_delivery_id(payload: SpendLogsPayload) -> SpendLogsPayload:
+    if "accounting_delivery_id" not in payload:
+        return payload
+    return {**payload, "request_id": payload["accounting_delivery_id"]}
+
+
 def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
@@ -1043,7 +1049,7 @@ class DBSpendUpdateWriter:
                 )
             )
             if not await self._record_spend_log(
-                payload=payload,
+                payload=_charged_under_its_delivery_id(payload) if reuses_creation_row_id else payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=not keep_spend_logs,
                 llm_router=llm_router,

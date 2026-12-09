@@ -461,6 +461,7 @@ async fn a_free_response_read_under_the_creation_id_queues_only_its_charge(
     assert_eq!(rows.len(), 1);
     let stored = row_json(&rows[0]);
     assert_eq!(stored["accounting_log_disabled"], json!(!logged));
+    assert_eq!(stored["request_id"] == json!(REQUEST_ID), logged);
     assert!(stored["accounting_payload"].is_object());
     assert_eq!(stored.get("metadata").is_some(), logged);
     assert!(call(&ran.calls, "accounting_context")["built"].is_object());

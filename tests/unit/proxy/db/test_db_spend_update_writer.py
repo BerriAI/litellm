@@ -6503,6 +6503,11 @@ async def test_unsecured_free_response_reads_count_without_touching_the_creation
     expected: Final = [call_type] if call_type == "aresponses" or keep_read else []
     logged: Final = [row for row in prisma.spend_log_transactions if row.get("accounting_log_disabled") is not True]
     assert [row["call_type"] for row in logged] == expected
+    assert [
+        row["call_type"]
+        for row in prisma.spend_log_transactions
+        if row.get("accounting_log_disabled") is True and row["request_id"] == "resp-shared"
+    ] == []
     daily_user_requests: Final = (
         [
             dict(contribution.increments)["api_requests"]

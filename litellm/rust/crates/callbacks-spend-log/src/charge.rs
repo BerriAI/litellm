@@ -626,12 +626,17 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                         .clone()
                         .unwrap_or_else(|| accounting.committed_tracked.clone()),
                 };
-                let keep = !settings.disable_spend_logs
-                    && !reuses_creation_row_id
-                    && !(row.status == SpendLogStatus::Failure && settings.disable_error_logs);
                 match self
                     .write_row(
-                        settings, identity, write, row, billable, token, accounting, keep, host,
+                        settings,
+                        identity,
+                        write,
+                        row,
+                        billable,
+                        token,
+                        accounting,
+                        reuses_creation_row_id,
+                        host,
                     )
                     .await
                 {
@@ -683,7 +688,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         billable: Option<f64>,
         token: Option<String>,
         accounting: crate::host::Accounting,
-        keep: bool,
+        reuses_creation_row_id: bool,
         host: &Host,
     ) -> Result<bool, Error> {
         if let Some(org_id) = identity.org_id.as_ref().filter(|id| !id.is_empty()) {
@@ -724,11 +729,21 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             },
             savings: accounting.savings.unwrap_or_default(),
         })?;
+        let keep = !settings.disable_spend_logs
+            && !reuses_creation_row_id
+            && !(row.status == SpendLogStatus::Failure && settings.disable_error_logs);
         let mut written = row.clone();
         written.spend = Some(columns.spend);
         let accounting_payload = row
             .settles_once()
             .then(|| columns.accounting_payload.clone());
+        if let Some(delivery_id) = columns
+            .accounting_delivery_id
+            .as_ref()
+            .filter(|_| reuses_creation_row_id)
+        {
+            row.request_id.clone_from(delivery_id);
+        }
         let recorded = self
             .record(
                 row,
