@@ -772,14 +772,30 @@ def _font_mapping_a_to(text: str, map_id: int) -> tuple[bytes, ...]:
     )
 
 
-@pytest.mark.parametrize(("a_reads_as", "counted"), [("A " * 2_000, False), ("A", True)], ids=["long", "one_letter"])
+def _font_naming_a(glyph_name: str, encoding_id: int) -> tuple[bytes, ...]:
+    return (
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding_id} 0 R >>".encode(),
+        f"<< /Type /Encoding /Differences [ 65 /{glyph_name} ] >>".encode(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("font", "counted"),
+    [
+        (partial(_font_mapping_a_to, "A " * 2_000), False),
+        (partial(_font_mapping_a_to, "A"), True),
+        (partial(_font_naming_a, "Q" * 4_000), False),
+        (partial(_font_naming_a, "A"), True),
+    ],
+    ids=["mapped_to_a_long_string", "mapped_to_one_letter", "named_with_a_long_glyph_name", "named_a"],
+)
 def test_a_pdf_whose_font_turns_each_code_into_a_long_string_is_not_read_past_the_pdf_work_limit(
-    a_reads_as: str, counted: bool
+    font: Callable[[int], tuple[bytes, ...]], counted: bool
 ) -> None:
     shown: Final = BUDGET_HOLD_MAX_PDF_WORK // 500
     pdf: Final = pdf_base64(
         ("A" * shown,),
-        xobjects=_font_mapping_a_to(a_reads_as, _FIRST_OBJECT_AFTER_ONE_PAGE + 1),
+        xobjects=font(_FIRST_OBJECT_AFTER_ONE_PAGE + 1),
         page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
     )
 
@@ -806,6 +822,66 @@ def test_a_form_that_draws_itself_spends_the_whole_pdf_work_limit(form_drawing: 
     )
 
     assert (tokens is not None) is counted
+
+
+def _counted_reading_a_form_named(resource_key: str, drawn_name: bytes) -> Callable[[int], int | None]:
+    form: Final = _stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>",
+        b"BT /F1 12 Tf 72 700 Td (Appendix row.) Tj ET",
+    )
+    pdf: Final = pdf_base64(
+        ("Cover page.",),
+        xobjects=(form,),
+        drawing=b" " + drawn_name + b" Do",
+        page_resources=f"<< /Font << /F1 3 0 R >> /XObject << {resource_key} {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+    )
+    return _counted_within(_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), CL100K_MODEL)
+
+
+def test_a_form_needs_the_same_pdf_work_whatever_bytes_its_name_holds() -> None:
+    plain: Final = _counted_reading_a_form_named("/X0ab", b"/X0ab")
+    with_a_nul: Final = _counted_reading_a_form_named("/X0#00b", b"/X0\x00b")
+    drawing_nothing: Final = _counted_reading_a_form_named("/X0ab", b"/X1ab")
+
+    assert with_a_nul(10**12) == plain(10**12) > drawing_nothing(10**12)
+    assert _least_pdf_work_that_counts(with_a_nul) == _least_pdf_work_that_counts(plain)
+
+
+def _font_with_glyph_names_of(name_chars: int, encoding_id: int) -> tuple[bytes, ...]:
+    differences: Final = " ".join(f"/g{code:0{name_chars - 1}d}" for code in range(256))
+    return (
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding_id} 0 R >>".encode(),
+        f"<< /Type /Encoding /Differences [ 0 {differences} ] >>".encode(),
+    )
+
+
+def test_longer_glyph_names_need_more_pdf_work() -> None:
+    def least_work(name_chars: int) -> int:
+        return _least_pdf_work_reading_a_font(_font_with_glyph_names_of, name_chars, form_depth=0, draws=0)
+
+    assert least_work(32) > least_work(4)
+
+
+def _counted_showing(pages: tuple[str, ...], drawing: bytes = b"") -> int | None:
+    pdf: Final = pdf_base64(pages, drawing=drawing)
+    return count_input_tokens_for_model(request_body=_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), model=CL100K_MODEL)
+
+
+def test_a_page_showing_its_text_in_many_small_pieces_is_not_read_past_the_pdf_work_limit() -> None:
+    text: Final = "word " * 80_000
+    pieces: Final = 60_000
+
+    assert _counted_showing((text,), drawing=b" BT /F1 12 Tf" + b" (a) Tj" * pieces + b" ET") is None
+    assert _counted_showing((text + "a" * pieces,)) is not None
+
+
+def test_a_page_without_resources_still_needs_pdf_work_for_each_page_and_its_content() -> None:
+    def least_work(pages: int, drawing: bytes) -> int:
+        pdf: Final = pdf_base64(("",) * pages, drawing=drawing, page_resources="<< >>")
+        return _least_pdf_work_that_counts(_counted_within(_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), CL100K_MODEL))
+
+    assert least_work(1, b" 0 0 m" * 10_000) > least_work(1, b"")
+    assert least_work(2, b"") > least_work(1, b"")
 
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])

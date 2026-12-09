@@ -2368,8 +2368,9 @@ async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps
 
 
 @pytest.mark.asyncio
-async def test_a_strict_key_holds_a_pdf_too_big_to_read_at_the_largest_input_window_on_a_deployment_without_one(
-    spend_counter_store: SpendCounterStore,
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_pdf_too_big_to_read_holds_the_largest_input_window_on_a_deployment_without_one(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
 ) -> None:
     group: Final = "self-hosted"
     pdf: Final = pdf_base64(("Cover page.",), drawing=b" n" * (BUDGET_HOLD_MAX_PDF_WORK // 2 + 1))
@@ -2383,7 +2384,7 @@ async def test_a_strict_key_holds_a_pdf_too_big_to_read_at_the_largest_input_win
         _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
         group,
         max_budget=2 * largest_window * _LONG_PROMPT_INPUT_RATE,
-        fail_closed=True,
+        fail_closed=fail_closed,
         request_body=body,
     )
 

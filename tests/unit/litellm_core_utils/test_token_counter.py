@@ -3509,6 +3509,18 @@ def test_openai_model_reads_a_comment_in_a_content_stream_as_whitespace(drawing:
     )
 
 
+@pytest.mark.parametrize("shown", [b" BT (50%) Tj ET", b" BT (/X0 Do) Tj ET"], ids=["percent-sign", "a-draw-in-text"])
+def test_openai_model_reads_a_shown_string_as_text_that_neither_draws_nor_hides_a_later_draw(shown: bytes):
+    """A string is text, so a `%` in it starts no comment that hides the image drawn after it, and a `Do` in it
+    draws nothing."""
+    model: Final = "gpt-4o"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") - cost(shown) == _rendered_page_cost() - 13
+
+
 @pytest.mark.parametrize("escaped_name", ["/Im#231", "/#C4#E3", "/caf#C3#A9"], ids=["hex_escape", "gbk", "utf8"])
 def test_openai_model_finds_an_image_drawn_by_an_escaped_name(escaped_name: str):
     """A name written with #xx escapes reads the same in the content stream and in /Resources, decoded the way pypdf

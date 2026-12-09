@@ -428,7 +428,7 @@ async def _estimate_hold(
                 ),
                 path_params=path_params,
             )
-            if reservation_cost is None and fail_closed_budget_enforcement
+            if reservation_cost is None
             else reservation_cost
         ),
         input_cost=estimate_request_input_cost(
@@ -1770,8 +1770,8 @@ async def _bound_uncounted_input_tokens(
     input_token_counts: Mapping[str, int | None],
 ) -> Mapping[str, int | None]:
     """`input_token_counts` with each uncounted model held at one token per UTF-8 byte, or at the largest input window
-    in the cost map when even that cannot be read, such as a PDF past its work limit, for a fail-closed hold on a
-    deployment with no context window to fall back on."""
+    in the cost map when even that cannot be read, such as a PDF past its work limit, for a hold on a deployment with
+    no context window to fall back on."""
     uncounted: Final = tuple(model for model, tokens in input_token_counts.items() if tokens is None)
     if not uncounted:
         return input_token_counts

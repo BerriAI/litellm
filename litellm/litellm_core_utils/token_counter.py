@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import cached_property, partial
+from functools import cached_property, partial, reduce
 from itertools import accumulate, chain, islice, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -1781,8 +1781,13 @@ def _pdf_xobjects(container: Mapping[str, object], inherited: _PdfXObjects) -> _
 
 _PDF_WHITESPACE: Final = rb"\x00\t\n\x0c\r "
 _PDF_TOKEN_END: Final = _PDF_WHITESPACE + rb"()<>\[\]{}/%"
+_PDF_STRING_NESTING_DEPTH: Final = 4
+_PDF_STRING_BODY: Final = reduce(
+    lambda inner, _: rb"(?:[^()\\]|\\.|\(" + inner + rb"\))*", range(_PDF_STRING_NESTING_DEPTH), rb"(?:[^()\\]|\\.)*"
+)
+_PDF_STRING_OR_COMMENT: Final = re.compile(rb"%[^\r\n]*|\(" + _PDF_STRING_BODY + rb"\)?", re.DOTALL)
 _PDF_XOBJECT_DRAW: Final = re.compile(
-    rb"/([^" + _PDF_TOKEN_END + rb"]*)(?:[" + _PDF_WHITESPACE + rb"]|%[^\r\n]*[\r\n])+Do(?![^" + _PDF_TOKEN_END + rb"])"
+    rb"/([^" + _PDF_TOKEN_END + rb"]*)[" + _PDF_WHITESPACE + rb"]+Do(?![^" + _PDF_TOKEN_END + rb"])"
 )
 _PDF_INLINE_IMAGE: Final = re.compile(rb"(?<![^" + _PDF_WHITESPACE + rb"])BI(?![^" + _PDF_WHITESPACE + rb"/])")
 _PDF_NAME_ESCAPE: Final = re.compile(rb"#([0-9A-Fa-f]{2})")
@@ -1803,7 +1808,7 @@ def _pdf_name(escaped: bytes) -> str:
 
 
 def _pdf_content_summary(content: _PdfContent) -> _PdfContentSummary:
-    data: Final = content.get_data()
+    data: Final = _PDF_STRING_OR_COMMENT.sub(b" ", content.get_data())
     draws: Final = islice(_PDF_XOBJECT_DRAW.finditer(data), PDF_MAX_XOBJECT_DRAWS_PER_PAGE + 1)
     return _PdfContentSummary(
         drawn_names=tuple(_pdf_name(draw[1]) for draw in draws),
@@ -1939,10 +1944,15 @@ _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
 _PDF_FONT_PROGRAMS: Final = (("/FontFile", 128), ("/FontFile3", 16))
 _PDF_FONT_WORK: Final = 64
 _PDF_FORM_DRAW_WORK: Final = 128
+_PDF_PAGE_WORK: Final = 256
 _PDF_CMAP_RANGE_ENTRY_WORK: Final = 3
 _PDF_CMAP_MAX_CODE_HEX_DIGITS: Final = 16
 _PDF_CMAP_HEX_TOKEN: Final = re.compile(rb"[0-9A-Fa-f]+")
 _PDF_PLAIN_GLYPH_CHARS: Final = 4
+_PDF_GLYPH_NAME_CHARS: Final = 32
+_PDF_DIFFERENCE_CHARS_PER_WORK: Final = 128
+_PDF_TEXT_COPY_OPERATORS: Final = (b"Tj", b"TJ", b"'", b'"', b"T*", b"Td", b"TD", b"Tm", b"ET", b"Do")
+_PDF_COPIED_CHARS_PER_WORK: Final = 16_384
 _PDF_CID_WIDTHS_PER_WORK: Final = 8
 _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
@@ -2055,10 +2065,21 @@ def _pdf_to_unicode_work(font: Mapping[str, object]) -> Iterator[int]:
     yield _PDF_CMAP_RANGE_ENTRY_WORK * _pdf_cmap_range_entries(data)
 
 
-def _pdf_differences_work(font: Mapping[str, object]) -> int:
+def _pdf_differences(font: Mapping[str, object]) -> Sequence[object]:
     encoding: Final = _pdf_dictionary(_pdf_value(font, "/Encoding"))
-    differences: Final = as_object_list(_pdf_value(encoding, "/Differences")) if encoding is not None else None
-    return len(differences) // 2 if differences is not None else 0
+    return (as_object_list(_pdf_value(encoding, "/Differences")) if encoding is not None else None) or ()
+
+
+def _pdf_glyph_names(font: Mapping[str, object]) -> Iterator[str]:
+    """The glyph names in the font's /Differences, each of which pypdf decodes and keeps as a code's text when it
+    knows no shorter one."""
+    entries: Final = map(_pdf_object, _pdf_differences(font))
+    return (entry for entry in entries if isinstance(entry, str))
+
+
+def _pdf_differences_work(font: Mapping[str, object]) -> int:
+    differences: Final = _pdf_differences(font)
+    return len(differences) // 2 + sum(map(len, _pdf_glyph_names(font))) // _PDF_DIFFERENCE_CHARS_PER_WORK
 
 
 def _pdf_char_procs_work(font: Mapping[str, object]) -> int:
@@ -2132,13 +2153,17 @@ def _pdf_font_work(font_resource: object) -> Iterator[int]:
 
 def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], bytes]) -> Iterator[int]:
     """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content, once
-    more for each four characters past the first four that the longest string a font maps one code to adds."""
+    more for each four characters past the first four that the longest string a font maps one code to adds, and the
+    text read so far once more for every show, line and flush, since pypdf copies it at each."""
     if not resources:
         return
     fonts: Final = _pdf_dictionary(_pdf_value(resources, "/Font"))
     font_resources: Final = tuple(_pdf_value(fonts, name) for name in fonts) if fonts is not None else ()
     yield from chain.from_iterable(map(_pdf_font_work, font_resources))
-    yield len(content()) * _pdf_glyph_expansion(font_resources)
+    data: Final = content()
+    text_read: Final = len(data) * _pdf_glyph_expansion(font_resources)
+    yield text_read
+    yield sum(map(data.count, _PDF_TEXT_COPY_OPERATORS)) * text_read // _PDF_COPIED_CHARS_PER_WORK
 
 
 def _pdf_glyph_expansion(font_resources: Sequence[object]) -> int:
@@ -2147,17 +2172,22 @@ def _pdf_glyph_expansion(font_resources: Sequence[object]) -> int:
 
 
 def _pdf_longest_glyph_chars(font_resource: object) -> int:
-    """The most UTF-16 characters a hex string in the font's ToUnicode CMap decodes to, the longest text pypdf can
-    write for one code it reads."""
+    """The most characters pypdf can write for one code it reads: a hex string in the font's ToUnicode CMap decodes
+    to one per four digits, and a /Differences glyph name longer than any pypdf knows is written as itself."""
     font: Final = _pdf_dictionary(_pdf_object(font_resource))
     if font is None:
         return 0
     lines: Final = _pdf_cmap_lines(_pdf_stream_bytes(_pdf_value(font, "/ToUnicode")))
     tokens: Final = chain.from_iterable(line.split() for line in lines)
-    return max((len(token) // 4 for token in tokens if _PDF_CMAP_HEX_TOKEN.fullmatch(token)), default=0)
+    names: Final = (len(name) for name in _pdf_glyph_names(font) if len(name) > _PDF_GLYPH_NAME_CHARS)
+    return max(
+        max((len(token) // 4 for token in tokens if _PDF_CMAP_HEX_TOKEN.fullmatch(token)), default=0),
+        max(names, default=0),
+    )
 
 
-_PDF_NAME: Final = re.compile(rb"/([^" + _PDF_TOKEN_END + rb"]*)")
+_PYPDF_NAME_END: Final = rb" \t\n\r\x0b\x0c()<>\[\]{}/%"
+_PDF_NAME: Final = re.compile(rb"/([^" + _PYPDF_NAME_END + rb"]*)")
 
 
 def _pdf_xobjects_read(resources: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -2220,11 +2250,14 @@ def _pdf_nested_draws(forms: tuple[Mapping[str, object], ...], _: None) -> tuple
 
 
 def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
-    """The work pypdf does to read `page`'s text: its fonts and content, then every form it draws, level by level."""
+    """The work pypdf does to read `page`'s text: its fonts and content, then every form it draws, level by level. A
+    page without resources has no text, so only its content is read, by the raster image check."""
+    yield _PDF_PAGE_WORK
     resources: Final = _pdf_resources(page)
-    if not resources:
-        return
     content: Final = _pdf_page_content(page)
+    if not resources:
+        yield len(content)
+        return
     yield from _pdf_extraction_work(resources, lambda: content)
     drawn: Final = tuple(islice(_pdf_drawn_forms(content, resources), _pdf_draws_affordable()))
     levels: Final = accumulate(repeat(None), _pdf_nested_draws, initial=drawn)
