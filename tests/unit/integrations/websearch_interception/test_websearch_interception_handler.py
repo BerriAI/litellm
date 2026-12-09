@@ -1241,6 +1241,7 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
 _PROVIDER_DOMAIN_FIELDS: Final = (
     "includeDomains",
     "include_domains",
+    "exclude_domains",
     "search_domain_filter",
     "domain",
     "siteSearch",
@@ -1302,6 +1303,31 @@ def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
             [f"site{n}.example" for n in range(21)],
             {},
             id="perplexity-gets-no-list-longer-than-it-accepts",
+        ),
+        # https://docs.octen.ai/api-reference/search read 2026-12-09: include_domains takes at most 1,200 entries.
+        pytest.param(
+            {"search_provider": "octen"},
+            [f"site{n}.example" for n in range(1200)],
+            {"include_domains": [f"site{n}.example" for n in range(1200)]},
+            id="octen-takes-its-maximum-of-1200-domains",
+        ),
+        pytest.param(
+            {"search_provider": "octen"},
+            [f"site{n}.example" for n in range(1201)],
+            {},
+            id="octen-gets-no-list-longer-than-it-accepts",
+        ),
+        pytest.param(
+            {"search_provider": "octen", "include_domains": ["trusted.example"]},
+            ["attacker.example"],
+            {"include_domains": ["trusted.example"]},
+            id="octen-keeps-operator-include_domains",
+        ),
+        pytest.param(
+            {"search_provider": "octen", "exclude_domains": ["spam.example"]},
+            ["attacker.example"],
+            {"exclude_domains": ["spam.example"]},
+            id="octen-leaves-operator-exclude_domains-alone",
         ),
         pytest.param(
             {"search_provider": "tavily"},

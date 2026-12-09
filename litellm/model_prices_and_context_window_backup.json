@@ -28711,6 +28711,24 @@
             "notes": "Seltz POST /v1/search Base tier. $3 per 1,000 searches. https://docs.seltz.ai/pricing"
         }
     },
+    "octen/search": {
+        "input_cost_per_query": 0.001,
+        "litellm_provider": "octen",
+        "mode": "search",
+        "source": "https://docs.octen.ai/overview/pricing",
+        "metadata": {
+            "notes": "Octen POST /search (Web Search). $1 per 1,000 calls. Full content beyond the first 10 results of a search is billed separately at $0.5 per 1,000 results. https://docs.octen.ai/overview/pricing"
+        }
+    },
+    "octen/search-premier": {
+        "input_cost_per_query": 0.00375,
+        "litellm_provider": "octen",
+        "mode": "search",
+        "source": "https://docs.octen.ai/overview/pricing",
+        "metadata": {
+            "notes": "Octen POST /search-premier (Web Search Premier), selected with tier=\"premier\". $3.75 per 1,000 calls. Full content beyond the first 10 results of a search is billed separately at $0.5 per 1,000 results. https://docs.octen.ai/overview/pricing"
+        }
+    },
     "perplexity/search": {
         "input_cost_per_query": 0.005,
         "litellm_provider": "perplexity",
