@@ -177,6 +177,7 @@ class AnthropicResponsesStreamWrapper:
         # Track open function_call items by item_id so we can emit tool_use start
         self._pending_tool_ids: dict[str, str] = {}  # item_id -> call_id / name accumulator
         self._tool_input_settled_blocks: frozenset[int] = frozenset()
+        self._recorded_reasoning_without_item_id = False
         self._sent_message_start = False
         self._sent_message_stop = False
         self._stream_failed = False
@@ -249,7 +250,7 @@ class AnthropicResponsesStreamWrapper:
     def _field(source: object, name: str) -> object:
         return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
 
-    def _replay_whole_reasoning_item(self, item: object, item_id: str | None) -> None:
+    def _replay_whole_reasoning_item(self, item: object, item_id: str | None, *, already_recorded: bool) -> None:
         block: Final = LiteLLMAnthropicToResponsesAPIAdapter.thinking_block_from_reasoning_item(
             iter_items(self._field(item, "summary") or self._field(item, "content") or ()),
             self._field(item, "encrypted_content"),
@@ -262,7 +263,11 @@ class AnthropicResponsesStreamWrapper:
             return
         block_idx: Final = self._open_block(item_id, {"type": "thinking", "thinking": "", "signature": ""})
         thinking: Final = block.get("thinking")
-        if isinstance(thinking, str) and isinstance(self.responses_stream, _RecordsRelayedReasoning):
+        if (
+            not already_recorded
+            and isinstance(thinking, str)
+            and isinstance(self.responses_stream, _RecordsRelayedReasoning)
+        ):
             self.responses_stream.record_relayed_reasoning(thinking)
         self._chunk_queue.extend(
             (
@@ -282,8 +287,10 @@ class AnthropicResponsesStreamWrapper:
 
     def _close_reasoning_item(self, item: object, item_id: str | None) -> None:
         block_idx: Final = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
+        already_recorded: Final = self._recorded_reasoning_without_item_id
+        self._recorded_reasoning_without_item_id = False
         if block_idx < 0:
-            self._replay_whole_reasoning_item(item, item_id)
+            self._replay_whole_reasoning_item(item, item_id, already_recorded=already_recorded)
             return
         encrypted_content: Final = self._field(item, "encrypted_content")
         signature: Final = (
@@ -433,6 +440,9 @@ class AnthropicResponsesStreamWrapper:
                     item_id,
                     {"type": "thinking", "thinking": "", "signature": ""},
                 )
+            self._recorded_reasoning_without_item_id = self._recorded_reasoning_without_item_id or (
+                not item_id and bool(delta)
+            )
             self._chunk_queue.append(
                 {
                     "type": "content_block_delta",

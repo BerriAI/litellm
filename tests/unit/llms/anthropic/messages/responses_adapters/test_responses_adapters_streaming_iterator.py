@@ -1576,6 +1576,46 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
     )
 
 
+class _ProviderStreamThatRepeatsItsDeltasAsAWholeReasoningItem(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        thinking: Final = "Weighing which fox story fits best."
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": thinking}],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "delta": thinking},
+            {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_thinking_streamed_without_an_item_id_and_repeated_as_a_whole_item_is_billed_once() -> None:
+    upstream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatRepeatsItsDeltasAsAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    await _read_until_blocks_close(sse, 1)
+
+    partial: Final = sse.partial_response_on_disconnect()
+    await sse.aclose()
+
+    assert partial is not None
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_reaches_the_client_as_thinking() -> None:
     async def provider_events() -> AsyncIterator[SimpleNamespace]:
