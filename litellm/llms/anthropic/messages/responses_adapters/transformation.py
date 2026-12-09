@@ -12,9 +12,12 @@ from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast
 
+from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses.response_function_web_search import ActionSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
+from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
@@ -57,7 +60,10 @@ from litellm.llms.anthropic.messages.utils import (
     requested_reasoning_summary,
 )
 from litellm.llms.base_llm.base_utils import as_json_object
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
+from litellm.types.integrations.websearch_interception import AnthropicSearchQuery, AnthropicServerToolUseBlock
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicFinishReason,
@@ -135,9 +141,22 @@ def _web_search_tool(tool: Mapping[str, object]) -> dict[str, object]:  # mutabl
     return {"type": "web_search_preview", **location}
 
 
+def _forced_tool_name(request: Mapping[str, object]) -> str | None:
+    tool_choice: Final = as_str_mapping(request.get("tool_choice"))
+    if tool_choice is None or tool_choice.get("type") != "tool":
+        return None
+    name: Final = tool_choice.get("name")
+    return name if isinstance(name, str) else None
+
+
+def _sends_hosted_web_search(tool: Mapping[str, object], forced_tool_name: str | None) -> bool:
+    """A client function named ``web_search`` goes out as hosted search unless the request forces it by name."""
+    return is_anthropic_web_search_tool(tool) or (tool.get("name") == "web_search" and forced_tool_name != "web_search")
+
+
 def _forced_tool_choice(name: str, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     web_search: Final = next(
-        (tool for tool in tools if tool.get("name") == name and is_anthropic_web_search_tool(tool)), None
+        (tool for tool in tools if tool.get("name") == name and _sends_hosted_web_search(tool, name)), None
     )
     if web_search is None:
         return {"type": "function", "name": name}
@@ -152,11 +171,13 @@ def _allowed_callers_unsupported(tool: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def _max_tool_calls(
-    tools: Sequence[Mapping[str, object]], responses_tools: Sequence[Mapping[str, object]]
+    tools: Sequence[Mapping[str, object]],
+    responses_tools: Sequence[Mapping[str, object]],
+    forced_tool_name: str | None,
 ) -> _Translation:
     """Responses caps every built-in tool call together, so ``max_uses`` maps only when web search is the one."""
     capped: Final = tuple(
-        tool for tool in tools if is_anthropic_web_search_tool(tool) and tool.get("max_uses") is not None
+        tool for tool in tools if _sends_hosted_web_search(tool, forced_tool_name) and tool.get("max_uses") is not None
     )
     if not capped:
         return _Translation(fields={})
@@ -365,6 +386,13 @@ def _output_item_mapping(item: object) -> Mapping[str, object]:
     if isinstance(item, BaseModel):
         return item.model_dump()
     return as_str_mapping(item) or MappingProxyType({})
+
+
+def _web_search_call(item: object) -> ResponseFunctionWebSearch | None:
+    try:
+        return ResponseFunctionWebSearch.model_validate(_output_item_mapping(item))
+    except ValidationError:
+        return None
 
 
 def _tool_input(arguments: object) -> object:
@@ -772,6 +800,27 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             },
         )
 
+    @staticmethod
+    def web_search_blocks_from_call(
+        item: object,
+    ) -> tuple[dict[str, object], dict[str, object]] | None:  # mutable-ok: API payload
+        """Each Responses search becomes the ``server_tool_use`` and ``web_search_tool_result`` pair Anthropic
+        returns per search, which is what clients count searches by."""
+        call: Final = _web_search_call(item)
+        if call is None or not isinstance(call.action, ActionSearch):
+            return None
+        tool_use_id: Final = f"{ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX}{call.id}"
+        query: Final = call.action.query or next(iter(call.action.queries or ()), "")
+        sources: Final = SearchResponse(
+            results=[SearchResult(title="", url=source.url, snippet="") for source in call.action.sources or ()]
+        )
+        return (
+            AnthropicServerToolUseBlock(id=tool_use_id, input=AnthropicSearchQuery(query=query)).model_dump(),
+            WebSearchTransformation.build_web_search_tool_result_error_block(tool_use_id, "unavailable")
+            if call.status == "failed"
+            else WebSearchTransformation.build_web_search_tool_result_block(tool_use_id, sources, with_snippets=False),
+        )
+
     def translate_messages_to_responses_input(
         self,
         messages: list[AllAnthropicPassThroughMessageValues],
@@ -941,8 +990,10 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return input_items
 
     @staticmethod
-    def _translate_tool_to_responses_api(tool_dict: Mapping[str, object]) -> dict[str, object]:
-        if is_anthropic_web_search_tool(tool_dict):
+    def _translate_tool_to_responses_api(
+        tool_dict: Mapping[str, object], forced_tool_name: str | None
+    ) -> dict[str, object]:
+        if _sends_hosted_web_search(tool_dict, forced_tool_name):
             return _web_search_tool(tool_dict)
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting
@@ -960,7 +1011,11 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @classmethod
     def _translate_tool_with_deferral(
-        cls, tool_dict: Mapping[str, object], keeps_deferral: bool, tool_search_name: str | None
+        cls,
+        tool_dict: Mapping[str, object],
+        keeps_deferral: bool,
+        tool_search_name: str | None,
+        forced_tool_name: str | None,
     ) -> dict[str, object]:  # mutable-ok: API tool payload
         if tool_search_name is not None and tool_dict.get("name") == tool_search_name:
             return {
@@ -973,7 +1028,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                     else {}
                 ),
             }
-        translated: Final = cls._translate_tool_to_responses_api(tool_dict)
+        translated: Final = cls._translate_tool_to_responses_api(tool_dict, forced_tool_name)
         if keeps_deferral and is_deferred(tool_dict) and translated.get("type") == "function":
             return {**translated, "defer_loading": True}
         return translated
@@ -982,13 +1037,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         self,
         tools: list[AllAnthropicToolsValues],
         deferred_tools: DeferredToolsMode = "drop",
+        forced_tool_name: str | None = None,
     ) -> list[dict[str, object]]:
         """Convert Anthropic tool definitions to Responses API tools. An ``mcp_toolset`` entry configures its MCP
         server's tool, so it never becomes a tool of its own."""
         tool_search_name: Final = client_tool_search_name(tools) if deferred_tools == "native" else None
         keeps_deferral: Final = deferred_tools == "passthrough" or tool_search_name is not None
         return [
-            self._translate_tool_with_deferral(tool, keeps_deferral, tool_search_name)
+            self._translate_tool_with_deferral(tool, keeps_deferral, tool_search_name, forced_tool_name)
             for tool in tools
             if not _is_mcp_toolset(tool)
         ]
@@ -1001,11 +1057,12 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     ) -> _Translation:
         requested_servers: Final = _requested_mcp_servers(anthropic_request)
         mcp_servers: Final = tuple(_mcp_server_translation(server, tools) for server in requested_servers)
+        forced_tool_name: Final = _forced_tool_name(anthropic_request)
         responses_tools: Final = (
-            *self.translate_tools_to_responses_api(tools, deferred_tools),
+            *self.translate_tools_to_responses_api(tools, deferred_tools, forced_tool_name),
             *chain.from_iterable(server.tools for server in mcp_servers),
         )
-        max_tool_calls: Final = _max_tool_calls(tools, responses_tools)
+        max_tool_calls: Final = _max_tool_calls(tools, responses_tools, forced_tool_name)
         return _Translation(
             fields={**({"tools": list(responses_tools)} if responses_tools else {}), **max_tool_calls.fields},
             unsupported=(
@@ -1022,6 +1079,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         messages: Sequence[AllAnthropicPassThroughMessageValues],
         tools: Sequence[Mapping[str, object]],
         tool_search_name: str,
+        forced_tool_name: str | None,
     ) -> ToolSearchReplay:
         searches: Final = (block for block in _assistant_tool_uses(messages) if block.get("name") == tool_search_name)
         loadable: Final = (tool for tool in tools if tool.get("name") != tool_search_name)
@@ -1033,7 +1091,10 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return ToolSearchReplay(
             call_ids=call_ids,
             loadable=MappingProxyType(
-                {str(tool.get("name")): cls._translate_tool_to_responses_api(tool) for tool in loadable}
+                {
+                    str(tool.get("name")): cls._translate_tool_to_responses_api(tool, forced_tool_name)
+                    for tool in loadable
+                }
             ),
             first_loads=MappingProxyType(
                 {
@@ -1252,6 +1313,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 messages_list,
                 cast(Sequence[Mapping[str, object]], request_tools),  # cast-ok: TypedDict upcast
                 tool_search_name,
+                _forced_tool_name(anthropic_request),
             ),
         )
         system: Final = system_without_claude_code_billing_header(anthropic_request.get("system"))
@@ -1404,6 +1466,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 stop_reason = "tool_use"
             elif item_type == "mcp_call":
                 content.extend(self.mcp_blocks_from_call(item))
+            elif item_type == "web_search_call":
+                content.extend(self.web_search_blocks_from_call(item) or ())
             elif item_type == "tool_search_call" and tool_search_name is not None:
                 content.append(
                     AnthropicResponseContentBlockToolUse.model_validate(

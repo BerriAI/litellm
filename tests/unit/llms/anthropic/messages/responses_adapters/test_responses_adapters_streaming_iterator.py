@@ -1575,6 +1575,57 @@ def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer
     ]
 
 
+def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> None:
+    search: Final = {
+        "type": "web_search_call",
+        "id": "ws_0abc",
+        "status": "completed",
+        "action": {"type": "search", "query": "latest Python release"},
+    }
+    page_open: Final = {
+        "type": "web_search_call",
+        "id": "ws_0def",
+        "status": "completed",
+        "action": {"type": "open_page", "url": "https://www.python.org/downloads/"},
+    }
+
+    chunks: Final = _process_all(
+        [
+            {"type": "response.output_item.added", "item": {"type": "web_search_call", "id": "ws_0abc"}},
+            {"type": "response.web_search_call.searching", "item_id": "ws_0abc"},
+            {"type": "response.output_item.done", "item": search},
+            {"type": "response.output_item.added", "item": {"type": "web_search_call", "id": "ws_0def"}},
+            {"type": "response.output_item.done", "item": page_open},
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Python 3.15.3"},
+            {"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1"}},
+        ]
+    )
+
+    assert chunks == [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "server_tool_use", "id": "srvtoolu_ws_0abc", "name": "web_search", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"query": "latest Python release"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ws_0abc", "content": []},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Python 3.15.3"}},
+        {"type": "content_block_stop", "index": 2},
+    ]
+
+
 class TestClientToolSearchStream:
     @staticmethod
     def _search_turn() -> list[object]:

@@ -220,8 +220,7 @@ class AnthropicResponsesStreamWrapper:
         )
         return block_idx
 
-    def _emit_mcp_call(self, item: object) -> None:
-        tool_use, result = LiteLLMAnthropicToResponsesAPIAdapter.mcp_blocks_from_call(item)
+    def _emit_tool_pair(self, tool_use: Mapping[str, object], result: Mapping[str, object]) -> None:
         use_idx: Final = self._open_block(None, {**tool_use, "input": {}})
         self._chunk_queue.append(
             {
@@ -461,7 +460,12 @@ class AnthropicResponsesStreamWrapper:
                 self._close_reasoning_item(item, item_id)
                 return
             if self._field(item, "type") == "mcp_call":
-                self._emit_mcp_call(item)
+                self._emit_tool_pair(*LiteLLMAnthropicToResponsesAPIAdapter.mcp_blocks_from_call(item))
+                return
+            if self._field(item, "type") == "web_search_call":
+                search_pair: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_blocks_from_call(item)
+                if search_pair is not None:
+                    self._emit_tool_pair(*search_pair)
                 return
             block_idx = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
             if block_idx < 0:

@@ -3205,6 +3205,22 @@ def test_a_client_function_named_web_search_is_sent_and_forced_as_that_function(
     assert kwargs["tool_choice"] == {"type": "function", "name": "web_search"}
 
 
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        pytest.param({}, id="no-tool-choice"),
+        pytest.param({"tool_choice": {"type": "auto"}}, id="auto"),
+        pytest.param({"tool_choice": {"type": "any"}}, id="any"),
+        pytest.param({"tool_choice": {"type": "tool", "name": "lookup"}}, id="forcing-another-tool"),
+    ],
+)
+def test_an_unforced_client_function_named_web_search_goes_out_as_hosted_search(tool_choice: Dict[str, object]):
+    client_search: Final = {**LOOKUP_TOOL, "name": "web_search", "max_uses": 2}
+    kwargs: Final = _translate(False, tools=[LOOKUP_TOOL, client_search], **tool_choice)
+    assert cast(List[Dict[str, object]], kwargs["tools"])[1] == {"type": "web_search_preview"}
+    assert kwargs["max_tool_calls"] == 2
+
+
 @pytest.mark.parametrize("allowed_callers", [["code_execution_20250825"], ["direct", "code_execution_20250825"]])
 def test_allowed_callers_answers_400_unless_drop_params_drops_it(allowed_callers: List[str]):
     tools: Final = [{**LOOKUP_TOOL, "allowed_callers": allowed_callers}]
@@ -3355,6 +3371,68 @@ def test_an_mcp_call_comes_back_as_the_tool_use_and_result_blocks_anthropic_retu
             "content": [{"type": "text", "text": result_text}],
         },
         {"type": "text", "text": "One topic is the Overview."},
+    ]
+    assert result["stop_reason"] == "end_turn"
+
+
+PYTHON_SEARCH_CALL: Final = {
+    "type": "web_search_call",
+    "id": "ws_0abc",
+    "status": "completed",
+    "action": {"type": "search", "query": "latest Python release", "queries": ["latest Python release"]},
+}
+PYTHON_PAGE_OPEN: Final = {
+    "type": "web_search_call",
+    "id": "ws_0def",
+    "status": "completed",
+    "action": {"type": "open_page", "url": "https://www.python.org/downloads/"},
+}
+
+
+@pytest.mark.parametrize(
+    ("call", "result_content"),
+    (
+        (PYTHON_SEARCH_CALL, []),
+        (
+            {
+                **PYTHON_SEARCH_CALL,
+                "action": {
+                    **cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]),
+                    "sources": [{"type": "url", "url": "https://www.python.org/downloads/"}],
+                },
+            },
+            [
+                {
+                    "type": "web_search_result",
+                    "url": "https://www.python.org/downloads/",
+                    "title": "",
+                    "page_age": None,
+                    "encrypted_content": "",
+                }
+            ],
+        ),
+        ({**PYTHON_SEARCH_CALL, "status": "failed"}, {"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+    ),
+    ids=("no-sources", "sources", "failed"),
+)
+def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
+    call: Mapping[str, object], result_content: object
+) -> None:
+    response: Final = _make_mock_response(
+        output=[call, PYTHON_PAGE_OPEN, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response)
+
+    assert result["content"] == [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_ws_0abc",
+            "name": "web_search",
+            "input": {"query": "latest Python release"},
+        },
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ws_0abc", "content": result_content},
+        {"type": "text", "text": "Python 3.15.3 is the latest."},
     ]
     assert result["stop_reason"] == "end_turn"
 
