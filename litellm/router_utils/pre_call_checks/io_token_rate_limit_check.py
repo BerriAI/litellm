@@ -319,6 +319,13 @@ def model_info_with_tpm_counts_cached_tokens(
     return configured
 
 
+def without_caller_tpm_counts_cached_tokens(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    model_info: Final = metadata.get("model_info")
+    if not isinstance(model_info, Mapping) or TPM_COUNTS_CACHED_TOKENS_KEY not in model_info:
+        return metadata
+    return {**metadata, "model_info": model_info_with_tpm_counts_cached_tokens({}, model_info)}
+
+
 def _prompt_tokens_holding_cache_reads(usage: object) -> object:
     prompt_tokens: Final = _usage_field(usage, "prompt_tokens")
     if prompt_tokens is not None or _usage_field(usage, "input_tokens_details") is None:
@@ -345,11 +352,9 @@ def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, to
         _usage_field(_usage_field(litellm_params, "litellm_metadata"), "model_info"),
         _usage_field(_usage_field(litellm_params, "metadata"), "model_info"),
     )
-    counted_model_info: Final = next(
-        (info for info in attempt_model_infos if counted_id is not None and _usage_field(info, "id") == counted_id),
-        None,
-    )
-    if not _leaves_cache_reads_out(counted_model_info):
+    if counted_id is None or not any(
+        _usage_field(info, "id") == counted_id and _leaves_cache_reads_out(info) for info in attempt_model_infos
+    ):
         return total_tokens
     return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
 

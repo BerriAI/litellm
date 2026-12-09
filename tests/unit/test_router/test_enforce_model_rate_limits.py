@@ -1305,6 +1305,9 @@ async def test_only_the_deployment_decides_whether_cache_reads_spend_its_tpm(
                 messages=[{"role": "user", "content": "hi"}],
                 tpm_counts_cached_tokens=request_setting,
                 metadata={"tpm_counts_cached_tokens": request_setting},
+                litellm_metadata={
+                    "model_info": {"id": "cached-deployment", "tpm_counts_cached_tokens": request_setting}
+                },
             )
             logged: Final = await _tokens_once_logged(
                 usage, UsageCounter.for_deployment("cached-deployment", "anthropic/claude-opus-5-5", "tpm", "23-59")
