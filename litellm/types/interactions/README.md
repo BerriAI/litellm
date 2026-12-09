@@ -43,7 +43,8 @@ regeneration today is a review-sized change rather than a refresh
 
 The generator emits root types as pydantic's `RootModel`, which builds its schema at import. Swap each one for
 `LiteLLMRootModel` from `litellm.types.llms.base_model` and drop the `RootModel` import, so the schemas stay deferred to
-first use. `tests/integration/sdk/test_deferred_pydantic_build_real_io.py` fails when one is left behind
+first use. `tests/integration/sdk/test_deferred_pydantic_build_real_io.py` checks this for `Content`,
+`InteractionSseEvent`, and `Tool` only, so check the other roots by hand
 
 Then add the LiteLLM-specific types at the bottom of the generated file:
 - `InteractionsAPIResponse`
