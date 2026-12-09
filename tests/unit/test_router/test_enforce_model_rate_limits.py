@@ -889,7 +889,9 @@ def _pin_rate_limit_minute(router: Router) -> None:
         pytest.param(
             {"tpm": 1000}, {"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}, id="tpm-refusal"
         ),
-        pytest.param({"tpm": 1000}, {"finishReason": "STOP", "content": {"parts": [{"text": "a dot"}]}}, id="tpm-no_image"),
+        pytest.param(
+            {"tpm": 1000}, {"finishReason": "STOP", "content": {"parts": [{"text": "a dot"}]}}, id="tpm-no_image"
+        ),
         pytest.param(
             {"itpm": 700}, {"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}, id="itpm-refusal"
         ),
@@ -969,7 +971,9 @@ def test_a_sync_image_refusal_counts_its_answered_tokens_toward_the_deployment_l
     try:
         with respx.mock(assert_all_called=False) as upstream:
             route = upstream.post(url__startswith="https://image.invalid").mock(
-                return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+                return_value=httpx.Response(
+                    200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+                )
             )
             with pytest.raises(litellm.ContentPolicyViolationError):
                 router.image_generation(model="image", prompt="a single small red dot")
@@ -996,7 +1000,9 @@ async def test_unbilled_image_recitations_give_back_their_output_token_reservati
     try:
         with respx.mock(assert_all_called=False) as upstream:
             route = upstream.post(url__startswith="https://image.invalid").mock(
-                return_value=httpx.Response(200, json={"candidates": [recitation], "usageMetadata": _BILLED_REFUSAL_USAGE})
+                return_value=httpx.Response(
+                    200, json={"candidates": [recitation], "usageMetadata": _BILLED_REFUSAL_USAGE}
+                )
             )
             for _ in range(5):
                 with pytest.raises(litellm.ContentPolicyViolationError):
@@ -1035,7 +1041,9 @@ async def test_an_image_refusal_from_a_fallback_counts_its_answered_tokens_towar
                 return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
             )
             refusing = upstream.post(url__startswith="https://image.invalid").mock(
-                return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+                return_value=httpx.Response(
+                    200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+                )
             )
             with pytest.raises(litellm.ContentPolicyViolationError):
                 await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
@@ -1227,6 +1235,22 @@ async def test_cache_reads_above_the_prompt_tokens_take_nothing_off_the_tpm_of_a
     }
 
     await check.async_log_success_event(_cached_success_kwargs(False, more_cache_reads_than_prompt), None, None, None)
+
+    assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS, _CACHED_RESPONSE_TOKENS)
+
+
+@pytest.mark.asyncio
+async def test_a_total_that_already_leaves_cache_reads_out_is_counted_whole_by_a_deployment_that_excludes_them():
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    total_without_cache_reads: Final = {
+        "prompt_tokens": 60,
+        "completion_tokens": 10,
+        "total_tokens": _CACHED_RESPONSE_TOKENS,
+        "prompt_tokens_details": {"cached_tokens": 20},
+    }
+
+    await check.async_log_success_event(_cached_success_kwargs(False, total_without_cache_reads), None, None, None)
 
     assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS, _CACHED_RESPONSE_TOKENS)
 

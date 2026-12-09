@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator, Iterator
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
 import anyio
@@ -12,7 +12,16 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, _until_first_output, wrap_anthropic_stream
+from litellm.router_rust.invoke.streaming import (
+    StreamAttempt,
+    _chat_cache_read_tokens,
+    _chat_total_tokens,
+    _responses_usage,
+    _until_first_output,
+    _usage_cache_read_tokens,
+    _usage_total_tokens,
+    wrap_anthropic_stream,
+)
 
 
 class _ManualClock:
@@ -207,3 +216,43 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
         delta: next(sent for chunk, sent in relayed if delta in chunk) for delta in deltas
     }
     assert sent_when_delta_relayed == {delta: frames.index(delta) + 1 for delta in deltas}, relayed
+
+
+_CACHED_USAGE: Final = MappingProxyType(
+    {"input_tokens": 45, "input_tokens_details": {"cached_tokens": 30}, "output_tokens": 5, "total_tokens": 50}
+)
+
+
+def _responses_terminal_event(usage: object) -> SimpleNamespace:
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=usage))
+
+
+@pytest.mark.parametrize(
+    ("last", "source"),
+    [
+        pytest.param(_responses_terminal_event(dict(_CACHED_USAGE)), None, id="on-the-terminal-event"),
+        pytest.param(
+            SimpleNamespace(type="response.output_text.delta"),
+            SimpleNamespace(completed_response=_responses_terminal_event(dict(_CACHED_USAGE))),
+            id="on-the-completed-response-the-source-kept",
+        ),
+    ],
+)
+def test_a_finished_responses_stream_reports_the_cache_reads_of_the_usage_its_total_comes_from(
+    last: object, source: object
+) -> None:
+    usage: Final = _responses_usage(last, source)
+
+    assert (_usage_total_tokens(usage), _usage_cache_read_tokens(usage)) == (50, 30)
+
+
+def test_a_finished_chat_stream_reports_the_cache_reads_of_the_usage_its_hidden_params_carry() -> None:
+    hidden_usage: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    last: Final = SimpleNamespace(usage=None, _hidden_params={"usage": hidden_usage})
+
+    assert (_chat_total_tokens(last), _chat_cache_read_tokens(last)) == (50, 30)

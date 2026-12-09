@@ -52,11 +52,11 @@ from litellm.router_strategy.tag_based_routing import (
     tags_with_serving_deployment_tags,
 )
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    carries_tpm_counts_cached_tokens,
     deployment_has_io_token_limits,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     model_info_with_tpm_counts_cached_tokens,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
-    without_caller_tpm_counts_cached_tokens,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -827,9 +827,12 @@ def update_kwargs_with_deployment(
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:
         kwargs[other_bucket] = {**as_dict(other_bucket_metadata), KUBERNETES_POD_ROUTING_KEY: routing}  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
-    unshaped_other_bucket: Final = kwargs.get(other_bucket)
-    if isinstance(unshaped_other_bucket, Mapping):
-        kwargs[other_bucket] = without_caller_tpm_counts_cached_tokens(as_dict(unshaped_other_bucket))  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+    if carries_tpm_counts_cached_tokens(kwargs.get(other_bucket)):
+        caller_metadata: Final = as_dict(kwargs.get(other_bucket))
+        kwargs[other_bucket] = {  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+            **caller_metadata,
+            "model_info": model_info_with_tpm_counts_cached_tokens({}, as_dict(caller_metadata.get("model_info"))),
+        }
 
     if usage is not None:
         refund_stale_reservation_before_retry(usage, kwargs)  # pyright: ignore[reportArgumentType]  # the request's kwargs dict

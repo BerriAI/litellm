@@ -319,11 +319,8 @@ def model_info_with_tpm_counts_cached_tokens(
     return configured
 
 
-def without_caller_tpm_counts_cached_tokens(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    model_info: Final = metadata.get("model_info")
-    if not isinstance(model_info, Mapping) or TPM_COUNTS_CACHED_TOKENS_KEY not in model_info:
-        return metadata
-    return {**metadata, "model_info": model_info_with_tpm_counts_cached_tokens({}, model_info)}
+def carries_tpm_counts_cached_tokens(metadata: object) -> bool:
+    return _usage_field(_usage_field(metadata, "model_info"), TPM_COUNTS_CACHED_TOKENS_KEY) is not None
 
 
 def _prompt_tokens_holding_cache_reads(usage: object) -> object:
@@ -338,7 +335,24 @@ def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int
     usage: Final = _openai_shaped_usage(logged if logged is not None else _extract_response_usage(response_obj))
     cached: Final = _cached_prompt_tokens(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
-    return 0 if isinstance(prompt_tokens, int | float) and cached > prompt_tokens else cached
+    if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
+        return 0
+    return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
+
+
+def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
+    total: Final = _usage_field(usage, "total_tokens")
+    output: Final = next(
+        (
+            tokens
+            for tokens in (_usage_field(usage, "completion_tokens"), _usage_field(usage, "output_tokens"))
+            if isinstance(tokens, int | float)
+        ),
+        None,
+    )
+    if not isinstance(total, int | float) or not isinstance(prompt_tokens, int | float) or output is None:
+        return True
+    return total >= prompt_tokens + output
 
 
 def _leaves_cache_reads_out(model_info: object) -> bool:
