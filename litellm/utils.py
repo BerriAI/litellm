@@ -12511,11 +12511,9 @@ class ProviderConfigManager:
 
             return get_stability_image_edit_config(model)
         elif LlmProviders.BEDROCK == provider:
-            from litellm.llms.bedrock.image_edit.amazon_nova_canvas_image_edit_transformation import (
-                get_bedrock_image_edit_config_for_model,
-            )
+            from litellm.llms.bedrock.image_edit.handler import BedrockImageEdit
 
-            return get_bedrock_image_edit_config_for_model(model)
+            return BedrockImageEdit.get_config_class(model)()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.image_edit import (
                 get_openrouter_image_edit_config,
