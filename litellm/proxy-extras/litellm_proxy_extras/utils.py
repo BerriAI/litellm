@@ -762,6 +762,20 @@ class ProxyExtrasDBManager:
         (connection_limit, pool_timeout, schema, pgbouncer, sslaccept, ...) and
         translate Prisma's TLS params back, since libpq reads ``sslcert`` as a
         client certificate where Prisma reads it as the CA."""
+        from urllib.parse import urlparse, urlunparse
+
+        try:
+            from litellm.rust_bridge._rust import libpq_url
+        except ImportError:
+            return ProxyExtrasDBManager._standalone_libpq_url(url)
+
+        parsed: Final = urlparse(url)
+        head: Final = urlunparse(parsed._replace(query="", fragment=""))
+        return libpq_url(url, head, parsed.query, parsed.fragment)
+
+    @staticmethod
+    def _standalone_libpq_url(url: str) -> str:
+        """Proxy extras also ships alone to migration jobs without the Rust bridge."""
         from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
         parsed: Final = urlparse(url)
