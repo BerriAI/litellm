@@ -1,7 +1,7 @@
 """An in-memory S3 that stands in for the SDK client the S3 storage backend uses."""
 
 import io
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Final
 
@@ -22,6 +22,7 @@ class StoredObjects(dict[str, bytes]):
         self.content_types: Final[dict[str, str]] = {}
         self.uploads = 0
         self.failing = False
+        self.before_download: Callable[[], None] | None = None
 
 
 class FakeS3Client:
@@ -43,6 +44,9 @@ class FakeS3Client:
         return {}
 
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        if self.objects.before_download is not None:
+            callback, self.objects.before_download = self.objects.before_download, None
+            callback()
         self._checked("GetObject")
         if f"{Bucket}/{Key}" not in self.objects:
             raise self._refused("GetObject", "NoSuchKey")

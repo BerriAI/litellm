@@ -30,6 +30,7 @@ from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_ST
 from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX, S3StorageBackend, S3StorageSettings
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
@@ -642,32 +643,55 @@ async def list_own(prisma_client: "PrismaClient", viewer: Viewer, *, offset: int
 
 
 async def list_visible(
-    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0
+    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0, search: str = ""
 ) -> ArtifactPage:
-    return await _page_of(prisma_client, _listed_for(viewer, sharing), viewer, offset)
+    visible: Final = _listed_for(viewer, sharing)
+    title: Final = search.strip()
+    where: Final = (
+        {**(visible or {}), "title": {"contains": escape_like(title), "mode": "insensitive"}} if title else visible
+    )
+    return await _page_of(prisma_client, where, viewer, offset)
+
+
+async def _visible_page(
+    prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, sharing: Sharing
+) -> "prisma_models.LiteLLM_ArtifactTable | None":
+    row: Final = await _found(prisma_client, artifact_id)
+    if row is None or not can_view(row, viewer, sharing):
+        return None
+    current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
+    return current if current is not None and can_view(current, viewer, sharing) else None
+
+
+async def _open_revision(
+    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None
+) -> OpenedArtifact:
+    html: Final = (
+        "".join(page.html for page in row.pages or ())
+        if row.storage_url is None
+        else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
+    )
+    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": html})
 
 
 async def opened(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer | None, artifact_id: str
 ) -> OpenedArtifact | None:
-    """The artifact with its page, or None when it does not exist or the viewer may not open it. ``viewer`` is
-    None for a visitor who is not signed in, who can open only a public page. The page is read only once the
-    viewer is allowed, so a refused request never loads it."""
     sharing: Final = await sharing_for(prisma_client, settings)
-    row: Final = await _found(prisma_client, artifact_id)
-    if row is None or not can_view(row, viewer, sharing):
+    row: Final = await _visible_page(prisma_client, artifact_id, viewer, sharing)
+    if row is None:
         return None
-    # Read again with the page and checked again, so the page returned is never newer than the access it was
-    # given on, and comes from wherever a republish in between has moved it.
-    current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
-    if current is None or not can_view(current, viewer, sharing):
-        return None
-    html: Final = (
-        "".join(page.html for page in current.pages or ())
-        if current.storage_url is None
-        else (await _storage_holding(current.storage_url, settings).download_file(current.storage_url)).decode()
-    )
-    return OpenedArtifact.model_validate({**_as_artifact(current, viewer).model_dump(), "html": html})
+    try:
+        return await _open_revision(row, settings, viewer)
+    except Exception:
+        if row.storage_url is None:
+            raise
+        latest: Final = await _visible_page(prisma_client, artifact_id, viewer, sharing)
+        if latest is None:
+            return None
+        if latest.storage_url == row.storage_url:
+            raise
+        return await _open_revision(latest, settings, viewer)
 
 
 async def update_sharing(

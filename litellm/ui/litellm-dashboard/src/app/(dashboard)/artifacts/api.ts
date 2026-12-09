@@ -7,9 +7,9 @@ export type ArtifactRecipient = components["schemas"]["ArtifactRecipient"];
 export type ArtifactListResponse = components["schemas"]["ArtifactListResponse"];
 export type ArtifactVisibility = components["schemas"]["ArtifactVisibility"];
 
-export const fetchArtifactList = async (offset: number): Promise<ArtifactListResponse> => {
+export const fetchArtifactList = async (offset: number, search: string): Promise<ArtifactListResponse> => {
   const { data } = await backgroundFetchClient.GET("/artifact/list", {
-    params: { query: { offset: offset || undefined } },
+    params: { query: { offset: offset || undefined, search: search || undefined } },
   });
   return data as ArtifactListResponse;
 };

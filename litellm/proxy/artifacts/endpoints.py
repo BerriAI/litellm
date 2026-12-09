@@ -86,12 +86,13 @@ async def list_artifacts(
         Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
     ],
     offset: Annotated[int, Query(ge=0)] = 0,
+    search: str = "",
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows."""
     prisma_client, settings = _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
-    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search)
     return ArtifactListResponse(
         artifacts=page.artifacts,
         has_more=page.has_more,

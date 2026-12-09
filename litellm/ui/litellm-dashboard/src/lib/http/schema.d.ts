@@ -60153,6 +60153,7 @@ export interface operations {
         parameters: {
             query?: {
                 offset?: number;
+                search?: string;
             };
             header?: never;
             path?: never;

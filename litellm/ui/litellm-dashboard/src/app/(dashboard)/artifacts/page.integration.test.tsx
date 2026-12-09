@@ -75,11 +75,12 @@ const respond = async (request: Request): Promise<Response> => {
   if (artifactsOff) return json({ detail: "Artifact not found" }, 404);
   const sharing = { allow_public_links: false, allow_sharing_with_everyone: true };
   if (request.method === "GET") {
-    return json(
-      url.searchParams.has("offset")
-        ? { artifacts: [OLDER], has_more: false, ...sharing }
-        : { artifacts: [OWNED, SHARED], has_more: pagedListing, ...sharing },
+    const term = url.searchParams.get("search")?.toLowerCase() ?? "";
+    const offset = Number(url.searchParams.get("offset") ?? 0);
+    const matching = (pagedListing ? [OWNED, SHARED, OLDER] : [OWNED, SHARED]).filter((artifact) =>
+      artifact.title.toLowerCase().includes(term),
     );
+    return json({ artifacts: matching.slice(offset, offset + 2), has_more: matching.length > offset + 2, ...sharing });
   }
   const invited: string[] = text ? JSON.parse(text).share_with : [];
   return json({ ...OWNED, shared_with: USERS.filter((user) => invited.includes(user.user_id)) });
@@ -128,15 +129,17 @@ describe("Artifacts page", () => {
     expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
   });
 
-  it("narrows the rows to the titles that match what is typed in the search box", async () => {
+  it("finds a title on an unloaded page without requiring Load more", async () => {
+    pagedListing = true;
     const user = userEvent.setup();
     renderPage();
     await screen.findByRole("link", { name: "Roadmap" });
 
-    await user.type(screen.getByPlaceholderText("Search titles…"), "road");
+    await user.type(screen.getByPlaceholderText("Search titles…"), "OLDER");
 
-    await waitFor(() => expect(screen.queryByRole("link", { name: HOSTILE_TITLE })).not.toBeInTheDocument());
-    expect(screen.getByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Older plan" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Roadmap" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 
   it("offers share and delete only on artifacts the viewer can edit", async () => {

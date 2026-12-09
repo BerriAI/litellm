@@ -1,5 +1,6 @@
 "use client";
 
+import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { FileCode2 } from "lucide-react";
 import React, { useCallback, useMemo, useState } from "react";
@@ -19,6 +20,7 @@ import { ApiError } from "@/lib/http/client";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { toast } from "@/lib/toast";
+import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { ArtifactShareDialog } from "./ArtifactShareDialog";
 import { ArtifactsTable } from "./ArtifactsTable";
@@ -33,13 +35,14 @@ const ARTIFACT_LIST_KEY = "artifactList" as const;
 export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
+  const [titleSearch] = useDebouncedValue(search.trim(), { wait: DEBOUNCE_WAIT_MS });
   const [sharing, setSharing] = useState<Artifact | null>(null);
   const [artifactToDelete, setArtifactToDelete] = useState<Artifact | null>(null);
 
   const queryClient = useQueryClient();
   const listQuery = {
-    queryKey: [ARTIFACT_LIST_KEY, scope],
-    queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam),
+    queryKey: [ARTIFACT_LIST_KEY, scope, titleSearch],
+    queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam, titleSearch),
     initialPageParam: 0,
     getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
       return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
@@ -90,11 +93,7 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
   });
   const deleting = deleteMutation.isPending;
 
-  const rows = useMemo(() => {
-    const wanted = search.trim().toLowerCase();
-    const loaded = enabled ? data?.pages.flatMap((page) => page.artifacts) ?? [] : [];
-    return wanted ? loaded.filter((artifact) => artifact.title.toLowerCase().includes(wanted)) : loaded;
-  }, [data, enabled, search]);
+  const rows = useMemo(() => (enabled ? data?.pages.flatMap((page) => page.artifacts) ?? [] : []), [data, enabled]);
 
   return (
     <>

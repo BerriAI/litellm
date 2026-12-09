@@ -44,6 +44,8 @@ def _field_matches(value: object, condition: object) -> bool:
         return value == condition
     if "in" in condition:
         return value in condition["in"]
+    if "contains" in condition and condition.get("mode") == "insensitive":
+        return condition["contains"].casefold() in value.casefold()
     if "some" in condition:
         return any(matches(item, condition["some"]) for item in value)
     raise AssertionError(f"unsupported filter {condition}")

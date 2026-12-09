@@ -557,6 +557,28 @@ async def test_with_s3_the_page_goes_to_the_bucket_and_the_row_only_names_it(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("visibility", "expected"), [("team", "<p>replacement</p>"), ("private", None)])
+async def test_opening_an_object_replaced_during_download_checks_access_to_the_new_revision(
+    monkeypatch, visibility, expected
+):
+    prisma = fake_prisma()
+    settings = s3_settings()
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=settings, visibility="team")
+        row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+
+        def replace_object() -> None:
+            del objects[row.storage_url.removeprefix("s3://")]
+            objects["pages/replacement.html"] = b"<p>replacement</p>"
+            row.storage_url = "s3://pages/replacement.html"
+            row.visibility = visibility
+
+        objects.before_download = replace_object
+
+        assert await _page(prisma, TEAMMATE, published.artifact_id, settings) == expected
+
+
+@pytest.mark.asyncio
 async def test_with_s3_a_replaced_or_deleted_page_is_removed_from_the_bucket(monkeypatch):
     prisma = fake_prisma()
     with fake_s3(monkeypatch) as objects:

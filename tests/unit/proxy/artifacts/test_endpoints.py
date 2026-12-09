@@ -86,6 +86,21 @@ async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_th
 
 
 @pytest.mark.asyncio
+async def test_title_search_filters_visible_artifacts_before_paginating(gateway, monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 1)
+    await _publish(gateway.prisma, title="Other", visibility="everyone")
+    await _publish(gateway.prisma, title="Plan for owner")
+    first = await _publish(gateway.prisma, title="First plan", visibility="everyone")
+    second = await _publish(gateway.prisma, title="Second plan", visibility="everyone")
+    gateway.sign_in("out")
+
+    pages = [gateway.get("/artifact/list", params={"search": "PLAN", "offset": offset}).json() for offset in (0, 1)]
+
+    assert [page["has_more"] for page in pages] == [True, False]
+    assert {page["artifacts"][0]["artifact_id"] for page in pages} == {first.artifact_id, second.artifact_id}
+
+
+@pytest.mark.asyncio
 async def test_the_owner_changes_sharing_and_a_refusal_says_why(gateway):
     published = await _publish(gateway.prisma)
     path = f"/artifact/{published.artifact_id}"
