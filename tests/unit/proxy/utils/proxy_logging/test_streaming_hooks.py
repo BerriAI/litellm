@@ -37,6 +37,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
 )
 from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import PrismaClient, ProxyLogging, _failure_fields_to_lift
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
@@ -1127,6 +1128,38 @@ async def test_stream_blocked_mid_stream_bills_what_the_provider_already_streame
 
     with pytest.raises(type(error)):
         await _drain(proxy_logging, stream, make_user_api_key_auth(), logging_obj)
+    await asyncio.sleep(0)
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    rates: Final = litellm.model_cost[_CUT_MODEL]
+    assert events == []
+    assert usage.prompt_tokens > 0
+    assert 0 < usage.completion_tokens < litellm.token_counter(model=_CUT_MODEL, text=_CUT_REPLY)
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(
+        usage.prompt_tokens * rates["input_cost_per_token"] + usage.completion_tokens * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "text_completion"])
+async def test_stream_blocked_mid_stream_in_the_proxy_stream_generator_bills_what_the_provider_already_streamed(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    events: Final[list[str]] = []
+    stream, logging_obj = await _mock_provider_stream(endpoint)
+    _arm_success_dispatch(logging_obj, events)
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(HTTPException(status_code=400, detail="blocked"))])
+
+    with pytest.raises(HTTPException):
+        async for _ in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=stream,
+            user_api_key_dict=make_user_api_key_auth(),
+            request_data={"metadata": {}, "litellm_logging_obj": logging_obj},
+            proxy_logging_obj=proxy_logging,
+            serialize_chunk=lambda chunk: "data: chunk\n\n",
+            serialize_error=lambda error: "data: error\n\n",
+        ):
+            pass
     await asyncio.sleep(0)
 
     usage: Final = logging_obj.model_call_details["combined_usage_object"]
