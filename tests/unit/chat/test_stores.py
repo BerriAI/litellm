@@ -52,6 +52,26 @@ class ChatStoreConformance:
         await store.delete_chat("owner", first.id)
         assert await store.get_chat("owner", first.id) is None
 
+    @pytest.mark.parametrize("initial_title", ["New chat", "Custom title"])
+    async def test_first_user_message_titles_default_conversations(self, store: ChatStore, initial_title: str) -> None:
+        chat = await store.create_chat("owner", ChatDraft(title=initial_title, a2a_agent_id="agent"))
+        expected = f"First prompt {'x' * 52}" if initial_title == "New chat" else initial_title
+        for i, text in enumerate((f" \tFirst\n   prompt {'x' * 75}", "Second prompt")):
+            reservation = await store.begin_turn(
+                "owner", chat.id, request=TurnRequest(message_id=f"prompt-{i}", text=text)
+            )
+            await store.commit_turn(
+                "owner",
+                chat.id,
+                reservation=reservation,
+                turn=StoredTurn(status="complete", assistant=Message(id=f"answer-{i}", role="assistant", parts=())),
+            )
+        restored = await store.load("owner", chat.id)
+        assert restored is not None
+        assert restored.title == expected
+        page = await store.list_chats("owner", cursor=None, limit=50)
+        assert [item.title for item in page.items] == [expected]
+
     async def test_reservation_is_exclusive_and_commit_consumes_message_id(self, store: ChatStore) -> None:
         chat = await store.create_chat("owner", ChatDraft(default_model="default"))
         request = TurnRequest(message_id="prompt", text="Hello")

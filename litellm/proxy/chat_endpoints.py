@@ -23,9 +23,10 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, require_proxy_allowed_route
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import reserve_chat_turn_budget, user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body, safe_set_request_parsed_body
+from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.utils import ModelResponseStream
 
@@ -124,7 +125,7 @@ async def _authorize_a2a_turn(route: str, request: Request, auth: UserAPIKeyAuth
 async def _authorize_a2a(
     agent_id: str, request: Request, auth: UserAPIKeyAuth, store: AgentIdentityStore, is_turn: bool
 ) -> None:
-    route: Final = f"/a2a/{agent_id}/message/stream"
+    route: Final = _a2a_stream_route(agent_id)
     RouteChecks.should_call_route(route, auth, request)
     if is_turn:
         await _authorize_a2a_turn(route, request, auth)
@@ -134,6 +135,10 @@ async def _authorize_a2a(
         raise HTTPException(403, "A2A agent unavailable")
     if is_turn:
         await prepare_agent_invocation(auth, agent_id, store)
+
+
+def _a2a_stream_route(agent_id: str) -> str:
+    return f"/a2a/{agent_id}/message/stream"
 
 
 def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
@@ -184,6 +189,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             "metadata": {"session_id": conversation_id},
             **({"tools": tools} if tools else {}),
         }
+        await reserve_chat_turn_budget(request, auth, payload, proxy.llm_router)
         upstream: Final = await proxy.chat_completion(
             _request_with_body(request, payload, session_id=conversation_id),
             Response(),
@@ -211,7 +217,10 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             "params": {"message": message},
         }
         upstream: Final = await invoke_agent_a2a(
-            agent_id, _request_with_body(request, payload), Response(), user_api_key_dict=auth
+            agent_id,
+            _request_with_body(request, payload),
+            Response(),
+            user_api_key_dict=auth.model_copy(update={"request_route": _a2a_stream_route(agent_id)}),
         )
         async with aclosing(_events(upstream)) as updates:
             async for update in updates:
@@ -231,4 +240,5 @@ router: Final = create_chat_router(principal=_principal, backend=_backend)
 
 @router.get("/a2a-agents")
 async def list_chat_agents(auth: _Auth) -> Sequence[Mapping[str, str]]:
+    await check_feature_access_for_user(auth, "agents")
     return tuple({"id": agent.agent_id, "name": agent.agent_name} for agent in await accessible_agents(auth))

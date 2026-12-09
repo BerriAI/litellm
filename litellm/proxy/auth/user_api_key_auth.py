@@ -3445,9 +3445,10 @@ async def _reserve_budget_after_common_checks(
         )
 
         reservation_path_params: Final = read_request_path_params(request)
-        user_api_key_auth_obj.budget_reservation = await reserve_budget_for_request(
-            request_body=request_data,
-            route=route,
+        deferred: Final = route == _PERSISTENT_CHAT_TURN_ROUTE and request is not None
+        reserve: Final = partial(
+            reserve_budget_for_request,
+            route="/v1/chat/completions" if deferred else route,
             llm_router=llm_router,
             valid_token=user_api_key_auth_obj,
             team_object=team_object,
@@ -3467,9 +3468,39 @@ async def _reserve_budget_after_common_checks(
             path_params=reservation_path_params,
             request=request,
         )
+        if deferred and request is not None:
+            request.state.reserve_chat_budget = reserve  # rebind-ok: the turn supplies its server-owned payload
+        else:
+            user_api_key_auth_obj.budget_reservation = await reserve(
+                request_body=request_data
+            )  # rebind-ok: stamp the native hold on auth
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation
         request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
+
+
+class _ChatBudgetReservation(Protocol):
+    async def __call__(
+        self, *, request_body: Mapping[str, object]
+    ) -> dict[str, object] | None: ...  # mutable-ok: native settlement tracks finalization in the hold
+
+
+async def reserve_chat_turn_budget(
+    request: Request,
+    auth: UserAPIKeyAuth,
+    payload: Mapping[str, object],
+    llm_router: litellm.Router | None,
+) -> None:
+    reserve: Final = cast(  # cast-ok: set by native auth
+        "_ChatBudgetReservation | None",
+        getattr(request.state, "reserve_chat_budget", None),
+    )
+    if reserve is None:
+        return
+    model: Final = await _persistent_chat_budget_model(payload, llm_router, auth) if llm_router is not None else None
+    reservation: Final = await reserve(request_body={**payload, "model": model} if model is not None else payload)
+    auth.budget_reservation = reservation  # rebind-ok: stamp the deferred hold on auth
+    request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
 
 
 async def _should_skip_budget_checks(

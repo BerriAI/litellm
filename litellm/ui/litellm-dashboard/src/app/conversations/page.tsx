@@ -1,15 +1,17 @@
 "use client";
 
-import { useChat } from "@ai-sdk/react";
+import { useChat, type UseChatOptions } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { ArrowLeft, ArrowUp, Bot, ChevronDown, Cpu, Menu, MessageSquare, Plus, Sparkles, Square } from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { Logo } from "@/components/molecules/logo/Logo";
 import { getGatewayBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
+import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -34,14 +36,15 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { createApiClient, type HttpMethod } from "@/lib/http/client";
+import { ApiError, createApiClient, type HttpMethod } from "@/lib/http/client";
 import { uiHref } from "@/utils/uiHref";
 import "./chat-glass.css";
 
 type Summary = { id: string; title: string; default_model: string | null; a2a_agent_id: string | null };
 type Conversation = Summary & { messages: UIMessage[] };
 type Choice = { id: string; name: string };
-type Catalog = { models: Choice[]; agents: Choice[] };
+type ModelChoice = Choice & { provider?: string };
+type Catalog = { models: ModelChoice[]; agents: Choice[] };
 type LoadState = { items: Summary[]; next_cursor: string | null };
 
 const excludedMarkdownElements = ["pre", "code", "img"];
@@ -53,6 +56,23 @@ const chatApiClient = createApiClient({
 
 function conversationPath(id: string) {
   return `${prefix}/conversations/${encodeURIComponent(id)}`;
+}
+
+function submitOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
+  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+  event.preventDefault();
+  event.currentTarget.form?.requestSubmit();
+}
+
+function modelProvider(id: string) {
+  if (id.startsWith("gpt-")) return "openai";
+  if (id.startsWith("claude-")) return "anthropic";
+  const provider = id.includes("/") ? id.split("/")[0] : id;
+  return getProviderLogoAndName(provider).logo ? provider : undefined;
+}
+
+function ModelIcon({ provider }: { provider?: string }) {
+  return provider ? <Logo provider={provider} className="size-4 shrink-0 object-contain" /> : <Cpu size={16} />;
 }
 
 function useGateway(accessToken: string | null) {
@@ -78,14 +98,14 @@ function BackendPicker({
 }: {
   label: string;
   value: string;
-  models: Choice[];
+  models: ModelChoice[];
   agents?: Choice[];
   onChange: (value: string) => void;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const selected = [...models, ...agents].find((item) => item.id === value);
-  const Icon = agents.some((agent) => agent.id === value) ? Bot : Cpu;
+  const selectedModel = models.find((item) => item.id === value);
+  const selectedAgent = agents.find((item) => item.id === value);
 
   return (
     <DropdownMenu>
@@ -94,8 +114,10 @@ function BackendPicker({
         aria-label={label}
         disabled={disabled || (!models.length && !agents.length)}
       >
-        <Icon size={16} />
-        <span className="truncate">{selected?.name ?? t("conversationChat.noBackends")}</span>
+        {selectedAgent ? <Bot size={16} /> : <ModelIcon provider={selectedModel?.provider} />}
+        <span className="truncate">
+          {selectedAgent?.name ?? selectedModel?.name ?? (value || t("conversationChat.noBackends"))}
+        </span>
         <ChevronDown size={14} />
       </DropdownMenuTrigger>
       <DropdownMenuContent className="chat-picker-popup" side="top">
@@ -105,7 +127,7 @@ function BackendPicker({
               <DropdownMenuLabel>{t("conversationChat.models")}</DropdownMenuLabel>
               {models.map((item) => (
                 <DropdownMenuRadioItem value={item.id} key={item.id} closeOnClick>
-                  <Cpu /> {item.name}
+                  <ModelIcon provider={item.provider} /> {item.name}
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuGroup>
@@ -131,20 +153,26 @@ function Thread({
   catalog,
   transport,
   takeFirstPrompt,
+  refreshTitle,
 }: {
   conversation: Conversation;
   catalog: Catalog;
   transport: DefaultChatTransport<UIMessage>;
   takeFirstPrompt: (conversationId: string) => string | undefined;
+  refreshTitle: (conversationId: string) => void;
 }) {
   const { t } = useTranslation();
   const [model, setModel] = useState(conversation.default_model ?? "");
   const [draft, setDraft] = useState("");
-  const { messages, sendMessage, stop, status, error } = useChat({
+  const chatOptions: UseChatOptions<UIMessage> = {
     id: conversation.id,
     messages: conversation.messages,
     transport,
-  });
+    onFinish: ({ messages }) => {
+      if (messages.filter(({ role }) => role === "user").length === 1) refreshTitle(conversation.id);
+    },
+  };
+  const { messages, sendMessage, stop, status, error } = useChat(chatOptions);
   const busy = status === "submitted" || status === "streaming";
   const boundAgent = catalog.agents.find((agent) => agent.id === conversation.a2a_agent_id);
   const readOnly = !!conversation.a2a_agent_id && !boundAgent;
@@ -223,6 +251,7 @@ function Thread({
             aria-label={t("conversationChat.message")}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={submitOnEnter}
             disabled={readOnly}
             maxLength={32768}
             placeholder={t("conversationChat.writeMessage")}
@@ -311,11 +340,14 @@ function Conversations() {
     void Promise.all([
       gateway.request<LoadState>(`${prefix}/conversations`),
       gateway.request<{ data: { id: string }[] }>("/v1/models"),
-      gateway.request<Choice[]>(`${prefix}/a2a-agents`),
+      gateway.request<Choice[]>(`${prefix}/a2a-agents`).catch((cause: unknown) => {
+        if (cause instanceof ApiError && cause.status === 403) return [];
+        throw cause;
+      }),
     ])
       .then(([conversations, modelList, agents]) => {
         if (!active) return;
-        const models = modelList.data.map(({ id }) => ({ id, name: id }));
+        const models = modelList.data.map(({ id }) => ({ id, name: id, provider: modelProvider(id) }));
         setPage(conversations);
         setCatalog({ models, agents });
         if (models.length) setChoice(`model:${models[0].id}`);
@@ -392,12 +424,25 @@ function Conversations() {
       const saved = await gateway.request<Summary>(conversationPath(view.conversation.id), "PATCH", {
         title: rename.trim(),
       });
-      setConversation((current) => (current?.id === saved.id ? { ...current, ...saved } : current));
-      setPage((current) =>
-        current ? { ...current, items: current.items.map((item) => (item.id === saved.id ? saved : item)) } : current,
-      );
+      updateTitle(saved);
       setRename(null);
     });
+  }
+
+  function updateTitle({ id, title }: Summary) {
+    setConversation((current) => (current?.id === id ? { ...current, title } : current));
+    setPage((current) =>
+      current
+        ? { ...current, items: current.items.map((item) => (item.id === id ? { ...item, title } : item)) }
+        : current,
+    );
+  }
+
+  function refreshTitle(id: string) {
+    void gateway
+      .request<Conversation>(conversationPath(id))
+      .then(updateTitle)
+      .catch((cause: Error) => setError(cause.message));
   }
 
   return (
@@ -553,6 +598,7 @@ function Conversations() {
                 catalog={view.catalog}
                 transport={gateway.transport}
                 takeFirstPrompt={takeFirstPrompt}
+                refreshTitle={refreshTitle}
               />
             </>
           )}
@@ -570,6 +616,7 @@ function Conversations() {
                   value={prompt}
                   maxLength={32768}
                   onChange={(event) => setPrompt(event.target.value)}
+                  onKeyDown={submitOnEnter}
                   className="chat-editor"
                 />
                 <div className="flex items-center justify-between gap-3 px-1 pb-1">
@@ -577,7 +624,7 @@ function Conversations() {
                     <BackendPicker
                       label={t("conversationChat.backend")}
                       value={choice}
-                      models={catalog.models.map(({ id, name }) => ({ id: `model:${id}`, name }))}
+                      models={catalog.models.map((item) => ({ ...item, id: `model:${item.id}` }))}
                       agents={catalog.agents.map(({ id, name }) => ({ id: `agent:${id}`, name }))}
                       onChange={setChoice}
                       disabled={saving}

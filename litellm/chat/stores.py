@@ -103,6 +103,13 @@ async def persist_turn(
 
 def _append_turn(chat: ChatRecord, user: Message, turn: StoredTurn) -> _State:
     assistant: Final = turn.assistant.model_copy(update={"status": turn.status})
+    title: Final = (
+        " ".join(
+            " ".join(part.text for part in user.parts if isinstance(part, TextPart) and part.type == "text").split()
+        )[:65].rstrip()
+        if not chat.messages and chat.title == ChatDraft.model_fields["title"].default
+        else ""
+    )
     a2a_state: Final = (
         {"a2a_context_id": turn.a2a_context_id, "a2a_task_id": turn.a2a_task_id}
         if chat.a2a_agent_id is not None
@@ -110,7 +117,12 @@ def _append_turn(chat: ChatRecord, user: Message, turn: StoredTurn) -> _State:
     )
     return _State(
         chat=chat.model_copy(
-            update={"messages": (*chat.messages, user, assistant), "revision": chat.revision + 1, **a2a_state}
+            update={
+                "title": title or chat.title,
+                "messages": (*chat.messages, user, assistant),
+                "revision": chat.revision + 1,
+                **a2a_state,
+            }
         )
     )
 
