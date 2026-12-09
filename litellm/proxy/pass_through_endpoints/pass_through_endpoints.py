@@ -857,10 +857,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 )
 
         _metadata = _apply_key_team_project_controls(user_api_key_dict=user_api_key_dict, metadata=_metadata)
+        native_soniox: Final = request.method == "WEBSOCKET" and user_api_key_dict.request_route == "/soniox"
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
             metadata=_metadata,
-            strip_system_tags=user_api_key_dict.request_route == "/soniox",
+            strip_system_tags=native_soniox,
         )
 
         # Set internal keys after merging client-supplied metadata so a request
@@ -877,7 +878,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             _metadata[CUSTOMER_USAGE_METADATA_KEY] = customer_usage.attribution.model_dump_json()
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
-        if request.method == "WEBSOCKET" and user_api_key_dict.request_route == "/soniox":
+        if native_soniox:
             _metadata["agent_id"] = user_api_key_dict.agent_id
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
@@ -1101,14 +1102,23 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return None
 
 
-def _configured_websocket_failure_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+def _websocket_failure_body(
+    model: str | None, kwargs: Mapping[str, object], *, has_configured_session: bool
+) -> Mapping[str, object] | None:
+    if not has_configured_session:
+        return None if model is None else {"model": model}
     # The failure hook rebuilds litellm_params.metadata from the request metadata.
     routed: Final = _json_object(_json_object(kwargs.get("litellm_params")).get("metadata"))
-    return {
-        field: routed[field]
-        for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
-        if field in routed
-    }
+    return MappingProxyType(
+        {
+            **({"model": model} if model is not None else {}),
+            "metadata": {
+                field: routed[field]
+                for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
+                if field in routed
+            },
+        }
+    )
 
 
 def _build_passthrough_failure_request_payload(
@@ -4330,7 +4340,9 @@ async def websocket_passthrough_request(
             user_api_key_dict=user_api_key_dict,
             original_exception=exc,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_websocket_failure_body(
+                    model, kwargs, has_configured_session=configured_session is not None
+                ),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
                 custom_llm_provider=None,
@@ -4366,21 +4378,13 @@ async def websocket_passthrough_request(
         if recovered_usage is not None:
             await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage, model)
 
-        failure_body: Final = MappingProxyType(
-            {
-                **({"model": model} if model is not None else {}),
-                **(
-                    {"metadata": _configured_websocket_failure_metadata(kwargs)}
-                    if configured_session is not None
-                    else {}
-                ),
-            }
-        )
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=failure_body,
+                parsed_body=_websocket_failure_body(
+                    model, kwargs, has_configured_session=configured_session is not None
+                ),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
                 custom_llm_provider=None if recovered_usage is None else recovered_usage.custom_llm_provider,

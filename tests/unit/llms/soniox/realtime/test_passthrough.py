@@ -17,6 +17,11 @@ def test_soniox_session_omits_empty_string_context() -> None:
     assert session.initial_message.get_secret_value() == '{"model": "stt-rt-v5"}'
 
 
+def test_soniox_session_requires_configuration_before_controls() -> None:
+    with pytest.raises(ValueError, match="must be a transcription configuration"):
+        SonioxPassthroughSession('{"type":"control","model":"stt-rt-v5"}', "wire-fixture", 0.001)
+
+
 @pytest.mark.parametrize(
     "api_base",
     [

@@ -12452,11 +12452,17 @@ async def test_websocket_passthrough_connect_failure_logs_the_model_the_caller_n
 
 
 @pytest.mark.asyncio
-async def test_soniox_logs_only_the_upstream_origin_on_connect_failure(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
+async def test_soniox_logs_upstream_origin_and_deployment_on_connect_failure(
+    failure_kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
 
     target: Final = "wss://fixture-user:fixture-password@provider.example:8443/fixture-path?mode=fixture-query"
     expected_origin: Final = "wss://provider.example:8443/"
+    deployment: Final = {"id": "soniox-deployment"}
+    websocket: Final = _client_websocket(_pending_receive)
+    setattr(websocket.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, deployment)
 
     async def configure() -> SonioxPassthroughSession:
         return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001)
@@ -12465,12 +12471,12 @@ async def test_soniox_logs_only_the_upstream_origin_on_connect_failure(caplog: p
         _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
         patch(
             f"{_PT_MODULE}._DirectWebSocketConnect",
-            side_effect=OSError("connection refused"),
+            side_effect=_websocket_connect_failure(failure_kind),
         ) as connect_to_provider,
         caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name),
     ):
         await websocket_passthrough_request(
-            websocket=_client_websocket(_pending_receive),
+            websocket=websocket,
             target=target,
             custom_headers={},
             user_api_key_dict=UserAPIKeyAuth(),
@@ -12484,6 +12490,7 @@ async def test_soniox_logs_only_the_upstream_origin_on_connect_failure(caplog: p
     request_data: Final = proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
     assert request_data["litellm_params"]["proxy_server_request"]["url"] == expected_origin
     assert request_data["passthrough_logging_payload"]["url"] == expected_origin
+    assert request_data["metadata"]["model_info"] == deployment
     assert f"Establishing upstream connection to {expected_origin}" in caplog.text
     assert all(
         marker not in caplog.text for marker in ("fixture-user", "fixture-password", "fixture-path", "fixture-query")

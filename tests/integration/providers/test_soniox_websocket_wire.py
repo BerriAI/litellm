@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from contextlib import AsyncExitStack
 from pathlib import Path
 from time import monotonic
 from typing import Final
@@ -256,7 +257,10 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
         await upstream.recv()
         await upstream.send(FINISHED)
 
-    async with serve(soniox, "127.0.0.1", 0) as peer:
+    async with serve(soniox, "127.0.0.1", 0) as peer, AsyncExitStack() as stack:
+        http_peer: Final = stack.enter_context(
+            wire_server(lambda request: Reply(body=b'{"source":"http passthrough"}'))
+        )
         _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
         provider_env: Final = {
             "SONIOX_API_KEY": PROVIDER_KEY,
@@ -266,7 +270,13 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
         proxy_config: Final = tmp_path / "proxy.yaml"
         proxy_config.write_text(
             PROXY_CONFIG.read_text().replace(
-                "general_settings:\n", f"general_settings:\n  litellm_key_header_name: {key_header}\n"
+                "general_settings:\n",
+                f"general_settings:\n  litellm_key_header_name: {key_header}\n"
+                "  pass_through_endpoints:\n"
+                "    - path: /soniox\n"
+                f"      target: {http_peer.url}/test\n"
+                "      auth: true\n"
+                "      methods: [POST]\n",
             )
         )
         with (
@@ -358,6 +368,12 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
                 async with connect(f"{endpoint}?model={v6}", additional_headers=headers):
                     pytest.fail("A request carrying an exhausted tag budget upgraded")
             assert exhausted.value.response.status_code == 403
+
+            http_key: Final = scenario.key(allowed_passthrough_routes=["/soniox"])
+            http_response: Final = proxy.request("POST", "/soniox", {}, key=http_key, headers={"tags": tag})
+            assert (http_response.status_code, http_response.json()) == (200, {"source": "http passthrough"})
+            tagged_http: Final = proxy.request("POST", "/soniox", {}, key=http_key, headers={"x-litellm-tags": tag})
+            assert tagged_http.status_code == 422, tagged_http.text
 
 
 async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(tmp_path: Path) -> None:

@@ -3267,7 +3267,7 @@ async def run_centralized_common_checks(
             user_api_key_dict=user_api_key_auth_obj,
             passthrough_key_header=(
                 (as_str_mapping(general_settings) or {}).get("litellm_key_header_name") or ""
-                if route == "/soniox"
+                if route == "/soniox" and is_fixed_model_websocket(request)
                 else None
             ),
         )

@@ -67,6 +67,8 @@ class SonioxPassthroughSession:
         deadline: float | None = None,
     ) -> None:
         fields: Final = _JSON_OBJECT.validate_json(config)
+        if "type" in fields:
+            raise ValueError("The first Soniox frame must be a transcription configuration")
         if fields.get("model") != model.removeprefix("soniox/"):
             raise ValueError("Soniox setup model does not match the authorized deployment")
         if fields.get("context") not in (None, "", {}) or fields.get("translation") is not None:
