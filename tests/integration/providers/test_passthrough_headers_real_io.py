@@ -27,7 +27,7 @@ async def test_allm_passthrough_route_sends_non_ascii_x_pass_headers_as_utf8_thr
             endpoint="v1/chat/completions",
             model="hosted_vllm/my-deployment",
             api_base=f"http://127.0.0.1:{port}",
-            api_key="sk-upstream",
+            api_key="<API_KEY>",
             json={"model": "anything", "messages": [{"role": "user", "content": "Hello"}]},
             request_headers={"x-pass-X-Label": "café ☕", "x-pass-X-Name": "José"},
             client=AsyncHTTPHandler(transport=LiteLLMAiohttpTransport(client=session, owns_session=False)),

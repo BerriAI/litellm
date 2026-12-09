@@ -280,8 +280,8 @@ async def test_allm_passthrough_route_bedrock_sends_non_ascii_x_pass_headers_as_
             "x-pass-X-Mojibake-Label": "Ã©",
         },
         client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=reply))),
-        aws_access_key_id="AKIAPASSTHROUGHKEY",
-        aws_secret_access_key="passthrough-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-east-1",
     )
 
@@ -292,7 +292,7 @@ async def test_allm_passthrough_route_bedrock_sends_non_ascii_x_pass_headers_as_
 
 class _AwsSigV4(SigV4Auth):
     def __init__(self, received: Mapping[str, str]) -> None:
-        super().__init__(Credentials("AKIAPASSTHROUGHKEY", "passthrough-secret"), "bedrock", "us-east-1")
+        super().__init__(Credentials("<AWS_ACCESS_KEY_ID>", "<AWS_SECRET_ACCESS_KEY>"), "bedrock", "us-east-1")
         self._received = received
 
     # Live Bedrock us-east-1 on 2026-12-08 answered 200 to "voilà", "Россия" and "你好" signed with only ASCII whitespace
@@ -334,8 +334,8 @@ async def test_allm_passthrough_route_bedrock_signs_a_non_ascii_signed_header_as
         client=AsyncHTTPHandler(
             transport=httpx.MockTransport(lambda request: httpx.Response(200, json=_BEDROCK_CONVERSE_REPLY))
         ),
-        aws_access_key_id="AKIAPASSTHROUGHKEY",
-        aws_secret_access_key="passthrough-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-east-1",
     )
 
@@ -368,12 +368,16 @@ async def test_allm_passthrough_route_debug_log_shows_non_ascii_header_text_on_o
             endpoint="/model/us.anthropic.claude-haiku-5-5/converse",
             model="bedrock/us.anthropic.claude-haiku-5-5",
             json={"messages": [{"role": "user", "content": [{"text": "Hi"}]}]},
-            request_headers={"x-pass-X-Label": "Åsa voilà", "x-pass-X-Latin1-Label": "line\x85break"},
+            request_headers={
+                "x-pass-X-Label": "Åsa voilà",
+                "x-pass-X-Latin1-Label": "line\x85break",
+                "x-pass-X-Tabbed": "a\tb",
+            },
             client=AsyncHTTPHandler(
                 transport=httpx.MockTransport(lambda request: httpx.Response(200, json=_BEDROCK_CONVERSE_REPLY))
             ),
-            aws_access_key_id="AKIAPASSTHROUGHKEY",
-            aws_secret_access_key="passthrough-secret",
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
             aws_region_name="us-east-1",
         )
     finally:
@@ -383,4 +387,5 @@ async def test_allm_passthrough_route_debug_log_shows_non_ascii_header_text_on_o
     assert len(request_lines) == 1
     assert "-H 'x-label: Åsa voilà'" in request_lines[0]
     assert "-H 'x-latin1-label: line\\x85break'" in request_lines[0]
+    assert "-H 'x-tabbed: a\tb'" in request_lines[0]
     assert not {"\x85", "\xa0"} & set(request_lines[0])

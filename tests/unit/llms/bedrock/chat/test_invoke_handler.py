@@ -2373,7 +2373,7 @@ def test_transform_request_invalid_provider(bedrock_transformer):
 
 
 def test_sign_request_basic(bedrock_transformer):
-    bedrock_transformer.get_credentials = Mock(return_value=Credentials("AKIAINVOKETEST", "invoke-secret"))
+    bedrock_transformer.get_credentials = Mock(return_value=Credentials("<AWS_ACCESS_KEY_ID>", "<AWS_SECRET_ACCESS_KEY>"))
 
     result, body = bedrock_transformer.sign_request(
         headers={},
@@ -2383,7 +2383,7 @@ def test_sign_request_basic(bedrock_transformer):
     )
 
     assert result["Content-Type"] == "application/json"
-    assert result["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAINVOKETEST/")
+    assert result["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=<AWS_ACCESS_KEY_ID>/")
     assert "/us-east-1/bedrock/aws4_request" in result["Authorization"]
     assert json.loads(body) == {"prompt": "Hello"}
 

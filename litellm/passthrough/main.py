@@ -37,7 +37,9 @@ def _utf8_bytes_as_text(value: str) -> str:
 
 def _loggable_header_text(sent_value: str) -> str:
     text: Final = sent_value.encode(_ONE_CHAR_PER_BYTE).decode("utf-8")
-    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
+    return "".join(
+        char if char.isascii() or char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text
+    )
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
