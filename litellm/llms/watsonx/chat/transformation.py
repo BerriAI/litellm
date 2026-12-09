@@ -25,9 +25,12 @@ class _HFTemplateFn(Protocol):
     def __call__(self, *, model: str, messages: list[dict[str, str]]) -> str: ...
 
 
+_PARAMS_MISTRAL_LARGE_REJECTS: Final = frozenset({"max_completion_tokens", "logit_bias"})
+
+
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
-        return [
+        params: Final = [
             "temperature",  # equivalent to temperature
             "max_tokens",  # equivalent to max_new_tokens
             "max_completion_tokens",
@@ -46,6 +49,9 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "reasoning_effort",
             "logit_bias",
         ]
+        if "mistral-large" in model:
+            return [param for param in params if param not in _PARAMS_MISTRAL_LARGE_REJECTS]
+        return params
 
     def is_tool_choice_option(self, tool_choice: object) -> bool:
         if tool_choice is None:

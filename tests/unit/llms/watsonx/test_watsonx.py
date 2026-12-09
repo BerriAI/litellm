@@ -600,6 +600,20 @@ def test_watsonx_chat_forwards_params_the_text_chat_api_documents(param: dict[st
     assert optional_params == {**param, "stream": False}
 
 
+@pytest.mark.parametrize(
+    "param",
+    [{"max_completion_tokens": 50}, {"logit_bias": {"1": -100}}],
+    ids=["max_completion_tokens", "logit_bias"],
+)
+def test_watsonx_chat_keeps_dropping_params_mistral_large_rejects(param: dict[str, object]) -> None:
+    """watsonx answered 400 `extra_forbidden` for both fields on `mistral-large-2512` (us-south, 2026-12-09)."""
+    optional_params: Final = litellm.get_optional_params(
+        model="mistral-large-2512", custom_llm_provider="watsonx", drop_params=True, **param
+    )
+
+    assert optional_params == {"stream": False}
+
+
 async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
     monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
