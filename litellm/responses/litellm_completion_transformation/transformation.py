@@ -45,10 +45,12 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import BadRequestError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
+    ProvisionalCacheControl,
     block_with_cache_control,
     cache_control_count,
     dropped_cache_control,
     newest_marks_within_cache_control_limit,
+    provisional_cache_control,
     routed_model_info,
     whole_messages_within_cache_control_limit,
     with_cache_control,
@@ -1070,9 +1072,10 @@ def _input_item_cache_control(input_item: Mapping[str, object]) -> ChatCompletio
 
 def _validated_cache_control(value: object) -> ChatCompletionCachedContent | None:
     try:
-        return _CACHED_CONTENT_ADAPTER.validate_python(value)
+        control: Final = _CACHED_CONTENT_ADAPTER.validate_python(value)
     except ValidationError:
         return None
+    return provisional_cache_control(control) if isinstance(value, ProvisionalCacheControl) else control
 
 
 def _without_keys(item: object, keys: frozenset[str]) -> object:

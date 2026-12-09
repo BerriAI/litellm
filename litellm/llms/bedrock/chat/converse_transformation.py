@@ -2345,11 +2345,24 @@ class AmazonConverseConfig(BaseConfig):
         return list(self._mid_conversation_system_as_user(remaining)), system_content_blocks
 
     def _mid_conversation_system_as_user(self, messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
-        reordered: Final = tuple(
-            chain.from_iterable(self._reordered_around_tool_results(messages, index) for index in range(len(messages)))
-        )
-        converted: Final = tuple(self._converted_or_kept(message) for message in reordered)
+        converted: Final = tuple(self._converted_or_kept(message) for message in self._in_converse_order(messages))
         return tuple(message for message in converted if message is not None)
+
+    def _in_converse_order(self, messages: Sequence[AllMessageValues]) -> Iterable[AllMessageValues]:
+        return chain.from_iterable(
+            self._reordered_around_tool_results(messages, index) for index in range(len(messages))
+        )
+
+    def cache_message_order(self, messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+        leading_count: Final = _leading_system_count(messages)
+        return (
+            *messages[:leading_count],
+            *(
+                message
+                for message in self._in_converse_order(messages[leading_count:])
+                if self._converted_or_kept(message) is not None
+            ),
+        )
 
     def _transform_inference_params(self, inference_params: dict) -> InferenceConfig:
         if "top_k" in inference_params:

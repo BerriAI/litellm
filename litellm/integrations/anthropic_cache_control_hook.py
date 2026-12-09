@@ -790,6 +790,41 @@ CARRY_UNMATCHED_MESSAGE_POINTS: Final = "_litellm_carry_unmatched_cache_control_
 PROVISIONAL_CACHE_ORDER: Final = "_litellm_provisional_cache_order"
 
 
+class ProvisionalCacheControl(dict[str, object]):
+    pass
+
+
+def provisional_cache_control(control: ChatCompletionCachedContent) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: the marker keeps the cache-control dictionary's shape
+        ChatCompletionCachedContent, ProvisionalCacheControl(control)
+    )
+
+
+def _promote_provisional_control(control: object) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: only cache-control values previously placed by the hook are rewritten
+        ChatCompletionCachedContent,
+        {**control, "ttl": "1h"} if isinstance(control, ProvisionalCacheControl) else control,
+    )
+
+
+def _message_has_provisional_cache_control(message: AllMessageValues) -> bool:
+    return isinstance(_attribute_or_key(message, "cache_control"), ProvisionalCacheControl) or any(
+        isinstance(_attribute_or_key(block, "cache_control"), ProvisionalCacheControl)
+        for block in _mark_carrying_blocks(message)
+    )
+
+
+def _promote_carried_marks(
+    messages: Sequence[AllMessageValues], earlier_message_ids: frozenset[int]
+) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        with_cache_control(message, _promote_provisional_control)
+        if id(message) in earlier_message_ids and _message_has_provisional_cache_control(message)
+        else message
+        for message in messages
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ProvisionalCacheOrder:
     visible_count: int
@@ -832,8 +867,12 @@ def _last_index_accepting_cache_control(parts: Sequence[object]) -> int | None:
     return next((index for index in reversed(range(len(parts))) if _accepts_cache_control(parts[index])), None)
 
 
+def _block_has_one_hour_control(control: object) -> bool:
+    return _attribute_or_key(control, "ttl") == "1h"
+
+
 def _block_has_one_hour_cache_control(block: object) -> bool:
-    if _attribute_or_key(_attribute_or_key(block, "cache_control"), "ttl") == "1h":
+    if _block_has_one_hour_control(_attribute_or_key(block, "cache_control")):
         return True
     if _attribute_or_key(block, "type") != "tool_result":
         return False
@@ -876,18 +915,38 @@ def _messages_in_cache_order(
         return complete
     if any(string_field(turn, "role") is None for turn in conversation):
         return complete
-    if not _builds_anthropic_messages(model, provider):
+    converse: Final = _uses_bedrock_converse(model, provider)
+    if not converse and not _builds_anthropic_messages(model, provider):
         return complete
-    from litellm.utils import supports_mid_conversation_system
 
-    supports_reminders: Final = supports_mid_conversation_system(model, provider)
     if provisional_order is None:
-        return anthropic_cache_message_order(complete, supports_mid_conversation_system=supports_reminders)
+        return _adapter_cache_message_order(complete, model, provider, converse)
     normalized: Final = tuple(map(provisional_order.normalized_for_placement, complete))
     originals_by_id: Final = {id(message): original for message, original in zip(normalized, complete, strict=True)}
     return tuple(
-        originals_by_id[id(message)]
-        for message in anthropic_cache_message_order(normalized, supports_mid_conversation_system=supports_reminders)
+        originals_by_id[id(message)] for message in _adapter_cache_message_order(normalized, model, provider, converse)
+    )
+
+
+def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
+    if (provider or _served_provider_for_model(model)) != "bedrock":
+        return False
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return BedrockModelInfo.get_bedrock_route(model) in ("converse", "converse_like")
+
+
+def _adapter_cache_message_order(
+    messages: Sequence[AllMessageValues], model: str, provider: str | None, converse: bool
+) -> Sequence[AllMessageValues]:
+    if converse:
+        from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+        return AmazonConverseConfig().cache_message_order(messages)
+    from litellm.utils import supports_mid_conversation_system
+
+    return anthropic_cache_message_order(
+        messages, supports_mid_conversation_system=supports_mid_conversation_system(model, provider)
     )
 
 
@@ -1028,6 +1087,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             model=model,
             provider=custom_llm_provider,
             provisional_order=provisional if isinstance(provisional, ProvisionalCacheOrder) else None,
+            carry_short_injections=any(
+                _block_has_one_hour_control(point.get("control")) for point in carried_message_points
+            ),
         )
         if (
             openai_dialect
@@ -1223,6 +1285,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         model: str | None = None,
         provider: str | None = None,
         provisional_order: ProvisionalCacheOrder | None = None,
+        carry_short_injections: bool = False,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1252,6 +1315,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             control: ChatCompletionCachedContent = point.get("control", None) or ChatCompletionCachedContent(
                 type="ephemeral"
             )
+            short = not openai_dialect and control.get("ttl") != "1h"
+            placed_control = provisional_cache_control(control) if short and carry_short_injections else control
 
             for target_index in AnthropicCacheControlHook._resolve_target_indices(point=point, messages=messages):
                 if used_blocks >= max_blocks:
@@ -1263,11 +1328,11 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     continue
 
                 messages[target_index] = AnthropicCacheControlHook._safe_insert_cache_control_in_message(
-                    messages[target_index], control, openai_dialect
+                    messages[target_index], placed_control, openai_dialect
                 )
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
-                    if not openai_dialect and control.get("ttl") != "1h":
+                    if short:
                         short_injections = (*short_injections, (target_index, control))
 
             if limit_reached:
@@ -1279,7 +1344,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 MAX_CACHE_CONTROL_BLOCKS,
             )
 
-        if short_injections:
+        may_promote_carried: Final = not openai_dialect and any(
+            _block_has_one_hour_control(point.get("control")) for point in points
+        )
+        if short_injections or may_promote_carried:
             ordered: Final = _messages_in_cache_order(messages, model, provider, provisional_order)
             last_one_hour: Final = (
                 len(ordered) if trailing_one_hour else _last_one_hour_cache_control_index(ordered, client_answers)
@@ -1290,6 +1358,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     AnthropicCacheControlHook._safe_insert_cache_control_in_message(
                         messages[target_index], _control_with_minimum_ttl(injected_control, True)
                     )
+            return list(_promote_carried_marks(messages, earlier_message_ids)) if may_promote_carried else messages
 
         return messages
 
