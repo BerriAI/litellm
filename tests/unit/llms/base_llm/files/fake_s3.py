@@ -13,12 +13,14 @@ FAKE_S3_ENDPOINT: Final = "http://s3.test"
 
 
 class StoredObjects(dict[str, bytes]):
-    """The stored objects keyed by ``<bucket>/<key>``. ``content_types`` holds what each was uploaded as, and
-    ``failing`` makes every call fail the way the service does when it refuses one."""
+    """The stored objects keyed by ``<bucket>/<key>``. ``content_types`` holds what each was uploaded as,
+    ``uploads`` counts the uploads made, and ``failing`` makes every call fail the way the service does when it
+    refuses one."""
 
     def __init__(self) -> None:
         super().__init__()
         self.content_types: Final[dict[str, str]] = {}
+        self.uploads = 0
         self.failing = False
 
 
@@ -35,6 +37,7 @@ class FakeS3Client:
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> dict[str, object]:
         self._checked("PutObject")
+        self.objects.uploads += 1
         self.objects[f"{Bucket}/{Key}"] = Body
         self.objects.content_types[f"{Bucket}/{Key}"] = ContentType
         return {}

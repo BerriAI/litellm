@@ -611,6 +611,18 @@ async def test_a_write_that_committed_before_its_answer_was_lost_keeps_the_page_
 
 
 @pytest.mark.asyncio
+async def test_a_publish_refused_at_the_limit_uploads_nothing(monkeypatch):
+    prisma = fake_prisma()
+    limited = s3_settings(max_artifacts_per_user=1)
+    with fake_s3(monkeypatch) as objects:
+        await _publish(prisma, config=limited)
+
+        refused = await _try_publish(prisma, config=limited, html="<p>" + "x" * 1000 + "</p>")
+
+        assert ("You already have 1 artifacts" in _refusal(refused), objects.uploads) == (True, 1)
+
+
+@pytest.mark.asyncio
 async def test_a_page_stored_as_opaque_bytes_so_a_bucket_opened_to_the_web_would_not_render_it(monkeypatch):
     with fake_s3(monkeypatch) as objects:
         await _publish(fake_prisma(), config=s3_settings())
