@@ -560,6 +560,46 @@ async def test_pre_call_moves_stream_options_off_the_forced_non_stream_call(call
     assert out[CODE_INTERPRETER_STREAM_OPTIONS_KEY] == stream_options
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
+@pytest.mark.parametrize(
+    ("extra_body", "expected_extra_body"),
+    [
+        pytest.param({"stream_options": {"include_usage": True}}, None, id="extra_body_emptied"),
+        pytest.param(
+            {"stream": True, "stream_options": {"include_usage": True}, "custom_flag": 1},
+            {"custom_flag": 1},
+            id="extra_body_preserves_other_keys",
+        ),
+    ],
+)
+async def test_pre_call_strips_extra_body_stream_options_on_forced_non_stream_call(
+    call_type: CallTypes,
+    extra_body: dict[str, object],
+    expected_extra_body: dict[str, object] | None,
+) -> None:
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    caller_extra_body: Final = dict(extra_body)
+    kwargs: Final[dict[str, object]] = {
+        "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+        "custom_llm_provider": "azure",
+        "stream": True,
+        "extra_body": caller_extra_body,
+    }
+
+    out: Final = await logger.async_pre_call_deployment_hook(kwargs, call_type)
+
+    assert out is not None
+    assert out["stream"] is False
+    assert "stream_options" not in out
+    assert out[CODE_INTERPRETER_STREAM_OPTIONS_KEY] == {"include_usage": True}
+    if expected_extra_body is None:
+        assert "extra_body" not in out
+    else:
+        assert out["extra_body"] == expected_extra_body
+    assert caller_extra_body == extra_body
+
+
 async def _build_plan(logger, sandbox, call_id="k1", provider="openai"):
     return await logger.async_build_agentic_loop_plan(
         tools={

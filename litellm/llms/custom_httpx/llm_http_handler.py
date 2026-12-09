@@ -877,12 +877,14 @@ def _run_responses_deployment_hook(
     custom_llm_provider: str,
     optional_params: Mapping[str, object],
     litellm_params: GenericLiteLLMParams,
+    extra_body: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
     return run_async_function(
         async_pre_call_deployment_hook,
         {
             **dict(litellm_params),
             **optional_params,
+            **({"extra_body": extra_body} if extra_body is not None else {}),
             "model": model,
             "input": request_input,
             "custom_llm_provider": custom_llm_provider,
@@ -3274,21 +3276,23 @@ class BaseLLMHTTPHandler:
             )
         raise ValueError("anthropic_messages_handler is not implemented for sync calls")
 
-    def _run_sync_responses_pre_call_deployment_hook(
+    def _apply_sync_responses_pre_call_deployment_hook(
         self,
         *,
         model: str,
         input: str | ResponseInputParam,
         custom_llm_provider: str,
-        response_api_optional_request_params: dict[str, object],
+        response_api_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
         logging_obj: LiteLLMLoggingObj,
+        extra_body: Mapping[str, object] | None = None,
     ) -> tuple[
         str,
         str | ResponseInputParam,
         str,
-        dict[str, object],
+        Mapping[str, object],
         GenericLiteLLMParams,
+        Mapping[str, object] | None,
     ]:
         if not _has_pre_call_deployment_hook(logging_obj) and not _has_v2_deployment_hook():
             return (
@@ -3297,6 +3301,7 @@ class BaseLLMHTTPHandler:
                 custom_llm_provider,
                 response_api_optional_request_params,
                 litellm_params,
+                extra_body,
             )
 
         modified_kwargs: Final = _run_responses_deployment_hook(
@@ -3305,6 +3310,7 @@ class BaseLLMHTTPHandler:
             custom_llm_provider=custom_llm_provider,
             optional_params=response_api_optional_request_params,
             litellm_params=litellm_params,
+            extra_body=extra_body,
         )
         if modified_kwargs is None:
             return (
@@ -3313,6 +3319,7 @@ class BaseLLMHTTPHandler:
                 custom_llm_provider,
                 response_api_optional_request_params,
                 litellm_params,
+                extra_body,
             )
 
         optional_param_names: Final = _responses_api_optional_request_param_names()
@@ -3327,10 +3334,12 @@ class BaseLLMHTTPHandler:
                 **{
                     key: value
                     for key, value in modified_kwargs.items()
-                    if key not in optional_param_names and key not in {"model", "input", "custom_llm_provider"}
+                    if key not in optional_param_names
+                    and key not in {"model", "input", "custom_llm_provider", "extra_body"}
                 },
             }
         )
+        updated_extra_body: Final = as_str_mapping(modified_kwargs.get("extra_body"))
         return (
             str(modified_kwargs["model"]) if "model" in modified_kwargs else model,
             cast(
@@ -3342,6 +3351,46 @@ class BaseLLMHTTPHandler:
                 if "custom_llm_provider" in modified_kwargs
                 else custom_llm_provider
             ),
+            updated_response_params,
+            updated_litellm_params,
+            updated_extra_body,
+        )
+
+    def _run_sync_responses_pre_call_deployment_hook(
+        self,
+        *,
+        model: str,
+        input: str | ResponseInputParam,
+        custom_llm_provider: str,
+        response_api_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> tuple[
+        str,
+        str | ResponseInputParam,
+        str,
+        Mapping[str, object],
+        GenericLiteLLMParams,
+    ]:
+        (
+            updated_model,
+            updated_input,
+            updated_provider,
+            updated_response_params,
+            updated_litellm_params,
+            _,
+        ) = self._apply_sync_responses_pre_call_deployment_hook(
+            model=model,
+            input=input,
+            custom_llm_provider=custom_llm_provider,
+            response_api_optional_request_params=response_api_optional_request_params,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+        )
+        return (
+            updated_model,
+            updated_input,
+            updated_provider,
             updated_response_params,
             updated_litellm_params,
         )
@@ -3400,21 +3449,23 @@ class BaseLLMHTTPHandler:
             model,
             input,
             custom_llm_provider,
-            response_api_optional_request_params,
+            updated_response_params,
             litellm_params,
-        ) = self._run_sync_responses_pre_call_deployment_hook(
+            extra_body,
+        ) = self._apply_sync_responses_pre_call_deployment_hook(
             model=model,
             input=input,
             custom_llm_provider=custom_llm_provider,
             response_api_optional_request_params=response_api_optional_request_params,
             litellm_params=litellm_params,
             logging_obj=logging_obj,
+            extra_body=extra_body,
         )
         send: Final = partial(
             self._sync_response_api_request,
             model=model,
             responses_api_provider_config=responses_api_provider_config,
-            response_api_optional_request_params=response_api_optional_request_params,
+            response_api_optional_request_params=dict(updated_response_params),
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj,
