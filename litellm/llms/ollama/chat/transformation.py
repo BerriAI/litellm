@@ -13,6 +13,8 @@ from litellm._uuid import uuid
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     decoded_json_object,
     json_contains,
     json_loaded,
@@ -100,6 +102,31 @@ def _json_finish_reason(value: object) -> OpenAIChatCompletionFinishReason:
 
 def _split_json_reasoning_content(content: object) -> tuple[str | None, str | None]:
     return parse_content_for_reasoning(content)  # pyright: ignore[reportArgumentType]  # re raises its own TypeError
+
+
+def _function_name(value: object) -> str | None:
+    """The function name in an OpenAI tool or tool_choice: `{"type": "function", "function": {"name": ...}}`."""
+    outer: Final = as_str_mapping(value)
+    inner: Final = as_str_mapping(outer.get("function")) if outer is not None else None
+    name: Final = inner.get("name") if inner is not None else None
+    return name if isinstance(name, str) else None
+
+
+def _tools_for_tool_choice(tools: object, tool_choice: object) -> object:
+    """The tools to send Ollama for this tool_choice, or None to send none.
+
+    Ollama has no tool_choice field (sending one makes requests hang), so the choices that can be honoured are
+    honoured by narrowing the tools: "none" sends no tools and a named function sends only that one. "auto" and
+    "required" keep every tool, since Ollama can't force a call. A name that matches no tool keeps them all.
+    """
+    if tool_choice == "none":
+        return None
+    chosen: Final = _function_name(tool_choice)
+    listed: Final = as_object_list(tools)
+    if chosen is None or listed is None:
+        return tools
+    named: Final = [tool for tool in listed if _function_name(tool) == chosen]
+    return named or tools
 
 
 def _ollama_tool_call(tool_id: str | None, function: OllamaToolCallFunction) -> OllamaToolCall:
@@ -310,6 +337,12 @@ class OllamaChatConfig(BaseConfig):
 
             if param == "functions":
                 optional_params["tools"] = value
+        if "tools" in optional_params:
+            narrowed_tools: Final = _tools_for_tool_choice(optional_params["tools"], request_params.get("tool_choice"))
+            if narrowed_tools is None:
+                del optional_params["tools"]
+            else:
+                optional_params["tools"] = narrowed_tools
         non_default_params.pop("tool_choice", None)  # causes ollama requests to hang
         non_default_params.pop("functions", None)  # causes ollama requests to hang
         return optional_params
