@@ -4,16 +4,28 @@ from collections.abc import Mapping
 from typing import Final
 
 import orjson
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import ORJSONResponse
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.http_parsing_utils import request_body_kind
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
+
+
+def _body_error(request: Request, error: Exception) -> Exception:
+    if request_body_kind(request.headers.get("content-type", "")) != "form":
+        return error
+    return ProxyException(
+        message="Send the request body as JSON with the header 'Content-Type: application/json'",
+        type="invalid_request_error",
+        param="content-type",
+        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+    )
 
 
 @router.post(
@@ -128,9 +140,12 @@ async def search(
         version,
     )
 
-    # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body)
+    try:
+        data: Final = orjson.loads(await request.body())
+        if not isinstance(data, dict):
+            raise TypeError("search request body must be a JSON object")
+    except (RuntimeError, ValueError, TypeError) as error:
+        raise _body_error(request, error) from None
 
     # If search_tool_name is provided in URL path, use it (takes precedence over body)
     if search_tool_name is not None:

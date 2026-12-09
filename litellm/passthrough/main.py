@@ -598,6 +598,9 @@ def llm_passthrough_route(
         litellm_logging_obj.passthrough_model_parameters = logged_request.model_parameters
     if logged_request is not None and logged_request.messages:
         litellm_logging_obj.update_messages(list(logged_request.messages))
+    litellm_logging_obj.set_price_region(
+        provider_config.price_region(model=model, endpoint=endpoint, api_base=api_base, litellm_params=kwargs)
+    )
 
     ## LOGGING PRE-CALL
     request_data: Final = data if data else json

@@ -45,12 +45,24 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.anthropic.wif import resolve_anthropic_base
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionImageObject, ValidUserMessageContentTypes
+from litellm.types.llms.openai import AllMessageValues, ValidUserMessageContentTypes
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import TokenCountMessagesFormat, TokenCountResponse
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImageUrl(TypedDict):
+    url: ReadOnly[str]
+    format: NotRequired[ReadOnly[str]]
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImage(TypedDict):
+    image_url: ReadOnly[str | _CountedImageUrl]
+
 
 _COUNT_REQUEST: Final = TypeAdapter(dict[str, JsonValue])
 _COUNT_OPTION: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -58,7 +70,7 @@ _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
 _TRANSFORMED_REQUEST: Final = TypeAdapter(dict[str, object])
 _DROPPED_PATHS: Final = TypeAdapter(tuple[object, ...])
 _SYSTEM_BLOCKS: Final = TypeAdapter(list[JsonValue])
-_IMAGE_BLOCK: Final = TypeAdapter(ChatCompletionImageObject)
+_IMAGE_BLOCK: Final = TypeAdapter(_CountedImage)
 COUNT_TOKEN_OPTION_NAMES: Final = ("thinking", "tool_choice", "output_config")
 _PLAIN_MESSAGE_KEYS: Final = frozenset({"role", "content"})
 _CHAT_ROLES_WITHOUT_CONTENT: Final = frozenset({"user", "assistant"})

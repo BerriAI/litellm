@@ -60,6 +60,7 @@ _LOCK_TIMEOUT_SQLSTATE: Final = "55P03"
 _LOCK_TIMEOUT_PHRASE: Final = "canceling statement due to lock timeout"
 _STATEMENT_TIMEOUT_SQLSTATE: Final = "57014"
 _REJECTED_ROW_SQLSTATE_CLASSES: Final = frozenset({"22", "23", "54"})
+_REFUSED_WRITE_SQLSTATE_CLASSES: Final = frozenset({"22", "23", "25", "42", "53", "54", "55"})
 _STATEMENT_TIMEOUT_PHRASE: Final = "canceling statement due to statement timeout"
 
 
@@ -841,3 +842,11 @@ def db_write_never_sent(e: Exception) -> bool:
         return False
     error_message: Final = str(e).lower()
     return any(phrase in error_message for phrase in _UNREACHABLE_PHRASES)
+
+
+def db_write_refused(e: Exception) -> bool:
+    """Whether Postgres answered the write with an error that rolled it back: bad data (22), a constraint (23), a
+    read-only transaction (25), a missing column or privilege (42), no resources (53), a program limit (54) or a held
+    lock (55)."""
+    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
+    return sqlstate is not None and sqlstate[:2] in _REFUSED_WRITE_SQLSTATE_CLASSES

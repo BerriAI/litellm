@@ -85,6 +85,7 @@ _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset(
     {"model", "api_base", "api_key", "api_version", "responses_api_version"}
 )
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -1156,6 +1157,8 @@ class PreRouter:
         surface: Final = _tier_ceiling_under_the_surface_name(accepted, responses_call=responses_call)
         _drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface)
         request_kwargs.update(surface)
+        if surface.get("reasoning_effort") == "none":
+            request_kwargs.update({_EFFORT_NONE_TIER_PIN_KWARG: True})
 
 
 def as_dict(value: object) -> Mapping[str, object]:

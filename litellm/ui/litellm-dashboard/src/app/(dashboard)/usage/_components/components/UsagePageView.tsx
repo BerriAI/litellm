@@ -17,6 +17,7 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/s
 import { ErrorState } from "@/components/shared/ErrorState";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { WrappedBanner } from "@/components/Wrapped/Wrapped";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -279,7 +280,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     errorMessage: aggregatedError,
     reload: reloadAggregated,
   } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.user.aggregated(dailyActivityRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.user.aggregated({ ...(dailyActivityRequest as DailyActivityRequest), signal }),
     enabled: dailyActivityRequest !== null && !reconciliationSelected,
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
@@ -294,7 +295,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [accessToken, startTime, endTime],
   );
   const { data: tagDailyRaw, loading: tagDailyLoading } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.tag.aggregated(tagDailyRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.tag.aggregated({ ...(tagDailyRequest as DailyActivityRequest), signal }),
     enabled: tagDailyRequest !== null && needsAgentSummary,
     deps: [accessToken, startTime, endTime, needsAgentSummary],
   });
@@ -466,12 +467,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [dailyActivityRequest],
   );
   const fetchKeyDetail = useCallback(
-    (apiKey: string) =>
-      dailyActivityRequest === null
-        ? Promise.resolve(undefined)
-        : ENTITY_API.user
-            .aggregated({ ...dailyActivityRequest, apiKey, apiKeyLimit: 1 })
-            .then((response) => keyDetailFromResponse(response, apiKey, teams)),
+    async (apiKey: string, signal: AbortSignal) => {
+      if (dailyActivityRequest === null) return undefined;
+      const detailRequest = { ...dailyActivityRequest, apiKey, apiKeyLimit: 1, signal };
+      const response = await ENTITY_API.user.aggregated(detailRequest);
+      return keyDetailFromResponse(response, apiKey, teams);
+    },
     [dailyActivityRequest, teams],
   );
 
@@ -523,6 +524,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         </PageHeaderControls>
       </PageHeader>
       <PageContent>
+        <WrappedBanner />
         {aggregatedFailed && (
           <ErrorState
             title={t("usage.pageView.spendLoadFailed")}
@@ -778,6 +780,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
+                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
+                      claudeSettingsAccessToken={
+                        isProxyAdminRole(userRole || "") && hasCapability(userRole, "viewProxyWideCostData")
+                          ? accessToken
+                          : null
+                      }
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>

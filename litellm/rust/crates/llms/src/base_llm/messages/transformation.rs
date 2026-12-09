@@ -127,6 +127,13 @@ pub trait MessagesDialect {
     ) -> Result<MessagesRequest, Error> {
         Ok(request)
     }
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        _context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        request
+    }
     /// The requested params the call logs as its model parameters.
     fn logged_params(
         &self,
