@@ -98,16 +98,12 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
-/// `url` with libpq's TLS keys written the way Prisma reads them, each CA left where the url names it, since
+/// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the url names it, since
 /// the TLS lines are read from Prisma's keys.
 fn prisma_spelling(url: &DatabaseUrl) -> DatabaseUrl {
     let unpinned = quaint::connect_options(url);
-    let sslcerts = unpinned
-        .root_certs
-        .iter()
-        .map(|root| root.path.clone())
-        .collect();
-    unpinned.pin(sslcerts).read_as(url.setting)
+    let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
+    unpinned.pin(sslcert).read_as(url.setting)
 }
 
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.

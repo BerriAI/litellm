@@ -239,9 +239,9 @@ NO_PARAMS: Final[QueryParams] = MappingProxyType({})
 def translate_libpq_ssl_params(
     url: str, setting: DatabaseUrlSetting = "DATABASE_URL", resolve_root_cert: RootCertResolver = pin_bundle_root
 ) -> str:
-    """``url`` in Prisma's spelling, rendered in Rust (``litellm-db-resolve``): libpq's TLS params become Prisma's,
-    with ``sslrootcert`` turned into ``sslcert`` after ``resolve_root_cert`` narrows a multi-root bundle to the
-    server's root. Only a url handed to Prisma is respelled, so ``litellm/proxy/db/prisma_url.py`` calls this."""
+    """``url`` in Prisma's spelling, rendered in Rust (``litellm-db-resolve``) from the same reading of its TLS
+    params the native pool connects with. The CA file becomes ``sslcert`` after ``resolve_root_cert`` narrows a
+    multi-root bundle to the server's root. Only a url handed to Prisma is respelled, so ``litellm/proxy/db/prisma_url.py`` calls this."""
     return quaint_url(url, setting, resolve_root_cert)
 
 
