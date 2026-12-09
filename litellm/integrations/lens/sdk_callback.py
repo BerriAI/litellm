@@ -25,12 +25,14 @@ from litellm.integrations.opentelemetry import (
     OpenTelemetry,
     OpenTelemetryConfig,
 )
+from litellm.integrations.otel.model.metadata import caller_session_id, caller_trace_controls
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes
 
 if TYPE_CHECKING:
+    from opentelemetry.context import Context
     from opentelemetry.trace import Span
 
 
@@ -100,6 +102,25 @@ class LensLogger(OpenTelemetry):
             return super()._resolve_capture_mode()
         return CAPTURE_MODE_SPAN_AND_EVENT if capture else CAPTURE_MODE_NO_CONTENT
 
+    def _maybe_log_raw_request(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+        parent_span: Span | None,
+    ) -> None:
+        """The gateway sends one span per request: Lens files each span under its request's owner and conversation,
+        and a child span sent in a later batch would arrive without either."""
+        if not self.sends_as_gateway:
+            super()._maybe_log_raw_request(kwargs, response_obj, start_time, end_time, parent_span)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
+
+    def _create_guardrail_span(
+        self, kwargs: dict[str, object] | None, context: Context | None
+    ) -> None:  # mutable-ok: matches the OTel base
+        if not self.sends_as_gateway:
+            super()._create_guardrail_span(kwargs, context)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
+
     def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
         super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
         if not self.sends_as_gateway or litellm.redact_user_api_key_info:
@@ -109,6 +130,9 @@ class LensLogger(OpenTelemetry):
         for attribute, field in _IDENTITY.items():
             if isinstance(value := metadata.get(field), str) and value:
                 span.set_attribute(attribute, value)
+        session: Final = caller_session_id(kwargs, caller_trace_controls(kwargs))
+        if session:
+            span.set_attribute("session.id", session)
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
