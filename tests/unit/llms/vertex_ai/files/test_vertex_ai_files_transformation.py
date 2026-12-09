@@ -3642,6 +3642,7 @@ def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_
     assert [problem.split(" could not be converted")[0] for problem in problems] == [
         "Batch input file line 1",
         "Batch input file line 2",
+        "Batch input file lines after line 2 were not checked",
     ]
     assert "keys ['@type']" in problems[0]
     assert "`body` on batch requests must be a JSON object" in problems[1]
@@ -3773,6 +3774,19 @@ def _claude_responses_file_url_entry() -> dict[str, object]:
     return _responses_entry(body, custom_id="r2")
 
 
+def _claude_image_in_role_entry(role: str) -> dict[str, object]:
+    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": role, "content": [{"type": "text", "text": "context"}, image]},
+            {"role": "user", "content": "hi"},
+        ],
+    )
+
+
 @pytest.mark.parametrize(
     "line_2",
     [
@@ -3786,10 +3800,13 @@ def _claude_responses_file_url_entry() -> dict[str, object]:
             id="native_image_url",
         ),
         pytest.param(_claude_responses_file_url_entry(), id="responses_file_url"),
+        pytest.param(_claude_image_in_role_entry("assistant"), id="assistant_image"),
+        pytest.param(_claude_image_in_role_entry("system"), id="system_image"),
+        pytest.param(_claude_image_in_role_entry("developer"), id="developer_image"),
     ],
 )
 @pytest.mark.respx(assert_all_called=False)
-def test_a_claude_line_after_a_refused_line_that_keeps_its_links_is_checked_without_a_download(
+def test_a_claude_line_after_a_refused_line_that_downloads_nothing_is_checked(
     config: VertexAIFilesConfig,
     respx_mock: respx.MockRouter,
     line_2: Mapping[str, object],
@@ -3805,6 +3822,30 @@ def test_a_claude_line_after_a_refused_line_that_keeps_its_links_is_checked_with
     assert [problem.split(":")[0] for problem in problems] == [
         "Batch input file line 1 could not be converted to a Vertex AI request",
         "Batch input file line 3 could not be converted to a Vertex AI request",
+        "Batch input file lines after line 3 were not checked",
+    ]
+    assert "custom_id is required on Claude lines" in problems[1]
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_claude_line_without_custom_id_after_a_refused_line_reports_that_before_any_download(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    media: Final = respx_mock.route(host="claude-media.example").mock(return_value=httpx.Response(200))
+    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    line_2: Final = _claude_chat_entry(None, "", max_tokens=5, messages=[{"role": "user", "content": [image]}])
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    problems: Final = exc_info.value.message.splitlines()
+    assert not media.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 2 could not be converted to a Vertex AI request",
+        "Batch input file lines after line 2 were not checked",
     ]
     assert "custom_id is required on Claude lines" in problems[1]
 
