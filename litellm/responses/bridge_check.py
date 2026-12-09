@@ -598,6 +598,7 @@ def responses_api_bridge_check(
         and (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
         and model_info.get("supports_max_reasoning_effort") is True
         and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
         and "/v1/responses" in supported_endpoints
     )
     if (
