@@ -333,9 +333,11 @@ def test_caller_team_for_follows_an_alias_that_wins_over_the_team_name() -> None
 async def test_judge_acompletion_sets_and_resets_in_judge_call(
     monkeypatch: pytest.MonkeyPatch, via: str, should_raise: bool
 ) -> None:
+    from typing import Final
+
     from litellm._internal_context import in_judge_call
 
-    observed: list[bool] = []
+    observed: Final[list[bool]] = []
 
     async def fake_acompletion(*args: object, **kwargs: object) -> dict[str, object]:
         observed.append(in_judge_call())
@@ -344,14 +346,12 @@ async def test_judge_acompletion_sets_and_resets_in_judge_call(
         return {"choices": [{"message": {"content": "ok"}}]}
 
     assert in_judge_call() is False
+    router: Final = _router(deployments=via == "router")
     if via == "router":
-        router = _router(deployments=True)
         monkeypatch.setattr(router, "acompletion", fake_acompletion)
-        target_model = "gpt-4o"
     else:
-        router = _router()
         monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
-        target_model = "anthropic/claude-sonnet-5"
+    target_model: Final = "gpt-4o" if via == "router" else "anthropic/claude-sonnet-5"
 
     if should_raise:
         with pytest.raises(RuntimeError, match="judge backend failed"):

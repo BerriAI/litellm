@@ -1509,7 +1509,7 @@ class CustomGuardrail(CustomLogger):
         """
         Returns True if the guardrail should be run on the event_type
         """
-        if self._suppressed_by_auto_router_compression() or in_judge_call():
+        if self._suppressed_by_auto_router_compression():
             return False
 
         attached_data: Final = cast(object, data)  # cast-ok: untyped data param
@@ -1517,6 +1517,8 @@ class CustomGuardrail(CustomLogger):
             return self._runs_on_event(attached_data, event_type)
 
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
+        if in_judge_call() and not self._guardrail_is_in_requested_guardrails(requested_guardrails):
+            return False
         disable_global_guardrail: Final = self.get_disable_global_guardrail(data)
         opted_out_global_guardrails: Final = self.get_opted_out_global_guardrails_from_metadata(data)
         verbose_logger.debug(

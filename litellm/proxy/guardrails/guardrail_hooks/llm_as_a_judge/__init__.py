@@ -10,6 +10,7 @@ from pydantic import ConfigDict, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
 import litellm
+from litellm._internal_context import in_judge_call
 from litellm._logging import verbose_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -228,7 +229,7 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
         return [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call, GuardrailEventHooks.post_call]
 
     def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
-        if _is_logged_judge_call(data, event_type):
+        if in_judge_call() or _is_logged_judge_call(data, event_type):
             return False
         return super().should_run_guardrail(data, event_type)
 
