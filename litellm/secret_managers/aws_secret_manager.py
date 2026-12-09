@@ -129,6 +129,9 @@ class AWSKeyManagementService_V2:
 
 
 def decrypt_env_var() -> Mapping[str, str | bool]:
+    from litellm.proxy.common_utils.fips import enforce_fips_mode_from_environment
+
+    enforce_fips_mode_from_environment()
     # setup client class
     aws_kms: Final = AWSKeyManagementService_V2()
     # iterate through env - for `aws_kms/`

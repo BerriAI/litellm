@@ -237,6 +237,9 @@ def generate_iam_auth_token(
 ) -> str:
     from urllib.parse import quote
 
+    from litellm.proxy.common_utils.fips import enforce_fips_mode_from_environment
+
+    enforce_fips_mode_from_environment()
     if client is None:
         boto_client = init_rds_client(
             aws_region_name=os.getenv("AWS_REGION_NAME"),

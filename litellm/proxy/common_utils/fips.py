@@ -140,7 +140,9 @@ def enforce_fips_mode(general_settings: Mapping[str, object]) -> None:
 def enforce_fips_mode_from_environment() -> None:
     """Before the config is read: when LITELLM_FIPS_MODE is set, hold the process to it as enforce_fips_mode does, so
     what startup does before it has a config, fetching that config from a bucket included, already runs in fips_mode.
-    A config cannot say so in time, because general_settings.fips_mode is read from it."""
+    A config cannot say so in time, because general_settings.fips_mode is read from it. The RDS IAM token and the KMS
+    decrypt of environment variables call this too, for the gateway, backend, and migrations processes and the image
+    entrypoint, which reach them without run_server."""
     if fips_mode_env() is not False:
         enforce_fips_mode({})
 

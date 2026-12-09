@@ -492,3 +492,35 @@ def test_the_fips_mode_environment_variable_refuses_to_start_without_a_fips_open
 
         with pytest.raises(FipsModeError, match="LITELLM_FIPS_MODE is on but OpenSSL does not enforce FIPS"):
             enforce_fips_mode_from_environment()
+
+
+class _RdsClient:
+    def __init__(self) -> None:
+        self.fips_mode_when_signing: Final[list[bool]] = []
+
+    def generate_db_auth_token(self, *, DBHostname: str, Port: str, DBUsername: str, Region: str | None) -> str:
+        self.fips_mode_when_signing.append(fips_mode_active())
+        return "token"
+
+
+def test_the_fips_mode_environment_variable_is_on_when_the_rds_iam_token_is_signed(fips_mode_env_var: None) -> None:
+    from litellm.proxy.auth.rds_iam_token import generate_iam_auth_token
+
+    client: Final = _RdsClient()
+
+    generate_iam_auth_token("db.us-east-1.rds.amazonaws.com", "5432", "user", client)
+
+    assert client.fips_mode_when_signing == [True]
+
+
+def test_the_fips_mode_environment_variable_is_on_when_kms_decrypts_environment_variables(
+    fips_mode_env_var: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.secret_managers import aws_secret_manager
+
+    seen: Final[list[bool]] = []
+    monkeypatch.setattr(aws_secret_manager, "AWSKeyManagementService_V2", lambda: seen.append(fips_mode_active()))
+
+    aws_secret_manager.decrypt_env_var()
+
+    assert seen == [True]
