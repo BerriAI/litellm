@@ -179,13 +179,10 @@ pub(super) async fn provider_call(
     let process_env = |key: &str| std::env::var(key).ok();
 
     let request = MessagesRequest { model, ..body };
-    let (system_paths, remaining_paths) = if call_config.settings.drops_unsupported_params {
-        split_indexed_system_paths(&call_config.settings.additional_drop_params)
+    let (system_paths, remaining_paths) = if shaping.settings.drops_unsupported_params {
+        split_indexed_system_paths(&shaping.settings.additional_drop_params)
     } else {
-        (
-            Vec::new(),
-            call_config.settings.additional_drop_params.clone(),
-        )
+        (Vec::new(), shaping.settings.additional_drop_params.clone())
     };
     let request = without_additional_drop_params(request, &system_paths)?;
     let effective = apply_request_transforms(
@@ -1544,15 +1541,15 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn indexed_drop_paths_keep_their_original_system_target(call_config: MessagesCallConfig) {
-        let call_config = MessagesCallConfig {
+    async fn indexed_drop_paths_keep_their_original_system_target(shaping: MessagesShaping) {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 drop_params: true,
                 drops_unsupported_params: true,
                 additional_drop_params: vec!["system[1].cache_control".to_string()],
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         let body = json!({
             "model": "claude-test",
@@ -1564,7 +1561,7 @@ mod tests {
                 {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
             ]
         });
-        let sent = wire_body(body, call_config).await.unwrap();
+        let sent = wire_body(body, shaping).await.unwrap();
 
         assert_eq!(
             sent["system"],
@@ -1578,14 +1575,14 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn indexed_drop_paths_do_not_hide_invalid_system_text_without_drop_unsupported_params(
-        call_config: MessagesCallConfig,
+        shaping: MessagesShaping,
     ) {
-        let call_config = MessagesCallConfig {
+        let shaping = MessagesShaping {
             settings: MessagesSettings {
                 additional_drop_params: vec!["system[0]".to_string()],
-                ..call_config.settings
+                ..shaping.settings
             },
-            ..call_config
+            ..shaping
         };
         let body = json!({
             "model": "claude-test",
@@ -1595,7 +1592,7 @@ mod tests {
         });
 
         assert!(matches!(
-            wire_body(body, call_config).await,
+            wire_body(body, shaping).await,
             Err(Error::Llm(litellm_llms::Error::InvalidRequest(_)))
         ));
     }
