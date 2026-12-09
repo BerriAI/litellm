@@ -16,6 +16,7 @@ from litellm._uuid import uuid
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    REASONING_SUMMARY_SEPARATOR,
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.messages.native.utils import (
@@ -35,10 +36,7 @@ from litellm.types.llms.anthropic import AppliedEdit, ContextManagementResponse
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.base import LiteLLMBaseModel
 
-from .transformation import (
-    REASONING_SUMMARY_PART_SEPARATOR,
-    LiteLLMAnthropicToResponsesAPIAdapter,
-)
+from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -402,7 +400,7 @@ class AnthropicResponsesStreamWrapper:
                     "index": part_block_idx,
                     "delta": {
                         "type": "thinking_delta",
-                        "thinking": REASONING_SUMMARY_PART_SEPARATOR,
+                        "thinking": REASONING_SUMMARY_SEPARATOR,
                     },
                 }
             )

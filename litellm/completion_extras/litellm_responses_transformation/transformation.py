@@ -819,6 +819,10 @@ def _shifted_annotations(messages: Sequence["Message"], offsets: Sequence[int]) 
             yield _shift_annotation(annotation, offset)
 
 
+def _summary_separator(serves_anthropic_messages_client: bool) -> str:
+    return REASONING_SUMMARY_SEPARATOR if serves_anthropic_messages_client else " "
+
+
 def _fold_choices_into_one(
     choices: Sequence["Choices"],
     tool_calls: Sequence[Mapping[str, object]],
@@ -826,6 +830,7 @@ def _fold_choices_into_one(
     trailing_reasoning_items: Sequence[_BuiltReasoningItem],
     tool_search_items: Sequence[Mapping[str, object]],
     structured_output: bool = False,
+    reasoning_separator: str = " ",
 ) -> "Choices":
     """Clients that only read choices[0] must still see every text and tool call.
 
@@ -850,7 +855,7 @@ def _fold_choices_into_one(
             content="".join(texts) if messages else None,
             annotations=list(annotations) or None,
             tool_calls=list(tool_calls) or None,
-            reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
+            reasoning_content=reasoning_separator.join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
             provider_specific_fields=_tool_search_provider_fields(tool_search_items),
         ),
@@ -974,6 +979,12 @@ def _payload_type(payload: object) -> str | None:
         return _TYPED_PAYLOAD.validate_python(payload).type
     except ValidationError:
         return None
+
+
+def _opens_non_reasoning_item(chunk: _StreamEvent) -> bool:
+    if _responses_event_type(chunk) != ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value:
+        return False
+    return _payload_type(chunk.get("item")) != "reasoning"
 
 
 def _is_message_item_done(chunk: _StreamEvent) -> bool:
@@ -1720,7 +1731,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 first message item becomes content
             replay_openai_history: Record the output's item sequence for the next turn
             completed: The response finished, so its item sequence is whole
-            keeps_every_reasoning_item: Keep each reasoning item before an answer, not only the last
+            keeps_every_reasoning_item: Serve an Anthropic Messages client, so keep each reasoning item
+                before an answer, not only the last, and split its summary parts with a blank line
 
         Returns:
             List of Choices objects
@@ -1761,7 +1773,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         content_raw=item.content if keeps_every_reasoning_item else None,
                     ),
                 )
-                reasoning_content = " ".join(
+                reasoning_content = _summary_separator(keeps_every_reasoning_item).join(
                     s["text"]
                     for s in chain.from_iterable(built["summary"] for built in pending_reasoning_items)
                     if s.get("text")
@@ -1865,6 +1877,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             trailing_reasoning_items=pending_reasoning_items,
             tool_search_items=tool_search_items,
             structured_output=structured_output,
+            reasoning_separator=_summary_separator(keeps_every_reasoning_item),
         )
         if not replay_openai_history:
             return [folded]
@@ -1882,7 +1895,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         reasoning_items: Final = _reasoning_items_from_output_items(
             output_items, keeps_raw_text=keeps_raw_reasoning_text
         )
-        reasoning_content: Final = " ".join(
+        reasoning_content: Final = _summary_separator(keeps_raw_reasoning_text).join(
             summary_block["text"]
             for reasoning_item in reasoning_items
             for summary_block in reasoning_item["summary"]
@@ -2893,14 +2906,14 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
-        if reasoning_chunk is not None:
+        if reasoning_chunk is not None or (self._streams_reasoning_signatures and _opens_non_reasoning_item(event)):
             self._reasoning_summary_streamed = False
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
 
     def _reasoning_summary_separator(self) -> str | None:
         if not self._reasoning_summary_streamed:
             return None
-        return REASONING_SUMMARY_SEPARATOR if self._streams_reasoning_signatures else " "
+        return _summary_separator(self._streams_reasoning_signatures)
 
     def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first message item is the whole answer, so
