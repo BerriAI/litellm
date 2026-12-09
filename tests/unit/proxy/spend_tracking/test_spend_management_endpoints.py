@@ -4204,7 +4204,6 @@ class TestSpendLogsPayload:
                     "status": "success",
                     "mcp_namespaced_tool_name": None,
                     "agent_id": None,
-                    "ai_tool": None,
                     "billing_agent_id": None,
                 }
             )
