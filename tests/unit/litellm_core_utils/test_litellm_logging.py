@@ -1645,7 +1645,11 @@ def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[st
     ("litellm_params", "model_info", "warns"),
     [
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
-        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5-typo"}, True),
+        (
+            {"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"},
+            {"base_model": "anthropic.claude-haiku-5-5-typo"},
+            True,
+        ),
         ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
         (
@@ -5042,7 +5046,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     class LoggingOnlyGuardrail(CustomGuardrail):
         def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
-            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}), result
+            return (
+                {**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}
+            ), result
 
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
@@ -11520,22 +11526,22 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
 def test_resolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
-    from litellm.litellm_core_utils.litellm_logging import _resolve_mantle_region_for_cost
+    from litellm.litellm_core_utils.litellm_logging import resolve_mantle_region_for_cost
 
     for var in ("BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE", "AWS_REGION_NAME", "AWS_REGION"):
         monkeypatch.delenv(var, raising=False)
 
-    assert _resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
+    assert resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
     assert (
-        _resolve_mantle_region_for_cost(
+        resolve_mantle_region_for_cost(
             "bedrock_mantle",
             {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws/openai/v1/chat/completions"},
         )
         == "us-gov-west-1"
     )
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
+    assert resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
 
 
 @pytest.mark.parametrize(
