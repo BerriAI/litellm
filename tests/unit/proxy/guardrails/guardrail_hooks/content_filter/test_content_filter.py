@@ -410,7 +410,21 @@ class TestContentFilterGuardrail:
                 ),
                 "Text me at 4155551234@vtext.com/abc",
                 "Text me at [EMAIL_REDACTED]",
-                {"us_phone": 1, "email": 1, "path": 1, "handle": 1},
+                {"us_phone": 1, "email": 1, "path": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", name="left", pattern="abcd", action=ContentFilterAction.MASK),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="right", pattern="cdef", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="middle", pattern="bcde", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "x abcdef y",
+                "x [LEFT_REDACTED] y",
+                {"left": 1, "right": 1},
             ),
             (
                 (
@@ -473,6 +487,40 @@ class TestContentFilterGuardrail:
         assert guardrailed_inputs.get("texts") == [" ".join(["[URL_REDACTED]"] * links)]
         assert entry["masked_entity_count"] == {"url": 1}
         assert elapsed < 4
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_logs_pattern_detections_in_configured_order(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-detection-order", patterns=[_mask("us_phone"), _mask("email"), _mask("url")]
+        )
+        request_data: Final = {"metadata": {}}
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["Text me at 4155551234@vtext.com and https://x.io/a"]},
+            request_data=request_data,
+            input_type="request",
+        )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert [d["pattern_name"] for d in entry["guardrail_response"]] == ["us_phone", "email", "url"]
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_logs_earlier_mask_detections_when_a_block_pattern_rejects(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-detections-before-block",
+            patterns=[
+                _mask("email"),
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="us_ssn", action=ContentFilterAction.BLOCK),
+                _mask("url"),
+            ],
+        )
+        request_data: Final = {"metadata": {}}
+        with pytest.raises(HTTPException):
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["Mail ops@example.com, SSN 123-45-6789, https://x.io/a"]},
+                request_data=request_data,
+                input_type="request",
+            )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert [d["pattern_name"] for d in entry["guardrail_response"]] == ["email", "us_ssn"]
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_rejects_on_a_block_pattern_before_later_patterns_scan(self):
