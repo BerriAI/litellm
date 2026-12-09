@@ -8780,6 +8780,7 @@ def test_a_three_turn_bridged_conversation_maps_each_overlong_id_the_same_way_ev
     assert len({call_id for _, call_id in sent[2]}) == 3, sent
 
 
+
 _OVERLONG_HISTORY_IDS: Final = [_OVERLONG_FUNCTION_ID] * 2 + [_OVERLONG_CUSTOM_ID] * 2
 
 
@@ -8843,6 +8844,8 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
         await client.close()
 
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
+
+
 
 
 _FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"

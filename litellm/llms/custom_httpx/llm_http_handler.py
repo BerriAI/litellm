@@ -343,7 +343,8 @@ def _input_without_rejected_reasoning(
     """The input to resend once without the encrypted reasoning the backend refused, else ``None``."""
     if isinstance(request_input, str) or error.status_code != 400:
         return None
-    if not rejects_encrypted_reasoning(None, error.body, error.message):
+    body: Final = cast(object, error.body)  # cast-ok: legacy exception body is opaque provider JSON
+    if not rejects_encrypted_reasoning(None, body, error.message):
         return None
     stripped: Final = list(request_input)
     ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(stripped)
@@ -354,7 +355,7 @@ def _input_without_rejected_reasoning(
         model=model,
         status_code=error.status_code,
         code=None,
-        body=error.body,
+        body=body,
         text=error.message,
     )
     return stripped
