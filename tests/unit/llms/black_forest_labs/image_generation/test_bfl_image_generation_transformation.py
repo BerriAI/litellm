@@ -6,6 +6,7 @@ since polling logic was moved to the handler.
 """
 
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -408,7 +409,7 @@ def test_transform_image_generation_response_rejects_non_object_bodies(payload: 
 def test_image_prompt_is_sent_to_bfl(model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BFL_API_KEY", "test-key")
     monkeypatch.delenv("BFL_API_BASE", raising=False)
-    submit = respx_mock.post(f"https://api.bfl.ai/v1/{model}").respond(
+    submit: Final = respx_mock.post(f"https://api.bfl.ai/v1/{model}").respond(
         json={"id": "1", "polling_url": "https://api.bfl.ai/v1/get_result?id=1"}
     )
     respx_mock.get("https://api.bfl.ai/v1/get_result").respond(
