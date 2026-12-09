@@ -1891,6 +1891,25 @@ async def test_custom_native_stream_without_usage_bills_the_tool_declarations_it
     assert with_tools > without_tools
 
 
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_google_genai_objects_like_the_same_request_as_dicts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents: Final = [types.Content(role="user", parts=[types.Part(text=_PARIS_PROMPT)])]
+    tools: Final = [
+        types.Tool(function_declarations=[types.FunctionDeclaration(name="book_hotel", description="Book a hotel room")])
+    ]
+    as_objects: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents, "tools": tools})
+    as_dicts: Final = await _billed_prompt_tokens(
+        monkeypatch,
+        {
+            "contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}],
+            "tools": [{"functionDeclarations": [{"description": "Book a hotel room", "name": "book_hotel"}]}],
+        },
+    )
+    assert as_objects == as_dicts
+
+
 @pytest.mark.parametrize(
     "chunks, error",
     [

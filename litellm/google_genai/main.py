@@ -494,21 +494,28 @@ class _CustomNativeCall:
 
     def count_prompt_tokens(self) -> int:
         model: Final = self.setup_result.model
+        contents: Final = _request_json(self.contents)
         request: Final = generate_content_body_to_completion(
-            {**self.optional_params, "contents": _user_turn_if_text(self.contents)}, model
+            {**self.optional_params, "contents": _user_turn_if_text(contents)}, model
         )
-        tools_tokens: Final = 0 if self.tools is None else token_counter(model=model, text=_prompt_text(self.tools))
+        tools_tokens: Final = (
+            0 if self.tools is None else token_counter(model=model, text=_prompt_text(_request_json(self.tools)))
+        )
         if request is None or not request["messages"]:
-            return token_counter(model=model, text=_prompt_text(self.contents)) + tools_tokens
+            return token_counter(model=model, text=_prompt_text(contents)) + tools_tokens
         return token_counter(model=model, messages=request["messages"]) + tools_tokens
 
 
-def _user_turn_if_text(contents: object) -> object:
+def _request_json(value: object) -> JsonValue:
+    return _JSON_VALUE.validate_python(to_jsonable_python(value, by_alias=True, exclude_none=True, fallback=str))
+
+
+def _user_turn_if_text(contents: JsonValue) -> JsonValue:
     return [{"role": "user", "parts": [{"text": contents}]}] if isinstance(contents, str) else contents
 
 
-def _prompt_text(value: object) -> str:
-    return value if isinstance(value, str) else json.dumps(_plain_json_value(value))
+def _prompt_text(value: JsonValue) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _custom_native_call(
