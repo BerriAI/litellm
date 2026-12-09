@@ -334,6 +334,9 @@ class ScriptedHost(PythonHost):
     def sleep_sync(self, seconds: float) -> None:
         self.sleeps.append(seconds)
 
+    def monotonic(self) -> float:
+        return sum(self.sleeps)
+
     def dynamic(self) -> RouterDynamicConfig:
         return self._dynamic
 

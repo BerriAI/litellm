@@ -557,9 +557,77 @@ def test_a_sync_call_given_an_invalid_total_timeout_keyword_is_refused_before_th
 
     refused: Final = attempt_sync(core, total_timeout=total_timeout)
 
-    assert isinstance(refused, ValueError)
+    assert isinstance(refused, litellm.BadRequestError)
     assert "total_timeout" in str(refused)
     assert host.calls_to("completion") == []
+
+
+def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3, default_litellm_params={"stream": True})
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    failure: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(failure, litellm.RateLimitError)
+    assert len(host.calls_to("completion")) == 4
+
+
+@pytest.mark.parametrize(
+    ("op", "call", "expected_calls", "keyword_sent"),
+    [
+        ("responses", lambda core: core.responses(model="g", input="hi", total_timeout=5), 1, False),
+        ("embedding", lambda core: core.embedding(model="g", input=["a"], total_timeout=5), 4, True),
+    ],
+    ids=["responses_is_bounded_like_the_proxy_route", "embedding_leaves_the_keyword_alone_like_the_proxy_route"],
+)
+def test_a_sync_endpoint_acts_on_a_total_timeout_keyword_only_where_the_proxy_accepts_one(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    op: str,
+    call: Callable[[RouterCore], object],
+    expected_calls: int,
+    keyword_sent: bool,
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    with pytest.raises(litellm.RateLimitError):
+        call(core)
+
+    calls: Final = host.calls_to(op)
+    assert len(calls) == expected_calls
+    assert [("total_timeout" in sent.kwargs) for sent in calls] == [keyword_sent] * expected_calls
+
+
+@pytest.mark.parametrize("configured", [30, 3, None])
+def test_each_sync_attempt_waits_on_its_provider_no_longer_than_the_total_timeout_has_left(
+    make_core: MakeCore, host: ScriptedHost, configured: float | None
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    _ = attempt_sync(core, timeout=configured, total_timeout=20)
+
+    calls: Final = host.calls_to("completion")
+    left: Final = [20 - sum(host.sleeps[:turn]) for turn in range(len(calls))]
+    assert len(calls) >= 2
+    assert [sent.kwargs["timeout"] for sent in calls] == pytest.approx(
+        [seconds if configured is None else min(configured, seconds) for seconds in left]
+    )
+
+
+def test_a_sync_attempt_keeps_an_httpx_timeout_under_a_total_timeout_keyword(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")])
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+    configured: Final = httpx.Timeout(30, connect=5)
+
+    _ = attempt_sync(core, timeout=configured, total_timeout=20)
+
+    assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [configured]
 
 
 @pytest.mark.asyncio

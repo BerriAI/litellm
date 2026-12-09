@@ -78,6 +78,7 @@ from litellm.litellm_core_utils.total_deadline import (
     current_total_deadline,
     enforce_total_timeout_scope,
     sync_total_timeout_keyword,
+    within_total_timeout,
 )
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
@@ -536,6 +537,7 @@ _DELETABLE_ATTRIBUTES: Final = frozenset({"model_group_alias", "num_retries", "s
 # Calls whose pick least-busy does not hold (`picks_reserve(False)`): a batch cancel makes no
 # call that logs a start.
 _UNRESERVED_OPS: Final = frozenset({"acancel_batch"})
+_TOTAL_TIMEOUT_SYNC_ENDPOINTS: Final = frozenset({"completion", "responses"})
 _IN_PASS_THROUGH_CALL: Final[ContextVar[bool]] = ContextVar("router_in_pass_through_call", default=False)
 
 
@@ -3217,7 +3219,11 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            sync_total_timeout_keyword(request) as routed,
+            (
+                sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
+                if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
+                else contextlib.nullcontext(request)
+            ) as routed,
             request_parent_otel_span(get_parent_otel_span_from_kwargs(routed)),
             owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(routed))),
         ):
@@ -5953,7 +5959,7 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**call.kwargs)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            answered: Final = self._core._host.invoke(call.host_op)(**within_total_timeout(call.kwargs))  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):

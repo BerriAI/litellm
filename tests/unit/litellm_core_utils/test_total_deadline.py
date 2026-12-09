@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.total_deadline import (
     total_deadline,
     total_timeout_from_request,
     total_timeout_held,
+    within_total_timeout,
 )
 
 
@@ -81,3 +82,19 @@ async def test_a_hold_inside_a_sync_total_deadline_runs_its_block() -> None:
         async with total_timeout_held():
             ran.set()
     assert ran.is_set()
+
+
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [({}, 5.0), ({"timeout": None}, 5.0), ({"timeout": 30}, 5.0), ({"timeout": "3"}, 3.0)],
+    ids=["unset", "none", "longer_than_the_time_left", "shorter_than_the_time_left"],
+)
+def test_a_sync_attempt_waits_on_its_provider_no_longer_than_its_total_timeout_has_left(
+    sent: Mapping[str, object], expected: float
+) -> None:
+    with sync_total_deadline(5, clock=lambda: 0.0):
+        assert within_total_timeout(sent) == {"timeout": expected}
+
+
+def test_a_sync_attempt_outside_a_total_timeout_keeps_its_provider_timeout() -> None:
+    assert within_total_timeout({"timeout": 30}) == {"timeout": 30}

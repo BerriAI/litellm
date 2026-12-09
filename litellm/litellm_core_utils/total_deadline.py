@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Final, TypeVar
 
 from litellm._logging import verbose_router_logger
+from litellm.exceptions import BadRequestError
 
 if sys.version_info >= (3, 11):
     from asyncio import Timeout as _Scope
@@ -228,9 +229,12 @@ def sync_total_deadline(seconds: float, clock: Callable[[], float] = time.monoto
 
 
 @contextlib.contextmanager
-def sync_total_timeout_keyword(request: Mapping[str, object]) -> Generator[Mapping[str, object], None, None]:
+def sync_total_timeout_keyword(
+    request: Mapping[str, object], defaults: Mapping[str, object], clock: Callable[[], float]
+) -> Generator[Mapping[str, object], None, None]:
     """Bound a sync SDK call by the ``total_timeout`` keyword its caller passed, and yield the request without it
-    so it never reaches the provider. ``None``, a stream and a background call run unbounded."""
+    so it never reaches the provider. ``None``, and a call that streams or runs in the background by its own
+    keywords or the router's ``defaults``, run unbounded."""
     if TOTAL_TIMEOUT_FIELD not in request:
         yield request
         return
@@ -241,9 +245,24 @@ def sync_total_timeout_keyword(request: Mapping[str, object]) -> Generator[Mappi
         return
     match _total_timeout(value, from_body=True):
         case InvalidTotalTimeout(message=message):
-            raise ValueError(message)
-        case TotalTimeout(seconds=seconds) if bounded_by_total_timeout(request):
-            with sync_total_deadline(seconds):
+            model: Final = request.get("model")
+            raise BadRequestError(message, model if isinstance(model, str) else None, None)
+        case TotalTimeout(seconds=seconds) if bounded_by_total_timeout({**defaults, **request}):
+            with sync_total_deadline(seconds, clock):
                 yield rest
         case TotalTimeout():
             yield rest
+
+
+def within_total_timeout(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """A sync attempt's kwargs with its provider ``timeout`` cut to the time its total_timeout has left, since
+    nothing can interrupt a sync provider call. An ``httpx.Timeout`` keeps its own per-phase limits."""
+    deadline: Final = _CURRENT.get()
+    left: Final = None if deadline is None else deadline.remaining()
+    if left is None:
+        return kwargs
+    configured: Final = kwargs.get("timeout")
+    if configured is None:
+        return {**kwargs, "timeout": left}
+    seconds: Final = _positive_finite_seconds(configured)
+    return kwargs if seconds is None else {**kwargs, "timeout": min(seconds, left)}
