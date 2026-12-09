@@ -442,8 +442,17 @@ def get_spend_logs_id(
         standard_logging_payload.get("id") if isinstance(standard_logging_payload, dict) else None,
         kwargs.get("litellm_call_id"),
     )
+    cost_row_suffix: Final = _cost_row_request_id_suffix(call_type, metadata, kwargs)
+    reserves_background_cost_suffix: Final = call_type == CallTypes.pass_through.value and not cost_row_suffix
     resolved_id: Final = next(
-        (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
+        (
+            candidate
+            for candidate in candidate_ids
+            if isinstance(candidate, str)
+            and candidate
+            and not (reserves_background_cost_suffix and candidate.endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX))
+        ),
+        None,
     )
     if resolved_id is None:
         return None
@@ -454,7 +463,7 @@ def get_spend_logs_id(
     call_id: Final = kwargs.get("litellm_call_id")
     if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
         return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
-    return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
+    return f"{resolved_id}{cost_row_suffix}"
 
 
 _MISSING_ATTRIBUTE: Final = object()
