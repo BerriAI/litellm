@@ -13,12 +13,6 @@ pub(crate) enum SslAccept {
     AcceptInvalidCerts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Check {
-    Chain,
-    ChainAndHost,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaFile(pub(crate) PathBuf);
 
@@ -38,9 +32,9 @@ impl Roots {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Verify {
-    pub check: Check,
-    pub roots: Roots,
+pub(crate) enum Verify {
+    Chain(CaFile),
+    ChainAndHost(Roots),
 }
 
 /// TLS that sqlx, libpq, and PgBouncer can express.
@@ -134,16 +128,10 @@ impl Tls {
             Self::Off => (SslMode::Disable, None),
             Self::IfOffered => (SslMode::Prefer, None),
             Self::Required(None) => (SslMode::Require, None),
-            Self::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
-        }
-    }
-}
-
-impl From<Check> for SslMode {
-    fn from(check: Check) -> Self {
-        match check {
-            Check::Chain => Self::VerifyCa,
-            Check::ChainAndHost => Self::VerifyFull,
+            Self::Required(Some(Verify::Chain(CaFile(file)))) => (SslMode::VerifyCa, Some(file)),
+            Self::Required(Some(Verify::ChainAndHost(roots))) => {
+                (SslMode::VerifyFull, roots.file())
+            }
         }
     }
 }
