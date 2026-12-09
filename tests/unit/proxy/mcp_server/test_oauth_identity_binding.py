@@ -164,7 +164,7 @@ async def test_discover_jwks_url_rejects_missing_provider_uri():
             await _discover_jwks_url("https://idp.example.com")
 
 
-def test_select_signing_key_returns_matching_key_or_rejection():
+def test_select_signing_keys_returns_matching_keys_or_rejection():
     token: Final = _sign_id_token({"email": "alice@example.com", "email_verified": True})
 
     selected: Final = _select_signing_keys(token, [_PUBLIC_JWK])
@@ -1038,3 +1038,79 @@ async def test_fetched_key_that_cannot_be_loaded_does_not_hide_a_usable_key_shar
         await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), [unusable, _public_jwk(_PRIVATE_KEY)], "jwks_url")
         == "accepted"
     )
+
+
+_REFUSED: Final = "403 oauth_identity_binding_failed: "
+_WRONG_TYPE_FOR_THE_TOKEN: Final = pytest.mark.parametrize(
+    ("key_owner", "signer"), [(_PRIVATE_KEY, _EC_KEY), (_EC_KEY, _PRIVATE_KEY)], ids=["es256-token", "rs256-token"]
+)
+
+
+@pytest.mark.asyncio
+async def test_unloadable_key_and_a_key_of_another_type_sharing_the_kid_refuse_the_token():
+    unusable: Final = {"kty": "RSA", "kid": KID, "e": "AQAB"}
+
+    outcome: Final = await _sign_in_outcome(
+        _token_signed_by(_EC_KEY), [unusable, _public_jwk(_PRIVATE_KEY)], "jwks_url"
+    )
+
+    assert outcome.startswith(_REFUSED)
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+@_WRONG_TYPE_FOR_THE_TOKEN
+async def test_single_key_of_another_type_than_the_token_algorithm_refuses_the_token(source, key_owner, signer):
+    outcome: Final = await _sign_in_outcome(_token_signed_by(signer), [_public_jwk(key_owner)], source)
+
+    assert outcome.startswith(_REFUSED)
+
+
+@pytest.mark.asyncio
+@_WRONG_TYPE_FOR_THE_TOKEN
+async def test_audit_mode_logs_a_key_of_another_type_than_the_token_algorithm_without_raising(
+    caplog, key_owner, signer
+):
+    with caplog.at_level("WARNING"):
+        result: Final = await enforce_oauth_identity_binding(
+            server=_server(
+                mode="audit", principal_claim="sub", caller_field="user_id", jwks={"keys": [_public_jwk(key_owner)]}
+            ),
+            token_response={"access_token": "at", "id_token": _token_signed_by(signer)},
+            litellm_user_id="user-a",
+            grant_type="authorization_code",
+            expected_nonce="test-nonce",
+            refresh_ownership=None,
+        )
+
+    assert result is None
+    assert "oauth_identity_binding audit" in caplog.text
+    assert "oauth_identity_binding_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unusable",
+    [{"kty": "oct", "kid": KID}, {"kty": "RSA", "kid": KID, "e": "AQAB"}, {"kty": "unknown", "kid": KID}],
+    ids=["symmetric-without-k", "rsa-without-modulus", "unknown-kty"],
+)
+async def test_single_fetched_key_that_cannot_be_loaded_refuses_the_token_as_an_invalid_signing_key(unusable):
+    unreadable_token: Final = await _sign_in_outcome("not-a-jwt", [_public_jwk(_PRIVATE_KEY)], "jwks_url")
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], "jwks_url"
+    )
+
+    outcome: Final = await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), [unusable], "jwks_url")
+
+    assert outcome.startswith(_REFUSED)
+    assert outcome == unreadable_token
+    assert outcome != single_wrong_key
+
+
+@pytest.mark.asyncio
+async def test_single_fetched_symmetric_key_refuses_the_token():
+    shared_secret: Final = {"kty": "oct", "kid": KID, "k": secrets.token_urlsafe(32)}
+
+    outcome: Final = await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), [shared_secret], "jwks_url")
+
+    assert outcome.startswith(_REFUSED)

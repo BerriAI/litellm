@@ -3268,10 +3268,14 @@ def test_rotating_pinned_inline_jwks_keeps_bound_credentials_and_retires_the_rem
         assert refreshed.status_code == 200, refreshed.text
         assert refreshed.json()["access_token"] != issued.json()["access_token"]
 
-        with_retired_key: Final = rig.sign_in(gateway, latecomer, _ScriptedIdToken(retired, rig.claims(latecomer_id)))
+        with_retired_key: Final = rig.sign_in(
+            gateway, latecomer, _ScriptedIdToken(retired, rig.claims(latecomer_id))
+        )
         assert with_retired_key.status_code == 403, with_retired_key.text
         assert _user_credential_row_count(latecomer_id, rig.identity) == 0
-        with_current_key: Final = rig.sign_in(gateway, latecomer, _ScriptedIdToken(current, rig.claims(latecomer_id)))
+        with_current_key: Final = rig.sign_in(
+            gateway, latecomer, _ScriptedIdToken(current, rig.claims(latecomer_id))
+        )
         assert with_current_key.status_code == 200, with_current_key.text
         assert rig.key_requests() == ()
 

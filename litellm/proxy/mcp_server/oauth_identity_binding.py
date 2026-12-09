@@ -131,8 +131,10 @@ def _loadable_keys(keys: Sequence[Mapping[str, object]]) -> "Iterator[jwt.PyJWK]
     for key in keys:
         try:
             yield jwt.PyJWK(dict(key))
-        except Exception:  # noqa: BLE001, S112  # among keys sharing a kid, one PyJWT cannot load is not a match
-            continue
+        except Exception as exc:  # noqa: BLE001  # a key PyJWT cannot load verifies no token, so it is not a match
+            verbose_logger.warning(
+                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)", key.get("kid"), type(exc).__name__
+            )
 
 
 def _select_signing_keys(
@@ -146,9 +148,10 @@ def _select_signing_keys(
             code="oauth_identity_binding_failed",
             description=f"id_token signing key (kid={kid!r}) not found in the issuer's JWKS",
         )
-    if len(candidates) == 1:
-        return (jwt.PyJWK(dict(candidates[0])),)
-    return tuple(_loadable_keys(candidates))
+    return tuple(_loadable_keys(candidates)) or _BindingRejection(
+        code="oauth_identity_binding_failed",
+        description="invalid id_token header or issuer signing key",
+    )
 
 
 def _decode_id_token(
@@ -174,9 +177,12 @@ def _decode_id_token(
                 code="oauth_identity_binding_failed",
                 description=f"id_token validation failed: {exc}",
             )
-        except Exception:  # noqa: BLE001  # among keys sharing a kid, one of another key type is not a match
-            if len(signing_keys) == 1:
-                raise
+        except Exception as exc:  # noqa: BLE001  # a key that cannot check this token is not a match, never a 500
+            verbose_logger.warning(
+                "oauth_identity_binding: skipped signing key kid=%r that cannot verify the id_token (%s)",
+                signing_key.key_id,
+                type(exc).__name__,
+            )
     return _BindingRejection(
         code="oauth_identity_binding_failed",
         description="id_token validation failed: Signature verification failed",
