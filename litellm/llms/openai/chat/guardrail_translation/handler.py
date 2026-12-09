@@ -607,7 +607,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             for choice in response.choices:
-                _set_choice_logprobs(choice, _without_alternative_tokens(getattr(choice, "logprobs", None)))
+                if getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
 
@@ -1159,9 +1160,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             choice = cast(Choices, response.choices[choice_idx])
 
+            if (
+                getattr(choice, "logprobs", None) is not None
+                and _mapped_text(choice, content_idx_optional) != guardrail_response
+            ):
+                choice.logprobs = None
+
             if content_idx_optional == _REFUSAL_CONTENT_POSITION:
-                if choice_refusal(choice) != guardrail_response:
-                    _set_choice_logprobs(choice, None)
                 _write_choice_refusal(choice, guardrail_response)
                 continue
 
@@ -1171,14 +1176,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 continue
 
             if isinstance(content, str) and content_idx_optional is None:
-                if content != guardrail_response:
-                    _set_choice_logprobs(choice, None)
                 # Replace string content with guardrail response
                 choice.message.content = guardrail_response
 
             elif isinstance(content, list) and content_idx_optional is not None:
-                if content[content_idx_optional]["text"] != guardrail_response:
-                    _set_choice_logprobs(choice, None)
                 # Replace specific text item in list content
                 content[content_idx_optional]["text"] = guardrail_response
 
@@ -1397,8 +1398,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
             for choice in response.choices:
-                if choice.index in rewritten_choice_indices:
-                    _set_choice_logprobs(choice, None)
+                if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
                 elif isinstance(choice, litellm.Choices):
@@ -1561,28 +1562,33 @@ def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
     )
 
 
-def _set_choice_logprobs(choice: Choices | StreamingChoices, logprobs: ChoiceLogprobs | None) -> None:
-    if logprobs is not None or isinstance(choice, StreamingChoices):
-        choice.logprobs = logprobs
-    elif hasattr(choice, "logprobs"):
-        del choice.logprobs
+def _mapped_text(choice: Choices, content_idx: int | None) -> object:
+    if content_idx == _REFUSAL_CONTENT_POSITION:
+        return choice_refusal(choice)
+    content: Final = choice.message.content
+    if isinstance(content, list) and content_idx is not None:
+        item: Final[object] = content[content_idx]
+        return stream_item_field(item, "text")
+    return content
 
 
 def _without_alternative_tokens(logprobs: object) -> ChoiceLogprobs | None:
     if not isinstance(logprobs, ChoiceLogprobs) or (logprobs.content is None and logprobs.refusal is None):
         return None
-    return ChoiceLogprobs(
-        content=_selected_tokens_only(logprobs.content),
-        refusal=_selected_tokens_only(logprobs.refusal),
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": _selected_tokens_only(logprobs.content),
+            "refusal": _selected_tokens_only(logprobs.refusal),
+        }
     )
 
 
 def _selected_tokens_only(
     tokens: Sequence[ChatCompletionTokenLogprob] | None,
-) -> list[ChatCompletionTokenLogprob] | None:
+) -> tuple[ChatCompletionTokenLogprob, ...] | None:
     if tokens is None:
         return None
-    return [token.model_copy(update={"top_logprobs": []}) for token in tokens]
+    return tuple(token.model_copy(update={"top_logprobs": []}) for token in tokens)
 
 
 def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> None:

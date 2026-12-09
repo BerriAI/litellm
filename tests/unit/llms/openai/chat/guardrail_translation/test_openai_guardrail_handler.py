@@ -63,7 +63,7 @@ async def test_output_guardrail_drops_logprobs_of_a_rewritten_choice_and_unscann
 
     await OpenAIChatCompletionsHandler().process_output_response(response, MockGuardrail(guardrail_name="test"))
 
-    assert [(choice.message.content, getattr(choice, "logprobs", None)) for choice in response.choices] == [
+    assert [(choice.message.content, choice.logprobs) for choice in response.choices] == [
         ("SECRET", None),
         ("KEPT", _token_logprobs("KEPT")),
         ("RAW", None),
