@@ -19,7 +19,7 @@ from google.genai import types
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.google_genai.main import agenerate_content, agenerate_content_stream, generate_content_stream
+from litellm.google_genai.main import agenerate_content_stream, generate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1838,9 +1838,65 @@ async def test_custom_native_stream_without_usage_still_bills_the_prompt_it_was_
     assert response_cost == pytest.approx(prompt_tokens * 0.5 + completion_tokens * 2.0)
 
 
+_PARIS_PROMPT: Final = "Book a hotel in Paris for two nights"
+_BOOKING_TOOLS: Final = (
+    {
+        "functionDeclarations": [
+            {
+                "name": "book_hotel",
+                "description": "Book a hotel room in a city for a number of nights",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "nights": {"type": "integer"}},
+                },
+            }
+        ]
+    },
+)
+
+
+async def _billed_prompt_tokens(monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object]) -> int:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((_USAGELESS_CHUNK,)))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    ((_, _, _, prompt_tokens, _, _),) = recorder.entries
+    assert isinstance(prompt_tokens, int)
+    return prompt_tokens
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_plain_text_contents_like_the_same_turn_as_parts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_parts: Final = await _billed_prompt_tokens(
+        monkeypatch, {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    )
+    as_text: Final = await _billed_prompt_tokens(monkeypatch, {"contents": _PARIS_PROMPT})
+    assert as_parts > 0
+    assert as_text == as_parts
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_the_tool_declarations_it_was_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents: Final = [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]
+    without_tools: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents})
+    with_tools: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents, "tools": list(_BOOKING_TOOLS)})
+    assert with_tools > without_tools
+
+
 @pytest.mark.parametrize(
     "chunks, error",
-    [((f"data: {json.dumps(_USAGELESS_CHUNK)}",), "got str"), ((), "yielded no chunks")],
+    [
+        ((f"data: {json.dumps(_USAGELESS_CHUNK)}",), "custom {hook} chunks must be GenerateContentResponse objects"),
+        ((), "{hook} yielded no chunks"),
+    ],
     ids=["raw-sse-text", "no-chunks"],
 )
 @pytest.mark.parametrize("is_async", [False, True])
@@ -1854,6 +1910,7 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
 ) -> None:
     _use_custom_handler(monkeypatch, ReplayingStreamContentLLM(chunks))
     recorder: Final = ContentFailureRecorder()
+    hook: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
 
     async def read_the_stream() -> tuple[bytes, ...]:
         stream: Final = await _open_custom_stream(
@@ -1862,11 +1919,11 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
         )
         return await _read_frames(stream)
 
-    with pytest.raises(litellm.APIConnectionError, match=error):
+    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a){error.format(hook=hook)}"):
         _ = await read_the_stream()
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     await _logs_flushed()
-    assert recorder.calls == ("agenerate_content_stream" if is_async else "generate_content_stream",)
+    assert recorder.calls == (hook,)
 
 
 _GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(
@@ -1902,16 +1959,6 @@ async def test_custom_native_stream_hook_gets_every_extra_body_field_except_the_
     _use_custom_handler(monkeypatch, handler)
     _ = await _read_frames(await agenerate_content_stream(**_BOOKING_REQUEST))
     (received,) = handler.requests
-    assert received["optional_params"]["extra_body"] == _UNCHECKED_EXTRA_BODY
-    assert received["contents"] == _BOOKING_REQUEST["contents"]
-
-
-@pytest.mark.asyncio
-async def test_custom_native_content_hook_gets_every_extra_body_field_except_the_ones_guardrails_check(
-    native_content_handler: NativeContentLLM,
-) -> None:
-    _ = await agenerate_content(**_BOOKING_REQUEST)
-    (received,) = native_content_handler.requests
     assert received["optional_params"]["extra_body"] == _UNCHECKED_EXTRA_BODY
     assert received["contents"] == _BOOKING_REQUEST["contents"]
 

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextvars
+import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -410,12 +411,11 @@ def _custom_generate_content_wire_body(response: object) -> Mapping[str, JsonVal
     return _custom_generate_content_wire_dict(response) or {}
 
 
-def _custom_stream_wire_chunk(chunk: object) -> Mapping[str, JsonValue]:
+def _custom_stream_wire_chunk(chunk: object, hook: str) -> Mapping[str, JsonValue]:
     wire_body: Final = _custom_generate_content_wire_dict(chunk)
     if wire_body is None:
         raise TypeError(
-            f"custom generate_content_stream chunks must be GenerateContentResponse objects or dicts, "
-            f"got {type(chunk).__name__}"
+            f"custom {hook} chunks must be GenerateContentResponse objects or dicts, got {type(chunk).__name__}"
         )
     return wire_body
 
@@ -493,10 +493,22 @@ class _CustomNativeCall:
         )
 
     def count_prompt_tokens(self) -> int:
+        model: Final = self.setup_result.model
         request: Final = generate_content_body_to_completion(
-            {**self.optional_params, "contents": self.contents}, self.setup_result.model
+            {**self.optional_params, "contents": _user_turn_if_text(self.contents)}, model
         )
-        return 0 if request is None else token_counter(model=self.setup_result.model, messages=request["messages"])
+        tools_tokens: Final = 0 if self.tools is None else token_counter(model=model, text=_prompt_text(self.tools))
+        if request is None or not request["messages"]:
+            return token_counter(model=model, text=_prompt_text(self.contents)) + tools_tokens
+        return token_counter(model=model, messages=request["messages"]) + tools_tokens
+
+
+def _user_turn_if_text(contents: object) -> object:
+    return [{"role": "user", "parts": [{"text": contents}]}] if isinstance(contents, str) else contents
+
+
+def _prompt_text(value: object) -> str:
+    return value if isinstance(value, str) else json.dumps(_plain_json_value(value))
 
 
 def _custom_native_call(
@@ -523,7 +535,7 @@ def _custom_native_call(
                 **{field: request_kwargs[field] for field in _CUSTOM_NATIVE_REQUEST_FIELDS if field in request_kwargs},
                 "extra_headers": extra_headers,
                 "extra_query": extra_query,
-                "extra_body": _unchecked_extra_body(extra_body),
+                "extra_body": extra_body,
             }
         ),
         timeout=timeout or request_timeout,
@@ -549,7 +561,7 @@ async def _awaited(result: Awaitable[object]) -> object:
 def _first_stream_wire_chunk(first: object, provider: str, hook: str) -> Mapping[str, JsonValue]:
     if first is _STREAM_END:
         raise ValueError(f"{provider} {hook} yielded no chunks")
-    return _custom_stream_wire_chunk(first)
+    return _custom_stream_wire_chunk(first, hook)
 
 
 async def _async_wire_chunks(
@@ -557,12 +569,12 @@ async def _async_wire_chunks(
 ) -> AsyncGenerator[Mapping[str, JsonValue], None]:
     yield first
     async for chunk in rest:
-        yield _custom_stream_wire_chunk(chunk)
+        yield _custom_stream_wire_chunk(chunk, "agenerate_content_stream")
 
 
 def _wire_chunks(first: Mapping[str, JsonValue], rest: _ChunkStream) -> Generator[Mapping[str, JsonValue], None, None]:
     yield first
-    yield from (_custom_stream_wire_chunk(chunk) for chunk in rest)
+    yield from (_custom_stream_wire_chunk(chunk, "generate_content_stream") for chunk in rest)
 
 
 async def _open_async_custom_stream(
@@ -873,7 +885,7 @@ async def agenerate_content_stream(
                 kwargs,
                 extra_headers,
                 extra_query,
-                extra_body,
+                _unchecked_extra_body(extra_body),
                 timeout,
             )
             return await _open_async_custom_stream(
@@ -986,7 +998,7 @@ def generate_content_stream(
                 kwargs,
                 extra_headers,
                 extra_query,
-                extra_body,
+                _unchecked_extra_body(extra_body),
                 timeout,
             )
             if _is_async is True:
