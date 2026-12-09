@@ -1853,6 +1853,7 @@ def _responses_input_as_token_count_messages(
             "tools": request_params.get("tools"),
         },
         only_since_compaction=True,
+        drop_gemini_searches=True,
     )
     return tuple(
         message if isinstance(message, dict) else message.model_dump(exclude_none=True) for message in transformed

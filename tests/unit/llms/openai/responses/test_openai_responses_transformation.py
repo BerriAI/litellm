@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, cast
@@ -23,6 +24,7 @@ from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleRe
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -40,7 +42,6 @@ from litellm.types.llms.openai import (
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.proxy.conftest import httpx_transport
-import time
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
 
@@ -1411,6 +1412,32 @@ class TestOpenAIResponsesAPIConfig:
 
         assert len(request["input"]) == len(history) - 1
         assert all(item.get("type") != "reasoning" for item in request["input"])
+
+    @pytest.mark.parametrize("as_json", [True, False], ids=["json", "pydantic"])
+    def test_gemini_web_searches_are_dropped_before_the_history_reaches_openai(self, as_json: bool):
+        gemini_searches: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])
+        openai_search: Final = {
+            "id": "ws_08d3a89dbb92277a006abf04f4266087d0b4eedacd7848f306",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "fig tree"},
+        }
+        history: Final = [
+            {"role": "user", "content": "Find a fruit tree"},
+            *(search.model_dump() if as_json else search for search in gemini_searches),
+            openai_search,
+            {"role": "user", "content": "Thanks"},
+        ]
+
+        request: Final = self.config.transform_responses_api_request(
+            model="gpt-6.2-sol",
+            input=history,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert [item.get("id") for item in request["input"]] == [None, openai_search["id"], None]
 
     @pytest.mark.parametrize(
         ("reasoning_item", "expected"),

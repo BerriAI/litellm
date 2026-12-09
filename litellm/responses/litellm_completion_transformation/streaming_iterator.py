@@ -1782,6 +1782,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             input=self.request_input,
             responses_api_request=dict(self.responses_api_request),
             only_since_compaction=True,
+            drop_gemini_searches=True,
         )
         built: Final = stream_chunk_builder(
             chunks=relayed_or_kept,

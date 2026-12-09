@@ -108,6 +108,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import bedrock_declared_cache_point_support
 from litellm.llms.openrouter.chat.transformation import openrouter_model_supports_cache_control
 from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
@@ -125,7 +126,6 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
-from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -174,7 +174,6 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
-    web_search_call_tool_id,
 )
 from litellm.types.utils import (
     ChatCompletionAnnotation,
@@ -800,12 +799,6 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
 
 def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") == "web_search_call" and input_item.get("status") == "in_progress"
-
-
-def _is_gemini_search(input_item: Mapping[str, object]) -> bool:
-    call_id: Final = input_item.get("id")
-    tool_id: Final = web_search_call_tool_id(call_id) if isinstance(call_id, str) else None
-    return tool_id is not None and tool_id.startswith(GEMINI_SEARCH_TOOL_ID_PREFIX)
 
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
@@ -1741,6 +1734,7 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
+            drop_gemini_searches=True,
         )
         converted_messages: Final = (
             input_messages
@@ -1847,6 +1841,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        drop_gemini_searches: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1888,6 +1883,11 @@ class LiteLLMCompletionResponsesConfig:
         that builds an Anthropic request: a Claude ``tool_search_call`` and its
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
+
+        ``drop_gemini_searches`` belongs to callers that send or count what the
+        model reads: a ``web_search_call`` Gemini ran has no request field to go
+        back in, so it is dropped instead of resent as text. Guardrail scans
+        leave it off so the search query stays readable.
         """
         messages: list[
             AllMessageValues
@@ -1928,6 +1928,7 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+            drop_gemini_searches=drop_gemini_searches,
         )
         try:
             converted: Final = (
@@ -2161,6 +2162,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        drop_gemini_searches: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2191,6 +2193,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_chat_names=member_chat_names,
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
+                        drop_gemini_searches=drop_gemini_searches,
                     )
                 )
 
@@ -2898,6 +2901,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        drop_gemini_searches: bool = False,
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -2915,7 +2919,7 @@ class LiteLLMCompletionResponsesConfig:
         - ItemReference
         """
         if input_item.get("type") == "web_search_call":
-            if _is_gemini_search(input_item):
+            if drop_gemini_searches and is_gemini_web_search_call(input_item):
                 return []
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
