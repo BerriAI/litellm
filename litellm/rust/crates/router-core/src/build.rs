@@ -67,16 +67,7 @@ pub async fn build(
                 let values = host.resolve_secrets(index, &refs).await?;
                 for (secret, value) in refs.into_iter().zip(values) {
                     if let SecretAt::Param(key) = secret.at {
-                        let blank_ambient_aws = value.as_str() == Some("")
-                            && litellm_router_types::names_ambient_aws_env_var(&key, &secret.name);
-                        params.insert(
-                            key,
-                            if blank_ambient_aws {
-                                Value::Null
-                            } else {
-                                value
-                            },
-                        );
+                        params.insert(key, value);
                     }
                 }
             }
@@ -250,10 +241,7 @@ mod tests {
     use super::*;
     use crate::registry::Deployment;
 
-    const BLANK: [&str; 2] = ["AWS_ACCESS_KEY_ID", "TEAM_AWS_KEY"];
-
-    /// Records every build step and resolves `os.environ/X` to `secret-X`, or to an empty string
-    /// when `X` is in [`BLANK`].
+    /// Records every build step and resolves `os.environ/X` to `secret-X`.
     #[derive(Default)]
     struct Recording {
         steps: Mutex<Vec<String>>,
@@ -268,10 +256,7 @@ mod tests {
             self.steps.lock().unwrap().push(format!("secrets {refs:?}"));
             Ok(refs
                 .iter()
-                .map(|r| match &r.name[SECRET_PREFIX.len()..] {
-                    name if BLANK.contains(&name) => json!(""),
-                    name => json!(format!("secret-{name}")),
-                })
+                .map(|r| json!(format!("secret-{}", &r.name[SECRET_PREFIX.len()..])))
                 .collect())
         }
         async fn validate(&self, call: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
@@ -344,31 +329,6 @@ mod tests {
         );
         let deployment = Deployment::from_spec(built[0].spec.clone()).unwrap();
         assert_eq!(deployment.provider(), "azure");
-    }
-
-    #[tokio::test]
-    async fn a_blank_reference_to_the_aws_variable_litellm_reads_counts_as_unset() {
-        let built = build(
-            &Recording::default(),
-            BuildPath::Create,
-            entries(json!([{
-                "model_name": "g",
-                "litellm_params": {
-                    "model": "bedrock/x",
-                    "aws_access_key_id": "os.environ/AWS_ACCESS_KEY_ID",
-                    "aws_secret_access_key": "os.environ/TEAM_AWS_KEY",
-                    "api_key": "os.environ/AWS_ACCESS_KEY_ID",
-                },
-            }])),
-            true,
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
-        let params = &built[0].spec.litellm_params;
-        assert_eq!(params["aws_access_key_id"], Value::Null);
-        assert_eq!(params["aws_secret_access_key"], json!(""));
-        assert_eq!(params["api_key"], json!(""));
     }
 
     #[tokio::test]

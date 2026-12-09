@@ -248,6 +248,30 @@ def test_an_application_profile_arn_deployment_skipped_for_this_environment_does
     assert _unpriced_warnings(caplog) == []
 
 
+def test_a_blank_reference_to_the_aws_variable_litellm_reads_counts_as_unset(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("TEAM_AWS_SECRET_ACCESS_KEY", "")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {
+                    "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                    "aws_access_key_id": "os.environ/AWS_ACCESS_KEY_ID",
+                    "aws_secret_access_key": "os.environ/TEAM_AWS_SECRET_ACCESS_KEY",
+                    "api_key": "os.environ/AWS_ACCESS_KEY_ID",
+                },
+            }
+        ]
+    )
+
+    (deployment,) = router.get_model_list() or []
+    params: Final = deployment["litellm_params"]
+    assert params.get("aws_access_key_id") is None
+    assert params.get("aws_secret_access_key") == ""
+    assert params.get("api_key") == ""
+
+
 def test_adding_an_application_profile_arn_without_base_model_warns_once_per_deployment(
     caplog: pytest.LogCaptureFixture,
 ):
