@@ -11,7 +11,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
-from litellm.exceptions import RejectedRequestError
+from litellm.exceptions import ModifyResponseException, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
@@ -563,6 +563,60 @@ class _BlockOnSecretGuardrail(CustomGuardrail):
 
 def _secret_request() -> Dict[str, Any]:
     return {"messages": [{"role": "user", "content": "here is my SECRET"}], "model": "m"}
+
+
+class _ParallelRerouteGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> None:
+        self.raise_sensitive_data_route_exception("private-model", data)
+
+
+class _ParallelPassthroughBlockGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> None:
+        self.raise_passthrough_exception("blocked by guardrail", data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reroute_first", [True, False], ids=["reroute", "passthrough-block"])
+async def test_parallel_guardrails_redact_only_when_the_block_takes_effect(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, reroute_first: bool
+) -> None:
+    reroute: Final = _ParallelRerouteGuardrail(
+        guardrail_name="reroute",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        run_in_parallel=True,
+        sticky_session_routing=False,
+    )
+    block: Final = _ParallelPassthroughBlockGuardrail(
+        guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True, run_in_parallel=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [reroute, block] if reroute_first else [block, reroute])
+    body: Final = _secret_request()
+    snapshot: Final = {"body": body}
+    data: Final = {**body, "metadata": {"session_id": "parallel-session"}, "proxy_server_request": snapshot}
+
+    if reroute_first:
+        result: Final = await proxy_logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion"
+        )
+        assert result["model"] == "private-model"
+        assert result["proxy_server_request"] == {"body": _secret_request()}
+    else:
+        with pytest.raises(ModifyResponseException, match="blocked by guardrail"):
+            await proxy_logging.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion")
+        assert snapshot == {"body": {}}
 
 
 @pytest.mark.asyncio

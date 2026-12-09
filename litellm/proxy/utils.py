@@ -2599,8 +2599,6 @@ class _PreCallRun:
                 callback.mark_pre_call_hook_ran(data)
             if isinstance(result, BaseException) and not isinstance(result, SensitiveDataRouteException):
                 _record_raising_guardrail(data, callback)
-                if isinstance(result, Exception):
-                    self.discard_request_body()
 
     def raise_parallel_flow_change(self) -> None:
         raised: Final = next(
@@ -4222,7 +4220,9 @@ class ProxyLogging:
             if rerouted is not None:
                 self._process_guardrail_metadata(rerouted, skip_guardrails=run.skip_guardrails)
             return rerouted
-        except Exception:
+        except Exception as error:
+            if any(slot and slot[0] is error for _, slot in run.parallel):
+                run.discard_request_body()
             if run.latest is not None:
                 self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
             raise
