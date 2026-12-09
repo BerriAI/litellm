@@ -4939,6 +4939,90 @@ def test_transform_response_hands_encrypted_reasoning_to_messages_clients_only()
 
 
 @pytest.mark.parametrize(
+    ("call_type", "raw_content"),
+    [
+        pytest.param(
+            "anthropic_messages", [{"type": "reasoning_text", "text": "17 * 23 is 391."}], id="messages_client"
+        ),
+        pytest.param("acompletion", [], id="chat_client_reasoning_items_unchanged"),
+    ],
+)
+def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thinking(
+    call_type: str, raw_content: list[dict[str, str]]
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+    )
+    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.utils import ModelResponse, Usage
+
+    encrypted: Final = "opaque-reasoning-handle"
+    reasoning: Final = ResponseReasoningItem.model_validate(
+        {
+            "id": "rs_raw",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+            "encrypted_content": encrypted,
+        }
+    )
+    answer: Final = ResponseOutputMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "391", "annotations": []}],
+        }
+    )
+    raw: Final = ResponsesAPIResponse.model_construct(
+        id="resp_raw",
+        created_at=1,
+        error=None,
+        incomplete_details=None,
+        model="deepseek-flash",
+        output=[reasoning, answer],
+        status="completed",
+        usage=None,
+    )
+    result: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model="deepseek-flash",
+        raw_response=raw,
+        model_response=ModelResponse(
+            id="chatcmpl-raw",
+            created=1,
+            model=None,
+            object="chat.completion",
+            system_fingerprint=None,
+            choices=[],
+            usage=Usage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
+        ),
+        logging_obj=SimpleNamespace(call_type=call_type),
+        request_data={"model": "deepseek-flash"},
+        messages=[{"role": "user", "content": "What is 17 * 23?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=Mock(),
+    )
+
+    assert list(result.choices[0].message.reasoning_items[0].get("content") or ()) == raw_content
+    if not raw_content:
+        return
+
+    anthropic_response: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        response=result, tool_name_mapping=None
+    )
+    assert anthropic_response["content"] == [
+        {"type": "thinking", "thinking": "17 * 23 is 391.", "signature": encrypted_reasoning_signature(encrypted)},
+        {"type": "text", "text": "391"},
+    ]
+
+
+@pytest.mark.parametrize(
     ("call_type", "kept_ids"),
     [
         pytest.param("anthropic_messages", ["rs_first", "rs_second"], id="messages_client_keeps_every_item"),
@@ -6318,6 +6402,118 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
     reasoning_item = next(item for item in input_items if item.get("type") == "reasoning")
     assert reasoning_item["summary"] == [{"type": "summary_text", "text": "August in Denver is dry."}]
     assert "id" not in reasoning_item
+
+
+@pytest.mark.parametrize("signature", ["", "sig1"])
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]],
+)
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(
+    signature: str, tool_calls: list[dict[str, object]] | None
+) -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Denver?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": signature},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            **({"tool_calls": tool_calls} if tool_calls else {}),
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items[1:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Denver gets snow in August.", "signature": "sig1"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig2"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_parts_in_content_replay_when_thinking_blocks_hold_nothing_readable() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": ""},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "redacted_thinking", "data": "REDACTED"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_with_text_chunks_replays_their_text_as_reasoning() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "August in Denver "}, {"type": "text", "text": "is dry."}],
+                },
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_holding_its_words_under_text_stays_assistant_text() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "assistant", "content": [{"type": "thinking", "text": "August in Denver is dry."}]},
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "August in Denver is dry."}],
+        },
+    ]
 
 
 def test_thinking_only_assistant_turn_still_sends_its_reasoning():

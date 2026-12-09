@@ -26,6 +26,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   "cost-optimization": "shell.pageDescriptions.costOptimization",
   logs: "shell.pageDescriptions.logs",
   lens: "shell.pageDescriptions.lens",
+  "lens-settings": "shell.pageDescriptions.lensSettings",
   "guardrails-monitor": "shell.pageDescriptions.guardrailsMonitor",
   users: "shell.pageDescriptions.users",
   teams: "shell.pageDescriptions.teams",

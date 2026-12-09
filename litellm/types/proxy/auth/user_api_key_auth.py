@@ -1,5 +1,7 @@
+import operator
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # moved UserAPIKeyAuth fields and the Span alias are typed Any
@@ -13,6 +15,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-valid
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
+from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
 from litellm.types.agents import AgentCaller, AgentResponse
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan
 from litellm.types.proxy.agent_identity import ManagedAgentContext
@@ -143,6 +146,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     """
 
     api_key: str | None = None
+    agent_binding_revision: str | None = Field(default=None, exclude_if=partial(operator.is_, None))
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
@@ -260,10 +264,12 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # upstream token rather than a LiteLLM credential, so egress forwards it. Stripped from validated
     # input like the markers above: a forged value would forward a LiteLLM credential upstream.
     mcp_forwards_caller_authorization: bool = Field(default=False, exclude=True)
+    mcp_passthrough_team_id: str | None = Field(default=None, exclude=True, repr=False)
     mcp_authorization_is_admission_credential: bool = Field(default=False, exclude=True)
     mcp_toolset_id: str | None = Field(default=None, exclude=True)
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
+    via_oauth2_introspection: bool = Field(default=False, exclude=True)
     via_virtual_key: bool = Field(
         default=False,
         exclude=True,
@@ -292,7 +298,9 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         ),
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
+    team_created_at: datetime | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
+    budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
     team_budget_snapshot: TeamBudgetSnapshot | None = Field(default=None, exclude=True)
     user_budget_snapshot: UserBudgetSnapshot | None = Field(default=None, exclude=True)
@@ -328,12 +336,15 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_admitted_user_subject", None)
         values.pop("requires_fresh_policy", None)
         values.pop("customer_hierarchy_started_at", None)
+        values.pop("team_created_at", None)
         values.pop("mcp_explicit_grants_only", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)
         values.pop("mcp_forwards_caller_authorization", None)
+        values.pop("mcp_passthrough_team_id", None)
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
+        values.pop("via_oauth2_introspection", None)
         values.pop("via_virtual_key", None)
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)

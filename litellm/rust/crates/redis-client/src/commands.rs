@@ -393,3 +393,7 @@ pub fn eval_source<T: FromRedisValue + 'static>(
 pub(crate) fn ping() -> Cmd {
     redis::cmd("PING")
 }
+
+pub(crate) fn info_server() -> Cmd {
+    redis::cmd("INFO").arg("server").to_owned()
+}

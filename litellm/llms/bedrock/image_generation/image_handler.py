@@ -234,6 +234,7 @@ class BedrockImageGeneration(BaseAWSLLM):
             prepped (httpx.Request): The prepared request object
             body (bytes): The request body
         """
+        model_id_region: Final = self._get_unpinned_model_id_region(optional_params)
         boto3_credentials_info: Final = self._get_boto_credentials_from_optional_params(
             optional_params,
             model,
@@ -252,7 +253,7 @@ class BedrockImageGeneration(BaseAWSLLM):
         _, proxy_endpoint_url = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=boto3_credentials_info.aws_bedrock_runtime_endpoint,
-            aws_region_name=boto3_credentials_info.aws_region_name,
+            aws_region_name=model_id_region or boto3_credentials_info.aws_region_name,
         )
         proxy_endpoint_url = join_api_base(proxy_endpoint_url, f"model/{modelId}/invoke")
         data: Final = self._get_request_body(

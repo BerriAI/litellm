@@ -8,7 +8,7 @@ from functools import wraps
 from types import MappingProxyType
 from typing import Final, NoReturn, ParamSpec, Protocol, TypeVar
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, TypeAdapter
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import LiteralString
@@ -889,6 +889,11 @@ class _KeyValuePairs(Protocol):
 
 
 def _response_fields(result: object) -> Mapping[str, object]:
+    if isinstance(result, Response):
+        from litellm.proxy.management_endpoints.common_daily_activity import DailyActivityJSONResponse
+
+        if isinstance(result, DailyActivityJSONResponse):
+            return result.trace_summary
     if has_attributes(result, KeywordArguments, "keys"):
         return dict(result)
     if has_attributes(result, _KeyValuePairs, "__iter__") or has_attributes(result, _KeyValuePairs, "__getitem__"):

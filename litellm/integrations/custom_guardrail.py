@@ -73,6 +73,12 @@ from litellm.exceptions import (
 
 GUARDRAIL_SESSIONS_TARGET: Final = "guardrail_sessions"
 
+MCP_SERVER_GUARDRAILS_KEY: Final = "mcp_server_guardrails"
+
+MCP_TOOL_CALL_EVENTS: Final = frozenset(
+    {GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.during_mcp_call, GuardrailEventHooks.post_mcp_call}
+)
+
 # Per-process secret tagging each recorded marker. The deployment hook only
 # honors markers carrying this token, so a caller cannot forge the metadata
 # field to suppress a guardrail on the direct-SDK path that never reaches the
@@ -1506,6 +1512,10 @@ class CustomGuardrail(CustomLogger):
         if self._suppressed_by_auto_router_compression():
             return False
 
+        attached_data: Final = cast(object, data)  # cast-ok: untyped data param
+        if self._attached_to_mcp_server(attached_data, event_type):
+            return self._runs_on_event(attached_data, event_type)
+
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
         disable_global_guardrail: Final = self.get_disable_global_guardrail(data)
         opted_out_global_guardrails: Final = self.get_opted_out_global_guardrails_from_metadata(data)
@@ -1524,25 +1534,7 @@ class CustomGuardrail(CustomLogger):
             return False
 
         if self.default_on is True and disable_global_guardrail is not True:
-            if self._event_hook_is_event_type(event_type):
-                if isinstance(self.event_hook, Mode):
-                    try:
-                        from litellm_enterprise.integrations.custom_guardrail import (
-                            EnterpriseCustomGuardrailHelper,
-                        )
-                    except ImportError:
-                        raise ImportError(
-                            "Setting tag-based guardrails is only available in litellm-enterprise. You must be a premium user to use this feature."
-                        )
-                    result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(
-                        data, self.event_hook, event_type
-                    )
-                    if result is not None:
-                        tagged_result: Final[bool] = bool(cast(object, result))  # cast-ok: helper return
-                        data_obj: Final[object] = cast(object, data)  # cast-ok: data param
-                        return tagged_result and self.stream_scope_allows(data_obj, event_type)
-                return self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data param
-            return False
+            return self._runs_on_event(attached_data, event_type)
 
         if (
             self.event_hook
@@ -1551,9 +1543,11 @@ class CustomGuardrail(CustomLogger):
         ):
             return False
 
+        return self._runs_on_event(attached_data, event_type)
+
+    def _runs_on_event(self, data: object, event_type: GuardrailEventHooks) -> bool:
         if not self._event_hook_is_event_type(event_type):
             return False
-
         if isinstance(self.event_hook, Mode):
             try:
                 from litellm_enterprise.integrations.custom_guardrail import (
@@ -1565,9 +1559,17 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                mode_tag_result: Final[bool] = bool(cast(object, result))  # cast-ok: helper return
-                return mode_tag_result and self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data
-        return self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data param
+                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+        return self.stream_scope_allows(data, event_type)
+
+    def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
+        return any(self._event_hook_is_event_type(event) for event in events)
+
+    def _attached_to_mcp_server(self, data: object, event_type: GuardrailEventHooks) -> bool:
+        if event_type not in MCP_TOOL_CALL_EVENTS or not isinstance(data, Mapping):
+            return False
+        server_guardrails: Final = cast(Mapping[str, object], data).get(MCP_SERVER_GUARDRAILS_KEY)  # cast-ok: data
+        return isinstance(server_guardrails, list) and self.guardrail_name in server_guardrails
 
     def _event_hook_is_event_type(self, event_type: GuardrailEventHooks) -> bool:
         """

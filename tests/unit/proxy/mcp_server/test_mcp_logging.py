@@ -28,6 +28,7 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.exporter import LensExporter
 from litellm.proxy._types import AlertType, LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServerManager,
 )
@@ -169,6 +170,7 @@ async def test_sdk_rejection_obeys_lens_policy_without_disabling_audit_logging(
         team_metadata={"lens_enabled": team_value},
     )
     query: Final = AsyncMock(return_value=[] if owner_allowed else [{"user_id": "lens-policy-user"}])
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
     )

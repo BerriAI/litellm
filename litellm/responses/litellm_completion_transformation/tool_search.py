@@ -204,10 +204,10 @@ def input_without_unanswered_anthropic_tool_search_calls(
 
 
 def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseConfig | None":
-    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.utils import ProviderConfigManager
 
-    _, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    _, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     try:
         llm_provider: Final = LlmProviders(provider)
     except ValueError:

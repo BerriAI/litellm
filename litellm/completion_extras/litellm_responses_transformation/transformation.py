@@ -21,6 +21,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm import ModelResponse
@@ -369,11 +370,36 @@ class _ReasoningSummaryText(TypedDict):
     text: str
 
 
+class _ReasoningText(TypedDict):
+    type: ReadOnly[Literal["reasoning_text"]]
+    text: ReadOnly[str]
+
+
 class _BuiltReasoningItem(TypedDict):
     type: Literal["reasoning"]
     id: str
     encrypted_content: str | None
     summary: Sequence[_ReasoningSummaryText]
+    content: ReadOnly[NotRequired[Sequence[_ReasoningText]]]
+
+
+def _reasoning_part_text(part: object) -> str | None:
+    mapping: Final = as_str_mapping(part)
+    text: Final[object] = mapping.get("text") if mapping is not None else getattr(part, "text", None)
+    return text if isinstance(text, str) and text else None
+
+
+_REASONING_PARTS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _reasoning_text_parts(content_raw: object) -> tuple[_ReasoningText, ...]:
+    if not isinstance(content_raw, (list, tuple)):
+        return ()
+    return tuple(
+        _ReasoningText(type="reasoning_text", text=text)
+        for part in _REASONING_PARTS.validate_python(content_raw)
+        if (text := _reasoning_part_text(part)) is not None
+    )
 
 
 def serves_anthropic_messages(logging_obj: object) -> bool:
@@ -390,6 +416,23 @@ def _get_reasoning_items(
     return []
 
 
+_THINKING_PART_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _is_thinking_part(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is not None and fields.get("type") in _THINKING_PART_TYPES and "text" not in fields
+
+
+def _is_replayed_as_reasoning(part: object, role: str) -> bool:
+    return role == "assistant" and _is_thinking_part(part)
+
+
+def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
+    content: Final = (as_str_mapping(msg) or {}).get("content")
+    return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
+
+
 def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]:  # mutable-ok: API message payload
     """Reasoning input items for an assistant message.
 
@@ -400,9 +443,15 @@ def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]: 
     stored: Final = [_reasoning_item_to_response_input(item) for item in items]
     if stored:
         return stored
-    raw_blocks: Final = msg.get("thinking_blocks") or ()
-    blocks: Final = cast("Iterable[ChatCompletionThinkingBlock]", raw_blocks)  # cast-ok: untyped client json
-    replayed: Final = responses_reasoning_items_from_thinking_blocks(blocks)
+    blocks: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", msg.get("thinking_blocks") or ()
+    )
+    parts: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", _thinking_parts_in_content(msg)
+    )
+    replayed: Final = responses_reasoning_items_from_thinking_blocks(
+        blocks
+    ) or responses_reasoning_items_from_thinking_blocks(parts)
     return [dict(item) for item in replayed]
 
 
@@ -410,6 +459,7 @@ def _build_reasoning_item(
     item_id: str,
     encrypted_content: str | None,
     summary_raw: Iterable[object] | None,
+    content_raw: object = None,
 ) -> _BuiltReasoningItem:
     """Build a ChatCompletionReasoningItem-shaped dict from raw response data.
 
@@ -426,15 +476,17 @@ def _build_reasoning_item(
                     "text": getattr(s, "text", ""),
                 }
             )
-    return {
+    content: Final = _reasoning_text_parts(content_raw)
+    built: Final[_BuiltReasoningItem] = {
         "id": item_id,
         "type": "reasoning",
         "encrypted_content": encrypted_content,
         "summary": summary,
     }
+    return {**built, "content": content} if content else built
 
 
-def _reasoning_item_from_output_item(item: object) -> _BuiltReasoningItem | None:
+def _reasoning_item_from_output_item(item: object, *, keeps_raw_text: bool = False) -> _BuiltReasoningItem | None:
     from openai.types.responses import ResponseReasoningItem
 
     if isinstance(item, ResponseReasoningItem):
@@ -442,20 +494,27 @@ def _reasoning_item_from_output_item(item: object) -> _BuiltReasoningItem | None
             item_id=item.id,
             encrypted_content=getattr(item, "encrypted_content", None),
             summary_raw=item.summary,
+            content_raw=item.content if keeps_raw_text else None,
         )
+    content_raw: Final = (as_str_mapping(item) or {}).get("content") if keeps_raw_text else None
     if isinstance(item, dict) and item.get("type") == "reasoning":
         return _build_reasoning_item(
             item_id=item.get("id", ""),
             encrypted_content=item.get("encrypted_content"),
             summary_raw=item.get("summary"),
+            content_raw=content_raw,
         )
     return None
 
 
-def _reasoning_items_from_output_items(output_items: Sequence[object]) -> tuple[_BuiltReasoningItem, ...]:
+def _reasoning_items_from_output_items(
+    output_items: Sequence[object], *, keeps_raw_text: bool = False
+) -> tuple[_BuiltReasoningItem, ...]:
     return tuple(
         reasoning_item
-        for reasoning_item in (_reasoning_item_from_output_item(item) for item in output_items)
+        for reasoning_item in (
+            _reasoning_item_from_output_item(item, keeps_raw_text=keeps_raw_text) for item in output_items
+        )
         if reasoning_item is not None
     )
 
@@ -1794,6 +1853,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         item_id=item.id,
                         encrypted_content=getattr(item, "encrypted_content", None),
                         summary_raw=item.summary,
+                        content_raw=item.content if keeps_every_reasoning_item else None,
                     ),
                 )
                 reasoning_content = " ".join(
@@ -1887,7 +1947,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 return choices
             return [
                 LiteLLMResponsesTransformationHandler._build_empty_choice(
-                    output_items, "stop", tool_search_items=tool_search_items
+                    output_items,
+                    "stop",
+                    tool_search_items=tool_search_items,
+                    keeps_raw_reasoning_text=keeps_every_reasoning_item,
                 )
             ]
         folded: Final = _fold_choices_into_one(
@@ -1907,10 +1970,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         output_items: Sequence[object],
         finish_reason: Literal["stop", "length", "content_filter"],
         tool_search_items: Sequence[Mapping[str, object]] = (),
+        keeps_raw_reasoning_text: bool = False,
     ) -> "Choices":
         from litellm.types.utils import Choices, Message
 
-        reasoning_items: Final = _reasoning_items_from_output_items(output_items)
+        reasoning_items: Final = _reasoning_items_from_output_items(
+            output_items, keeps_raw_text=keeps_raw_reasoning_text
+        )
         reasoning_content: Final = " ".join(
             summary_block["text"]
             for reasoning_item in reasoning_items
@@ -2064,7 +2130,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 raw_response.incomplete_details.reason if raw_response.incomplete_details is not None else None
             )
             if len(choices) == 0:
-                choices.append(self._build_empty_choice(output_items, incomplete_finish_reason))
+                choices.append(
+                    self._build_empty_choice(
+                        output_items,
+                        incomplete_finish_reason,
+                        keeps_raw_reasoning_text=serves_anthropic_messages(logging_obj),
+                    )
+                )
             else:
                 for choice in choices:
                     choice.finish_reason = incomplete_finish_reason
@@ -2203,8 +2275,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item):
-                    verbose_logger.debug("Chat provider:   unrendered block has no text; skipped")
+                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                    verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
                     original_type = item.get("type")
@@ -2579,6 +2651,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item_phase: Phase | None = None,
         reasoning_summary_streamed: bool = False,
         configuration_note: ConfigurationNote | None = None,
+        keeps_raw_reasoning_text: bool = False,
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2586,6 +2659,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         Args:
             parsed_chunk: Dict containing the Responses API event chunk
             tool_call_index_map: Per-stream output_index -> sequential tool_call index map
+            keeps_raw_reasoning_text: Keep a reasoning item's raw `reasoning_text`, which only Messages clients read
             replays_openai_history: Record the completed output's item sequence for the next turn
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
@@ -2817,7 +2891,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             )
 
             terminal_reasoning_items_typed: Final = _as_chat_reasoning_items(
-                _reasoning_items_from_output_items(output_items)
+                _reasoning_items_from_output_items(output_items, keeps_raw_text=keeps_raw_reasoning_text)
             )
             output_payload: Final = cast(object, output_items)  # cast-ok: untyped
             tool_search_fields: Final = _tool_search_provider_fields(
@@ -2917,6 +2991,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item_phase=self._item_phase(event),
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 configuration_note=self._configuration_note,
+                keeps_raw_reasoning_text=self._streams_reasoning_signatures,
             )
         )
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
