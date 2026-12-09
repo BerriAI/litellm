@@ -3040,7 +3040,9 @@ class LiteLLMProxyRequestSetup:
         from litellm.proxy.auth.auth_checks import get_tag_objects_batch
 
         candidates: Final = ai_tool_budget_tags(
-            request.headers.get("user-agent"), user_api_key_dict.team_id, user_api_key_dict.user_id
+            request.headers.get("user-agent") if "headers" in request.scope else None,
+            user_api_key_dict.team_id,
+            user_api_key_dict.user_id,
         )
         if not candidates or prisma_client is None:
             return
@@ -3050,6 +3052,11 @@ class LiteLLMProxyRequestSetup:
         tags: Final = tuple(tag for tag in candidates if tag in configured)
         request.state.litellm_ai_tool_budget_tags = tags  # rebind-ok: add_litellm_data_to_request re-adds these
         if tags:
+            if not isinstance(getattr(request.state, "litellm_baggage_client_metadata_tags", None), bool):
+                client_metadata: Final = request_data.get("metadata")
+                request.state.litellm_baggage_client_metadata_tags = (  # rebind-ok: request input flag
+                    isinstance(client_metadata, dict) and "tags" in client_metadata
+                )
             LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
                 normalized_metadata_slot(request_data, get_metadata_variable_name_from_kwargs(request_data)), tags
             )

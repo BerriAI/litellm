@@ -12997,3 +12997,37 @@ async def test_only_ai_tool_tags_with_a_tag_row_reach_the_tag_budget_gate(
 
     assert request_data["metadata"] == {"tags": stamped}
     assert request.state.litellm_ai_tool_budget_tags == tuple(stamped[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caller_metadata", "rejected"), [({}, False), ({"tags": ["mine"]}, True)])
+async def test_ai_tool_budget_tags_are_not_mistaken_for_caller_tags_when_client_tags_are_rejected(
+    caller_metadata: dict[str, object], rejected: bool
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.auth_checks import _reject_clientside_metadata_tags_check
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    request: Final = _claude_code_request()
+    request_data: Final[dict[str, object]] = {"model": "gpt-5", "metadata": dict(caller_metadata)}
+    team_tag: Final = "LITELLM_AI_TOOL:claude-code:team:platform"
+
+    async def tag_rows(tag_names: tuple[str, ...], **_: object) -> dict[str, object]:
+        return {name: object() for name in tag_names if name == team_tag}
+
+    with patch("litellm.proxy.auth.auth_checks.get_tag_objects_batch", side_effect=tag_rows):
+        await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+            request=request,
+            request_data=request_data,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", team_id="platform", user_id="alice"),
+            prisma_client=MagicMock(),
+            user_api_key_cache=MagicMock(),
+        )
+
+    assert team_tag in request_data["metadata"]["tags"]
+    settings: Final = {"reject_clientside_metadata_tags": True}
+    if rejected:
+        with pytest.raises(ProxyException):
+            _reject_clientside_metadata_tags_check(settings, request_data, "/v1/chat/completions", request)
+    else:
+        _reject_clientside_metadata_tags_check(settings, request_data, "/v1/chat/completions", request)
