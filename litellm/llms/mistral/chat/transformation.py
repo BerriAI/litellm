@@ -471,6 +471,22 @@ class MistralConfig(OpenAIGPTConfig):
     ) -> tuple[str, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
 
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: mirrors override contract
+
     def transform_messages(
         self,
         messages: list[AllMessageValues],  # mutable-ok: mirrors override contract

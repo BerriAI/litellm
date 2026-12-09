@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, Mock, vi } from "vitest";
 
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import AllModelsTab from "./AllModelsTab";
-import { STATUS_COLUMN_ID, toServerSortField } from "./ModelsTableColumns";
+import { CREATED_BY_COLUMN_ID, STATUS_COLUMN_ID, toServerSortField } from "./ModelsTableColumns";
 
 const mockModelDeleteCall = vi.fn().mockResolvedValue({});
 const mockModelPatchUpdateCall = vi.fn().mockResolvedValue({});
@@ -239,9 +239,15 @@ describe("AllModelsTab", () => {
       ["Costs", "input_cost", "costs", "desc"],
     ];
 
-    it.each(cases)("sorts %s using the server field %s", async (_label, columnId, serverField, firstDirection) => {
+    it.each(cases)("sorts %s using the server field %s", async (label, columnId, serverField, firstDirection) => {
       const user = userEvent.setup();
       renderWithProviders(<AllModelsTab {...defaultProps} />);
+
+      if (columnId === CREATED_BY_COLUMN_ID) {
+        await user.click(screen.getByRole("button", { name: /columns/i }));
+        await user.click(await screen.findByRole("menuitemcheckbox", { name: label, exact: true }));
+        await user.keyboard("{Escape}");
+      }
 
       await user.click(sortHeader(columnId));
       await expectIndicator(columnId, firstDirection);
@@ -562,7 +568,19 @@ describe("AllModelsTab", () => {
     const user = userEvent.setup();
     renderWithProviders(<AllModelsTab {...defaultProps} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^model id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(await screen.findByTestId("model-id-model-1"));
+
+    expect(mockSetSelectedModelId).toHaveBeenCalledWith("model-1");
+  });
+
+  it("opens the model detail view from its name with metadata hidden", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<AllModelsTab {...defaultProps} />);
+
+    await user.click(await screen.findByRole("button", { name: "gpt-4", exact: true }));
 
     expect(mockSetSelectedModelId).toHaveBeenCalledWith("model-1");
   });
@@ -571,6 +589,9 @@ describe("AllModelsTab", () => {
     const user = userEvent.setup();
     renderWithProviders(<AllModelsTab {...defaultProps} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^team id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(await screen.findByTestId("model-team-id-model-1"));
 
     expect(mockSetSelectedTeamId).toHaveBeenCalledWith("team-1");

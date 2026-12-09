@@ -624,9 +624,12 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
+    # time to first model output on async streams, excluding lifecycle and keepalive frames
+    stream_ttft_timeout: float | str | None = None
     # per service_tier overrides of timeout / stream_timeout, used when the request's service_tier matches a key
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
@@ -636,6 +639,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS = None
     litellm_credential_name: str | None = None
     provider_affinity_header: str | None = None
+    check_provider_endpoint: bool | None = None
 
     ## LOGGING PARAMS ##
     litellm_trace_id: str | None = None
@@ -843,6 +847,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
+    tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
     weight: int | None
     max_parallel_requests: int | None
@@ -867,6 +872,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     ## PASS-THROUGH ENDPOINTS ##
     use_in_pass_through: bool | None
     kubernetes_pod_discovery: ReadOnly[bool | None]
+    check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
