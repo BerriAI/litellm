@@ -3095,6 +3095,26 @@ def test_anthropic_image_block_without_source_raises():
     )
 
 
+@pytest.mark.parametrize("videos", (1, 3))
+def test_unreadable_block_tokens_stand_in_for_each_block_it_cannot_read_while_the_text_beside_it_counts(
+    videos: int,
+) -> None:
+    from litellm.litellm_core_utils.token_counter import messages_reach_token_count
+
+    text: Final = {"type": "text", "text": "The deploy pipeline writes each artifact to its bucket. " * 200}
+    video: Final = {"type": "video_url", "video_url": {"url": "https://videos.example.com/deploy.mp4"}}
+    text_only: Final = litellm.token_counter(model="gpt-4o", messages=[{"role": "user", "content": [text]}])
+    messages: Final = [{"role": "user", "content": [text, *(video for _ in range(videos))]}]
+
+    def reaches(threshold: int) -> bool:
+        return messages_reach_token_count(
+            model="gpt-4o", messages=messages, threshold=threshold, unreadable_block_tokens=100
+        )
+
+    assert reaches(text_only + 100 * videos)
+    assert not reaches(text_only + 100 * videos + 1)
+
+
 def _count_user_content(content: list[dict], model: str = "anthropic/claude-fable-5") -> int:
     from litellm.litellm_core_utils.token_counter import token_counter
 

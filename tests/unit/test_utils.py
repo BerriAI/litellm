@@ -11741,6 +11741,29 @@ def test_is_prompt_caching_enabled_error_handling():
         assert result is False
 
 
+_NOTES = {"role": "user", "content": [{"type": "text", "text": "Background notes. " * 600}]}
+_VIDEO_PART = {"type": "video_url", "video_url": {"url": "gs://videos-example/talk.mp4"}}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": [_VIDEO_PART]}, _NOTES],
+        [{"role": "user", "content": [*_NOTES["content"], _VIDEO_PART]}],
+    ],
+    ids=["video-turn-before-the-text", "video-beside-the-text"],
+)
+def test_is_prompt_caching_valid_prompt_counts_past_video_it_cannot_read(messages):
+    model = "anthropic/claude-sonnet-5-5"
+
+    assert litellm.utils.is_prompt_caching_valid_prompt(
+        model=model,
+        messages=messages,
+        min_token_count=litellm.token_counter(model=model, messages=[_NOTES]),
+        unreadable_block_tokens=0,
+    )
+
+
 def test_token_counter_with_image_url_with_detail_high():
     """
     Assert that token_counter does not make a GET request to the image url when `use_default_image_token_count=True`
