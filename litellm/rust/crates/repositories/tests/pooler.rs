@@ -10,10 +10,12 @@ use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
 };
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
+use litellm_repositories::TeamRepository;
 use litellm_repositories::{
     ConfigRepository, Database, GatewayRequestCount, GatewayRequestRepository, KeyRepository, Side,
 };
 use rstest::rstest;
+use tokio::task::JoinSet;
 
 struct NoEvents;
 
@@ -22,10 +24,10 @@ impl Observer for NoEvents {
 }
 
 /// What the Python host lays over its `DATABASE_URL`.
-fn host_overlay() -> Overlay {
+fn host_overlay(max_connections: u32) -> Overlay {
     Overlay {
         limits: Limits {
-            max_connections: Rule::OverUrl(2),
+            max_connections: Rule::OverUrl(max_connections),
             acquire_timeout: Rule::UnderUrl(Some(10.0)),
             connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
             idle_timeout: Rule::UnderUrl(None),
@@ -53,7 +55,13 @@ async fn postgres_with_key() -> (MigratedPostgres, String) {
 }
 
 async fn repositories(url: &str) -> Database {
-    let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay()).await.unwrap();
+    repositories_with_max_connections(url, 2).await
+}
+
+async fn repositories_with_max_connections(url: &str, max_connections: u32) -> Database {
+    let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
+        .await
+        .unwrap();
     Database::new(
         Pools::new(&endpoint, None).unwrap(),
         Arc::new(NoEvents),
@@ -85,6 +93,59 @@ async fn a_key_is_read_through_a_pooler(#[case] image: PoolerImage, #[case] mode
     };
 
     assert_eq!(key_read_through(&url, &token).await, Some(token));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_auth_reads_return_the_requested_keys_and_teams_through_pgbouncer() {
+    let postgres = MigratedPostgres::start().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the insert seeds the test fixture"
+    )]
+    let fixtures: Vec<(String, String)> = sqlx::query_as(
+        r#"WITH teams AS (
+               INSERT INTO "LiteLLM_TeamTable" (team_id)
+               SELECT 'pooler-team-' || id FROM generate_series(1, 32) AS id
+               RETURNING team_id
+           )
+           INSERT INTO "LiteLLM_VerificationToken" (token, team_id)
+           SELECT md5(team_id), team_id FROM teams
+           RETURNING token, team_id"#,
+    )
+    .fetch_all(postgres.pool())
+    .await
+    .unwrap();
+
+    let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, 2)
+        .await
+        .unwrap();
+    let database =
+        repositories_with_max_connections(&format!("{}?pgbouncer=true", pooler.url()), 4).await;
+    let keys = Arc::new(KeyRepository::new(database.clone()));
+    let teams = Arc::new(TeamRepository::new(database));
+    let reads: JoinSet<_> = fixtures
+        .into_iter()
+        .map(|(token, team_id)| {
+            let keys = Arc::clone(&keys);
+            let teams = Arc::clone(&teams);
+            async move {
+                let (key, team) = tokio::try_join!(
+                    keys.find(&token, Side::Read),
+                    teams.find_with_model_aliases(&team_id, Side::Read),
+                )
+                .expect("pooled auth lookups should succeed");
+                let key = key.expect("the requested virtual key should exist");
+                assert_eq!(key.view().token, token);
+                assert_eq!(key.view().team_id.as_deref(), Some(team_id.as_str()));
+                assert_eq!(
+                    team.expect("the requested team should exist").team_id,
+                    team_id
+                );
+            }
+        })
+        .collect();
+    reads.join_all().await;
 }
 
 async fn configure_schema(postgres: &MigratedPostgres, ddl: &'static str) {
@@ -153,7 +214,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
     let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, server_connections)
         .await
         .unwrap();
-    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay())
+    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(2))
         .await
         .unwrap();
     let observer_pool = endpoint.pool().unwrap();
