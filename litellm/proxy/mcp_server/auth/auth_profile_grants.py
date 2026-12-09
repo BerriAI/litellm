@@ -4,7 +4,7 @@ from typing import Final
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import get_object_permission
+from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
@@ -38,6 +38,17 @@ def _inherits_one_team(caller: UserAPIKeyAuth) -> bool:
 
     teams: Final = ClaimReading(litellm_jwtauth).get_all_jwt_team_ids(caller.jwt_claims)
     return len(frozenset(teams)) <= 1
+
+
+async def _optional_permission_team(caller: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None or getattr(prisma_client, "db", None) is None:
+        return None
+    try:
+        return await MCPRequestHandler.permission_team(caller)
+    except TeamNotFoundError:
+        return None
 
 
 def _team_permission(team: LiteLLM_TeamTable) -> LiteLLM_ObjectPermissionTable | None:
@@ -85,9 +96,7 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         if _is_unreadable(key_id, key):
             return UnreadableGrants()
         team: Final = (
-            await MCPRequestHandler.permission_team(caller)
-            if not admitted_subject and _inherits_one_team(caller)
-            else None
+            await _optional_permission_team(caller) if not admitted_subject and _inherits_one_team(caller) else None
         )
         team_permission: Final = _team_permission(team) if team is not None else None
         if team is not None and _is_unreadable(team.object_permission_id, team_permission):

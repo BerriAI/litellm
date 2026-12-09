@@ -19,6 +19,12 @@ const connection = (configured = true, connected = true, browserUrl = "https://l
   Response.json({ configured, connected, browser_url: browserUrl });
 const ui = () => new Response("<html></html>", { headers: { "X-Lens-UI-Auth": "bearer-v1" } });
 const ready = () => network.mockResolvedValueOnce(ui()).mockResolvedValueOnce(connection());
+const themeCalls = () =>
+  ["light", "dark"].map((theme) =>
+    JSON.stringify([{ channel: "litellm-lens:v1", command: { type: "theme", theme } }, window.location.origin]),
+  );
+const messagesOtherThanTheme = (postMessage: { mock: { calls: unknown[][] } }) =>
+  postMessage.mock.calls.filter((call) => !themeCalls().includes(JSON.stringify(call)));
 
 beforeEach(() => {
   network.mockReset();
@@ -100,6 +106,46 @@ it.each([
   renderWithBrowserUrl();
   const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
   expect(new URL(reopened.src).search).toBe(window.location.search);
+});
+
+it("keeps the Lens view and open prompt in the dashboard URL and clears them when Lens drops them", async () => {
+  window.history.replaceState(null, "", "/ui/lens/?tab=traces&host_setting=kept");
+  ready();
+  const first = renderWithBrowserUrl();
+  await screen.findByTitle("Lens");
+  const publish = (search: string) =>
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: screen.getByTitle<HTMLIFrameElement>("Lens").contentWindow!,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search },
+        }),
+      );
+    });
+  const location = () => Object.fromEntries(new URLSearchParams(window.location.search));
+  publish(
+    "tab=prompts&experience=developer&demo=true&demo_view=developer&prompt=support%2Ftriage&prompt_version=2&prompt_view=edit&prompt_tab=config",
+  );
+  const saved = {
+    tab: "prompts",
+    host_setting: "kept",
+    experience: "developer",
+    demo: "true",
+    demo_view: "developer",
+    prompt: "support/triage",
+    prompt_version: "2",
+    prompt_view: "edit",
+    prompt_tab: "config",
+  };
+  await waitFor(() => expect(location()).toEqual(saved));
+  first.unmount();
+  ready();
+  renderWithBrowserUrl();
+  const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(Object.fromEntries(new URL(reopened.src).searchParams)).toEqual(saved);
+  publish("tab=overview&experience=company");
+  await waitFor(() => expect(location()).toEqual({ tab: "overview", host_setting: "kept", experience: "company" }));
 });
 
 it("reopens a silent bearer frame and clears its recovery message after the new frame responds", async () => {
@@ -246,7 +292,18 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       expect.objectContaining({ command: { type: "tab", value: "alerts" } }),
       window.location.origin,
     );
-    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toBeVisible();
+    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/lens",
+    );
+    send({
+      ...message,
+      navigation: { ...message.navigation, docsUrl: "https://docs.litellm.ai/docs/proxy/lens/agent-development" },
+    });
+    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/lens/agent-development",
+    );
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(
       { channel: "litellm-lens:v1", command: { type: "tab", value: "findings" } },
@@ -466,16 +523,15 @@ it.each([
       new MessageEvent("message", { source: previousChild, origin: window.location.origin, data: message }),
     );
   });
-  expect(postMessage).not.toHaveBeenCalled();
+  expect(messagesOtherThanTheme(postMessage)).toEqual([]);
   act(() => {
     window.dispatchEvent(
       new MessageEvent("message", { source: currentChild, origin: window.location.origin, data: message }),
     );
   });
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(
-    { channel: "litellm-lens:v1", command: { type: "auth", ...credentials } },
-    window.location.origin,
-  );
+  expect(messagesOtherThanTheme(postMessage)).toEqual([
+    [{ channel: "litellm-lens:v1", command: { type: "auth", ...credentials } }, window.location.origin],
+  ]);
   const [input, init] = network.mock.calls[3];
   expect(new Request(input, init).headers.get(credentials.headerName)).toBe(`Bearer ${credentials.accessToken}`);
 });
@@ -553,7 +609,7 @@ it("keeps an older Lens UI embedded with its existing cookie auth and never send
       }),
     );
   });
-  expect(postMessage).not.toHaveBeenCalled();
+  expect(messagesOtherThanTheme(postMessage)).toEqual([]);
   expect(network).toHaveBeenCalledTimes(2);
 });
 
