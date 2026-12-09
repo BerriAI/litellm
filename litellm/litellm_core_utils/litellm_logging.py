@@ -7640,12 +7640,18 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(dynamic_rate_limiter_obj)
         return dynamic_rate_limiter_obj
     elif logging_integration == "dynamic_rate_limiter_v3":
-        from litellm.proxy.hooks.model_capacity_native import native_dynamic_rate_limiter
+        from litellm.proxy.hooks.model_capacity_native import (
+            native_dynamic_rate_limiter,
+            registered_native_dynamic_rate_limiter,
+        )
 
-        if internal_usage_cache is None:
+        if internal_usage_cache is not None:
+            return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
+
+        registered_native: Final = registered_native_dynamic_rate_limiter()
+        if registered_native is None:
             raise Exception(f"Internal Error: Cache cannot be empty - internal_usage_cache={internal_usage_cache}")
-
-        return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
+        return registered_native  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
     elif logging_integration == "langtrace":
         if "LANGTRACE_API_KEY" not in os.environ:
             raise ValueError("LANGTRACE_API_KEY not found in environment variables")
