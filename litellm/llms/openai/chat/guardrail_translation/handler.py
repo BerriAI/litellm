@@ -463,11 +463,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if task_idx < len(tool_calls):
                 guardrailed_tool_call = tool_calls[task_idx]
                 message_tool_calls = messages[msg_idx].get("tool_calls", None)
-                if message_tool_calls is not None and isinstance(message_tool_calls, list):
-                    if tool_call_idx < len(message_tool_calls):
-                        # Replace the tool call with the guardrailed version
-                        if message_tool_calls[tool_call_idx] != guardrailed_tool_call:
-                            message_tool_calls[tool_call_idx] = guardrailed_tool_call
+                if (
+                    isinstance(message_tool_calls, list)
+                    and tool_call_idx < len(message_tool_calls)
+                    and message_tool_calls[tool_call_idx] != guardrailed_tool_call
+                ):
+                    message_tool_calls[tool_call_idx] = guardrailed_tool_call
 
     @staticmethod
     def _apply_guardrail_responses_to_input_server_tool_calls(
