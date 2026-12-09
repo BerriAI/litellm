@@ -1,4 +1,4 @@
-from typing import List, Optional, Union
+from typing import Final, List, Optional, Union
 
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 
@@ -20,7 +20,9 @@ class EnterpriseCustomGuardrailHelper:
           the tag's value (the mode for that tag).
         - If no request tag matches, fall back to default mode(s).
         """
+        from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
         from litellm.litellm_core_utils.core_helpers import (
+            as_str_mapping,
             get_metadata_variable_name_from_kwargs,
         )
         from litellm.litellm_core_utils.litellm_logging import (
@@ -40,14 +42,21 @@ class EnterpriseCustomGuardrailHelper:
         if event_hook is None or not isinstance(event_hook, Mode):
             return None
 
-        proxy_server_request = data.get("proxy_server_request", {})
+        payload: Final[dict[str, object]] = data
+        logged_params: Final = payload.get("litellm_params")
+        tag_source, stamped_metadata = (
+            (logged_params, logged_params.get("litellm_metadata") or logged_params.get("metadata"))
+            if event_type is GuardrailEventHooks.logging_only and is_str_keyed_dict(logged_params)
+            else (payload, payload.get(get_metadata_variable_name_from_kwargs(payload)))
+        )
+        proxy_server_request: Final = as_str_mapping(tag_source.get("proxy_server_request")) or {}
 
         request_tags = without_baggage_mapped_tags(
             StandardLoggingPayloadSetup.get_request_tags(
-                litellm_params=data,
+                litellm_params=tag_source,
                 proxy_server_request=proxy_server_request,
             ),
-            data.get(get_metadata_variable_name_from_kwargs(data)),
+            stamped_metadata,
             keep_serving_deployment_tags=True,
         )
 
