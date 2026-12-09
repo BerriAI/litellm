@@ -12941,3 +12941,59 @@ async def test_responses_body_metadata_keeps_only_the_agent_label_of_the_agent_f
     )
 
     assert updated_data["metadata"] == {"agent_id": "other-bot", "caller_key": "kept"}
+
+
+def _claude_code_request() -> Request:
+    return Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"user-agent", b"claude-cli/2.1.0 (external, cli)")],
+            "query_string": b"",
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "stamped"),
+    [
+        (
+            ("LITELLM_AI_TOOL:claude-code:team:platform", "LITELLM_AI_TOOL:claude-code:team:platform:user:alice"),
+            [
+                "mine",
+                "LITELLM_AI_TOOL:claude-code:team:platform",
+                "LITELLM_AI_TOOL:claude-code:team:platform:user:alice",
+            ],
+        ),
+        (
+            ("LITELLM_AI_TOOL:claude-code:team:platform:user:alice",),
+            ["mine", "LITELLM_AI_TOOL:claude-code:team:platform:user:alice"],
+        ),
+        (("LITELLM_AI_TOOL:cursor:team:platform",), ["mine"]),
+        ((), ["mine"]),
+    ],
+)
+async def test_only_ai_tool_tags_with_a_tag_row_reach_the_tag_budget_gate(
+    configured: tuple[str, ...], stamped: list[str]
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    request: Final = _claude_code_request()
+    request_data: Final[dict[str, object]] = {"model": "gpt-5", "metadata": {"tags": ["mine"]}}
+
+    async def tag_rows(tag_names: tuple[str, ...], **_: object) -> dict[str, object]:
+        return {name: object() for name in tag_names if name in configured}
+
+    with patch("litellm.proxy.auth.auth_checks.get_tag_objects_batch", side_effect=tag_rows):
+        await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+            request=request,
+            request_data=request_data,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", team_id="platform", user_id="alice"),
+            prisma_client=MagicMock(),
+            user_api_key_cache=MagicMock(),
+        )
+
+    assert request_data["metadata"] == {"tags": stamped}
+    assert request.state.litellm_ai_tool_budget_tags == tuple(stamped[1:])

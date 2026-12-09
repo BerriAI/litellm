@@ -1,0 +1,62 @@
+import pytest
+
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_tool_id, is_system_tag
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "tool"),
+    [
+        ("claude-code/1.0", "claude-code"),
+        ("claude-cli/2.1.0 (external, cli)", "claude-code"),
+        ("claude-cli/2.1.0 (external, claude-desktop)", "claude-desktop"),
+        ("claude-cli/2.1.0 (claude-desktop-3p, x)", "claude-desktop"),
+        ("codex_cli_rs/1.0", "codex"),
+        ("codexium/1.0", "user-agent:codexium"),
+        ("Cursor/1.0", "cursor"),
+        ("GitHubCopilotChat/0.30", "copilot"),
+        ("opencode/0.3", "opencode"),
+        ("google-antigravity/1", "antigravity"),
+        ("GeminiCLI/0.1", "gemini-cli"),
+        ("  MyAgent/2.0 (linux)", "user-agent:myagent"),
+        ("(compatible)", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_a_user_agent_names_its_ai_tool(user_agent: str | None, tool: str | None) -> None:
+    assert ai_tool_id(user_agent) == tool
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "team_id", "user_id", "tags"),
+    [
+        (
+            "claude-cli/2.1.0 (external, cli)",
+            "platform",
+            "alice",
+            ("LITELLM_AI_TOOL:claude-code:team:platform", "LITELLM_AI_TOOL:claude-code:team:platform:user:alice"),
+        ),
+        ("Cursor/1.0", "platform", None, ("LITELLM_AI_TOOL:cursor:team:platform",)),
+        ("Cursor/1.0", None, "alice", ()),
+        ("(compatible)", "platform", "alice", ()),
+    ],
+)
+def test_ai_tool_budget_tags_name_the_tool_team_and_member(
+    user_agent: str, team_id: str | None, user_id: str | None, tags: tuple[str, ...]
+) -> None:
+    assert ai_tool_budget_tags(user_agent, team_id, user_id) == tags
+
+
+@pytest.mark.parametrize(
+    ("tag", "reserved"),
+    [
+        ("LITELLM_AI_TOOL:cursor:team:platform", True),
+        ("LITELLM_ANYTHING", True),
+        ("litellm:ai-tool:cursor", True),
+        ("litellm_team", False),
+        ("my-LITELLM_tag", False),
+        (7, False),
+    ],
+)
+def test_only_litellm_prefixed_tags_are_reserved(tag: object, reserved: bool) -> None:
+    assert is_system_tag(tag) is reserved
