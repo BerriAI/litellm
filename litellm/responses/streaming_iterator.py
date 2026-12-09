@@ -456,7 +456,6 @@ class BaseResponsesAPIStreamingIterator:
     _started_tool_call: bool = False
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
-    _generated_reasoning: str = ""
     _caches_incomplete_response: bool = False
 
     def __init__(
@@ -482,6 +481,8 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
+        self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -1215,11 +1216,18 @@ class BaseResponsesAPIStreamingIterator:
 
     @property
     def _relayed_billable_output(self) -> bool:
-        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning)
+        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning_chars)
+
+    @property
+    def _generated_reasoning(self) -> str:
+        return "".join(self._generated_reasoning_parts)
 
     def record_relayed_reasoning(self, reasoning: str) -> None:
-        if not self._replays_stored_stream:
-            self._generated_reasoning += reasoning[: _MAX_BUFFERED_REASONING_CHARS - len(self._generated_reasoning)]
+        kept: Final = reasoning[: _MAX_BUFFERED_REASONING_CHARS - self._generated_reasoning_chars]
+        if self._replays_stored_stream or not kept:
+            return
+        self._generated_reasoning_parts.append(kept)
+        self._generated_reasoning_chars += len(kept)
 
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
