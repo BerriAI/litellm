@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import urllib.parse
 from collections import deque
@@ -129,7 +130,7 @@ class TestPlanPgBouncer:
             ("pgbouncer", "true"),
         ]
 
-    @pytest.mark.parametrize("hop_param", ["channel_binding=require", "gssencmode=require"])
+    @pytest.mark.parametrize("hop_param", ["channel_binding=prefer", "gssencmode=require"])
     def test_transport_params_for_the_postgres_hop_stay_off_the_plain_tcp_loopback_url(self, hop_param: str):
         pooled: Final = _plan(f"postgresql://app:pw@db/litellm?connection_limit=5&{hop_param}").pooled_url
         assert _query(pooled) == {"connection_limit": "5", "pgbouncer": "true"}
@@ -142,14 +143,17 @@ class TestPlanPgBouncer:
         assert plan.ca_source == "/certs/ca.pem"
 
     @pytest.mark.parametrize(
-        "libpq_tls",
-        ["sslmode=verify-full&sslrootcert=/certs/ca.pem", "sslmode=verify-ca&sslrootcert=/certs/ca.pem"],
+        "libpq_tls,server_tls_sslmode",
+        [
+            ("sslmode=verify-full&sslrootcert=/certs/ca.pem", "verify-full"),
+            ("sslmode=verify-ca&sslrootcert=/certs/ca.pem", "verify-ca"),
+        ],
     )
-    def test_a_libpq_spelled_upstream_is_planned_like_its_prisma_spelling(self, libpq_tls: str):
+    def test_a_libpq_spelled_upstream_checks_what_the_native_pool_checks(self, libpq_tls: str, server_tls_sslmode: str):
         upstream: Final = "".join(("postgresql://", "app", ":", "pw", "@", "db/litellm?connection_limit=5&", libpq_tls))
         plan: Final = _plan(upstream)
         pgb: Final = _ini(plan)["pgbouncer"]
-        assert pgb["server_tls_sslmode"] == "verify-full"
+        assert pgb["server_tls_sslmode"] == server_tls_sslmode
         assert pgb["server_tls_ca_file"] == "/run/pgb/server-ca.pem"
         assert plan.ca_source == "/certs/ca.pem"
         assert _query(plan.pooled_url) == {"connection_limit": "5", "pgbouncer": "true"}
@@ -167,12 +171,61 @@ class TestPlanPgBouncer:
     def test_no_tls_params_default_to_prefer(self):
         assert _ini(_plan("postgresql://app:pw@db/litellm"))["pgbouncer"]["server_tls_sslmode"] == "prefer"
 
-    def test_verification_without_a_ca_bundle_is_refused(self):
-        outcome: Final = plan_pgbouncer(
-            "postgresql://app:pw@db/litellm?sslmode=require&sslaccept=strict", SETTINGS, Path("/run/pgb"), None
-        )
+    @pytest.mark.parametrize(
+        "tls",
+        ["sslmode=require&sslaccept=strict", "sslrootcert=system", "sslmode=prefer&sslrootcert=system"],
+    )
+    def test_verification_without_a_ca_bundle_is_refused(self, tls: str):
+        outcome: Final = plan_pgbouncer(f"postgresql://app@db/litellm?{tls}", SETTINGS, Path("/run/pgb"), None)
         assert isinstance(outcome, PgBouncerError)
         assert "sslcert" in outcome.reason
+
+    @pytest.mark.parametrize(
+        "tls,answer,server_tls_sslmode",
+        [
+            ("sslrootcert=/certs/ca.pem", b"S", "verify-full"),
+            ("sslmode=prefer&sslcert=/certs/ca.pem&sslaccept=strict", b"S", "verify-full"),
+            ("sslrootcert=/certs/ca.pem", b"N", "disable"),
+            ("sslmode=prefer&sslcert=/certs/ca.pem&sslaccept=strict", b"N", "disable"),
+        ],
+    )
+    def test_a_check_only_if_tls_is_offered_follows_the_servers_answer(
+        self, tls: str, answer: bytes, server_tls_sslmode: str
+    ):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+
+            def answer_once() -> None:
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(8)
+                    connection.sendall(answer)
+
+            responder: Final = threading.Thread(target=answer_once, daemon=True)
+            responder.start()
+            plan: Final = _plan(f"postgresql://app@127.0.0.1:{server.getsockname()[1]}/litellm?{tls}")
+            responder.join(timeout=5)
+
+        pgb: Final = _ini(plan)["pgbouncer"]
+        assert pgb["server_tls_sslmode"] == server_tls_sslmode
+        assert ("server_tls_ca_file" in pgb) == (server_tls_sslmode == "verify-full")
+
+    @pytest.mark.parametrize(
+        "channel_binding",
+        ["channel_binding=require", "channel_binding=require&channel_binding=unknown"],
+    )
+    def test_required_channel_binding_is_refused_since_pgbouncer_cannot_bind_the_upstream_channel(
+        self, channel_binding: str
+    ):
+        outcome: Final = plan_pgbouncer(
+            f"postgresql://app@db/litellm?sslmode=require&{channel_binding}", SETTINGS, Path("/run/pgb"), None
+        )
+        assert isinstance(outcome, PgBouncerError)
+        assert "channel_binding" in outcome.reason
+
+    def test_a_later_channel_binding_overrides_require(self):
+        assert isinstance(
+            _plan("postgresql://app@db/litellm?channel_binding=require&channel_binding=prefer"), PgBouncerPlan
+        )
 
     def test_client_certificates_are_refused(self):
         outcome: Final = plan_pgbouncer(

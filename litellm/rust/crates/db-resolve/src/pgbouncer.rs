@@ -5,7 +5,7 @@ use std::{fmt, path::Path};
 use litellm_db::{ConnectOptions as PoolOptions, SslMode};
 use litellm_python_compat::repr::str_repr;
 
-use crate::tls::CaFile;
+use crate::{DatabaseUrl, Error, Overlay, query::Key, tls::CaFile};
 
 #[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
 enum Mode {
@@ -31,6 +31,8 @@ pub struct ConnectOptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
+    #[error(transparent)]
+    Pool(#[from] Error),
     #[error("unsupported sslmode {0} on DATABASE_URL")]
     UnsupportedMode(String),
     #[error(
@@ -49,19 +51,6 @@ impl ConnectOptions {
         Ok(Self { mode, ca_file })
     }
 
-    /// Preserve the ini that the Python planner writes for an operator URL.
-    pub fn from_url_settings(mode: &str, cert: &str, accept: &str) -> Result<Self, Refusal> {
-        let mode = mode
-            .parse()
-            .map_err(|_| Refusal::UnsupportedMode(str_repr(mode)))?;
-        let mode = match mode {
-            Mode::VerifyCa | Mode::VerifyFull => Mode::VerifyFull,
-            Mode::Require if accept == "strict" => Mode::VerifyFull,
-            other => other,
-        };
-        Self::new(mode, (!cert.is_empty()).then(|| CaFile(cert.into())))
-    }
-
     pub fn ca_source(&self) -> Option<&Path> {
         self.ca_file.as_ref().map(|file| file.0.as_path())
     }
@@ -71,6 +60,19 @@ impl ConnectOptions {
         self.ca_file = self.ca_file.map(|_| CaFile(copy.into()));
         self
     }
+}
+
+pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOptions, Refusal> {
+    if url.query.last(Key::Sslidentity).is_some() || url.query.get(Key::Sslkey).is_some() {
+        return Err(Refusal::ClientIdentity);
+    }
+    if let Some(mode) = url.query.get(Key::Sslmode)
+        && mode.parse::<Mode>().is_err()
+    {
+        return Err(Refusal::UnsupportedMode(str_repr(mode)));
+    }
+    let (pool, _) = crate::resolve_endpoint(url, overlay).await?;
+    ConnectOptions::try_from(&pool)
 }
 
 impl TryFrom<&PoolOptions> for ConnectOptions {

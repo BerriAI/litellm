@@ -90,7 +90,9 @@ PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
+POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
+    ("options", "pgbouncer", "sslrootcert", "sslkey")
+)
 
 
 class PgBouncerSettings(BaseSettings):
@@ -177,17 +179,6 @@ def _connect_query(options: str) -> str | PgBouncerError:
     )
 
 
-def _server_tls_settings(sslmode: str, sslcert: str, sslaccept: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
-    """``server_tls_*`` lines naming ``ca_path``, the runtime-dir copy of the bundle: the original is often
-    unreadable for the user PgBouncer drops to."""
-    from litellm.rust_bridge._rust import pgbouncer_tls_ini
-
-    try:
-        return tuple(pgbouncer_tls_ini(sslmode, sslcert, sslaccept, str(ca_path)).split("\n", 1))
-    except ValueError as error:
-        return PgBouncerError(str(error))
-
-
 def plan_pgbouncer(
     upstream_url: str,
     settings: PgBouncerSettings,
@@ -204,9 +195,9 @@ def plan_pgbouncer(
     unprivileged user PgBouncer drops to when the proxy runs as root, which
     PgBouncer itself refuses to do.
     """
-    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+    from litellm.rust_bridge._rust import pgbouncer_tls_ini
 
-    parsed: Final = urllib.parse.urlsplit(translate_libpq_ssl_params(upstream_url, lambda path, _host, _port: path))
+    parsed: Final = urllib.parse.urlsplit(upstream_url)
     params: Final[Mapping[str, str]] = MappingProxyType(
         dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     )
@@ -220,16 +211,12 @@ def plan_pgbouncer(
             f"the database user cannot be named {PGBOUNCER_POOL_USER!r}: that is the user the workers log in to the "
             "in-container PgBouncer as, and PgBouncer keeps one password per user"
         )
-    if "sslidentity" in params:
-        return PgBouncerError("client certificates (sslidentity) are not supported with the in-container PgBouncer")
-    tls: Final = _server_tls_settings(
-        params.get("sslmode", "prefer"),
-        params.get("sslcert", ""),
-        params.get("sslaccept", ""),
-        runtime_dir / PGBOUNCER_CA_NAME,
-    )
-    if isinstance(tls, PgBouncerError):
-        return tls
+    try:
+        tls_ini, ca_source = pgbouncer_tls_ini(
+            upstream_url, settings.max_db_connections, str(runtime_dir / PGBOUNCER_CA_NAME)
+        )
+    except ValueError as error:
+        return PgBouncerError(str(error))
     connect_query: Final = _connect_query(params["options"]) if params.get("options") else ""
     if isinstance(connect_query, PgBouncerError):
         return connect_query
@@ -259,7 +246,7 @@ def plan_pgbouncer(
             f"default_pool_size = {settings.max_db_connections}",
             f"max_db_connections = {settings.max_db_connections}",
             "ignore_startup_parameters = extra_float_digits",
-            *tls,
+            *tls_ini.splitlines(),
             *((f"user = {run_as_user}",) if run_as_user else ()),
             "",
         )
@@ -279,7 +266,7 @@ def plan_pgbouncer(
         upstream_user=username,
         upstream_password=password,
         pool_password=pool_password,
-        ca_source=params.get("sslcert") or None,
+        ca_source=ca_source,
     )
 
 

@@ -1,15 +1,10 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
-};
+use litellm_db_resolve::{Overlay, REPLICA_URL, WRITER_URL};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
-
-/// Prisma's own default, which the pool takes when the url pins no `pool_timeout`.
-const PRISMA_POOL_TIMEOUT_SECONDS: f64 = 10.0;
 
 const HEALTH_CHECK: Call = Call {
     call_type: "health_check",
@@ -107,18 +102,29 @@ pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
 /// PgBouncer reads the CA at the path where its supervisor copies it.
 #[pyfunction]
 pub(crate) fn pgbouncer_tls_ini(
-    mode: &str,
-    cert: &str,
-    accept: &str,
+    py: Python<'_>,
+    url: &str,
+    max_connections: u32,
     runtime_ca: &str,
-) -> PyResult<String> {
-    litellm_db_resolve::pgbouncer::ConnectOptions::from_url_settings(mode, cert, accept)
-        .map(|options| {
-            options
-                .with_runtime_ca(std::path::Path::new(runtime_ca))
-                .to_string()
-        })
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+) -> PyResult<(String, Option<String>)> {
+    let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    let overlay = Overlay::python(max_connections, None);
+    let options = py
+        .detach(|| {
+            litellm_host_python::run_isolated(litellm_db_resolve::pgbouncer::upstream(
+                &parsed, &overlay,
+            ))
+        })?
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let source = options
+        .ca_source()
+        .map(|path| path.to_string_lossy().into_owned());
+    Ok((
+        options
+            .with_runtime_ca(std::path::Path::new(runtime_ca))
+            .to_string(),
+        source,
+    ))
 }
 
 /// The Rust pool's endpoint for the url Prisma connects with.
@@ -140,18 +146,7 @@ impl DatabaseEndpoint {
         >,
     ) -> PyResult<Bound<'_, PyAny>> {
         let source = if replica { REPLICA_URL } else { WRITER_URL };
-        let overlay = Overlay {
-            limits: Limits {
-                max_connections: Rule::OverUrl(max_connections),
-                acquire_timeout: Rule::UnderUrl(Some(PRISMA_POOL_TIMEOUT_SECONDS)),
-                connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
-                idle_timeout: Rule::UnderUrl(None),
-                socket_timeout: Rule::UnderUrl(None),
-            },
-            unnamed_statements: false,
-            session_timeouts: Vec::new(),
-            client_identity,
-        };
+        let overlay = Overlay::python(max_connections, client_identity);
         crate::execution::run_async_value(py, async move {
             let (endpoint, ignored) = litellm_db_resolve::interpret(source, &url, &overlay)
                 .await

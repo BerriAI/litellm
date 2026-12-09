@@ -1145,9 +1145,10 @@ def test_a_relative_bundle_path_is_pinned_from_the_working_directory_prisma_read
     assert Path(sslcert).is_absolute() and Path(sslcert).read_bytes() == rds_like_pki.root.read_bytes()
 
 
-def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki):
+@pytest.mark.parametrize("ca_key", ["sslrootcert", "sslcert"])
+def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki, ca_key: str):
     plan: Final = plan_pgbouncer(
-        f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
+        f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&{ca_key}={rds_like_pki.bundle}",
         PgBouncerSettings(enabled=True),
         Path("/run/pgb"),
         None,
