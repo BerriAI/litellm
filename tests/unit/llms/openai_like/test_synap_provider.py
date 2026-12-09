@@ -141,7 +141,10 @@ def test_synap_model_cost_and_capabilities(model: str):
 
     assert prompt_cost == pytest.approx(entry["input_cost_per_token"] * 1_000_000)
     assert completion_cost == pytest.approx(entry["output_cost_per_token"] * 1_000_000)
-    assert cached_prompt_cost == pytest.approx(entry["cache_read_input_token_cost"] * 1_000_000)
+    # Rows without a published cache price bill cached prompt tokens at the normal input price.
+    cache_read_cost_per_token: Final = entry.get("cache_read_input_token_cost", entry["input_cost_per_token"])
+    assert cached_prompt_cost == pytest.approx(cache_read_cost_per_token * 1_000_000)
+    assert supports_prompt_caching(model) is ("cache_read_input_token_cost" in entry)
     assert model_info["max_tokens"] == entry["max_output_tokens"]
     assert model_info["litellm_provider"] == "synap"
     assert supports_function_calling(model) is entry["supports_function_calling"]
