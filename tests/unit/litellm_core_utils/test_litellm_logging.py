@@ -11533,7 +11533,7 @@ def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.Mo
     assert _resolve("vertex_ai", {}, None, None) == _resolve("vertex_ai", {}, None, "a-model-missing-from-the-cost-map")
 
 
-def testresolve_mantle_region_for_cost(monkeypatch):
+def test_resolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
     from litellm.litellm_core_utils.litellm_logging import resolve_mantle_region_for_cost
