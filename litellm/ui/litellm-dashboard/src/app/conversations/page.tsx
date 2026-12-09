@@ -274,41 +274,39 @@ function Thread({
               </span>
               {message.role === "assistant" && <Sparkles aria-hidden className="chat-mark size-8 shrink-0" />}
               <div className="min-w-0 space-y-2">
-                {message.parts.map((part, index) =>
-                  part.type === "text" ? (
-                    <div className="space-y-2 wrap-break-word text-sm leading-relaxed" key={index}>
-                      <ReactMarkdown
-                        unwrapDisallowed
-                        disallowedElements={excludedMarkdownElements}
-                        components={{
-                          p: ({ children }) => <p className="whitespace-pre-line">{children}</p>,
-                          ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
-                          ol: ({ children, start }) => (
-                            <ol className="list-decimal space-y-1 pl-5" start={start}>
-                              {children}
-                            </ol>
-                          ),
-                        }}
-                      >
-                        {part.text.replace(/^( {0,3})•[ \t]+/gm, "$1- ")}
-                      </ReactMarkdown>
-                    </div>
-                  ) : part.type === "dynamic-tool" ? (
+                {message.parts.map((part, index) => {
+                  if (part.type === "text")
+                    return (
+                      <div className="space-y-2 wrap-break-word text-sm leading-relaxed" key={index}>
+                        <ReactMarkdown
+                          unwrapDisallowed
+                          disallowedElements={excludedMarkdownElements}
+                          components={{
+                            p: ({ children }) => <p className="whitespace-pre-line">{children}</p>,
+                            ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
+                            ol: ({ children, start }) => (
+                              <ol className="list-decimal space-y-1 pl-5" start={start}>
+                                {children}
+                              </ol>
+                            ),
+                          }}
+                        >
+                          {part.text.replace(/^( {0,3})•[ \t]+/gm, "$1- ")}
+                        </ReactMarkdown>
+                      </div>
+                    );
+                  if (part.type !== "dynamic-tool") return null;
+                  let statusLabel = t("conversationChat.toolRunning");
+                  if (part.state === "output-available") statusLabel = t("conversationChat.toolDone");
+                  if (part.state === "output-error") statusLabel = t("conversationChat.toolFailed");
+                  return (
                     <div key={part.toolCallId} className="chat-picker-trigger w-fit max-w-full text-xs" role="status">
                       <Plug size={14} />
                       <span className="truncate">{part.toolName}</span>
-                      <span>
-                        {t(
-                          part.state === "output-available"
-                            ? "conversationChat.toolDone"
-                            : part.state === "output-error"
-                              ? "conversationChat.toolFailed"
-                              : "conversationChat.toolRunning",
-                        )}
-                      </span>
+                      <span>{statusLabel}</span>
                     </div>
-                  ) : null,
-                )}
+                  );
+                })}
               </div>
             </div>
           ))}
