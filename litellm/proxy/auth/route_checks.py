@@ -1,7 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import accumulate, chain
+from itertools import accumulate, chain, product
 from typing import Final, cast
 from urllib.parse import unquote
 
@@ -153,13 +153,13 @@ def _encoded_dot_segments_resolved(subpath: str) -> str:
 
 
 def _next_hop_readings(path: str) -> tuple[str, ...]:
-    separated: Final = path.replace("\\", "/")
     return (
         unquote(path),
         *(
             unquote(resolve(reading))
-            for reading in (path, separated)
-            for resolve in (_dot_segments_resolved, _encoded_dot_segments_resolved)
+            for reading, resolve in product(
+                (path, path.replace("\\", "/")), (_dot_segments_resolved, _encoded_dot_segments_resolved)
+            )
         ),
     )
 
