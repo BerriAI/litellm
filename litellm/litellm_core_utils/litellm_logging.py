@@ -1175,6 +1175,7 @@ class Logging(LiteLLMLoggingBaseClass):
     _telemetry_failure_logged_attempt: object = None
     _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
     _failure_dispatched: weakref.ref[Exception] | None = None
+    _failure_surfaced_as: "Callable[[Exception], Exception] | None" = None
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
@@ -3621,13 +3622,17 @@ class Logging(LiteLLMLoggingBaseClass):
         return scoped
 
     def dispatch_attempt_failure_handlers(
-        self, exception: Exception, traceback_exception: str
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        surfaced_as: Callable[[Exception], Exception] | None = None,
     ) -> Coroutine[None, None, None]:
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
         self._failure_dispatched_attempt = attempt_marker
         self._failure_dispatched = _weak_ref_to(exception)
+        self._failure_surfaced_as = surfaced_as
 
         def publish() -> None:
             attempt_payload: Final = attempt.model_call_details.get("standard_logging_object")
@@ -3789,6 +3794,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
+    @property
+    def stream_failure_report_claimed(self) -> bool:
+        return self._stream_failure_claimed
+
     def refuse_stream_success(self) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
         stream bills later, at teardown, is dropped."""
@@ -3818,13 +3827,32 @@ class Logging(LiteLLMLoggingBaseClass):
     def failure_for_current_attempt(self) -> Exception | None:
         if self._failure_dispatched is None or not self.failure_dispatched_for_current_attempt:
             return None
-        return self._failure_dispatched()
+        failure: Final = self._failure_dispatched()
+        if failure is None or self._failure_surfaced_as is None:
+            return failure
+        return self._failure_surfaced_as(failure)
 
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
         self.model_call_details["additional_args"] = {}
         if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
             self._log_raw_request_of_no_provider_call()
+        else:
+            self._drop_raw_request()
+
+    def _rewrite_logged_metadata(self, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]) -> None:
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(logged_params):
+            return
+        logged_metadata: Final[object] = logged_params.get("metadata")
+        if is_str_keyed_dict(logged_metadata):
+            logged_params["metadata"] = rewrite(logged_metadata)
+
+    def _drop_raw_request(self) -> None:
+        self.model_call_details.pop("raw_request_typed_dict", None)
+        self._rewrite_logged_metadata(
+            lambda metadata: {key: value for key, value in metadata.items() if key != "raw_request"}
+        )
 
     def _log_raw_request_of_no_provider_call(self) -> None:
         """The raw request ``pre_call`` logs when it has no provider request to show, so a failure log that withholds
@@ -3832,22 +3860,18 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["raw_request_typed_dict"] = RawRequestTypedDict(
             raw_request_api_base="", raw_request_body={}, raw_request_headers={}, error=None
         )
-        logged_params: Final[object] = self.model_call_details.get("litellm_params")
-        if not is_str_keyed_dict(logged_params):
-            return
-        logged_metadata: Final[object] = logged_params.get("metadata")
-        if not is_str_keyed_dict(logged_metadata):
-            return
-        raw_request: Final = (
-            REDACTED_BY_LITELLM
-            if should_redact_message_logging(self.model_call_details)
-            else redact_string(
-                self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
-                    api_base="", headers={}, additional_args={}, data={}
-                )
+        self._rewrite_logged_metadata(
+            lambda metadata: {**metadata, "raw_request": self._raw_request_of_no_provider_call()}
+        )
+
+    def _raw_request_of_no_provider_call(self) -> str:
+        if should_redact_message_logging(self.model_call_details):
+            return REDACTED_BY_LITELLM
+        return redact_string(
+            self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
+                api_base="", headers={}, additional_args={}, data={}
             )
         )
-        logged_params["metadata"] = {**logged_metadata, "raw_request": raw_request}
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):

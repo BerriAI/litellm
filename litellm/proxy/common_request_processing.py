@@ -3256,6 +3256,10 @@ def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, ob
     return _content_text(fields)
 
 
+def _failure_report_settles_reservation(logging_obj: LiteLLMLoggingObj | None) -> bool:
+    return logging_obj is not None and (logging_obj.stream_success_refused or logging_obj.stream_failure_report_claimed)
+
+
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
     if logging_obj is not None:
         logging_obj.hold_stream_failures()
@@ -6043,10 +6047,9 @@ class ProxyBaseLLMRequestProcessing:
                     and user_api_key_dict is not None
                 ):
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
-                stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
                 if (
                     release_reservation_if_unbilled
-                    and not (success_event_owns_slot_release or stream_refused)
+                    and not (success_event_owns_slot_release or _failure_report_settles_reservation(logging_obj))
                     and user_api_key_dict is not None
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
@@ -6189,12 +6192,13 @@ class ProxyBaseLLMRequestProcessing:
                 request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
                 user_api_key_dict,
                 timing_sink,
+                answer_status=answer_status,
             )
             await close_guarded_stream(guarded_stream)
             if (
                 not delivered_chunk
                 and not withheld_provider_output(response)
-                and not (timing_sink is not None and timing_sink.stream_success_refused)
+                and not _failure_report_settles_reservation(timing_sink)
             ):
                 from litellm.proxy.spend_tracking.budget_reservation import (
                     release_budget_reservation_on_cancel,

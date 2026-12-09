@@ -104,7 +104,7 @@ from litellm.types.utils import (
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
-from ..exceptions import OpenAIError, Timeout
+from ..exceptions import MidStreamFallbackError, OpenAIError, Timeout
 from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
@@ -450,6 +450,34 @@ def print_verbose(print_statement: object):
             print(print_statement)  # noqa: T201
     except Exception:
         pass
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamFailureMapping:
+    model: object
+    custom_llm_provider: str | None
+    litellm_params: object
+
+    def mapped(self, error: Exception) -> Exception:
+        return exception_type(
+            model=self.model,
+            custom_llm_provider=self.custom_llm_provider,
+            original_exception=error,
+            extra_kwargs=with_deployment_api_base(self.litellm_params),
+        )
+
+    def openai_error(self, error: Exception) -> Exception:
+        if isinstance(error, OpenAIError):
+            return error
+        try:
+            return self.mapped(error)
+        except Exception as mapping_error:
+            return mapping_error
+
+    def surfaced(self, error: Exception) -> Exception:
+        if isinstance(error, MidStreamFallbackError):
+            return error if error.original_exception is None else error.original_exception
+        return self.openai_error(error)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3286,7 +3314,9 @@ class CustomStreamWrapper:
                 await finish_even_if_cancelled(offload_token_count(self._record_partial_usage_for_failure)())
         finally:
             self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+                self.logging_obj.dispatch_attempt_failure_handlers(
+                    e, traceback_exception, surfaced_as=self._failure_mapping().surfaced
+                )
             )
 
     @property
@@ -3466,13 +3496,15 @@ class CustomStreamWrapper:
         except Exception as mapped:
             raise mapped from error
 
-    def _map_stream_exception(self, original_exception: Exception) -> Exception:
-        return exception_type(
+    def _failure_mapping(self) -> _StreamFailureMapping:
+        return _StreamFailureMapping(
             model=self.model,
             custom_llm_provider=self.custom_llm_provider,
-            original_exception=original_exception,
-            extra_kwargs=with_deployment_api_base(self.logging_obj.model_call_details.get("litellm_params")),
+            litellm_params=self.logging_obj.model_call_details.get("litellm_params"),
         )
+
+    def _map_stream_exception(self, original_exception: Exception) -> Exception:
+        return self._failure_mapping().mapped(original_exception)
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """
@@ -3494,8 +3526,6 @@ class CustomStreamWrapper:
         this wrapper's consumer received anything (the inner stream counts a
         lifecycle event the bridge never forwards as its first chunk).
         """
-        from litellm.exceptions import MidStreamFallbackError
-
         if isinstance(e, MidStreamFallbackError):
             self._restore_consumer_correlation_context()
             if e.original_exception is None:
@@ -3516,13 +3546,7 @@ class CustomStreamWrapper:
         # restore the consumer's outer context only after this completes, so
         # that diagnostic log line still carries the failing stream's own
         # trace_id/session_id instead of the consumer's (or an empty one).
-        if isinstance(e, OpenAIError):
-            mapped_exception: Exception = e
-        else:
-            try:
-                mapped_exception = self._map_stream_exception(e)
-            except Exception as mapping_error:
-                mapped_exception = mapping_error
+        mapped_exception: Final = self._failure_mapping().openai_error(e)
         self._restore_consumer_correlation_context()
 
         def _normalize_status_code(exc: Exception) -> int | None:

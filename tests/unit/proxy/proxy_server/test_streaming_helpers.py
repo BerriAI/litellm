@@ -18,7 +18,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -3048,6 +3048,7 @@ class _FailureHooksSeen(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.errors: tuple[str, ...] = ()
+        self.answered: tuple[tuple[str, object], ...] = ()
 
     async def async_post_call_failure_hook(
         self,
@@ -3057,6 +3058,10 @@ class _FailureHooksSeen(CustomLogger):
         traceback_str: str | None = None,
     ) -> None:
         self.errors = (*self.errors, type(original_exception).__name__)
+        self.answered = (
+            *self.answered,
+            (type(original_exception).__name__, getattr(original_exception, "status_code", None)),
+        )
 
 
 class _SpendRow(BaseModel, frozen=True):
@@ -3077,6 +3082,8 @@ class _RefusedStreamOutcome:
     failure_hooks: tuple[str, ...]
     rows: tuple[_SpendRow, ...]
     key_charges: tuple[float, ...]
+    failure_hooks_answered: tuple[tuple[str, object], ...] = ()
+    budget_counters: Mapping[str, float] = MappingProxyType({})
 
 
 async def _hang_up_on_a_refused_responses_stream(
@@ -3468,10 +3475,70 @@ class _DropsAsTheClientHangsUp(httpx.AsyncByteStream):
         raise httpx.ReadError("the provider dropped the connection")
 
 
+class _ReportsAfterTheHangUpIsCleanedUp(CustomLogger):
+    def __init__(self, cleaned_up: asyncio.Event) -> None:
+        super().__init__()
+        self.cleaned_up: Final = cleaned_up
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        await self.cleaned_up.wait()
+
+
+async def _key_with_a_budget_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+    key_cache: UserApiKeyCache,
+    proxy_logging: ProxyLogging,
+    router: Router,
+    route: str,
+) -> UserAPIKeyAuth:
+    from litellm.proxy.spend_tracking.budget_reservation import reserve_budget_for_request
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+    from tests.unit.proxy.spend_tracking.native_budgets_replica import install_native_owner
+
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    monkeypatch.setattr(ps, "user_api_key_cache", key_cache)
+    install_native_owner(store)
+    key: Final = UserAPIKeyAuth(
+        api_key=_VIRTUAL_KEY,
+        token="hashed-key",
+        user_id="u",
+        request_route=route,
+        max_budget=1.0,
+        spend=0.0,
+    )
+    await key_cache.async_set_cache(key=AuthObject.virtual_key("hashed-key"), value=key)
+    reservation: Final = await reserve_budget_for_request(
+        request_body={**_FOUR_TREES_STREAM, "max_tokens": 64},
+        route=route,
+        llm_router=router,
+        valid_token=key,
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=key_cache,
+        proxy_logging_obj=proxy_logging,
+    )
+    assert reservation is not None
+    return key.model_copy(update={"budget_reservation": reservation})
+
+
 async def _hang_up_while_the_cut_is_counted(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     route_type: Literal["acompletion", "anthropic_messages"],
+    *,
+    client_hangs_up: bool = True,
+    failure_hook_waits_for_the_hang_up_cleanup: bool = False,
+    held_by_a_guardrail: bool = False,
 ) -> _RefusedStreamOutcome:
     import threading
 
@@ -3481,19 +3548,32 @@ async def _hang_up_while_the_cut_is_counted(
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    hung_up: Final = asyncio.Event()
-    respx_mock.post(f"{_LUNA_API_BASE}/chat/completions").mock(
+    dropped: Final = asyncio.Event()
+    hung_up: Final = dropped if client_hangs_up else asyncio.Event()
+    cleaned_up: Final = asyncio.Event()
+    respx_mock.post(f"{_LUNA_API_BASE}/chat/completions", name="luna-drops").mock(
         return_value=httpx.Response(
-            200, stream=_DropsAsTheClientHangsUp(hung_up), headers={"content-type": "text/event-stream"}
+            200, stream=_DropsAsTheClientHangsUp(dropped), headers={"content-type": "text/event-stream"}
         )
     )
     logged: Final = _LoggedEvents()
     failure_hooks: Final = _FailureHooksSeen()
-    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    key_cache: Final = UserApiKeyCache()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=key_cache)
     database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
     written_rows: Final[list[object]] = []
     monkeypatch.setattr(database, "spend_log_transactions", written_rows)
-    monkeypatch.setattr(litellm, "callbacks", [failure_hooks, ProxyDBLogger(), logged])
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            *((_HoldsTheWholeStream(),) if held_by_a_guardrail else ()),
+            failure_hooks,
+            *((_ReportsAfterTheHangUpIsCleanedUp(cleaned_up),) if failure_hook_waits_for_the_hang_up_cleanup else ()),
+            ProxyDBLogger(),
+            logged,
+        ],
+    )
     router: Final = _luna_router({"model": "openai/gpt-6-luna", "api_key": "<API_KEY>", "api_base": _LUNA_API_BASE})
     for name, value in (
         ("proxy_logging_obj", proxy_logging),
@@ -3502,6 +3582,9 @@ async def _hang_up_while_the_cut_is_counted(
         ("general_settings", {"use_spend_logs_ledger": False}),
     ):
         monkeypatch.setattr(ps, name, value)
+    key: Final = await _key_with_a_budget_reservation(
+        monkeypatch, key_cache, proxy_logging, router, _ROUTE_PATHS[route_type]
+    )
     served: Final = await ProxyBaseLLMRequestProcessing(
         data={**_FOUR_TREES_STREAM, "max_tokens": 64}
     ).base_process_llm_request(
@@ -3510,9 +3593,7 @@ async def _hang_up_while_the_cut_is_counted(
             receive=partial(_receive_until_the_client_hangs_up, hung_up),
         ),
         fastapi_response=Response(),
-        user_api_key_dict=UserAPIKeyAuth(
-            api_key=_VIRTUAL_KEY, token="hashed-key", user_id="u", request_route=_ROUTE_PATHS[route_type]
-        ),
+        user_api_key_dict=key,
         route_type=route_type,
         proxy_logging_obj=proxy_logging,
         general_settings={},
@@ -3520,20 +3601,24 @@ async def _hang_up_while_the_cut_is_counted(
         select_data_generator=select_data_generator,
         llm_router=router,
     )
-    assert isinstance(served, StreamingResponse)
+    assert isinstance(served, StreamingResponse) or (isinstance(served, Response) and served.status_code == 499)
     counting_released: Final = threading.Event()
     counts_in_flight: Final = [
         asyncio.ensure_future(offload_token_count(counting_released.wait)())
         for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
     ]
-    serving: Final = asyncio.ensure_future(_serve_until_the_client_hangs_up(served, hung_up))
+    serving: Final = asyncio.ensure_future(
+        _serve_until_the_client_hangs_up(served, hung_up) if isinstance(served, StreamingResponse) else asyncio.sleep(0)
+    )
     try:
-        await asyncio.wait_for(hung_up.wait(), timeout=10)
+        await asyncio.wait_for(dropped.wait(), timeout=10)
         await asyncio.sleep(0.1)
     finally:
         counting_released.set()
         await asyncio.gather(*counts_in_flight)
     await asyncio.wait_for(serving, timeout=30)
+    cleaned_up.set()
+    hung_up.set()
     await GLOBAL_LOGGING_WORKER.flush()
     await drain_logging_tasks()
     await drain_logging_tasks()
@@ -3546,6 +3631,10 @@ async def _hang_up_while_the_cut_is_counted(
         failure_hooks=failure_hooks.errors,
         rows=TypeAdapter(tuple[_SpendRow, ...]).validate_python(written_rows),
         key_charges=tuple(item.response_cost or 0.0 for item in queued if item.entity_type == Litellm_EntityType.KEY),
+        failure_hooks_answered=failure_hooks.answered,
+        budget_counters=MappingProxyType(
+            {counter.split(":")[1]: spend for counter, spend in ps.spend_counter_store.snapshot().items()}
+        ),
     )
 
 
@@ -3565,6 +3654,116 @@ async def test_a_stream_the_provider_cut_keeps_its_failure_row_and_hook_when_the
     assert cut["completion_tokens"] > 0
     assert [(row.status, row.completion_tokens) for row in outcome.rows] == [("failure", cut["completion_tokens"])]
     assert sum(outcome.key_charges) == pytest.approx(cut["response_cost"])
+
+
+@pytest.mark.parametrize("held_by_a_guardrail", [False, True])
+@pytest.mark.parametrize("failure_hook_waits_for_the_hang_up_cleanup", [False, True])
+@pytest.mark.parametrize("route_type", ["acompletion", "anthropic_messages"])
+@pytest.mark.usefixtures("native_budgets_on")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_hang_up_after_a_provider_cut_moves_the_key_budget_once_at_the_failure_row_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route_type: Literal["acompletion", "anthropic_messages"],
+    failure_hook_waits_for_the_hang_up_cleanup: bool,
+    held_by_a_guardrail: bool,
+) -> None:
+    outcome: Final = await _hang_up_while_the_cut_is_counted(
+        monkeypatch,
+        respx_mock,
+        route_type,
+        failure_hook_waits_for_the_hang_up_cleanup=failure_hook_waits_for_the_hang_up_cleanup,
+        held_by_a_guardrail=held_by_a_guardrail,
+    )
+
+    (cut,) = outcome.failures
+    assert cut["response_cost"] > 0
+    assert {name: round(spend / cut["response_cost"], 9) for name, spend in outcome.budget_counters.items()} == {
+        "key": 1.0,
+        "user": 1.0,
+    }
+
+
+@pytest.mark.parametrize("route_type", ["acompletion", "anthropic_messages"])
+@pytest.mark.usefixtures("native_budgets_on")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_hang_up_after_a_provider_cut_gives_the_failure_hook_the_error_a_connected_client_gets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route_type: Literal["acompletion", "anthropic_messages"],
+) -> None:
+    connected: Final = await _hang_up_while_the_cut_is_counted(
+        monkeypatch, respx_mock, route_type, client_hangs_up=False
+    )
+    left: Final = await _hang_up_while_the_cut_is_counted(monkeypatch, respx_mock, route_type)
+
+    assert len(connected.failure_hooks_answered) == 1
+    assert left.failure_hooks_answered == connected.failure_hooks_answered
+
+
+async def _a_messages_stream_the_provider_overloads(
+    monkeypatch: pytest.MonkeyPatch, client_hangs_up: bool
+) -> tuple[tuple[str, object], ...]:
+    import time
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    failure_hooks: Final = _FailureHooksSeen()
+    monkeypatch.setattr(litellm, "callbacks", [failure_hooks])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=time.time(),
+        litellm_call_id="overloaded",
+        function_id="overloaded",
+    )
+    overloaded: Final = litellm.InternalServerError(
+        message="Overloaded", llm_provider="anthropic", model="claude-haiku-4-5", provider_status_code=529
+    )
+    reported: Final = asyncio.Event()
+    relayed: Final = asyncio.Event()
+    if not client_hangs_up:
+        relayed.set()
+
+    async def upstream() -> AsyncIterator[bytes]:
+        yield b'event: message_start\ndata: {"type":"message_start"}\n\n'
+        await logging_obj.dispatch_attempt_failure_handlers(overloaded, "")
+        reported.set()
+        await relayed.wait()
+        raise overloaded
+
+    async def drain() -> None:
+        async for _ in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY),
+            request_data={"model": "claude-haiku-4-5", "litellm_logging_obj": logging_obj},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ):
+            pass
+
+    draining: Final = asyncio.ensure_future(drain())
+    await asyncio.wait_for(reported.wait(), timeout=10)
+    if client_hangs_up:
+        draining.cancel()
+    await asyncio.gather(draining, return_exceptions=True)
+    await GLOBAL_LOGGING_WORKER.flush()
+    await drain_logging_tasks()
+    return failure_hooks.answered
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_the_provider_overloads_gives_the_failure_hook_its_answered_status_after_a_hang_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connected: Final = await _a_messages_stream_the_provider_overloads(monkeypatch, client_hangs_up=False)
+    left: Final = await _a_messages_stream_the_provider_overloads(monkeypatch, client_hangs_up=True)
+
+    assert connected == (("InternalServerError", 529),)
+    assert left == connected
 
 
 @pytest.mark.respx(assert_all_called=False)
@@ -3651,6 +3850,51 @@ async def test_a_refused_chat_stream_keeps_its_raw_provider_request_out_of_the_f
     raw_request_snapshots: Final = (refusal.get("raw_request_typed_dict"), logged_metadata)
     assert respx_mock.calls.last.request.headers["x-custom-auth"] == _CUSTOM_AUTH_VALUE
     assert _CUSTOM_AUTH_VALUE not in json.dumps(raw_request_snapshots, default=str)
+
+
+class _TurnsRawRequestLoggingOffMidStream(CustomLogger):
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        super().__init__()
+        self.monkeypatch: Final = monkeypatch
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        self.monkeypatch.setattr(litellm, "log_raw_request_response", False)
+        async for chunk in response:
+            yield chunk
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_logs_no_raw_request_once_raw_request_logging_is_turned_off_mid_stream(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    _serve_two_chat_events(respx_mock, then_drops=False)
+    failure_inputs: Final = _FailureCallbackInputs()
+    deployment: Final = {
+        "model": "openai/gpt-6-luna",
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "api_base": _LUNA_API_BASE,
+        "extra_headers": {"x-custom-auth": _CUSTOM_AUTH_VALUE},
+    }
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(deployment),
+        [
+            _TurnsRawRequestLoggingOffMidStream(monkeypatch),
+            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+            failure_inputs,
+        ],
+    )
+
+    (refusal,) = failure_inputs.inputs
+    logged_metadata: Final = cast(Mapping[str, object], refusal["litellm_params"])["metadata"]
+    assert respx_mock.calls.last.request.headers["x-custom-auth"] == _CUSTOM_AUTH_VALUE
+    assert "raw_request_typed_dict" not in refusal
+    assert "raw_request" not in cast(Mapping[str, object], logged_metadata)
 
 
 @pytest.mark.respx(assert_all_called=False)

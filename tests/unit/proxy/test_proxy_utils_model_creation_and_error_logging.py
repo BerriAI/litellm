@@ -5168,6 +5168,48 @@ def test_a_failed_call_off_the_responses_route_counts_the_history_before_a_compa
     assert sent > prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_route", ["/v1/messages", "/claude_code_gateway/v1/messages"])
+async def test_a_messages_stream_failure_reported_on_hang_up_estimates_the_input_its_route_typed_report_would(
+    monkeypatch: pytest.MonkeyPatch, request_route: str
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.types.utils import Usage
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    history: Final = [COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, COMPACTION_ITEM, TURN_AFTER_COMPACTION]
+
+    async def estimated_prompt_tokens(dispatched_call_type: str | None) -> int:
+        logging_obj: Final = Logging(
+            model=FAILURE_USAGE_MODEL,
+            messages=history,
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=real_datetime.datetime.now(),
+            litellm_call_id="hang-up-report",
+            function_id="hang-up-report",
+        )
+        logging_obj.update_environment_variables(
+            model=FAILURE_USAGE_MODEL, user="", optional_params={}, litellm_params={}
+        )
+        logging_obj.model_call_details["first_api_call_start_time"] = real_datetime.datetime.now()
+        request_data: Final[dict[str, object]] = {"litellm_logging_obj": logging_obj, "metadata": {}}
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_failure_hook(
+            request_data=request_data,
+            original_exception=Exception("the provider dropped the connection"),
+            user_api_key_dict=UserAPIKeyAuth(request_route=request_route),
+            dispatched_call_type=dispatched_call_type,
+        )
+        usage: Final = request_data["combined_usage_object"]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
+    route_typed: Final = await estimated_prompt_tokens("anthropic_messages")
+
+    assert route_typed > 0
+    assert await estimated_prompt_tokens(None) == route_typed
+
+
 def test_an_earlier_timed_out_responses_attempt_counts_its_input_from_the_newest_compaction_item():
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.proxy.utils import _failure_fields_to_lift

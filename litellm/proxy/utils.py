@@ -6450,6 +6450,7 @@ class ProxyLogging:
         user_api_key_dict: UserAPIKeyAuth,
         logging_obj: object,
         dispatched_call_type: str | None = None,
+        answer_status: Callable[[Exception], Exception] | None = None,
     ) -> None:
         """A client that hangs up while its stream records a provider failure ends the stream before the proxy reports
         that failure, so report it apart from the hang-up, keeping its failure row and hook."""
@@ -6462,7 +6463,7 @@ class ProxyLogging:
             asyncio.ensure_future(
                 self.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
                     request_data=dict(request_data),
-                    original_exception=failure,
+                    original_exception=failure if answer_status is None else answer_status(failure),
                     user_api_key_dict=user_api_key_dict,
                     dispatched_call_type=dispatched_call_type,
                 )
