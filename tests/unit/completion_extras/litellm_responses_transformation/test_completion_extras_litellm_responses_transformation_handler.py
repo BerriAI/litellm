@@ -449,11 +449,11 @@ def _gpt_6_completed_body() -> dict[str, object]:
 def test_completion_stamps_the_planned_configuration_note_on_the_reply() -> None:
     with respx.mock(assert_all_called=True) as router:
         router.post(_GPT_6_RESPONSES_URL).mock(return_value=httpx.Response(200, json=_gpt_6_completed_body()))
-        result = litellm.completion(
+        result: Final = litellm.completion(
             model="openai/responses/gpt-6.2",
             messages=list(_GPT_6_MESSAGES),
             reasoning_effort="low",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             cache={"no-cache": True},
         )
 
@@ -470,15 +470,15 @@ def test_streamed_completion_carries_the_planned_configuration_note_to_the_assem
         router.post(_GPT_6_RESPONSES_URL).mock(
             return_value=httpx.Response(200, text=sse_body, headers={"content-type": "text/event-stream"})
         )
-        stream = litellm.completion(
+        stream: Final = litellm.completion(
             model="openai/responses/gpt-6.2",
             messages=list(_GPT_6_MESSAGES),
             reasoning_effort="low",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             cache={"no-cache": True},
             stream=True,
         )
-        chunks = list(cast(CustomStreamWrapper, stream))
+        chunks: Final = list(cast(CustomStreamWrapper, stream))
 
     assembled: Final = litellm.stream_chunk_builder(chunks)
     assert assembled is not None
