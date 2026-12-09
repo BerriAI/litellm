@@ -177,3 +177,57 @@ async def test_langfuse_route_uses_the_team_keys_it_kept_or_the_operator_keys_wi
     monkeypatch, team_metadata, expected_credentials
 ):
     assert await _langfuse_upstream_authorization(monkeypatch, team_metadata) == expected_credentials
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback_settings",
+    [
+        pytest.param({"callback_vars": {**_TEAM_KEYS, "not_a_callback_var": "x"}}, id="unknown-var"),
+        pytest.param("langfuse", id="settings-not-an-object"),
+    ],
+)
+async def test_langfuse_route_uses_the_config_team_keys_when_the_stored_team_settings_were_ignored(
+    monkeypatch, callback_settings
+):
+    from litellm.proxy import proxy_server
+
+    config: Final = proxy_server.ProxyConfig()
+    config.config = {
+        "litellm_settings": {
+            "default_team_settings": [
+                {
+                    "team_id": "team-legacy",
+                    "success_callback": ["langfuse"],
+                    "langfuse_public_key": "config-public",
+                    "langfuse_secret_key": "config-secret",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(proxy_server, "proxy_config", config)
+
+    assert (
+        await _langfuse_upstream_authorization(monkeypatch, {"callback_settings": callback_settings})
+        == "config-public:config-secret"
+    )
+
+
+@pytest.mark.asyncio
+async def test_langfuse_route_refuses_a_config_team_without_langfuse_keys_whose_stored_settings_were_ignored(
+    monkeypatch,
+):
+    from litellm.proxy import proxy_server
+
+    config: Final = proxy_server.ProxyConfig()
+    config.config = {
+        "litellm_settings": {"default_team_settings": [{"team_id": "team-legacy", "success_callback": ["langsmith"]}]}
+    }
+    monkeypatch.setattr(proxy_server, "proxy_config", config)
+
+    with pytest.raises(HTTPException) as exc:
+        await _langfuse_upstream_authorization(
+            monkeypatch, {"callback_settings": {"callback_vars": {**_TEAM_KEYS, "not_a_callback_var": "x"}}}
+        )
+
+    assert exc.value.status_code == 400

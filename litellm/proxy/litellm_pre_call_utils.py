@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
     _request_blocked_callback_params,
+    is_callback_env_reference,
     iter_client_callback_metadata_dicts,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -1505,31 +1506,44 @@ def convert_key_logging_metadata_to_callback(
     return team_callback_settings_obj
 
 
-def _validation_error_summary(error: PydanticValidationError) -> str:
-    return _sanitize_for_log(
-        "; ".join(
-            f"{'.'.join(str(part) for part in detail['loc']) or 'value'}: {detail['type']}"
-            for detail in error.errors(include_url=False, include_context=False, include_input=False)
-        )
+def _is_valid_logging_callback_var(name: str, value: object) -> bool:
+    try:
+        AddTeamCallback.model_validate({"callback_name": "", "callback_vars": {name: value}})
+    except PydanticValidationError:
+        return False
+    return True
+
+
+def _invalid_logging_callback_fields(error: PydanticValidationError, item: Mapping[str, object]) -> str:
+    located: Final = tuple(
+        ".".join(str(part) for part in detail["loc"])
+        for detail in error.errors(include_url=False, include_context=False, include_input=False)
+        if detail["loc"]
     )
+    variables: Final = as_str_mapping(item.get("callback_vars")) or {}
+    invalid_vars: Final = tuple(
+        f"callback_vars.{name}" for name, value in variables.items() if not _is_valid_logging_callback_var(name, value)
+    )
+    return _sanitize_for_log(", ".join((*located, *invalid_vars)) or "callback_vars")
 
 
 def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCallback | None:
-    if not isinstance(item, Mapping):
+    entry: Final = as_str_mapping(item)
+    if entry is None:
         verbose_proxy_logger.warning("Ignoring invalid %s callback metadata, expected an object", source)
         return None
-    if has_invalid_logging_callback_vars(item):
+    if has_invalid_logging_callback_vars(entry):
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, expected callback_vars to be an object", source
         )
         return None
     try:
-        return AddTeamCallback.model_validate(item)
+        return AddTeamCallback.model_validate(entry)
     except PydanticValidationError as e:
         verbose_proxy_logger.warning(
-            "Ignoring invalid %s callback metadata: %s",
+            "Ignoring invalid %s callback metadata, invalid fields: %s",
             source,
-            _validation_error_summary(e),
+            _invalid_logging_callback_fields(e, entry),
         )
         return None
 
@@ -1553,14 +1567,18 @@ def _drops_team_callback_names(value: object) -> bool:
 
 
 def _team_redaction_flag(value: object) -> str | None:
-    if value is None or isinstance(value, str):
-        return value
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return "True" if is_callback_env_reference(value) else value
     if isinstance(value, (bool, int, float)):
         return str(bool(value))
     return "True"
 
 
 def _team_callback_var(name: str, value: object) -> str | None:
+    if is_callback_env_reference(value):
+        return None
     if name == "turn_off_message_logging":
         return _team_redaction_flag(value)
     if name in _TEAM_CALLBACK_VAR_NAMES and isinstance(value, (str, bool, int, float)):
@@ -1584,11 +1602,10 @@ def _dropped_team_callback_vars(value: object) -> tuple[str, ...]:
     return tuple(f"callback_vars.{name}" for name, raw in variables.items() if _team_callback_var(name, raw) is None)
 
 
-def _team_redaction_only_settings(fields: Mapping[str, object]) -> TeamCallbackMetadata:
-    flag: Final = _team_callback_vars(fields.get("callback_vars")).get("turn_off_message_logging")
-    return TeamCallbackMetadata.model_validate(
-        {"callback_vars": {} if flag is None else {"turn_off_message_logging": flag}}
-    )
+def _team_redaction_only_vars(fields: Mapping[str, object]) -> Mapping[str, str]:
+    variables: Final = as_str_mapping(fields.get("callback_vars")) or {}
+    flag: Final = _team_redaction_flag(variables.get("turn_off_message_logging"))
+    return MappingProxyType({} if flag is None else {"turn_off_message_logging": flag})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1600,6 +1617,16 @@ def _config_team_callback_settings(team_id: str | None, proxy_config: ProxyConfi
     if team_id is None:
         return None
     return LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
+
+
+def _fallback_beside_invalid_team_vars(
+    fields: Mapping[str, object], team_id: str | None, proxy_config: ProxyConfig
+) -> TeamCallbackMetadata:
+    redaction: Final = _team_redaction_only_vars(fields)
+    config: Final = _config_team_callback_settings(team_id, proxy_config)
+    if config is None:
+        return TeamCallbackMetadata.model_validate({"callback_vars": dict(redaction)})
+    return config.model_copy(update={"callback_vars": {**(config.callback_vars or {}), **redaction}})
 
 
 def _stored_team_callback_settings(
@@ -1619,7 +1646,7 @@ def _stored_team_callback_settings(
             _sanitize_for_log(str(team_id)),
             _sanitize_for_log(", ".join(dropped_vars)),
         )
-        return IgnoredTeamCallbackSettings(fallback=_team_redaction_only_settings(fields))
+        return IgnoredTeamCallbackSettings(fallback=_fallback_beside_invalid_team_vars(fields, team_id, proxy_config))
     dropped_names: Final = tuple(
         name for name in _TEAM_CALLBACK_LIST_FIELDS if _drops_team_callback_names(fields.get(name))
     )
