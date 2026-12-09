@@ -59,9 +59,7 @@ impl KeyRepository {
     ) -> Result<Option<FetchedKey>, litellm_db::Error> {
         let mut session = self.database.open_session(side).await?;
         if let Some(row) = session
-            .query(DefaultSchema::SearchPath, async |db| {
-                queries::find_key_view(db, token).await
-            })
+            .read_unqualified(async |db| queries::find_key_view(db, token).await)
             .await?
         {
             return Ok(Some(FetchedKey::new(row, now)));
@@ -98,9 +96,7 @@ impl KeyRepository {
             }
         };
         Ok(session
-            .query(DefaultSchema::SearchPath, async |db| {
-                queries::find_key_view(db, &active_token).await
-            })
+            .read_unqualified(async |db| queries::find_key_view(db, &active_token).await)
             .await?
             .map(|row| FetchedKey::new(row, now)))
     }

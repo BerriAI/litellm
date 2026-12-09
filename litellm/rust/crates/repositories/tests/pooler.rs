@@ -97,6 +97,54 @@ async fn a_key_is_read_through_a_pooler(#[case] image: PoolerImage, #[case] mode
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn retrying_a_blocked_counter_write_after_a_timeout_counts_the_request_once() {
+    use sqlx::Executor;
+    use std::time::Duration;
+
+    let postgres = MigratedPostgres::start().await.unwrap();
+    let pooler = Pooler::start(PoolerImage::PgBouncer, PoolMode::Session, &postgres)
+        .await
+        .unwrap();
+    let counts =
+        GatewayRequestRepository::new(repositories_with_max_connections(pooler.url(), 1).await);
+    let count = [GatewayRequestCount {
+        date: "2026-01-01".into(),
+        category: Category::Llm,
+        route: "/retry".into(),
+        status_code: 200,
+        successful_requests: 1,
+        failed_requests: 0,
+    }];
+    counts.increment(&count).await.unwrap();
+    let mut holder = postgres.pool().begin().await.unwrap();
+    holder
+        .execute(
+            r#"SELECT 1 FROM "LiteLLM_DailyGatewayRequests" WHERE route = '/retry' FOR UPDATE"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), counts.increment(&count))
+            .await
+            .is_err()
+    );
+    holder.rollback().await.unwrap();
+    counts.increment(&count).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Reads the committed total independently of the repository"
+    )]
+    let total: i64 = sqlx::query_scalar(
+        r#"SELECT successful_requests FROM "LiteLLM_DailyGatewayRequests" WHERE route = '/retry'"#,
+    )
+    .fetch_one(postgres.pool())
+    .await
+    .unwrap();
+    assert_eq!(total, 2);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_auth_reads_return_the_requested_keys_and_teams_through_pgbouncer() {
     let postgres = MigratedPostgres::start().await.unwrap();
     #[expect(
