@@ -15262,6 +15262,8 @@
         "supports_reasoning": true
     },
     "bedrock/ap-northeast-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_batches": 3.6e-07,
         "input_cost_per_token_flex": 3.6e-07,
@@ -15320,6 +15322,8 @@
         "supports_reasoning": true
     },
     "bedrock/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_flex": 3e-07,
         "input_cost_per_token_priority": 1.05e-06,
@@ -15451,6 +15455,8 @@
         "supports_reasoning": true
     },
     "bedrock/ap-south-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_batches": 3.6e-07,
         "input_cost_per_token_flex": 3.6e-07,
@@ -15575,6 +15581,8 @@
         "supports_vision": false
     },
     "bedrock/ap-southeast-3/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -15705,6 +15713,8 @@
         "output_cost_per_token_priority": 2.52e-06
     },
     "bedrock/eu-north-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_batches": 3.6e-07,
         "input_cost_per_token_flex": 3.6e-07,
@@ -16314,6 +16324,8 @@
         "supports_reasoning": true
     },
     "bedrock/sa-east-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_batches": 3.6e-07,
         "input_cost_per_token_flex": 3.6e-07,
@@ -16593,6 +16605,8 @@
         "supports_reasoning": true
     },
     "bedrock/us-east-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_batches": 3e-07,
         "input_cost_per_token_flex": 3e-07,
@@ -16721,6 +16735,8 @@
         "supports_reasoning": true
     },
     "bedrock/us-east-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_batches": 3e-07,
         "input_cost_per_token_flex": 3e-07,
@@ -17288,6 +17304,8 @@
         "supports_reasoning": true
     },
     "bedrock/us-west-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_batches": 3e-07,
         "input_cost_per_token_flex": 3e-07,
@@ -25902,6 +25920,9 @@
         "output_cost_per_token_priority": 6.75003e-06,
         "cache_read_input_token_cost_priority": 1.3503e-07,
         "cache_creation_input_token_cost_priority": 1.35002e-06,
+        "deprecation_date": "2027-01-14",
+        "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
+        "successor_model": "databricks/system.ai.gemini-4-hydrogen",
         "supports_audio_input": true,
         "supports_video_input": true
     },
@@ -26108,7 +26129,7 @@
         "cache_creation_input_token_cost_priority": 2.45e-06
     },
     "databricks/glm-latest": {
-        "alias_of": "databricks/databricks-glm-5-3"
+        "alias_of": "databricks/databricks-glm-5-4"
     },
     "databricks/databricks-glm-5-3-flash": {
         "cache_creation_input_token_cost": 1.5001e-07,
@@ -33438,7 +33459,8 @@
         "supports_video_input": false,
         "mode": "chat",
         "comment": "Open flagship GLM for long-horizon coding agents and million-token context work",
-        "source": "https://api.friendli.ai/serverless/v1/models"
+        "source": "https://api.friendli.ai/serverless/v1/models",
+        "deprecation_date": "2026-12-28"
     },
     "friendliai/zai-org/GLM-5.1": {
         "litellm_provider": "friendliai",
@@ -45024,6 +45046,145 @@
         "output_cost_per_token": 0.0,
         "source": "https://router.hostinger.com/v1/models"
     },
+    "hyperbolic/deepseek-v4-flash-0731": {
+        "cache_read_input_token_cost": 1.5e-08,
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.8e-07,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true
+    },
+    "hyperbolic/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 943718,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true
+    },
+    "hyperbolic/glm-5.3": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 943718,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true
+    },
+    "hyperbolic/glm-5.3-flash": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hyperbolic/hy4-preview": {
+        "cache_read_input_token_cost": 4.2e-08,
+        "input_cost_per_token": 8.34e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 64000,
+        "mode": "chat",
+        "output_cost_per_token": 2.501e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true
+    },
+    "hyperbolic/kimi-k3": {
+        "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 943718,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true,
+        "supports_vision": true
+    },
+    "hyperbolic/mimo-v2.6-flash": {
+        "cache_read_input_token_cost": 2.8e-09,
+        "input_cost_per_token": 1.4e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.8e-07,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true,
+        "supports_vision": true
+    },
+    "hyperbolic/minimax-m3": {
+        "cache_read_input_token_cost": 6e-08,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 524288,
+        "max_output_tokens": 512000,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true,
+        "supports_vision": true
+    },
+    "hyperbolic/nemotron-3-ultra-550b-a55b": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 5e-07,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 202800,
+        "max_output_tokens": 182520,
+        "mode": "chat",
+        "output_cost_per_token": 2.2e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_system_messages": true
+    },
+    "hyperbolic/step-5-preview": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "hyperbolic",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 64000,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-06,
+        "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_prompt_caching": true,
+        "supports_system_messages": true,
+        "supports_vision": true
+    },
     "hyperbolic/NousResearch/Hermes-3-Llama-3.1-70B": {
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "hyperbolic",
@@ -47720,6 +47881,8 @@
     },
     "mistral.ministral-3-14b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2e-07,
         "input_cost_per_token_batches": 1e-07,
         "input_cost_per_token_flex": 1e-07,
@@ -47743,6 +47906,8 @@
     },
     "mistral.ministral-3-3b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_batches": 5e-08,
         "input_cost_per_token_flex": 5e-08,
@@ -47766,6 +47931,8 @@
     },
     "mistral.ministral-3-8b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7e-08,
         "input_cost_per_token_flex": 7e-08,
@@ -49170,6 +49337,8 @@
         "supports_vision": false
     },
     "moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_batches": 3e-07,
         "input_cost_per_token_flex": 3e-07,
@@ -54355,6 +54524,10 @@
         ],
         "supports_function_calling": true,
         "supports_tool_choice": true
+    },
+    "nvidia_nim/thinkingmachines/inkling-2-mini": {
+        "litellm_provider": "nvidia_nim",
+        "source": "https://integrate.api.nvidia.com/v1/models"
     },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
@@ -62449,6 +62622,8 @@
         "supports_vision": false
     },
     "zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "input_cost_per_token_flex": 5e-07,
@@ -70030,6 +70205,8 @@
         "metadata": {"comment": "List 0.05 CNY per input image and 0.13 CNY per output image at P <= 2.61M pixels, 0.23 CNY above, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K tier; 1K and 1.5K use the 1K tier. Layer decomposition outputs bill at the same per-image rate."}
     },
     "bedrock/us-east-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "input_cost_per_token_flex": 5e-07,
@@ -70053,6 +70230,8 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/index.json"
     },
     "bedrock/us-west-2/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "input_cost_per_token_flex": 5e-07,
@@ -71333,6 +71512,9 @@
     "deepseek-v4-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-09,
+        "deprecation_date": "2026-09-10",
+        "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
+        "successor_model": "deepseek-flash",
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_cache_hit": 6e-09,
         "litellm_provider": "deepseek",
@@ -71387,6 +71569,9 @@
     "deepseek-v4-flash-vision-exp": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-09,
+        "deprecation_date": "2026-09-10",
+        "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
+        "successor_model": "deepseek-flash",
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_cache_hit": 6e-09,
         "litellm_provider": "deepseek",
@@ -71551,6 +71736,9 @@
     "deepseek/deepseek-v4-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-09,
+        "deprecation_date": "2026-09-10",
+        "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
+        "successor_model": "deepseek/deepseek-flash",
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_cache_hit": 6e-09,
         "litellm_provider": "deepseek",
@@ -71605,11 +71793,14 @@
         "supports_web_search": true
     },
     "deepseek/deepseek-flash-latest": {
-        "alias_of": "deepseek/deepseek-v4-flash"
+        "alias_of": "deepseek/deepseek-flash"
     },
     "deepseek/deepseek-v4-flash-vision-exp": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-09,
+        "deprecation_date": "2026-09-10",
+        "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
+        "successor_model": "deepseek/deepseek-flash",
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_cache_hit": 6e-09,
         "litellm_provider": "deepseek",
@@ -79923,6 +80114,8 @@
         ]
     },
     "bedrock_mantle/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2e-07,
         "input_cost_per_token_batches": 1e-07,
         "input_cost_per_token_flex": 1e-07,
@@ -79947,6 +80140,8 @@
         ]
     },
     "bedrock_mantle/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_batches": 5e-08,
         "input_cost_per_token_flex": 5e-08,
@@ -79971,6 +80166,8 @@
         ]
     },
     "bedrock_mantle/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7e-08,
         "input_cost_per_token_flex": 7e-08,
@@ -80066,6 +80263,8 @@
         ]
     },
     "bedrock_mantle/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_batches": 3e-07,
         "input_cost_per_token_flex": 3e-07,
@@ -80289,6 +80488,8 @@
         ]
     },
     "bedrock_mantle/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "input_cost_per_token_flex": 5e-07,
@@ -80898,18 +81099,18 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-sol": {
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
         "supports_function_calling": true,
-        "input_cost_per_token": 4e-06,
-        "output_cost_per_token": 2e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "input_cost_per_token": 5e-06,
+        "output_cost_per_token": 3e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-terra": {
@@ -87017,7 +87218,9 @@
         "input_cost_per_token_above_200k_tokens": 4e-06,
         "output_cost_per_token_above_200k_tokens": 1.2e-05,
         "cache_read_input_token_cost_above_200k_tokens": 1e-06,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_200k_tokens": 4e-06
     },
     "perplexity_orchestrator/anthropic/claude-fable-5-2": {
         "cache_creation_input_token_cost": 1e-05,
@@ -87685,34 +87888,34 @@
         "supports_vision": true
     },
     "perplexity_orchestrator/openai/gpt-5.6-sol": {
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens_priority": 2e-05,
-        "cache_creation_input_token_cost_flex": 2.5e-06,
-        "cache_creation_input_token_cost_priority": 1e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-        "cache_read_input_token_cost_above_272k_tokens_flex": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens_priority": 1.6e-06,
-        "cache_read_input_token_cost_flex": 2e-07,
-        "cache_read_input_token_cost_priority": 8e-07,
-        "input_cost_per_token": 4e-06,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "input_cost_per_token_above_272k_tokens_flex": 4e-06,
-        "input_cost_per_token_above_272k_tokens_priority": 1.6e-05,
-        "input_cost_per_token_flex": 2e-06,
-        "input_cost_per_token_priority": 8e-06,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 2.5e-05,
+        "cache_creation_input_token_cost_flex": 3.125e-06,
+        "cache_creation_input_token_cost_priority": 1.25e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+        "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 2e-06,
+        "cache_read_input_token_cost_flex": 2.5e-07,
+        "cache_read_input_token_cost_priority": 1e-06,
+        "input_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "input_cost_per_token_above_272k_tokens_flex": 5e-06,
+        "input_cost_per_token_above_272k_tokens_priority": 2e-05,
+        "input_cost_per_token_flex": 2.5e-06,
+        "input_cost_per_token_priority": 1e-05,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "output_cost_per_token": 2e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
-        "output_cost_per_token_above_272k_tokens_flex": 1.5e-05,
-        "output_cost_per_token_above_272k_tokens_priority": 6e-05,
-        "output_cost_per_token_flex": 1e-05,
-        "output_cost_per_token_priority": 4e-05,
+        "output_cost_per_token": 3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "output_cost_per_token_above_272k_tokens_flex": 2.25e-05,
+        "output_cost_per_token_above_272k_tokens_priority": 9e-05,
+        "output_cost_per_token_flex": 1.5e-05,
+        "output_cost_per_token_priority": 6e-05,
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -88098,6 +88301,22 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "perplexity_orchestrator/google/gemini-4-carbon": {
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-05,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_prompt_caching": true
+    },
     "perplexity_orchestrator/google/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 3e-06,
@@ -88327,14 +88546,41 @@
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
-    "perplexity_orchestrator/perplexity/glm-5.3-flash": {
+    "perplexity_orchestrator/amazon/ergo-1.0": {
+        "cache_creation_input_token_cost": 1.25e-06,
         "cache_read_input_token_cost": 3e-08,
-        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token": 1e-06,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 5e-07,
+        "output_cost_per_token": 3e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_prompt_caching": true,
+        "supports_reasoning": true
+    },
+    "perplexity_orchestrator/perplexity/glm-5.3-flash": {
+        "cache_read_input_token_cost": 0.0,
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-16T00:00:00Z",
+                "input_cost_per_token": 1.5e-07,
+                "output_cost_per_token": 5e-07,
+                "cache_read_input_token_cost": 3e-08,
+                "source": "https://docs.perplexity.ai/docs/orchestrator/models"
+            }
+        ],
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -89069,7 +89315,7 @@
         "supports_vision": false
     },
     "bedrock/glm-latest": {
-        "alias_of": "global.zai.glm-5.3"
+        "alias_of": "global.zai.glm-5.4"
     },
     "us.zai.glm-5.3": {
         "cache_creation_input_token_cost": 2.31e-06,
@@ -116497,6 +116743,8 @@
         "supports_vision": true
     },
     "bedrock/ap-northeast-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -116517,6 +116765,8 @@
         "supports_vision": true
     },
     "bedrock/ap-northeast-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -116537,6 +116787,8 @@
         "supports_vision": true
     },
     "bedrock/ap-northeast-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -116897,6 +117149,8 @@
         "supports_vision": false
     },
     "bedrock/ap-northeast-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -117309,6 +117563,8 @@
         "supports_vision": true
     },
     "bedrock/ap-south-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -117329,6 +117585,8 @@
         "supports_vision": true
     },
     "bedrock/ap-south-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -117349,6 +117607,8 @@
         "supports_vision": true
     },
     "bedrock/ap-south-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -117788,6 +118048,8 @@
         "supports_vision": false
     },
     "bedrock/ap-south-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -118119,6 +118381,8 @@
         "supports_tool_choice": true
     },
     "bedrock/ap-southeast-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6.2e-07,
         "input_cost_per_token_flex": 3.1e-07,
         "input_cost_per_token_priority": 1.085e-06,
@@ -118238,6 +118502,8 @@
         "supports_vision": false
     },
     "bedrock/ap-southeast-2/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.03e-06,
         "input_cost_per_token_flex": 5.15e-07,
         "input_cost_per_token_priority": 1.8025e-06,
@@ -118503,6 +118769,8 @@
         "supports_vision": false
     },
     "bedrock/ap-southeast-3/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -119053,6 +119321,8 @@
         "supports_vision": false
     },
     "bedrock/eu-central-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -119233,6 +119503,8 @@
         "supports_vision": false
     },
     "bedrock/eu-central-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -119592,6 +119864,8 @@
         "supports_vision": false
     },
     "bedrock/eu-north-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -119949,6 +120223,8 @@
         "supports_vision": true
     },
     "bedrock/eu-south-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -119969,6 +120245,8 @@
         "supports_vision": true
     },
     "bedrock/eu-south-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -119989,6 +120267,8 @@
         "supports_vision": true
     },
     "bedrock/eu-south-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -120046,6 +120326,8 @@
         "supports_system_messages": true
     },
     "bedrock/eu-south-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -120344,6 +120626,8 @@
         "supports_vision": false
     },
     "bedrock/eu-south-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -120948,6 +121232,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -120968,6 +121254,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -120988,6 +121276,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -121087,6 +121377,8 @@
         "supports_system_messages": true
     },
     "bedrock/eu-west-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -121368,6 +121660,8 @@
         "supports_vision": false
     },
     "bedrock/eu-west-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -121630,6 +121924,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-2/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 3.1e-07,
         "input_cost_per_token_flex": 1.5e-07,
         "input_cost_per_token_priority": 5.4e-07,
@@ -121650,6 +121946,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-2/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.6e-07,
         "input_cost_per_token_flex": 8e-08,
         "input_cost_per_token_priority": 2.8e-07,
@@ -121670,6 +121968,8 @@
         "supports_vision": true
     },
     "bedrock/eu-west-2/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -121732,6 +122032,8 @@
         "supports_tool_choice": true
     },
     "bedrock/eu-west-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 9.3e-07,
         "input_cost_per_token_flex": 4.65e-07,
         "input_cost_per_token_priority": 1.6275e-06,
@@ -122030,6 +122332,8 @@
         "supports_vision": false
     },
     "bedrock/eu-west-2/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.55e-06,
         "input_cost_per_token_flex": 7.75e-07,
         "input_cost_per_token_priority": 2.7125e-06,
@@ -122614,6 +122918,8 @@
         "supports_vision": true
     },
     "bedrock/sa-east-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -122634,6 +122940,8 @@
         "supports_vision": true
     },
     "bedrock/sa-east-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -122654,6 +122962,8 @@
         "supports_vision": true
     },
     "bedrock/sa-east-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -123056,6 +123366,8 @@
         "supports_vision": false
     },
     "bedrock/sa-east-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -123997,6 +124309,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-northeast-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -124019,6 +124333,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-northeast-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -124041,6 +124357,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-northeast-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -124150,6 +124468,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/ap-northeast-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -124561,6 +124881,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/ap-northeast-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -124819,6 +125141,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-south-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -124841,6 +125165,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-south-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -124863,6 +125189,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-south-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -124972,6 +125300,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/ap-south-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -125383,6 +125713,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/ap-south-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -125641,6 +125973,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-2/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.06e-07,
         "input_cost_per_token_flex": 1.03e-07,
         "input_cost_per_token_priority": 3.605e-07,
@@ -125663,6 +125997,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-2/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.03e-07,
         "input_cost_per_token_flex": 5.15e-08,
         "input_cost_per_token_priority": 1.8025e-07,
@@ -125685,6 +126021,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-2/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.545e-07,
         "input_cost_per_token_flex": 7.725e-08,
         "input_cost_per_token_priority": 2.70375e-07,
@@ -125794,6 +126132,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/ap-southeast-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6.2e-07,
         "input_cost_per_token_flex": 3.1e-07,
         "input_cost_per_token_priority": 1.085e-06,
@@ -126205,6 +126545,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/ap-southeast-2/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.03e-06,
         "input_cost_per_token_flex": 5.15e-07,
         "input_cost_per_token_priority": 1.8025e-06,
@@ -126463,6 +126805,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-3/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -126485,6 +126829,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-3/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -126507,6 +126853,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/ap-southeast-3/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.15e-07,
@@ -126594,6 +126942,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/ap-southeast-3/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -127005,6 +127355,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/ap-southeast-3/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -127291,6 +127643,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-central-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -127313,6 +127667,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-central-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -127335,6 +127691,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-central-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.15e-07,
@@ -127955,6 +128313,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-north-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -127977,6 +128337,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-north-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -127999,6 +128361,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-north-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.15e-07,
@@ -128086,6 +128450,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/eu-north-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -128371,6 +128737,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/eu-north-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -128585,6 +128953,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-south-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -128607,6 +128977,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-south-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -128629,6 +129001,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-south-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -129226,6 +129600,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -129248,6 +129624,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -129270,6 +129648,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -129911,6 +130291,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-2/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 3.1e-07,
         "input_cost_per_token_flex": 1.5e-07,
         "input_cost_per_token_priority": 5.4e-07,
@@ -129933,6 +130315,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-2/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.6e-07,
         "input_cost_per_token_flex": 8e-08,
         "input_cost_per_token_priority": 2.8e-07,
@@ -129955,6 +130339,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/eu-west-2/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4e-07,
@@ -130042,6 +130428,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/eu-west-2/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 9.3e-07,
         "input_cost_per_token_flex": 4.65e-07,
         "input_cost_per_token_priority": 1.6275e-06,
@@ -130453,6 +130841,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/eu-west-2/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.55e-06,
         "input_cost_per_token_flex": 7.75e-07,
         "input_cost_per_token_priority": 2.7125e-06,
@@ -130711,6 +131101,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/sa-east-1/mistral.ministral-3-14b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2.4e-07,
         "input_cost_per_token_flex": 1.2e-07,
         "input_cost_per_token_priority": 4.2e-07,
@@ -130733,6 +131125,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/sa-east-1/mistral.ministral-3-3b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1.2e-07,
         "input_cost_per_token_flex": 6e-08,
         "input_cost_per_token_priority": 2.1e-07,
@@ -130755,6 +131149,8 @@
         "supports_vision": true
     },
     "bedrock_mantle/sa-east-1/mistral.ministral-3-8b-instruct": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_flex": 9e-08,
         "input_cost_per_token_priority": 3.2e-07,
@@ -130864,6 +131260,8 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/sa-east-1/moonshotai.kimi-k2.5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 7.2e-07,
         "input_cost_per_token_flex": 3.6e-07,
         "input_cost_per_token_priority": 1.26e-06,
@@ -131275,6 +131673,8 @@
         "supports_vision": false
     },
     "bedrock_mantle/sa-east-1/zai.glm-5": {
+        "deprecation_date": "2027-04-25",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1.2e-06,
         "input_cost_per_token_flex": 6e-07,
         "input_cost_per_token_priority": 2.1e-06,
@@ -133692,14 +134092,90 @@
         "output_cost_per_billable_unit": 0.0003,
         "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     },
+    "global.zai.glm-5.4": {
+        "cache_creation_input_token_cost": 1.75e-06,
+        "cache_creation_input_token_cost_batches": 8.75e-07,
+        "cache_creation_input_token_cost_flex": 8.75e-07,
+        "cache_creation_input_token_cost_priority": 3.0625e-06,
+        "cache_read_input_token_cost": 2.6e-07,
+        "cache_read_input_token_cost_batches": 1.3e-07,
+        "cache_read_input_token_cost_flex": 1.3e-07,
+        "cache_read_input_token_cost_priority": 4.55e-07,
+        "input_cost_per_token": 1.4e-06,
+        "input_cost_per_token_batches": 7e-07,
+        "input_cost_per_token_flex": 7e-07,
+        "input_cost_per_token_priority": 2.45e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 872000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token_batches": 2.2e-06,
+        "output_cost_per_token_flex": 2.2e-06,
+        "output_cost_per_token_priority": 7.7e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-4.md",
+        "supports_audio_input": false,
+        "supports_function_calling": true,
+        "supports_native_structured_output": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "us.zai.glm-5.4": {
+        "cache_creation_input_token_cost": 1.925e-06,
+        "cache_creation_input_token_cost_batches": 9.625e-07,
+        "cache_creation_input_token_cost_flex": 9.625e-07,
+        "cache_creation_input_token_cost_priority": 3.36875e-06,
+        "cache_read_input_token_cost": 2.86e-07,
+        "cache_read_input_token_cost_batches": 1.43e-07,
+        "cache_read_input_token_cost_flex": 1.43e-07,
+        "cache_read_input_token_cost_priority": 5.005e-07,
+        "input_cost_per_token": 1.54e-06,
+        "input_cost_per_token_batches": 7.7e-07,
+        "input_cost_per_token_flex": 7.7e-07,
+        "input_cost_per_token_priority": 2.695e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 872000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.84e-06,
+        "output_cost_per_token_batches": 2.42e-06,
+        "output_cost_per_token_flex": 2.42e-06,
+        "output_cost_per_token_priority": 8.47e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-4.md",
+        "supports_audio_input": false,
+        "supports_function_calling": true,
+        "supports_native_structured_output": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.2,
-        "output_cost_per_second_1080p": 0.2,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_720p": 0.1,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-14T00:00:00Z",
+                "output_cost_per_second": 0.2,
+                "output_cost_per_second_1080p": 0.2,
+                "output_cost_per_second_480p": 0.05,
+                "output_cost_per_second_720p": 0.1,
+                "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -133713,12 +134189,22 @@
     },
     "fal_ai/alibaba/happy-wan/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.2,
-        "output_cost_per_second_1080p": 0.2,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_720p": 0.1,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-14T00:00:00Z",
+                "output_cost_per_second": 0.2,
+                "output_cost_per_second_1080p": 0.2,
+                "output_cost_per_second_480p": 0.05,
+                "output_cost_per_second_720p": 0.1,
+                "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -133726,6 +134212,40 @@
         "supported_modalities": [
             "text",
             "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/happywan": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 5/10/20 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 5/10/20 credits per input second is not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/happywan_prime": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 4.08/8.4/16.8 credits per input second is not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
         ],
         "supported_output_modalities": [
             "video"
@@ -133990,5 +134510,54 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "databricks/databricks-glm-5-4": {
+        "cache_creation_input_token_cost": 1.4e-06,
+        "cache_creation_input_token_cost_priority": 2.45e-06,
+        "cache_read_input_token_cost": 2.5998e-07,
+        "cache_read_input_token_cost_priority": 4.55e-07,
+        "input_cost_per_token": 1.4e-06,
+        "input_cost_per_token_priority": 2.45e-06,
+        "input_dbu_cost_per_token": 2e-05,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 262144,
+        "metadata": {"notes":"Databricks has not published a rate for GLM 5.4 yet. Costs per token are inherited from databricks/databricks-glm-5-3 (the published 'GLM-5.2, 5.3' Global DBU rates times $0.070 per DBU) until the pricing page lists GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
+        "mode": "chat",
+        "output_cost_per_token": 4.39999e-06,
+        "output_cost_per_token_priority": 7.7e-06,
+        "output_dbu_cost_per_token": 6.2857e-05,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex-spot": {
+        "cache_read_input_token_cost": 6.5e-08,
+        "input_cost_per_token": 3.5e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.1e-06,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
     }
 }
