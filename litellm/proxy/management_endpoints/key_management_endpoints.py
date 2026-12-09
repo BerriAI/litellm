@@ -90,6 +90,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
+    enforce_stored_oci_key_file_fallbacks_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
@@ -1769,6 +1770,7 @@ async def _common_key_generation_helper(
         prisma_client=prisma_client,
     )
 
+    enforce_stored_oci_key_file_fallbacks_are_admin_only(getattr(data, "router_settings", None), user_api_key_dict)
     enforce_output_token_estimates_are_admin_only(
         data=data,
         existing_metadata=None,
@@ -3618,7 +3620,15 @@ async def prepare_key_update_data(
 
     # Serialize router_settings to JSON if present
     if "router_settings" in non_default_values and non_default_values["router_settings"] is not None:
-        non_default_values["router_settings"] = safe_dumps(non_default_values["router_settings"])
+        non_default_values["router_settings"] = safe_dumps(
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(
+                non_default_values["router_settings"],
+                user_api_key_dict,
+                existing_router_settings=getattr(existing_key_row, "router_settings", None),
+            )
+            if user_api_key_dict is not None
+            else non_default_values["router_settings"]
+        )
 
     non_default_values = prepare_metadata_fields(
         data=data,
@@ -4296,6 +4306,11 @@ async def _validate_update_key_data(
     )
     await validate_scalar_budget_attachment(checked_prisma_client, data.budget_id)
 
+    enforce_stored_oci_key_file_fallbacks_are_admin_only(
+        getattr(data, "router_settings", None),
+        user_api_key_dict,
+        existing_router_settings=getattr(existing_key_row, "router_settings", None),
+    )
     enforce_output_token_estimates_are_admin_only(
         data=data,
         existing_metadata=_existing_metadata if isinstance(_existing_metadata, dict) else None,
@@ -6078,7 +6093,14 @@ async def generate_key_helper_fn(
     aliases_json: Final = json.dumps(aliases)
     config_json: Final = json.dumps(config)
     permissions_json: Final = json.dumps(permissions)
-    router_settings_json: Final = safe_dumps(router_settings) if router_settings is not None else safe_dumps({})
+    router_settings_to_store: Final = (
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, actor)
+        if router_settings is not None and actor is not None
+        else router_settings
+    )
+    router_settings_json: Final = (
+        safe_dumps(router_settings_to_store) if router_settings_to_store is not None else safe_dumps({})
+    )
 
     metadata_json: Final = metadata_json_with_limits(
         customer_metadata,
@@ -7064,6 +7086,11 @@ async def _execute_virtual_key_regeneration(
         _existing_key_metadata: Final = getattr(key_in_db, "metadata", None)
         enforce_budget_throttle_is_admin_only(
             data=data, stored_throttle=_stored_budget_throttle(key_in_db), user_api_key_dict=user_api_key_dict
+        )
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            getattr(data, "router_settings", None),
+            user_api_key_dict,
+            existing_router_settings=getattr(key_in_db, "router_settings", None),
         )
         enforce_output_token_estimates_are_admin_only(
             data=data,

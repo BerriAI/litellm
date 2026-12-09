@@ -19021,6 +19021,63 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
     assert "x-litellm-fallback-reason" not in headers
 
 
+@pytest.mark.parametrize("stored_fallbacks_enforced", [False, True], ids=["report_mode", "enforce_mode"])
+def test_local_rate_limit_fallback_target_respects_oci_key_file_provenance(
+    stored_fallbacks_enforced: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+    from litellm.proxy.common_request_processing import _local_rate_limit_fallback_target
+
+    monkeypatch.setattr("litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced)
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"", "headers": []}
+    )
+    member: Final = ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER)
+    admin: Final = ProxyUserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    target: Final[dict[str, object]] = {"model": "oci-backup", "oci_key_file": "/keys/oci.pem"}
+    legacy_settings: Final[dict[str, object]] = {"fallbacks": [{"primary": [target]}]}
+    admin_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(legacy_settings, admin)
+    assert admin_settings is not None
+
+    general_settings: Final[dict[str, object]] = {
+        "allow_client_side_credentials": True,
+        "allow_non_admin_oci_key_file": False,
+    }
+    # Admin-provisioned OCI fallback is allowed for an ordinary caller without global opt-out.
+    allowed: Final = _local_rate_limit_fallback_target(
+        target=target,
+        request=request,
+        request_data={"model": "primary"},
+        general_settings=general_settings,
+        llm_router=None,
+        original_model="primary",
+        user_api_key_dict=member,
+        group_alias=None,
+        router_settings=admin_settings,
+    )
+    assert allowed is not None
+    assert allowed[0] == "oci-backup"
+    assert allowed[2]["oci_key_file"] == "/keys/oci.pem"
+
+    # An unapproved legacy OCI fallback is skipped in enforce mode and still served in report mode.
+    legacy: Final = _local_rate_limit_fallback_target(
+        target=target,
+        request=request,
+        request_data={"model": "primary"},
+        general_settings=general_settings,
+        llm_router=None,
+        original_model="primary",
+        user_api_key_dict=member,
+        group_alias=None,
+        router_settings=legacy_settings,
+    )
+    if stored_fallbacks_enforced:
+        assert legacy is None
+    else:
+        assert legacy == ("oci-backup", "oci-backup", {"model": "oci-backup", "oci_key_file": "/keys/oci.pem"})
+
+
 _RESPONSES_TOOL_TURN_INPUT: Final = (
     {"role": "user", "content": "What is the weather in Bogota?"},
     {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},

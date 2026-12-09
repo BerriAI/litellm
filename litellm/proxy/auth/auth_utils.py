@@ -1,4 +1,6 @@
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -18,6 +20,7 @@ import litellm
 from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY,
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
@@ -26,6 +29,7 @@ from litellm.constants import (
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     STANDARD_CUSTOMER_ID_HEADERS,
+    STORED_OCI_KEY_FILE_FALLBACK_MODE_ENV,
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
@@ -377,6 +381,14 @@ def reject_federated_credential_reference(body: Mapping[str, object]) -> None:
             f"reference ({wif_fields[0]}), which a request body cannot choose. "
             "A proxy admin attaches it to a deployment."
         )
+
+
+def non_admin_oci_key_file_allowed(general_settings: Mapping[str, object] | None = None) -> bool:
+    if general_settings is not None:
+        return general_settings.get("allow_non_admin_oci_key_file") is True
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("allow_non_admin_oci_key_file") is True
 
 
 _DEPLOYMENT_MANAGEMENT_ROUTES: Final[frozenset[str]] = frozenset(
@@ -938,6 +950,17 @@ def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterato
         yield from _iter_fallback_targets(value, 0)
 
 
+def _iter_default_fallback_targets(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    """Object targets in the ``default_fallbacks`` a request can set; the router runs them for every model."""
+    for source in (request_body, request_body.get("router_settings_override"), request_body.get("user_config")):
+        settings = _coerce_metadata_to_dict(source)
+        if settings is None:
+            continue
+        for target in _iter_fallback_targets(settings.get("default_fallbacks"), 0):
+            if isinstance(target, Mapping):
+                yield target
+
+
 def fallback_target_model_name(target: object) -> str | None:
     if isinstance(target, str):
         return target
@@ -1155,6 +1178,7 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
             )
+    _reject_request_oci_key_files(request_body, general_settings, manages_deployments=manages_deployments)
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
@@ -1163,6 +1187,221 @@ def is_request_body_safe(
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+@dataclass(frozen=True, slots=True)
+class StoredOciKeyFileFallbackPolicy:
+    unverified_digests: frozenset[str]
+    authorized_digests: frozenset[str]
+    targets: tuple[Mapping[str, object], ...]
+
+
+def _router_settings_mapping(router_settings: object) -> Mapping[str, object] | None:
+    if isinstance(router_settings, BaseModel):
+        return router_settings.model_dump()
+    return _coerce_metadata_to_dict(router_settings)
+
+
+def oci_fallback_target_digest(target: Mapping[str, object]) -> str:
+    encoded: Final = json.dumps(dict(target), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _stored_fallback_oci_key_files(router_settings: object) -> tuple[Mapping[str, object], ...]:
+    settings: Final = _router_settings_mapping(router_settings)
+    if settings is None:
+        return ()
+    return tuple(
+        target
+        for target in iter_request_fallback_targets(settings)
+        if isinstance(target, Mapping) and target.get("oci_key_file")
+    )
+
+
+def _authorized_oci_key_file_fallback_digests(router_settings: object) -> frozenset[str]:
+    settings: Final = _router_settings_mapping(router_settings)
+    if settings is None:
+        return frozenset()
+    raw: Final = settings.get(ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY)
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(item for item in _LIST_ENTRIES.validate_python(raw) if isinstance(item, str) and item)
+
+
+def unverified_oci_key_file_fallback_policy(router_settings: object) -> StoredOciKeyFileFallbackPolicy | None:
+    targets: Final = _stored_fallback_oci_key_files(router_settings)
+    if not targets:
+        return None
+    authorized: Final = _authorized_oci_key_file_fallback_digests(router_settings)
+    unverified_targets: Final = tuple(
+        target for target in targets if oci_fallback_target_digest(target) not in authorized
+    )
+    if not unverified_targets:
+        return None
+    return StoredOciKeyFileFallbackPolicy(
+        unverified_digests=frozenset(oci_fallback_target_digest(target) for target in unverified_targets),
+        authorized_digests=authorized,
+        targets=tuple(dict(target) for target in targets),
+    )
+
+
+def _merged_into(target: Mapping[str, object], params: Mapping[str, object]) -> bool:
+    return all(key in params and params[key] == value for key, value in target.items())
+
+
+def _unverified_selected_digests(
+    target: Mapping[str, object], oci_key_file: object, policy: StoredOciKeyFileFallbackPolicy
+) -> frozenset[str]:
+    digest: Final = oci_fallback_target_digest(target)
+    if digest in policy.authorized_digests:
+        return frozenset()
+    if digest in policy.unverified_digests:
+        return frozenset((digest,))
+    # A later chain hop carries the params earlier dict targets merged in, so match the stored target it ends on.
+    same_path: Final = tuple(stored for stored in policy.targets if stored.get("oci_key_file") == oci_key_file)
+    selected: Final = tuple(stored for stored in same_path if _merged_into(stored, target)) or same_path
+    return frozenset(
+        stored_digest
+        for stored in selected
+        if (stored_digest := oci_fallback_target_digest(stored)) not in policy.authorized_digests
+    )
+
+
+def stored_oci_key_file_fallback_mode_enforces(mode: str | None) -> bool:
+    """Whether a ``LITELLM_STORED_OCI_KEY_FILE_FALLBACK_MODE`` value refuses a selected unapproved stored fallback.
+
+    Unset or ``report`` serves it with a warning; ``enforce``, or any value not understood, refuses it.
+    """
+    return (mode or "report").strip().lower() != "report"
+
+
+# Read once at import, so only the environment the proxy process starts with sets it, never config or DB settings.
+_STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED: Final = stored_oci_key_file_fallback_mode_enforces(
+    os.environ.get(STORED_OCI_KEY_FILE_FALLBACK_MODE_ENV)
+)
+
+
+def is_selected_oci_key_file_fallback_allowed(
+    target: Mapping[str, object],
+    *,
+    policy: object,
+    general_settings: Mapping[str, object] | None = None,
+) -> bool:
+    oci_key_file: Final = target.get("oci_key_file")
+    if not oci_key_file or not isinstance(policy, StoredOciKeyFileFallbackPolicy):
+        return True
+    if non_admin_oci_key_file_allowed(general_settings):
+        return True
+    unverified: Final = _unverified_selected_digests(target, oci_key_file, policy)
+    if not unverified:
+        return True
+    if _STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED:
+        return False
+    verbose_proxy_logger.warning(
+        "Serving a stored fallback target that sets oci_key_file with no proxy admin approval (digest %s). "
+        "Approve it with POST /router/settings/oci_key_file_fallbacks/authorize before setting %s=enforce.",
+        ", ".join(sorted(unverified)),
+        STORED_OCI_KEY_FILE_FALLBACK_MODE_ENV,
+    )
+    return True
+
+
+def unverified_oci_key_file_fallback_targets(router_settings: object) -> Mapping[str, Mapping[str, object]]:
+    """Stored fallback targets that set ``oci_key_file`` with no proxy admin authorization, by digest."""
+    authorized: Final = _authorized_oci_key_file_fallback_digests(router_settings)
+    return MappingProxyType(
+        {
+            digest: target
+            for target in _stored_fallback_oci_key_files(router_settings)
+            if (digest := oci_fallback_target_digest(target)) not in authorized
+        }
+    )
+
+
+def authorize_oci_key_file_fallbacks(router_settings: object, digests: Collection[str]) -> Mapping[str, object]:
+    """``router_settings`` with the named unverified fallback targets authorized and nothing else changed.
+
+    Raises ``ValueError`` for a digest that is not an unverified target in these settings, so a row edited
+    after the admin listed it is never authorized from the stale listing.
+    """
+    settings: Final = _router_settings_mapping(router_settings) or {}
+    unknown: Final = sorted(set(digests) - unverified_oci_key_file_fallback_targets(settings).keys())
+    if unknown:
+        raise ValueError(f"Not an unverified oci_key_file fallback target on this row: {', '.join(unknown)}")
+    return {
+        **settings,
+        ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY: sorted(
+            _authorized_oci_key_file_fallback_digests(settings) | set(digests)
+        ),
+    }
+
+
+def without_stored_oci_key_file(target: Mapping[str, object]) -> Mapping[str, object]:
+    """A stored fallback target minus the ``oci_key_file`` that ``is_selected_oci_key_file_fallback_allowed`` cleared."""
+    return MappingProxyType({key: value for key, value in target.items() if key != "oci_key_file"})
+
+
+def stored_fallbacks_set_oci_key_file(router_settings: object) -> bool:
+    """Whether a key's or team's stored ``router_settings`` has a fallback target naming an OCI key file."""
+    return bool(_stored_fallback_oci_key_files(router_settings))
+
+
+def enforce_stored_oci_key_file_fallbacks_are_admin_only(
+    router_settings: object, user_api_key_dict: UserAPIKeyAuth, *, existing_router_settings: object = None
+) -> Mapping[str, object] | None:
+    settings: Final = _router_settings_mapping(router_settings)
+    if settings is None:
+        return None
+    sanitized: Final[dict[str, object]] = {  # mutable-ok: builds the persisted router_settings copy
+        key: value for key, value in settings.items() if key != ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY
+    }
+    incoming: Final = _stored_fallback_oci_key_files(sanitized)
+    if not incoming:
+        return sanitized
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        sanitized[ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY] = sorted(
+            {oci_fallback_target_digest(target) for target in incoming}
+        )
+        return sanitized
+    existing: Final = _stored_fallback_oci_key_files(existing_router_settings)
+    if not non_admin_oci_key_file_allowed() and any(target not in existing for target in incoming):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only proxy admins can set oci_key_file on a router_settings fallback target."},
+        )
+    existing_authorized: Final = _authorized_oci_key_file_fallback_digests(existing_router_settings)
+    preserved: Final = sorted(
+        {digest for target in incoming if (digest := oci_fallback_target_digest(target)) in existing_authorized}
+    )
+    if preserved:
+        sanitized[ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY] = preserved
+    return sanitized
+
+
+def _reject_request_oci_key_files(
+    request_body: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    *,
+    manages_deployments: bool,
+) -> None:
+    """The OCI signer reads ``oci_key_file`` from the proxy host, so only a deployment sets it."""
+    user_config: Final = request_body.get("user_config")
+    bodies: Final = (
+        request_body,
+        *(target for target in iter_request_fallback_targets(request_body) if isinstance(target, dict)),
+        *_iter_user_config_litellm_params(user_config),
+        *_stored_fallback_oci_key_files(user_config),
+        *_iter_default_fallback_targets(request_body),
+    )
+    if (
+        not manages_deployments
+        and any(body.get("oci_key_file") for body in bodies)
+        and not non_admin_oci_key_file_allowed(general_settings)
+    ):
+        raise ValueError(
+            "Rejected Request: oci_key_file cannot be set in a request body. "
+            "A proxy admin configures it on the deployment."
+        )
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:

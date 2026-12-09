@@ -230,6 +230,7 @@ ROUTING_KEYS: Final = frozenset(
         "disable_fallbacks",
         "specific_deployment",
         "_router_weights",
+        "_unverified_oci_key_file_fallback_policy",
         "_retry_skipped_deployment_ids",
         "_excluded_deployment_ids",
         "_target_order",

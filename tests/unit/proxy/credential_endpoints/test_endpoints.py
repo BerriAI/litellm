@@ -3712,3 +3712,66 @@ def test_invalid_uploaded_app_key_is_rejected_without_echoing_it(
     assert response.status_code == 400
     assert pem not in response.text
     create.assert_not_awaited()
+
+
+_STORED_OCI_CREDENTIAL: Final = CredentialItem(
+    credential_name="oci-cred", credential_values={"oci_key_file": "/keys/admin.pem"}, credential_info={}
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "body", "auth", "refused"),
+    [
+        (
+            "POST",
+            {"credential_name": "oci-cred", "credential_values": {"oci_key_file": "/keys/team.pem"}},
+            _as_non_admin,
+            True,
+        ),
+        (
+            "POST",
+            {"credential_name": "oci-cred", "credential_values": {"oci_key_file": "/keys/team.pem"}},
+            _as_admin,
+            False,
+        ),
+        ("POST", {"credential_name": "oci-cred", "credential_values": {"api_key": "sk-new"}}, _as_non_admin, False),
+        ("PATCH", {"credential_values": {"oci_key_file": "/keys/team.pem"}}, _as_non_admin, True),
+        ("PATCH", {"credential_values": {"oci_key_file": "/keys/team.pem"}}, _as_admin, False),
+        ("PATCH", {"credential_values": {"api_key": "sk-new"}}, _as_non_admin, False),
+        (
+            "PATCH",
+            {"credential_values": {"oci_key_file": "/keys/admin.pem", "api_key": "sk-new"}},
+            _as_non_admin,
+            False,
+        ),
+        ("PATCH", {"credential_values_to_delete": ["oci_key_file"]}, _as_non_admin, False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+def test_non_admin_credential_writes_cannot_set_an_oci_key_file(
+    restore_credential_list: None,
+    method: str,
+    body: dict[str, object],
+    auth: object,
+    refused: bool,
+    allow_non_admin_oci_key_file: bool,
+) -> None:
+    with (
+        _repository_holding(None if method == "POST" else _STORED_OCI_CREDENTIAL) as repository,
+        patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file},
+        ),
+    ):
+        response: Final = (
+            _post_credential({**body, "credential_info": {}}, auth=auth)
+            if method == "POST"
+            else _patch_credential("oci-cred", {**body, "credential_info": {}}, auth=auth)
+        )
+    write: Final = repository.create if method == "POST" else repository.update_by_name
+
+    if refused and not allow_non_admin_oci_key_file:
+        assert (response.status_code, response.json()["error"]["param"]) == (403, "oci_key_file")
+        write.assert_not_awaited()
+    else:
+        assert response.status_code == 200, response.text

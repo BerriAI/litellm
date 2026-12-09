@@ -10276,6 +10276,127 @@ class TestTeamMemberAutoRouterWrites:
         assert appended.await_args.kwargs["data"].models == ["new-personal-router"]
         assert appended.await_args.kwargs["data"].team_id == "member-team"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("endpoint", "stored", "written", "refused"),
+        [
+            ("create", {}, {"oci_key_file": "/keys/team.pem"}, True),
+            ("patch", {"oci_key_file": "/keys/admin.pem"}, {"oci_key_file": "/keys/team.pem"}, True),
+            ("legacy", {"oci_key_file": "/keys/admin.pem"}, {"oci_key_file": "/keys/team.pem"}, True),
+            ("patch", {}, {"oci_key_file": "/keys/team.pem"}, True),
+            ("patch", {"oci_key_file": "/keys/admin.pem"}, {"oci_key_file": "/keys/admin.pem", "rpm": 10}, False),
+            ("legacy", {"oci_key_file": "/keys/admin.pem"}, {"api_base": "https://other.example/v1", "rpm": 10}, False),
+            ("patch", {"oci_key_file": "/keys/admin.pem"}, {"oci_key_file": None, "rpm": 10}, False),
+        ],
+    )
+    @pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+    async def test_team_admin_model_writes_cannot_set_an_oci_key_file(
+        self,
+        endpoint: str,
+        stored: Mapping[str, object],
+        written: Mapping[str, object],
+        refused: bool,
+        allow_non_admin_oci_key_file: bool,
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row(stored)
+        database, actor = self._team_admin_setup(row)
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=self._team())
+        database.db.litellm_config.find_first = AsyncMock(return_value=None)
+        database.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[row])
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written), model_info=ModelInfo(id=row.model_id)
+        )
+        operation: Final = (
+            add_new_model(
+                Deployment(
+                    model_name="team-model",
+                    litellm_params=LiteLLM_Params(model="oci/meta.llama-3.3-70b-instruct", **written),
+                    model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                ),
+                actor,
+            )
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+        )
+        with (
+            self._environment(database, row),
+            patch(  # test-quality-ok: [TQ008] the proxy's settings global is where the opt-out lives
+                "litellm.proxy.proxy_server.general_settings",
+                {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file},
+            ),
+        ):
+            if refused and not allow_non_admin_oci_key_file:
+                with pytest.raises(ProxyException) as denied:
+                    await operation
+                assert (denied.value.code, denied.value.param) == ("403", "oci_key_file")
+                database.db.litellm_proxymodeltable.create.assert_not_awaited()
+                database.db.litellm_proxymodeltable.update.assert_not_awaited()
+                return
+            await operation
+
+        table: Final = database.db.litellm_proxymodeltable
+        assert (table.create if endpoint == "create" else table.update).await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+    async def test_team_admin_model_writes_cannot_set_oci_key_file_in_health_check_params(
+        self,
+        endpoint: str,
+        allow_non_admin_oci_key_file: bool,
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row({})
+        database, actor = self._team_admin_setup(row)
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=self._team())
+        database.db.litellm_config.find_first = AsyncMock(return_value=None)
+        database.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[row])
+        hc_model_info: Final = ModelInfo(
+            id=row.model_id,
+            team_id="member-team",
+            health_check_params={"oci_key_file": "/keys/team-hc.pem"},
+        )
+        operation: Final = (
+            add_new_model(
+                Deployment(
+                    model_name="team-oci",
+                    litellm_params=LiteLLM_Params(model="oci/cohere.command"),
+                    model_info=hc_model_info,
+                ),
+                actor,
+            )
+            if endpoint == "create"
+            else (
+                patch_model(row.model_id, updateDeployment(model_info=hc_model_info), actor)
+                if endpoint == "patch"
+                else update_model(
+                    updateDeployment(litellm_params=updateLiteLLMParams(rpm=10), model_info=hc_model_info), actor
+                )
+            )
+        )
+        with (
+            self._environment(database, row),
+            patch(  # test-quality-ok: [TQ008] the proxy's settings global is where the opt-out lives
+                "litellm.proxy.proxy_server.general_settings",
+                {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file},
+            ),
+        ):
+            if not allow_non_admin_oci_key_file:
+                with pytest.raises(ProxyException) as denied:
+                    await operation
+                assert (denied.value.code, denied.value.param) == ("403", "oci_key_file")
+                database.db.litellm_proxymodeltable.create.assert_not_awaited()
+                database.db.litellm_proxymodeltable.update.assert_not_awaited()
+                return
+            await operation
+        table: Final = database.db.litellm_proxymodeltable
+        assert (table.create if endpoint == "create" else table.update).await_count == 1
+
 
 class TestModelManagementActorEdges:
     @pytest.mark.asyncio

@@ -3801,3 +3801,140 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+
+def test_per_request_router_settings_carries_policy_only_for_unverified_legacy_oci_fallbacks() -> None:
+    from litellm.constants import UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+    from litellm.proxy.route_llm_request import _merge_router_settings_override, per_request_router_settings
+
+    legacy_router_settings: Final = {
+        "fallbacks": [{"primary": [{"model": "oci-backup", "oci_key_file": "/keys/oci.pem"}]}]
+    }
+    admin_router_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+        legacy_router_settings, UserAPIKeyAuth(user_id="admin-1", user_role="proxy_admin")
+    )
+    assert admin_router_settings is not None
+
+    assert UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY not in per_request_router_settings(admin_router_settings)
+    assert UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY in per_request_router_settings(legacy_router_settings)
+
+    # Client-supplied policy key in request data is stripped and replaced by override policy.
+    request_data: Final[dict[str, object]] = {  # mutable-ok: _merge_router_settings_override mutates in place
+        "model": "primary",
+        UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: None,
+        "router_settings_override": legacy_router_settings,
+    }
+    _merge_router_settings_override(request_data)
+    assert request_data[UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_fallbacks_enforced", [False, True], ids=["report_mode", "enforce_mode"])
+async def test_selected_fallback_oci_key_file_policy_enforced_only_when_selected(
+    stored_fallbacks_enforced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import (
+        enforce_stored_oci_key_file_fallbacks_are_admin_only,
+        unverified_oci_key_file_fallback_policy,
+    )
+    from litellm.router import Router
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": False})
+    monkeypatch.setattr("litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced)
+
+    calls: Final[list[tuple[str, object]]] = []  # mutable-ok: test call recorder
+
+    async def fake_acompletion(*args: object, **kwargs: object) -> ModelResponse:
+        model: Final = str(kwargs.get("model", ""))
+        calls.append((model, kwargs.get("oci_key_file")))
+        if model == "openai/fail-primary":
+            raise RuntimeError("primary failed")
+        return ModelResponse(
+            id="cmpl-test",
+            choices=[Choices(index=0, message=Message(role="assistant", content=f"from:{model}"))],
+            model=model,
+        )
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "ok-primary", "litellm_params": {"model": "openai/ok-primary", "api_key": "test-key"}},
+            {"model_name": "fail-primary", "litellm_params": {"model": "openai/fail-primary", "api_key": "test-key"}},
+            {"model_name": "oci-backup", "litellm_params": {"model": "openai/oci-backup", "api_key": "test-key"}},
+            {"model_name": "plain-backup", "litellm_params": {"model": "openai/plain-backup", "api_key": "test-key"}},
+        ],
+        num_retries=0,
+    )
+
+    legacy_fallbacks: Final = [{"fail-primary": [{"model": "oci-backup", "oci_key_file": "/keys/oci.pem"}]}]
+    legacy_policy: Final = unverified_oci_key_file_fallback_policy({"fallbacks": legacy_fallbacks})
+    assert legacy_policy is not None
+
+    # 1. Legacy OCI fallback configured for another model does NOT block an ordinary request when unselected.
+    ok_resp: Final = await router.acompletion(
+        model="ok-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        fallbacks=legacy_fallbacks,
+        **{UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: legacy_policy},
+    )
+    assert ok_resp.choices[0].message.content == "from:openai/ok-primary"
+
+    # 2. Legacy OCI fallback configured after a working fallback does NOT block when unselected.
+    calls.clear()
+    plain_first_fallbacks: Final = [
+        {"fail-primary": ["plain-backup", {"model": "oci-backup", "oci_key_file": "/keys/oci.pem"}]}
+    ]
+    plain_first_policy: Final = unverified_oci_key_file_fallback_policy({"fallbacks": plain_first_fallbacks})
+    assert plain_first_policy is not None
+    fallback_resp: Final = await router.acompletion(
+        model="fail-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        fallbacks=plain_first_fallbacks,
+        **{UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: plain_first_policy},
+    )
+    assert fallback_resp.choices[0].message.content == "from:openai/plain-backup"
+    assert ("openai/oci-backup", "/keys/oci.pem") not in calls
+
+    # 3. A selected legacy OCI fallback is refused in enforce mode, never invoking the provider with oci_key_file,
+    #    and still served in report mode.
+    calls.clear()
+    if stored_fallbacks_enforced:
+        with pytest.raises(RuntimeError, match="primary failed"):
+            await router.acompletion(
+                model="fail-primary",
+                messages=[{"role": "user", "content": "hi"}],
+                fallbacks=legacy_fallbacks,
+                **{UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: legacy_policy},
+            )
+        assert ("openai/oci-backup", "/keys/oci.pem") not in calls
+    else:
+        served: Final = await router.acompletion(
+            model="fail-primary",
+            messages=[{"role": "user", "content": "hi"}],
+            fallbacks=legacy_fallbacks,
+            **{UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: legacy_policy},
+        )
+        assert served.choices[0].message.content == "from:openai/oci-backup"
+        assert ("openai/oci-backup", "/keys/oci.pem") in calls
+
+    # 4. Admin-provisioned OCI fallback executes for an ordinary caller without allow_non_admin_oci_key_file.
+    calls.clear()
+    admin_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+        {"fallbacks": legacy_fallbacks}, UserAPIKeyAuth(user_id="admin-1", user_role="proxy_admin")
+    )
+    assert admin_settings is not None
+    assert unverified_oci_key_file_fallback_policy(admin_settings) is None
+    admin_resp: Final = await router.acompletion(
+        model="fail-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        fallbacks=legacy_fallbacks,
+    )
+    assert admin_resp.choices[0].message.content == "from:openai/oci-backup"
+    assert ("openai/oci-backup", "/keys/oci.pem") in calls

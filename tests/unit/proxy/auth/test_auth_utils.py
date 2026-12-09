@@ -881,7 +881,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -4197,6 +4201,373 @@ def test_extra_body_without_fallbacks_is_allowed() -> None:
         llm_router=None,
         model="claude-sonnet-5-5",
     )
+
+
+_CALLER_KEY_FILE: Final = "/keys/caller.pem"
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "refused"),
+    [
+        ("/chat/completions", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/v1/embeddings", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/chat/completions", {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}, True),
+        (
+            "/chat/completions",
+            {"router_settings_override": {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}},
+            True,
+        ),
+        (
+            "/chat/completions",
+            {
+                "user_config": {
+                    "model_list": [{"model_name": "m", "litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}]
+                }
+            },
+            True,
+        ),
+        (
+            "/chat/completions",
+            {"user_config": {"fallbacks": [{"m": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}]}},
+            True,
+        ),
+        ("/chat/completions", {"default_fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}, True),
+        (
+            "/chat/completions",
+            {"user_config": {"default_fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}},
+            True,
+        ),
+        (
+            "/chat/completions",
+            {
+                "router_settings_override": {
+                    "default_fallbacks": ["plain-backup", {"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]
+                }
+            },
+            True,
+        ),
+        ("/chat/completions", {"default_fallbacks": ["oci-backup"]}, False),
+        ("/chat/completions", {"user_config": {"default_fallbacks": ["oci-backup"]}}, False),
+        ("/model/new", {"default_fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}, False),
+        ("/chat/completions", {"oci_key_file": ""}, False),
+        ("/chat/completions", {"metadata": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"fallbacks": ["oci-backup"]}, False),
+        ("/model/new", {"oci_key_file": _CALLER_KEY_FILE}, False),
+        ("/health/test_connection", {"oci_key_file": _CALLER_KEY_FILE}, False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+@pytest.mark.parametrize("stored_fallbacks_enforced", [False, True], ids=["report_mode", "enforce_mode"])
+def test_request_bodies_cannot_set_the_oci_key_file(
+    route: str,
+    body: dict[str, object],
+    refused: bool,
+    allow_non_admin_oci_key_file: bool,
+    stored_fallbacks_enforced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced
+    )
+    general_settings: Final = {
+        "allow_client_side_credentials": True,
+        "allow_non_admin_oci_key_file": allow_non_admin_oci_key_file,
+    }
+    if refused and not allow_non_admin_oci_key_file:
+        with pytest.raises(ValueError, match="oci_key_file"):
+            is_request_body_safe(body, general_settings, None, "oci-model", route=route)
+    else:
+        assert is_request_body_safe(body, general_settings, None, "oci-model", route=route) is True
+
+
+def test_carries_client_side_overrides_detects_oci_key_file_even_when_globally_allowed() -> None:
+    from litellm.proxy.auth.auth_utils import carries_client_side_overrides
+
+    with patch(  # test-quality-ok: verifies global opt-out does not leak into scoped general_settings={}
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": True}
+    ):
+        assert carries_client_side_overrides({"oci_key_file": _CALLER_KEY_FILE}) is True
+
+
+_STORED_KEY_FILE_FALLBACKS: Final = {
+    "fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}]
+}
+
+
+@pytest.mark.parametrize(
+    ("router_settings", "role", "refused"),
+    [
+        (_STORED_KEY_FILE_FALLBACKS, "internal_user", True),
+        (
+            {"context_window_fallbacks": [{"oci-model": [{"model": "b", "oci_key_file": _CALLER_KEY_FILE}]}]},
+            "internal_user",
+            True,
+        ),
+        (_STORED_KEY_FILE_FALLBACKS, "proxy_admin", False),
+        ({"fallbacks": [{"oci-model": ["oci-backup"]}]}, "internal_user", False),
+        ({"fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": ""}]}]}, "internal_user", False),
+        ({"num_retries": 2}, "internal_user", False),
+        (None, "internal_user", False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+@pytest.mark.parametrize("stored_fallbacks_enforced", [False, True], ids=["report_mode", "enforce_mode"])
+def test_stored_router_settings_fallbacks_cannot_set_the_oci_key_file(
+    router_settings: dict[str, object] | None,
+    role: str,
+    refused: bool,
+    allow_non_admin_oci_key_file: bool,
+    stored_fallbacks_enforced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced
+    )
+
+    caller: Final = UserAPIKeyAuth(user_id="u-1", user_role=role)
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file}
+    ):
+        if refused and not allow_non_admin_oci_key_file:
+            with pytest.raises(HTTPException) as denied:
+                enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
+            assert denied.value.status_code == 403
+        else:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
+
+
+def test_stored_router_settings_fallbacks_allow_unchanged_oci_key_file_on_update() -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+
+    caller: Final = UserAPIKeyAuth(user_id="u-1", user_role="internal_user")
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": False}
+    ):
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            _STORED_KEY_FILE_FALLBACKS, caller, existing_router_settings=_STORED_KEY_FILE_FALLBACKS
+        )
+        with pytest.raises(HTTPException) as denied:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(
+                {"fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": "/keys/other.pem"}]}]},
+                caller,
+                existing_router_settings=_STORED_KEY_FILE_FALLBACKS,
+            )
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as transferred:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(
+                {"fallbacks": [{"oci-model": [{"model": "oci-other", "oci_key_file": _CALLER_KEY_FILE}]}]},
+                caller,
+                existing_router_settings=_STORED_KEY_FILE_FALLBACKS,
+            )
+        assert transferred.value.status_code == 403
+
+
+def test_stored_oci_key_file_fallback_provenance_and_selected_target_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", True)
+    from litellm.constants import ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY
+    from litellm.proxy.auth.auth_utils import (
+        enforce_stored_oci_key_file_fallbacks_are_admin_only,
+        is_selected_oci_key_file_fallback_allowed,
+        oci_fallback_target_digest,
+        unverified_oci_key_file_fallback_policy,
+    )
+
+    admin: Final = UserAPIKeyAuth(user_id="admin-1", user_role="proxy_admin")
+    member: Final = UserAPIKeyAuth(user_id="member-1", user_role="internal_user")
+    target: Final[dict[str, object]] = {"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}
+    expected_digest: Final = oci_fallback_target_digest(target)
+
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": False}
+    ):
+        # Admin write stamps provenance so ordinary callers can use it.
+        admin_saved: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(_STORED_KEY_FILE_FALLBACKS, admin)
+        assert admin_saved is not None
+        assert admin_saved[ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY] == [expected_digest]
+        assert unverified_oci_key_file_fallback_policy(admin_saved) is None
+
+        # Non-admin update preserving an admin-saved fallback retains its provenance.
+        member_kept: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            _STORED_KEY_FILE_FALLBACKS, member, existing_router_settings=admin_saved
+        )
+        assert member_kept is not None
+        assert member_kept[ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY] == [expected_digest]
+        assert unverified_oci_key_file_fallback_policy(member_kept) is None
+
+        # Unverified legacy row without provenance produces an unverified policy.
+        legacy_policy: Final = unverified_oci_key_file_fallback_policy(_STORED_KEY_FILE_FALLBACKS)
+        assert legacy_policy is not None
+        assert is_selected_oci_key_file_fallback_allowed(target, policy=legacy_policy) is False
+        assert is_selected_oci_key_file_fallback_allowed({"model": "plain-backup"}, policy=legacy_policy) is True
+        assert (
+            is_selected_oci_key_file_fallback_allowed(
+                target, policy=legacy_policy, general_settings={"allow_non_admin_oci_key_file": True}
+            )
+            is True
+        )
+
+        # Spoofed provenance key supplied by a non-admin on a legacy row is stripped.
+        spoofed: Final = {
+            **_STORED_KEY_FILE_FALLBACKS,
+            ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY: [expected_digest],
+        }
+        member_spoofed: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            spoofed, member, existing_router_settings=_STORED_KEY_FILE_FALLBACKS
+        )
+        assert member_spoofed is not None
+        assert ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY not in member_spoofed
+        assert unverified_oci_key_file_fallback_policy(member_spoofed) is not None
+
+        # Admin re-save revalidates the legacy row.
+        revalidated: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            _STORED_KEY_FILE_FALLBACKS, admin, existing_router_settings=_STORED_KEY_FILE_FALLBACKS
+        )
+        assert revalidated is not None
+        assert revalidated[ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY] == [expected_digest]
+        assert unverified_oci_key_file_fallback_policy(revalidated) is None
+
+
+_TWO_LEGACY_OCI_TARGETS: Final = {
+    "num_retries": 2,
+    "fallbacks": [
+        {
+            "oci-model": [
+                {"model": "oci-a", "oci_key_file": "/keys/a.pem"},
+                {"model": "oci-b", "oci_key_file": "/keys/b.pem"},
+            ]
+        }
+    ],
+}
+
+
+def test_authorizing_one_legacy_oci_fallback_target_leaves_the_other_unverified_and_settings_unchanged() -> None:
+    import json
+
+    from litellm.constants import ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY
+    from litellm.proxy.auth.auth_utils import (
+        authorize_oci_key_file_fallbacks,
+        oci_fallback_target_digest,
+        unverified_oci_key_file_fallback_policy,
+        unverified_oci_key_file_fallback_targets,
+    )
+
+    digest_a: Final = oci_fallback_target_digest({"model": "oci-a", "oci_key_file": "/keys/a.pem"})
+    digest_b: Final = oci_fallback_target_digest({"model": "oci-b", "oci_key_file": "/keys/b.pem"})
+    assert set(unverified_oci_key_file_fallback_targets(_TWO_LEGACY_OCI_TARGETS)) == {digest_a, digest_b}
+
+    authorized: Final = authorize_oci_key_file_fallbacks(json.dumps(_TWO_LEGACY_OCI_TARGETS), [digest_a])
+
+    assert authorized == {**_TWO_LEGACY_OCI_TARGETS, ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY: [digest_a]}
+    assert dict(unverified_oci_key_file_fallback_targets(authorized)) == {
+        digest_b: {"model": "oci-b", "oci_key_file": "/keys/b.pem"}
+    }
+    policy: Final = unverified_oci_key_file_fallback_policy(authorized)
+    assert policy is not None
+    assert policy.authorized_digests == frozenset({digest_a})
+    assert policy.unverified_digests == frozenset({digest_b})
+
+
+_SHARED_PATH_APPROVED: Final = {"model": "oci-approved", "oci_key_file": "/keys/shared.pem"}
+_SHARED_PATH_UNVERIFIED: Final = {"model": "oci-unverified", "oci_key_file": "/keys/shared.pem"}
+_PARAM_HOP: Final = {"model": "plain-hop", "max_tokens": 10}
+
+
+@pytest.mark.parametrize(
+    ("selected_params", "approved"),
+    [
+        pytest.param(_SHARED_PATH_APPROVED, True, id="approved_target_alone"),
+        pytest.param({**_PARAM_HOP, **_SHARED_PATH_APPROVED}, True, id="approved_target_after_a_param_hop"),
+        pytest.param(_SHARED_PATH_UNVERIFIED, False, id="unverified_target_alone"),
+        pytest.param(
+            {**_PARAM_HOP, **_SHARED_PATH_APPROVED, **_SHARED_PATH_UNVERIFIED},
+            False,
+            id="unverified_target_after_earlier_hops",
+        ),
+        pytest.param(
+            {**_PARAM_HOP, **_SHARED_PATH_UNVERIFIED, "model": "plain-backup"},
+            False,
+            id="later_hop_inheriting_the_unverified_path",
+        ),
+    ],
+)
+@pytest.mark.parametrize("stored_fallbacks_enforced", [False, True], ids=["report_mode", "enforce_mode"])
+def test_selected_fallback_is_judged_by_the_stored_target_it_ends_on(
+    selected_params: dict[str, object],
+    approved: bool,
+    stored_fallbacks_enforced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced
+    )
+    from litellm.proxy.auth.auth_utils import (
+        authorize_oci_key_file_fallbacks,
+        is_selected_oci_key_file_fallback_allowed,
+        oci_fallback_target_digest,
+        unverified_oci_key_file_fallback_policy,
+    )
+
+    stored: Final = authorize_oci_key_file_fallbacks(
+        {"fallbacks": [{"oci-model": [_PARAM_HOP, _SHARED_PATH_APPROVED, _SHARED_PATH_UNVERIFIED]}]},
+        [oci_fallback_target_digest(_SHARED_PATH_APPROVED)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        allowed: Final = is_selected_oci_key_file_fallback_allowed(
+            selected_params,
+            policy=unverified_oci_key_file_fallback_policy(stored),
+            general_settings={"allow_non_admin_oci_key_file": False},
+        )
+
+    assert allowed is (approved or not stored_fallbacks_enforced)
+    warned: Final = any("no proxy admin approval" in record.getMessage() for record in caplog.records)
+    assert warned is (not approved and not stored_fallbacks_enforced), caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mode", "enforces"),
+    [
+        pytest.param(None, False, id="unset"),
+        pytest.param("", False, id="empty"),
+        pytest.param("report", False, id="report"),
+        pytest.param(" Report ", False, id="report_any_case"),
+        pytest.param("enforce", True, id="enforce"),
+        pytest.param("enforced", True, id="unrecognized_value_enforces"),
+    ],
+)
+def test_stored_oci_key_file_fallback_mode_values(mode: str | None, enforces: bool) -> None:
+    from litellm.proxy.auth.auth_utils import stored_oci_key_file_fallback_mode_enforces
+
+    assert stored_oci_key_file_fallback_mode_enforces(mode) is enforces
+
+
+@pytest.mark.parametrize(
+    "listed_target",
+    [
+        pytest.param({"model": "oci-c", "oci_key_file": "/keys/c.pem"}, id="target_not_on_row"),
+        pytest.param({"model": "oci-a", "oci_key_file": "/keys/moved.pem"}, id="target_edited_since_listing"),
+    ],
+)
+def test_authorizing_a_digest_that_is_not_an_unverified_target_on_the_row_is_refused(
+    listed_target: dict[str, object],
+) -> None:
+    from litellm.proxy.auth.auth_utils import authorize_oci_key_file_fallbacks, oci_fallback_target_digest
+
+    with pytest.raises(ValueError, match="Not an unverified oci_key_file fallback target"):
+        authorize_oci_key_file_fallbacks(_TWO_LEGACY_OCI_TARGETS, [oci_fallback_target_digest(listed_target)])
+
+
+def test_authorizing_an_already_authorized_target_is_refused() -> None:
+    from litellm.proxy.auth.auth_utils import authorize_oci_key_file_fallbacks, oci_fallback_target_digest
+
+    digest_a: Final = oci_fallback_target_digest({"model": "oci-a", "oci_key_file": "/keys/a.pem"})
+    once: Final = authorize_oci_key_file_fallbacks(_TWO_LEGACY_OCI_TARGETS, [digest_a])
+    with pytest.raises(ValueError, match=digest_a):
+        authorize_oci_key_file_fallbacks(once, [digest_a])
 
 
 class TestIsRequestBodySafeRejectsUrlValuedFallback:

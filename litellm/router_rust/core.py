@@ -5653,6 +5653,7 @@ class _Driver:
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
         try:
+            self._enforce_selected_fallback_oci_key_file(params)
             answered: Final = await passthrough(self._request if params is None else {**self._request, **params}, name)
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
@@ -5705,6 +5706,23 @@ class _Driver:
             )
         return None
 
+    def _enforce_selected_fallback_oci_key_file(self, params: Mapping[str, object] | None) -> None:
+        if params is None or not params.get("oci_key_file"):
+            return
+        from litellm.constants import UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY
+
+        policy: Final = self._request.get(UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY)
+        if policy is None:
+            return
+        from litellm.proxy.auth.auth_utils import is_selected_oci_key_file_fallback_allowed
+
+        if not is_selected_oci_key_file_fallback_allowed(params, policy=policy):
+            raise ValueError(
+                "Selected stored fallback target sets oci_key_file without proxy admin authorization. "
+                "A proxy admin can authorize it with POST /router/settings/oci_key_file_fallbacks/authorize "
+                "or by re-saving the key or team router_settings."
+            )
+
     def _attempt_request(
         self, step: Mapping[str, object], inherited: Mapping[str, object] | None = None
     ) -> Mapping[str, object]:
@@ -5713,6 +5731,7 @@ class _Driver:
         params: Final = as_str_mapping(step.get("params"))
         if params is None:
             return request
+        self._enforce_selected_fallback_oci_key_file(params)
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}

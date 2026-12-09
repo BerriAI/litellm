@@ -127,6 +127,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_output_token_estimates_are_admin_only,
+    enforce_stored_oci_key_file_fallbacks_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
@@ -1956,6 +1957,9 @@ async def new_team(
                         },
                     )
 
+        authorized_router_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            getattr(data, "router_settings", None), user_api_key_dict
+        )
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=None,
@@ -2242,7 +2246,7 @@ async def new_team(
             complete_team_data_dict: dict[str, object] = complete_team_data.model_dump(exclude_none=True)
 
             # Serialize router_settings to JSON (matching key creation pattern)
-            router_settings_value: Final = data.router_settings
+            router_settings_value: Final = authorized_router_settings
             router_settings_json: Final = (
                 safe_dumps(router_settings_value) if router_settings_value is not None else safe_dumps({})
             )
@@ -2839,6 +2843,11 @@ async def update_team(
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
+        authorized_router_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(
+            getattr(data, "router_settings", None),
+            user_api_key_dict,
+            existing_router_settings=getattr(existing_team_row, "router_settings", None),
+        )
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=_existing_team_metadata if isinstance(_existing_team_metadata, dict) else None,
@@ -3202,7 +3211,9 @@ async def update_team(
 
         # Serialize router_settings to JSON if present (matching key update pattern)
         if "router_settings" in updated_kv and updated_kv["router_settings"] is not None:
-            updated_kv["router_settings"] = safe_dumps(updated_kv["router_settings"])
+            updated_kv["router_settings"] = safe_dumps(
+                authorized_router_settings if authorized_router_settings is not None else updated_kv["router_settings"]
+            )
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv

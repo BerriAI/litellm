@@ -61,6 +61,7 @@ from litellm.proxy._types import (
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import non_admin_oci_key_file_allowed
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY
 from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
@@ -3105,6 +3106,39 @@ class ModelManagementAuthChecks:
         )
 
     @staticmethod
+    def _model_info_health_check_oci_key_file(model_info: ModelInfo | None) -> object:
+        hc_params: Final[object] = None if model_info is None else getattr(model_info, "health_check_params", None)
+        if not isinstance(hc_params, Mapping):
+            return None
+        typed_hc_params: Final = cast(Mapping[object, object], hc_params)  # cast-ok: Mapping checked above
+        return typed_hc_params.get("oci_key_file")
+
+    @staticmethod
+    def _reject_non_admin_oci_key_file(
+        *,
+        incoming_params: Mapping[str, object] | None,
+        stored_params: GenericLiteLLMParams | None,
+        incoming_model_info: ModelInfo | None = None,
+        stored_model_info: ModelInfo | None = None,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or non_admin_oci_key_file_allowed():
+            return
+        incoming: Final = None if incoming_params is None else incoming_params.get("oci_key_file")
+        stored: Final = None if stored_params is None else _decrypted_litellm_params(stored_params).get("oci_key_file")
+        incoming_hc: Final = ModelManagementAuthChecks._model_info_health_check_oci_key_file(incoming_model_info)
+        stored_hc: Final = ModelManagementAuthChecks._model_info_health_check_oci_key_file(stored_model_info)
+        changed_param: Final = bool(incoming and incoming != stored)
+        changed_hc: Final = bool(incoming_hc and incoming_hc != stored_hc)
+        if changed_param or changed_hc:
+            raise ProxyException(
+                message="Only proxy admins can set oci_key_file on a model.",
+                type=ProxyErrorTypes.auth_error.value,
+                code=status.HTTP_403_FORBIDDEN,
+                param="oci_key_file",
+            )
+
+    @staticmethod
     async def can_user_make_model_call(
         model_params: Deployment,
         user_api_key_dict: UserAPIKeyAuth,
@@ -3197,6 +3231,21 @@ class ModelManagementAuthChecks:
                     stored_params=model_params.litellm_params if member_operation == "update" else None,
                     user_api_key_dict=user_api_key_dict,
                 )
+            )
+            ModelManagementAuthChecks._reject_non_admin_oci_key_file(
+                incoming_params=incoming_params,
+                stored_params=model_params.litellm_params if member_operation == "update" else None,
+                incoming_model_info=(
+                    model_params.model_info
+                    if member_operation == "create"
+                    else (
+                        incoming_model_params.model_info
+                        if member_operation == "update" and incoming_model_params is not None
+                        else None
+                    )
+                ),
+                stored_model_info=model_params.model_info if member_operation == "update" else None,
+                user_api_key_dict=user_api_key_dict,
             )
             return team_write
         ## Check non-team model auth

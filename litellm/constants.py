@@ -2587,6 +2587,9 @@ MESSAGE_THREAD_MAX_TRACKED_OWNERS: Final = 20_000
 # Shared read-only empty mapping, for defaulting optional Mapping parameters without
 # constructing a fresh mutable dict at each call site.
 EMPTY_MAPPING: Final[MappingProxyType[str, Never]] = MappingProxyType({})
+ADMIN_AUTHORIZED_OCI_KEY_FILE_FALLBACKS_KEY: Final = "_admin_authorized_oci_key_file_fallbacks"
+UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: Final = "_unverified_oci_key_file_fallback_policy"
+STORED_OCI_KEY_FILE_FALLBACK_MODE_ENV: Final = "LITELLM_STORED_OCI_KEY_FILE_FALLBACK_MODE"
 
 # API endpoint for breached password k-anonymity search
 HIBP_RANGE_API_BASE: Final = "https://api.pwnedpasswords.com/range"

@@ -121,6 +121,8 @@ POST /team/permissions_bulk_update
 POST /team/{team_id}/disable_logging
 POST /user/bulk_update
 POST /user/password/change
+GET /router/settings/oci_key_file_fallbacks/unverified # Upgrade review listing of stored key and team fallback targets, not declarative state
+POST /router/settings/oci_key_file_fallbacks/authorize # One-shot approval of reviewed stored fallback targets; approved rows are kept by later saves
 
 # Alternate method or path for functionality the provider already manages elsewhere
 GET /credentials/by_model/{model_id}

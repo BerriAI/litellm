@@ -166,6 +166,9 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
+    is_selected_oci_key_file_fallback_allowed,
+    unverified_oci_key_file_fallback_policy,
+    without_stored_oci_key_file,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -1418,6 +1421,7 @@ def _local_rate_limit_fallback_target(
     original_model: str,
     user_api_key_dict: UserAPIKeyAuth,
     group_alias: object,
+    router_settings: Mapping[str, object] | None = None,
 ) -> tuple[str, str, Mapping[str, object]] | None:
     model: Final = fallback_target_name(target)
     if model is None or model == original_model:
@@ -1428,9 +1432,13 @@ def _local_rate_limit_fallback_target(
     if served_model == original_model:
         return None
     overrides: Final = _REQUEST_FIELDS.validate_python(target)
+    if not is_selected_oci_key_file_fallback_allowed(
+        overrides, policy=unverified_oci_key_file_fallback_policy(router_settings), general_settings=general_settings
+    ):
+        return None
     try:
         is_request_body_safe(
-            request_body=overrides,
+            request_body=without_stored_oci_key_file(overrides),
             general_settings=general_settings,
             llm_router=llm_router,
             model=served_model,
@@ -3988,6 +3996,7 @@ class ProxyBaseLLMRequestProcessing:
                             original_model=original_model,
                             user_api_key_dict=user_api_key_dict,
                             group_alias=group_alias,
+                            router_settings=router_settings,
                         )
                     ) is None:
                         continue

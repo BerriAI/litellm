@@ -6386,3 +6386,67 @@ async def test_unsaved_chatgpt_account_probe_requires_proxy_admin(
                 await call
             assert error.value.code == "403"
             assert len(upstream.calls) == 0
+
+
+_OCI_TEAM_ID: Final = "team-probing-oci"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "refused"),
+    [
+        ({"oci_key_file": "/keys/team.pem"}, {}, True),
+        ({}, {"health_check_params": {"oci_key_file": "/keys/team.pem"}}, True),
+        ({}, {"health_check_params": {"max_tokens": 1}}, False),
+        ({}, {}, False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+async def test_team_admin_unsaved_probe_cannot_set_an_oci_key_file(
+    litellm_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+    refused: bool,
+    allow_non_admin_oci_key_file: bool,
+) -> None:
+    from litellm.proxy._types import LiteLLM_TeamTable
+
+    team: Final = LiteLLM_TeamTable(
+        team_id=_OCI_TEAM_ID, members_with_roles=[{"user_id": "team-admin-user", "role": "admin"}]
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=team.model_dump))
+    ahealth_check: Final = AsyncMock(return_value={"status": "healthy"})
+    probe: Final = health_test_model_connection(
+        request=MagicMock(),
+        mode="chat",
+        litellm_params={"model": "oci/meta.llama-3.3-70b-instruct", **litellm_params},
+        model_info={**model_info, "team_id": _OCI_TEAM_ID},
+        user_api_key_dict=UserAPIKeyAuth(
+            token="requester-token",
+            user_id="team-admin-user",
+            team_id=_OCI_TEAM_ID,
+            user_role=LitellmUserRoles.INTERNAL_USER,
+        ),
+    )
+    with (
+        patch.multiple(  # test-quality-ok: proxy module globals, no injection seam
+            "litellm.proxy.proxy_server",
+            prisma_client=prisma_client,
+            llm_router=None,
+            premium_user=True,
+            general_settings={"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file},
+        ),
+        patch(  # test-quality-ok: the probe handed to the health check is the boundary
+            "litellm.proxy.health_endpoints._health_endpoints.litellm.ahealth_check", ahealth_check
+        ),
+    ):
+        if refused and not allow_non_admin_oci_key_file:
+            with pytest.raises(ProxyException) as denied:
+                await probe
+            assert (denied.value.code, denied.value.param) == ("403", "oci_key_file")
+            ahealth_check.assert_not_awaited()
+            return
+        response: Final = await probe
+
+    assert response["status"] == "success"
+    ahealth_check.assert_awaited_once()

@@ -14,7 +14,7 @@ from fastapi import HTTPException, status
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 import litellm
-from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY, UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline, unverified_oci_key_file_fallback_policy
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -936,7 +936,11 @@ def _with_team_deployment_attribution(
 
 
 def per_request_router_settings(router_settings: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: router_settings[key] for key in _PER_REQUEST_ROUTER_SETTINGS if router_settings.get(key) is not None}
+    policy: Final = unverified_oci_key_file_fallback_policy(router_settings)
+    return {
+        **{key: router_settings[key] for key in _PER_REQUEST_ROUTER_SETTINGS if router_settings.get(key) is not None},
+        **({UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY: policy} if policy is not None else {}),
+    }
 
 
 def router_settings_override_updates(data: Mapping[str, object]) -> Mapping[str, object]:
@@ -960,7 +964,8 @@ def router_settings_override_updates(data: Mapping[str, object]) -> Mapping[str,
         {
             key: value
             for key, value in per_request_router_settings(router_settings_override or {}).items()
-            if key not in data and (user_config is None or key not in user_config)
+            if key == UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY
+            or (key not in data and (user_config is None or key not in user_config))
         }
     )
     return router_settings_from_override
@@ -970,6 +975,7 @@ def _merge_router_settings_override(
     data: dict[str, object],  # mutable-ok: route_request mutates the shared request body in place
 ) -> frozenset[str]:
     data.pop("enable_tag_filtering", None)
+    data.pop(UNVERIFIED_OCI_KEY_FILE_FALLBACK_POLICY_KEY, None)
     updates: Final = router_settings_override_updates(data)
     data.pop("router_settings_override", None)
     if "user_config" in data and data["user_config"] is None:
