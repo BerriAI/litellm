@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
@@ -30,6 +32,8 @@ from litellm.constants import (
     MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB,
     REDACTED_BY_LITELM_STRING,
     ROUTE_CALL_TYPE_METADATA_KEY,
+    SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
 )
 from litellm.constants import (
     MAX_STRING_LENGTH_PROMPT_IN_DB as DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB,
@@ -420,6 +424,72 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
 JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX: Final = "_guardrail_cost"
 
 
+_FALLBACK_SPEND_LOG_ID_KEY: Final[bytes] = os.urandom(32)
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
+
+
+def _proxy_master_key() -> str | None:
+    from litellm.proxy import proxy_server
+
+    key: Final = proxy_server.master_key
+    return key if isinstance(key, str) and key else None
+
+
+def _spend_log_id_hmac_key() -> bytes:
+    shared_secret: Final = (
+        os.environ.get("LITELLM_SALT_KEY") or os.environ.get("LITELLM_MASTER_KEY") or _proxy_master_key()
+    )
+    if shared_secret:
+        return hashlib.sha256(f"litellm-spend-log-id:{shared_secret}".encode()).digest()
+    return _FALLBACK_SPEND_LOG_ID_KEY
+
+
+def _spend_log_id_tag(nonce: str) -> str:
+    return hmac.new(_spend_log_id_hmac_key(), nonce.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def make_server_spend_log_request_id() -> str:
+    nonce: Final = os.urandom(16).hex()
+    tag: Final = _spend_log_id_tag(nonce)
+    return f"{nonce[:8]}-{nonce[8:12]}-{nonce[12:16]}-{nonce[16:20]}-{nonce[20:32]}-{tag}"
+
+
+def is_server_spend_log_request_id(request_id: object) -> bool:
+    if not isinstance(request_id, str) or len(request_id) != 53:
+        return False
+    parts: Final = request_id.split("-")
+    if len(parts) != 6 or [len(part) for part in parts] != [8, 4, 4, 4, 12, 16]:
+        return False
+    nonce: Final = "".join(parts[:5])
+    tag: Final = parts[5]
+    if not all(ch in _HEX_CHARS for ch in f"{nonce}{tag}"):
+        return False
+    return hmac.compare_digest(tag, _spend_log_id_tag(nonce))
+
+
+def _metadata_string_from_sources(
+    kwargs: Mapping[str, object], metadata: Mapping[str, object], field: str
+) -> str | None:
+    candidate: Final = metadata.get(field)
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if params is None:
+        return None
+    for key in ("litellm_metadata", "metadata"):
+        nested = as_str_mapping(params.get(key))
+        if nested is not None:
+            nested_candidate = nested.get(field)
+            if isinstance(nested_candidate, str) and nested_candidate:
+                return nested_candidate
+    return None
+
+
+def _server_spend_log_request_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
+    candidate: Final = _metadata_string_from_sources(kwargs, metadata, SPEND_LOG_REQUEST_ID_METADATA_KEY)
+    return candidate if is_server_spend_log_request_id(candidate) else None
+
+
 def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], kwargs: Mapping[str, object]) -> str:
     if call_type == CallTypes.aretrieve_batch.value:
         return BATCH_COST_REQUEST_ID_SUFFIX
@@ -436,11 +506,35 @@ def get_spend_logs_id(
     kwargs: Mapping[str, object],
     metadata: Mapping[str, object] = EMPTY_MAPPING,
 ) -> str | None:
-    standard_logging_payload = kwargs.get("standard_logging_object")
+    standard_logging_payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+    standard_logging_id: Final = standard_logging_payload.get("id") if standard_logging_payload is not None else None
+    call_id: Final = kwargs.get("litellm_call_id")
+    raw_server_request_id: Final = _server_spend_log_request_id(kwargs, metadata)
+    client_call_id: Final = _metadata_string_from_sources(kwargs, metadata, SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY)
+    parent_id: Final = kwargs.get("parent_request_id") or metadata.get("parent_request_id")
+    attempt_suffix: Final = (
+        call_id[len(parent_id) :]
+        if isinstance(call_id, str) and isinstance(parent_id, str) and parent_id and call_id.startswith(parent_id)
+        else ""
+    )
+    matches_client_call: Final = (
+        client_call_id is None
+        or call_id == client_call_id
+        or (isinstance(parent_id, str) and parent_id == client_call_id and bool(attempt_suffix))
+    )
+    server_request_id: Final = (
+        f"{raw_server_request_id}{attempt_suffix}"
+        if raw_server_request_id is not None and matches_client_call
+        else None
+    )
+    fallback_call_id: Final = server_request_id if server_request_id is not None else call_id
+    non_client_logging_id: Final = (
+        None if server_request_id is not None and standard_logging_id == call_id else standard_logging_id
+    )
     candidate_ids: Final = (
         response_obj.get("id"),
-        standard_logging_payload.get("id") if isinstance(standard_logging_payload, dict) else None,
-        kwargs.get("litellm_call_id"),
+        non_client_logging_id,
+        fallback_call_id,
     )
     resolved_id: Final = next(
         (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
@@ -451,9 +545,12 @@ def get_spend_logs_id(
     charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
     if charged_video is not None:
         return f"{charged_video}{VIDEO_COST_REQUEST_ID_SUFFIX}"
-    call_id: Final = kwargs.get("litellm_call_id")
-    if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
-        return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
+    if (
+        pays_only_its_guardrail(call_type, kwargs, response_cost)
+        and isinstance(fallback_call_id, str)
+        and fallback_call_id
+    ):
+        return f"{fallback_call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
     return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
 
 

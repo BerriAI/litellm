@@ -6097,6 +6097,361 @@ def test_get_spend_logs_id_stays_unique_when_the_response_is_a_redaction_placeho
     assert second != CONSTANT_ID_FROM_HASHED_PLACEHOLDER
 
 
+def test_get_spend_logs_id_stays_unique_when_client_reuses_x_litellm_call_id() -> None:
+    """Two embeddings calls sharing a client-supplied x-litellm-call-id must produce distinct SpendLogs request_ids."""
+    from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+    shared_call_id = "client-reused-id"
+    server_id_1 = make_server_spend_log_request_id()
+    server_id_2 = make_server_spend_log_request_id()
+    first_kwargs = {
+        "litellm_call_id": shared_call_id,
+        "standard_logging_object": {"id": shared_call_id},
+        "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_1}},
+    }
+    second_kwargs = {
+        "litellm_call_id": shared_call_id,
+        "standard_logging_object": {"id": shared_call_id},
+        "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_2}},
+    }
+
+    first_id = get_spend_logs_id("aembedding", {}, first_kwargs)
+    second_id = get_spend_logs_id("aembedding", {}, second_kwargs)
+
+    assert first_id == server_id_1
+    assert second_id == server_id_2
+    assert first_id != second_id
+
+
+def test_get_spend_logs_id_preserves_attempt_suffix_for_billed_retries_with_client_call_id() -> None:
+    """Billed retry attempts keep distinct SpendLogs request_ids from the parent request and each other."""
+    from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+    shared_call_id = "client-reused-id"
+    server_id = make_server_spend_log_request_id()
+    parent_kwargs = {
+        "litellm_call_id": shared_call_id,
+        "standard_logging_object": {"id": shared_call_id},
+        "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id}},
+    }
+    attempt_1_kwargs = {
+        "litellm_call_id": f"{shared_call_id}-attempt-1",
+        "parent_request_id": shared_call_id,
+        "standard_logging_object": {"id": f"{shared_call_id}-attempt-1"},
+        "litellm_params": {
+            "metadata": {
+                SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id,
+                "parent_request_id": shared_call_id,
+            }
+        },
+    }
+    attempt_2_kwargs = {
+        "litellm_call_id": f"{shared_call_id}-attempt-2",
+        "parent_request_id": shared_call_id,
+        "standard_logging_object": {"id": f"{shared_call_id}-attempt-2"},
+        "litellm_params": {
+            "metadata": {
+                SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id,
+                "parent_request_id": shared_call_id,
+            }
+        },
+    }
+
+    parent_id = get_spend_logs_id("aembedding", {}, parent_kwargs)
+    attempt_1_id = get_spend_logs_id("aembedding", {}, attempt_1_kwargs)
+    attempt_2_id = get_spend_logs_id("aembedding", {}, attempt_2_kwargs)
+
+    assert parent_id == server_id
+    assert attempt_1_id == f"{server_id}-attempt-1"
+    assert attempt_2_id == f"{server_id}-attempt-2"
+
+
+def test_get_spend_logs_id_preserves_upstream_response_id_with_client_call_id() -> None:
+    """When upstream returns a response id, SpendLogs still uses it even if x-litellm-call-id was client-supplied."""
+    from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+    kwargs = {
+        "litellm_call_id": "client-reused-id",
+        "standard_logging_object": {"id": "chatcmpl-upstream-1"},
+        "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: make_server_spend_log_request_id()}},
+    }
+
+    assert get_spend_logs_id("acompletion", {"id": "chatcmpl-upstream-1"}, kwargs) == "chatcmpl-upstream-1"
+    assert get_spend_logs_id("acompletion", {}, kwargs) == "chatcmpl-upstream-1"
+
+
+def test_get_spend_logs_id_keeps_server_generated_call_id_when_no_client_header() -> None:
+    """Without a client-supplied x-litellm-call-id, SpendLogs request_id continues to use litellm_call_id."""
+    kwargs = {"litellm_call_id": "server-call-id-1", "standard_logging_object": {"id": "server-call-id-1"}}
+    assert get_spend_logs_id("aembedding", {}, kwargs) == "server-call-id-1"
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_stamps_unique_spend_log_id_and_strips_spoofed_value() -> None:
+    """Running request setup twice with the same x-litellm-call-id strips spoofed ids and stamps distinct UUIDs."""
+    from starlette.requests import Request
+    from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
+
+    shared_call_id = "client-reused-id"
+    spoofed_id = "spoofed-spend-log-id"
+    request_scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/embeddings",
+        "headers": [(b"x-litellm-call-id", shared_call_id.encode())],
+        "query_string": b"",
+    }
+    first_data: dict[str, object] = {
+        "model": "text-embedding-3-small",
+        "metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: spoofed_id},
+    }
+    second_data: dict[str, object] = {
+        "model": "text-embedding-3-small",
+        "metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: spoofed_id},
+    }
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    auth = UserAPIKeyAuth(api_key="test-fake-key", user_id="user-1")
+    proxy_config = ProxyConfig()
+
+    first_out = await add_litellm_data_to_request(
+        data=first_data,
+        request=Request(request_scope),
+        user_api_key_dict=auth,
+        proxy_config=proxy_config,
+    )
+    second_out = await add_litellm_data_to_request(
+        data=second_data,
+        request=Request(request_scope),
+        user_api_key_dict=auth,
+        proxy_config=proxy_config,
+    )
+
+    first_id = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": shared_call_id,
+            "standard_logging_object": {"id": shared_call_id},
+            "litellm_params": {"metadata": first_out["metadata"]},
+        },
+    )
+    second_id = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": shared_call_id,
+            "standard_logging_object": {"id": shared_call_id},
+            "litellm_params": {"metadata": second_out["metadata"]},
+        },
+    )
+
+    assert first_id is not None and second_id is not None
+    assert first_id != spoofed_id and second_id != spoofed_id
+    assert first_id != shared_call_id and second_id != shared_call_id
+    assert first_id != second_id
+
+
+def test_get_spend_logs_id_preserves_distinct_ids_for_child_embedding_calls_inheriting_parent_metadata() -> None:
+    """Child calls (such as semantic cache lookup/store embeddings) keep their own call ids instead of colliding on the parent's UUID."""
+    from litellm.constants import SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY, SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+    inherited_metadata: Final = {
+        SPEND_LOG_REQUEST_ID_METADATA_KEY: make_server_spend_log_request_id(),
+        SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY: "client-shared-id",
+    }
+    lookup_id: Final = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": "embed-lookup-uuid",
+            "standard_logging_object": {"id": "embed-lookup-uuid"},
+            "litellm_params": {"metadata": inherited_metadata},
+        },
+    )
+    store_id: Final = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": "embed-store-uuid",
+            "standard_logging_object": {"id": "embed-store-uuid"},
+            "litellm_params": {"metadata": inherited_metadata},
+        },
+    )
+
+    assert lookup_id == "embed-lookup-uuid"
+    assert store_id == "embed-store-uuid"
+
+
+def test_failure_spend_request_carries_server_spend_id_for_messages_route_and_rejects_caller_forged_id() -> None:
+    """/v1/messages failures carry the server-stamped UUID from litellm_metadata, while caller-forged IDs on any metadata path are rejected."""
+    from litellm.constants import SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY, SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+    from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
+    err: Final = ValueError("upstream failed")
+    shared_call_id: Final = "client-shared-msg-id"
+    server_id_1: Final = make_server_spend_log_request_id()
+    server_id_2: Final = make_server_spend_log_request_id()
+
+    req_1: Final = _failure_spend_request(
+        {
+            "model": "claude-3-5-sonnet",
+            "litellm_call_id": shared_call_id,
+            "litellm_metadata": {
+                SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_1,
+                SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY: shared_call_id,
+            },
+        },
+        _failure_metadata(auth, err, None),
+        "/v1/messages",
+    )
+    req_2: Final = _failure_spend_request(
+        {
+            "model": "claude-3-5-sonnet",
+            "litellm_call_id": shared_call_id,
+            "litellm_metadata": {
+                SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_2,
+                SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY: shared_call_id,
+            },
+        },
+        _failure_metadata(auth, err, None),
+        "/v1/messages",
+    )
+    assert get_spend_logs_id("anthropic_messages", {}, req_1) == server_id_1
+    assert get_spend_logs_id("anthropic_messages", {}, req_2) == server_id_2
+    assert (
+        get_spend_logs_id(
+            "anthropic_messages",
+            {},
+            {**req_1, "litellm_call_id": f"{shared_call_id}-attempt-1", "parent_request_id": shared_call_id},
+        )
+        == f"{server_id_1}-attempt-1"
+    )
+
+    forged: Final = _failure_spend_request(
+        {
+            "model": "claude-3-5-sonnet",
+            "litellm_call_id": "legit-call-id",
+            "metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: "victim-pk"},
+            "litellm_metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: "victim-pk"},
+            "litellm_params": {"litellm_metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: "victim-pk"}},
+        },
+        _failure_metadata(auth, err, None),
+        "/v1/messages",
+    )
+    assert get_spend_logs_id("anthropic_messages", {}, forged) == "legit-call-id"
+
+
+@pytest.mark.parametrize(
+    "malformed_id",
+    [
+        "01234567-89ab-cdef-0123-456789abcdef-é123456789abcdef",
+        "01234567-89ab-cdef-0123-456789abcdef-zzzz456789abcdef",
+        "01234567-89ab-cdéf-0123-456789abcdef-0123456789abcdef",
+    ],
+)
+def test_get_spend_logs_id_rejects_non_hex_or_non_ascii_server_id_without_raising(malformed_id: str) -> None:
+    """Malformed shaped metadata ids with non-ASCII or non-hex chars must return False instead of TypeError."""
+    from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import is_server_spend_log_request_id
+
+    assert is_server_spend_log_request_id(malformed_id) is False
+    assert (
+        get_spend_logs_id(
+            "anthropic_messages",
+            {},
+            {
+                "litellm_call_id": "legit-call-id",
+                "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: malformed_id}},
+            },
+        )
+        == "legit-call-id"
+    )
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_uses_first_duplicate_call_id_header() -> None:
+    """When two x-litellm-call-id headers arrive, spend-log id stamping matches request.headers.get (first value)."""
+    from starlette.requests import Request
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    auth: Final = UserAPIKeyAuth(api_key="test-fake-key", user_id="user-1")
+    proxy_config: Final = ProxyConfig()
+    req_1: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/embeddings",
+            "headers": [(b"x-litellm-call-id", b"trace-42"), (b"x-litellm-call-id", b"hop-1")],
+            "query_string": b"",
+        }
+    )
+    req_2: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/embeddings",
+            "headers": [(b"x-litellm-call-id", b"trace-42"), (b"x-litellm-call-id", b"hop-2")],
+            "query_string": b"",
+        }
+    )
+    out_1: Final = await add_litellm_data_to_request(
+        data={"model": "text-embedding-3-small"},
+        request=req_1,
+        user_api_key_dict=auth,
+        proxy_config=proxy_config,
+    )
+    out_2: Final = await add_litellm_data_to_request(
+        data={"model": "text-embedding-3-small"},
+        request=req_2,
+        user_api_key_dict=auth,
+        proxy_config=proxy_config,
+    )
+    id_1: Final = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": "trace-42",
+            "standard_logging_object": {"id": "trace-42"},
+            "litellm_params": {"metadata": out_1["metadata"]},
+        },
+    )
+    id_2: Final = get_spend_logs_id(
+        "aembedding",
+        {},
+        {
+            "litellm_call_id": "trace-42",
+            "standard_logging_object": {"id": "trace-42"},
+            "litellm_params": {"metadata": out_2["metadata"]},
+        },
+    )
+
+    assert id_1 is not None and id_1 != "trace-42"
+    assert id_2 is not None and id_2 != "trace-42"
+    assert id_1 != id_2
+
+
+def test_spend_log_id_hmac_uses_config_loaded_proxy_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When env secrets are unset, spend-log id signing and verification share proxy_server.master_key."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking import spend_tracking_utils
+
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", "config-loaded-test-master-key")
+    monkeypatch.setattr(spend_tracking_utils, "_FALLBACK_SPEND_LOG_ID_KEY", b"a" * 32)
+    signed_id: Final = spend_tracking_utils.make_server_spend_log_request_id()
+
+    monkeypatch.setattr(spend_tracking_utils, "_FALLBACK_SPEND_LOG_ID_KEY", b"b" * 32)
+    assert spend_tracking_utils.is_server_spend_log_request_id(signed_id) is True
+
+
 @pytest.mark.parametrize("call_type", ["aretrieve_batch", "acreate_file"])
 def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call_type):
     """A batch or file response that survives redaction carries its own id, so the row

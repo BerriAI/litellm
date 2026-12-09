@@ -52,6 +52,8 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
@@ -2541,6 +2543,8 @@ class LiteLLMProxyRequestSetup:
             "user_api_key_app_alias",
             "user_api_key_app_group_id",
             "agent_actor_chain",
+            SPEND_LOG_REQUEST_ID_METADATA_KEY,
+            SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY,
         )
         if any(key in data[_metadata_variable_name] for key in protected_keys):
             incoming_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[_metadata_variable_name])
@@ -3187,6 +3191,14 @@ async def add_litellm_data_to_request(
         tag for tag in _metadata_string_tags(_normalized_metadata_by_field.values()) if not is_system_tag(tag)
     )
     # Strip spoofable auth metadata from user-supplied metadata dict
+    _spend_log_id_keys: Final = (SPEND_LOG_REQUEST_ID_METADATA_KEY, SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY)
+    for _meta_field in ("metadata", "litellm_metadata"):
+        _candidate_meta = data.get(_meta_field)
+        if isinstance(_candidate_meta, dict) and any(k in _candidate_meta for k in _spend_log_id_keys):
+            _validated_meta = TypeAdapter(Mapping[str, object]).validate_python(_candidate_meta)
+            data[_meta_field] = {  # rebind-ok: data is an out-param
+                k: v for k, v in _validated_meta.items() if k not in _spend_log_id_keys
+            }
     _user_metadata = data.get("metadata")
     if isinstance(_user_metadata, dict):
         for _mk in list(_user_metadata.keys()):
@@ -3469,6 +3481,16 @@ async def add_litellm_data_to_request(
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
+    _client_call_id: Final = request.headers.get("x-litellm-call-id") if "x-litellm-call-id" in _headers else None
+    if isinstance(_client_call_id, str) and _client_call_id:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
+
+        data[_metadata_variable_name][SPEND_LOG_REQUEST_ID_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            make_server_spend_log_request_id()
+        )
+        data[_metadata_variable_name][SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            _client_call_id
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
