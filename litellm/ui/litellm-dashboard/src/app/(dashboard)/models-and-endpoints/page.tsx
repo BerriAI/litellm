@@ -3,13 +3,12 @@
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 
-import { useMemo, useState } from "react";
-import { Network, RefreshCw } from "lucide-react";
+import { useMemo } from "react";
+import { ChevronDown, Plus } from "lucide-react";
 import { parseAsString, useQueryStates } from "nuqs";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
-import { displayTime } from "@/i18n/displayDate";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
@@ -33,6 +32,13 @@ import AccessGroupBudgetsPanel from "@/app/(dashboard)/models-and-endpoints/pane
 import PriceDataPanel from "@/app/(dashboard)/models-and-endpoints/panels/PriceDataPanel";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 const MODEL_TAB_SLUGS = [
   "add",
@@ -51,6 +57,8 @@ type ModelTabSlug = (typeof MODEL_TAB_SLUGS)[number];
 const BASE_TAB_KEY = "all-models";
 
 const TAB_KEYS = [BASE_TAB_KEY, ...MODEL_TAB_SLUGS] as const;
+
+const SETTINGS_SLUGS: readonly string[] = ["retry-settings", "model-group-alias", "access-group-budgets", "price-data"];
 
 const PREFILL_URL_PARAMS = { provider: parseAsString, litellm_model: parseAsString };
 
@@ -94,7 +102,7 @@ const renderPanel = (key: string) => {
 };
 
 export default function ModelsAndEndpointsPage() {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { accessToken, userRole, userId: userID, premiumUser, isViewOnly } = useAuthorized();
   const { data: teams } = useTeams();
   const { data: uiSettings } = useUISettings();
@@ -104,7 +112,6 @@ export default function ModelsAndEndpointsPage() {
 
   const [requestedTab, setRequestedTab] = useUrlTab(TAB_KEYS, BASE_TAB_KEY);
   const [, setPrefillParams] = useQueryStates(PREFILL_URL_PARAMS);
-  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
 
   const isInternalUser = userRole && internalUserRoles.includes(userRole);
   const canCreate = canCreateModels(
@@ -142,6 +149,9 @@ export default function ModelsAndEndpointsPage() {
 
   const visibleKeys: readonly string[] = visibleSlugs.map((slug) => slug || BASE_TAB_KEY);
   const activeKey = visibleKeys.includes(requestedTab) ? requestedTab : BASE_TAB_KEY;
+  const primarySlugs = visibleSlugs.filter((slug) => slug !== "add" && !SETTINGS_SLUGS.includes(slug));
+  const settingsSlugs = visibleSlugs.filter((slug) => SETTINGS_SLUGS.includes(slug));
+  const activeSetting = settingsSlugs.find((slug) => slug === activeKey);
 
   const handleTabChange = (key: string) => {
     const next = TAB_KEYS.find((tabKey) => tabKey === key);
@@ -151,6 +161,8 @@ export default function ModelsAndEndpointsPage() {
     setRequestedTab(next);
     void setPrefillParams({ provider: null, litellm_model: null });
   };
+
+  const handleAddModel = () => handleTabChange("add");
 
   const allModelsLabel = isAdmin
     ? t("modelsAndEndpoints.page.tabs.deployedModels")
@@ -165,11 +177,6 @@ export default function ModelsAndEndpointsPage() {
       );
     }
     return t(TAB_LABELS[slug]);
-  };
-
-  const handleRefreshClick = () => {
-    setLastRefreshed(new Date());
-    queryClient.invalidateQueries({ queryKey: ["models", "list"] });
   };
 
   const invalidateModels = () => queryClient.invalidateQueries({ queryKey: ["models", "list"] });
@@ -193,11 +200,17 @@ export default function ModelsAndEndpointsPage() {
 
   return (
     <PageContent>
-      <PageHeader>
-        <PageHeaderTitle>
-          <Network />
-          {t("modelsAndEndpoints.page.title")}
-        </PageHeaderTitle>
+      <PageHeader
+        aside={
+          !modelId && canCreate ? (
+            <Button onClick={handleAddModel} aria-pressed={activeKey === "add"}>
+              <Plus />
+              {t("modelsAndEndpoints.page.tabs.add")}
+            </Button>
+          ) : undefined
+        }
+      >
+        <PageHeaderTitle>{t("modelsAndEndpoints.page.title")}</PageHeaderTitle>
         <PageHeaderDescription>
           {t(isAdmin ? "modelsAndEndpoints.page.adminDescription" : "modelsAndEndpoints.page.userDescription")}
         </PageHeaderDescription>
@@ -216,10 +229,10 @@ export default function ModelsAndEndpointsPage() {
         />
       ) : (
         <Tabs value={activeKey} onValueChange={handleTabChange} className="gap-6">
-          <div className="flex min-w-0 flex-nowrap items-center gap-3 border-b">
-            <div className="no-scrollbar scroll-fade-e -mb-1.5 min-w-0 flex-1 overflow-x-auto pb-1.5">
-              <TabsList variant="line" className="w-max justify-start">
-                {visibleSlugs.map((slug) => {
+          <div className="flex min-w-0 items-center gap-3 border-b">
+            <div className="min-w-0 flex-1 overflow-x-auto pb-1">
+              <TabsList variant="line" className="w-max justify-start gap-4">
+                {primarySlugs.map((slug) => {
                   const key = slug || BASE_TAB_KEY;
                   return (
                     <TabsTrigger key={key} value={key} className="flex-none">
@@ -229,26 +242,30 @@ export default function ModelsAndEndpointsPage() {
                 })}
               </TabsList>
             </div>
-            <div className="flex shrink-0 items-center gap-2 pb-1">
-              {lastRefreshed && (
-                <span className="text-xs text-muted-foreground">
-                  {t("modelsAndEndpoints.page.lastRefreshed", { time: displayTime(lastRefreshed, i18n.language) })}
-                </span>
-              )}
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={handleRefreshClick}
-                aria-label={t("modelsAndEndpoints.page.refreshModels")}
-              >
-                <RefreshCw />
-              </Button>
-            </div>
+            {settingsSlugs.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger render={<Button variant={activeSetting ? "secondary" : "ghost"} size="sm" />}>
+                  <span className="max-w-48 truncate">
+                    {activeSetting ? tabLabel(activeSetting) : t("shell.nav.items.settings")}
+                  </span>
+                  <ChevronDown />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-72">
+                  <DropdownMenuRadioGroup value={activeKey} onValueChange={handleTabChange}>
+                    {settingsSlugs.map((slug) => (
+                      <DropdownMenuRadioItem key={slug} value={slug}>
+                        {tabLabel(slug)}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
           {visibleSlugs.map((slug) => {
             const key = slug || BASE_TAB_KEY;
             return (
-              <TabsContent key={key} value={key}>
+              <TabsContent key={key} value={key} aria-label={slug ? t(TAB_LABELS[slug]) : allModelsLabel}>
                 {renderPanel(key)}
               </TabsContent>
             );

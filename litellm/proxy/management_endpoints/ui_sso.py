@@ -126,7 +126,7 @@ from litellm.proxy.management_endpoints.sso import CustomMicrosoftSSO, LiteLLMGo
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap,
 )
-from litellm.proxy.management_endpoints.sso.saml_sso import SAMLAuthHandler
+from litellm.proxy.management_endpoints.sso.saml_sso import SAML_DEBUG_RELAY_STATE, SAMLAuthHandler, SAMLDebugIdentity
 from litellm.proxy.management_endpoints.sso_helper_utils import (
     CLI_SSO_SESSIONS_TARGET,
     SSO_SESSIONS_TARGET,
@@ -368,7 +368,7 @@ def _cli_sso_verification_uri_complete_enabled() -> bool:
 
 
 def _dashboard_saml_relay_state(return_to: str | None) -> str | None:
-    if return_to is None or return_to.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"):
+    if return_to in (None, SAML_DEBUG_RELAY_STATE) or return_to.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"):
         return None
     return return_to
 
@@ -2565,15 +2565,18 @@ async def saml_callback(request: Request):
 
     post_data: Final = await SAMLAuthHandler.read_acs_post_data(request)
     cli_relay_state: Final = post_data.get("RelayState")
+    is_debug: Final = cli_relay_state == SAML_DEBUG_RELAY_STATE
+    if is_debug:
+        _raise_if_sso_debug_disabled()
     is_cli_login: Final = isinstance(cli_relay_state, str) and cli_relay_state.startswith(
         f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"
     )
     if is_admin_ui_disabled() and not is_cli_login:
         return admin_ui_disabled()
 
-    if prisma_client is None:
+    if not is_debug and prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
-    if master_key is None:
+    if not is_debug and master_key is None:
         raise ProxyException(
             message="Master Key not set for Proxy. Set `LITELLM_MASTER_KEY` in .env or general_settings:master_key in config.yaml.",
             type=ProxyErrorTypes.auth_error,
@@ -2584,10 +2587,14 @@ async def saml_callback(request: Request):
     if "SAMLResponse" not in post_data:
         raise HTTPException(status_code=400, detail="Missing SAMLResponse in callback request.")
 
-    user, retained = await SAMLAuthHandler.handle_acs(
+    identity: Final = await SAMLAuthHandler.handle_acs(
         request=request, cache=saml_sso_cache, post_data=post_data, require_sp_initiated=is_cli_login
     )
 
+    if isinstance(identity, SAMLDebugIdentity):
+        return _render_sso_debug(identity.parsed, identity.attributes, None, saml=True)
+
+    user, retained = identity
     if is_cli_login and isinstance(cli_relay_state, str):
         cli_state_parts: Final = cli_relay_state.split(":", 2)
         return await cli_sso_callback(
@@ -5363,7 +5370,7 @@ async def debug_sso_login(request: Request):
     """
     _raise_if_sso_debug_disabled()
 
-    from litellm.proxy.proxy_server import premium_user
+    from litellm.proxy.proxy_server import premium_user, saml_sso_cache
 
     microsoft_client_id: Final = os.getenv("MICROSOFT_CLIENT_ID", None)
     google_client_id: Final = os.getenv("GOOGLE_CLIENT_ID", None)
@@ -5402,6 +5409,11 @@ async def debug_sso_login(request: Request):
             request=request,
         )
 
+    if SAMLAuthHandler.is_saml_configured():
+        if is_admin_ui_disabled():
+            return admin_ui_disabled()
+        return await SAMLAuthHandler.build_login_redirect(request, saml_sso_cache, relay_state=SAML_DEBUG_RELAY_STATE)
+
 
 @router.get("/sso/debug/callback", tags=["experimental"], include_in_schema=False)
 async def debug_sso_callback(request: Request):
@@ -5409,10 +5421,6 @@ async def debug_sso_callback(request: Request):
     Returns the OpenID object returned by the SSO provider
     """
     _raise_if_sso_debug_disabled()
-
-    import json
-
-    from fastapi.responses import HTMLResponse
 
     from litellm.proxy._types import LiteLLM_JWTAuth
     from litellm.proxy.proxy_server import (
@@ -5459,11 +5467,7 @@ async def debug_sso_callback(request: Request):
             status_code=400,
         )
 
-    # Convert the OpenID object to a dictionary
-    if hasattr(result, "__dict__"):
-        result_dict = result.__dict__
-    else:
-        result_dict = dict(result)
+    result_dict: Final = as_str_mapping(vars(result) if hasattr(result, "__dict__") else result) or {}
 
     # Filter out any None values and convert to JSON serializable format
     filtered_result: Final = {}
@@ -5478,16 +5482,26 @@ async def debug_sso_callback(request: Request):
                 except Exception as e:
                     filtered_result[key] = f"Complex value (not displayable): {e}"
 
+    await warn_if_id_jag_capture_gap()
+    return _render_sso_debug(filtered_result, received_response, access_token_payload)
+
+
+def _render_sso_debug(
+    filtered_result: Mapping[str, object],
+    received_response: Mapping[str, object] | None,
+    access_token_payload: Mapping[str, object] | None,
+    *,
+    saml: bool = False,
+) -> HTMLResponse:
     # Defense-in-depth: ensure no bearer tokens leak into the rendered HTML even if
     # a non-conforming IdP places them in its userinfo response.
     safe_raw_claims: Final = {k: v for k, v in (received_response or {}).items() if k not in _OAUTH_TOKEN_FIELDS}
     safe_access_token_claims = {k: v for k, v in (access_token_payload or {}).items() if k not in _OAUTH_TOKEN_FIELDS}
 
-    await warn_if_id_jag_capture_gap()
     sso_payload: Final = {
         "parsed_by_proxy": filtered_result,
         "raw_claims": safe_raw_claims,
-        "access_token_claims": safe_access_token_claims,
+        **({} if saml else {"access_token_claims": safe_access_token_claims}),
     }
 
     # Replace the placeholder in the template with the actual data

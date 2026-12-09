@@ -479,6 +479,67 @@ async def _count_on_google_route(
     )
 
 
+_ROLELESS_QUESTION: Final = {"content": "What is the weather in SF?"}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend_params",
+    [
+        {"model": "groq/llama-3.3-70b-versatile"},
+        {"model": "anthropic/claude-haiku-5-5"},
+        {"model": "openai/chat_completions/gpt-5.6"},
+        {"model": "openai/gpt-5.6", "use_chat_completions_api": True},
+    ],
+    ids=["no-token-counter", "token-counter", "forced-chat-by-model-prefix", "forced-chat-by-flag"],
+)
+@pytest.mark.parametrize(
+    ("request_input", "param"),
+    [
+        pytest.param([_ROLELESS_QUESTION], "input[0].role", id="first-item"),
+        pytest.param(
+            [{"type": "additional_tools", "tools": [_WEATHER_TOOL]}, _ROLELESS_QUESTION],
+            "input[1].role",
+            id="after-additional-tools",
+        ),
+    ],
+)
+async def test_responses_count_refuses_a_message_without_a_role_on_a_bridged_model_like_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_params: Mapping[str, JsonValue],
+    request_input: list[JsonValue],
+    param: str,
+):
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[{"model_name": "bridged-model", "litellm_params": {**backend_params, "api_key": "<API_KEY>"}}]
+        ),
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await responses_input_tokens(
+            request=_json_request({"model": "bridged-model", "input": request_input}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+
+    assert (refused.value.code, refused.value.param) == ("400", param)
+
+
 _EVERY_COUNT_ROUTE: Final = pytest.mark.parametrize(
     "count_on_route",
     [_count_on_utils_route, _count_on_messages_route, _count_on_responses_route, _count_on_google_route],
@@ -8455,10 +8516,9 @@ _INPUT_AUDIO: Final = MappingProxyType({"type": "input_audio", "input_audio": {"
 @pytest.mark.parametrize(
     ("fields", "param"),
     [
-        ({"input": [{"role": "user", "content": [dict(_INPUT_AUDIO)]}]}, "input"),
-        ({"input": "hi", "instructions": [dict(_INPUT_AUDIO)]}, "instructions"),
+        ({"input": "hi", "instructions": [dict(_FUTURE_BLOCK)]}, "instructions"),
     ],
-    ids=["block-in-input", "block-in-instructions"],
+    ids=["block-in-instructions"],
 )
 def test_responses_input_tokens_points_param_at_the_field_holding_a_block_the_local_counter_cannot_read(
     monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, JsonValue], param: str
@@ -8475,7 +8535,25 @@ def test_responses_input_tokens_points_param_at_the_field_holding_a_block_the_lo
     assert response.status_code == 400, response.text
     error: Final = response.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", param), error
-    assert error["message"] == "The token counter can't count content blocks of type input_audio", error
+    assert error["message"] == "The token counter can't count content blocks of type future_block", error
+
+
+def test_responses_input_tokens_counts_an_input_audio_block_in_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment: Final[Mapping[str, JsonValue]] = {
+        "model_name": "count-local-vllm",
+        "litellm_params": {"model": "hosted_vllm/zai-org/GLM-5.3", "api_base": "http://127.0.0.1:9/v1"},
+    }
+
+    response: Final = _post_count(
+        monkeypatch,
+        "/v1/responses/input_tokens",
+        deployment,
+        {"model": "count-local-vllm", "input": [{"role": "user", "content": [dict(_INPUT_AUDIO)]}]},
+        {},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] >= 300, response.text
 
 
 def test_utils_token_counter_failed_count_logs_its_status_in_place_of_a_count(
