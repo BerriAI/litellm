@@ -2619,7 +2619,7 @@ async def _execute_mcp_tool(
         # arguments; honor them on the local path too.
         if isinstance(hook_result, dict) and "arguments" in hook_result:
             arguments = hook_result["arguments"]
-        response = await _dispatch_local_mcp_tool(
+        local_call: Final = _dispatch_local_mcp_tool(
             tool_name=name,
             arguments=arguments,
             mcp_server=mcp_server,
@@ -2629,6 +2629,18 @@ async def _execute_mcp_tool(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             wire_compat=wire_compat,
+        )
+        response = await global_mcp_server_manager.run_with_during_mcp_call_hook(
+            name=original_tool_name,
+            arguments=arguments or {},
+            server_name=server_name or mcp_server.name,
+            user_api_key_auth=effective_guardrail_auth,
+            proxy_logging_obj=proxy_logging_obj,
+            start_time=start_time,
+            server_guardrails=call_guardrails,
+            litellm_logging_obj=litellm_logging_obj,
+            guardrail_context=guardrail_context,
+            tool_call=local_call,
         )
 
     # Try managed MCP server tool (the name is bare; the prefix boundary was
@@ -2756,8 +2768,15 @@ async def _execute_mcp_tool(
         if "arguments" in hook_result:
             arguments = hook_result["arguments"]  # pyright: ignore[reportAny]  # hook returns untyped args
 
-        response = (
-            await _dispatch_local_mcp_tool(
+        prefix_guardrail_auth: Final = await MCPRequestHandler.guardrail_auth_for_call(
+            guardrail_auth=guardrail_auth,
+            user_api_key_auth=user_api_key_auth,
+            server=effective_prefix_server,
+            tool_name=original_tool_name,
+            allowed_mcp_servers=allowed_mcp_servers,
+        )
+        fallback_call: Final = (
+            _dispatch_local_mcp_tool(
                 tool_name=original_tool_name,
                 arguments=arguments,
                 mcp_server=effective_prefix_server,
@@ -2769,7 +2788,19 @@ async def _execute_mcp_tool(
                 wire_compat=wire_compat,
             )
             if registered_local_tool.server_id == prefix_server.server_id
-            else await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+            else _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+        )
+        response = await global_mcp_server_manager.run_with_during_mcp_call_hook(
+            name=original_tool_name,
+            arguments=arguments or {},
+            server_name=server_name or effective_prefix_server.name,
+            user_api_key_auth=prefix_guardrail_auth,
+            proxy_logging_obj=proxy_logging_obj,
+            start_time=start_time,
+            server_guardrails=call_guardrails,
+            litellm_logging_obj=litellm_logging_obj,
+            guardrail_context=guardrail_context,
+            tool_call=fallback_call,
         )
 
     converted: Final = to_call_tool_result(response, wire_compat)

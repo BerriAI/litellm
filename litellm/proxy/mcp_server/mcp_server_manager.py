@@ -19,6 +19,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Container,
+    Coroutine,
     Generator,
     Iterable,
     Mapping,
@@ -193,7 +194,6 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     BlockedTool,
     CatalogAlert,
     apply_description_overrides,
-    guardrails_skipped_on_openapi_tools,
     pin_tool_catalog,
     scan_tool_descriptions,
     unresolved_guardrails_reason,
@@ -1937,15 +1937,6 @@ def _warn_unknown_server_guardrails(server: MCPServer) -> None:
             "%s. Its tools are refused until each one is loaded with an MCP mode. "
             "Guardrails added through the UI load after this check.",
             reason,
-        )
-        return
-    skipped: Final = guardrails_skipped_on_openapi_tools(server)
-    if skipped:
-        verbose_logger.warning(
-            "MCP server %s lists %s, which run only during_mcp_call. On /mcp and REST its OpenAPI tools have no "
-            "during-call phase, so those calls skip these checks.",
-            server.name,
-            ", ".join(skipped),
         )
 
 
@@ -7615,7 +7606,7 @@ class MCPServerManager:
 
     async def _gather_openapi_tool_tasks(
         self,
-        tasks: Sequence[Awaitable[object]],
+        tasks: Sequence[asyncio.Task[object]],
         proxy_logging_obj: ProxyLogging | None,
     ) -> CallToolResult:
         """Await OpenAPI tool tasks and return the tool call result."""
@@ -7623,13 +7614,51 @@ class MCPServerManager:
             mcp_responses: Final = await asyncio.gather(*tasks)
             result_index: Final = 1 if proxy_logging_obj else 0
             return cast(CallToolResult, mcp_responses[result_index])
-        except (
-            BlockedPiiEntityError,
-            GuardrailRaisedException,
-            HTTPException,
-        ) as e:
-            verbose_logger.error("Guardrail blocked MCP tool call during result check: %s", e)
-            raise e
+        except BaseException as e:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(e, (BlockedPiiEntityError, GuardrailRaisedException, HTTPException)):
+                verbose_logger.error("Guardrail blocked MCP tool call during result check: %s", e)
+            raise
+
+    # interface-ok: local-registry dispatch in operations.py shares the during_mcp_call pipeline
+    async def run_with_during_mcp_call_hook(
+        self,
+        *,
+        name: str,
+        arguments: _ToolArguments,
+        server_name: str | None,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        proxy_logging_obj: ProxyLogging | None,
+        start_time: datetime.datetime,
+        server_guardrails: tuple[str, ...],
+        tool_call: Coroutine[object, object, CallToolResult],
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
+        guardrail_context: Mapping[str, object] | None = None,
+    ) -> CallToolResult:
+        """Run ``during_mcp_call`` guardrails alongside a local-registry tool call."""
+        if proxy_logging_obj is None:
+            return await tool_call
+        try:
+            during_hook_task: Final = self._create_during_hook_task(
+                name=name,
+                arguments=arguments,
+                server_name_from_prefix=server_name,
+                user_api_key_auth=user_api_key_auth,
+                proxy_logging_obj=proxy_logging_obj,
+                start_time=start_time,
+                server_guardrails=server_guardrails,
+                litellm_logging_obj=litellm_logging_obj,
+                guardrail_context=guardrail_context,
+            )
+        except BaseException:
+            tool_call.close()
+            raise
+        return await self._gather_openapi_tool_tasks(
+            (during_hook_task, asyncio.create_task(tool_call)), proxy_logging_obj
+        )
 
     async def call_tool(
         self,
