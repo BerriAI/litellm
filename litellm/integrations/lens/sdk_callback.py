@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import os
 from collections.abc import Callable, Mapping
-from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from types import MappingProxyType
@@ -18,7 +17,7 @@ from litellm.integrations.lens.policy import (
     lens_policy_for_auth,
     lens_policy_for_call,
 )
-from litellm.integrations.opentelemetry import CAPTURE_MODE_NO_CONTENT, OpenTelemetry, OpenTelemetryConfig
+from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -26,8 +25,6 @@ from litellm.types.utils import LLMResponseTypes
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
-
-_suppress_config_content: Final = ContextVar("lens_suppress_config_content", default=False)
 
 
 def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
@@ -69,11 +66,8 @@ class LensLogger(OpenTelemetry):
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None
 
-    def _resolve_capture_mode(self) -> str:
-        return CAPTURE_MODE_NO_CONTENT if _suppress_config_content.get() else super()._resolve_capture_mode()
-
-    @staticmethod
-    def _config_revision(kwargs: Mapping[str, object]) -> tuple[str, int] | None:
+    def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
+        super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]
         params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
         request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
         headers: Final = as_str_mapping(request.get("headers")) or {}
@@ -96,7 +90,9 @@ class LensLogger(OpenTelemetry):
                 and type(version) is int
                 and 0 < version < 2**32
             ):
-                return config_id, version
+                span.set_attribute("lens.config.id", config_id)
+                span.set_attribute("lens.config.version", version)
+                return
         header_id: Final = headers.get("x-litellm-lens-config-id")
         if (
             isinstance(header_id, str)
@@ -104,19 +100,8 @@ class LensLogger(OpenTelemetry):
             and version_from_header is not None
             and 0 < version_from_header < 2**32
         ):
-            return header_id, version_from_header
-        return None
-
-    def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
-        revision = self._config_revision(kwargs)
-        token = _suppress_config_content.set(revision is not None)
-        try:
-            super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]
-        finally:
-            _suppress_config_content.reset(token)
-        if revision is not None:
-            span.set_attribute("lens.config.id", revision[0])
-            span.set_attribute("lens.config.version", revision[1])
+            span.set_attribute("lens.config.id", header_id)
+            span.set_attribute("lens.config.version", version_from_header)
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
@@ -159,20 +144,11 @@ class LensLogger(OpenTelemetry):
         policy: Final = lens_policy_for_call(kwargs)
         if not policy.enabled:
             return
-        restricted = self._config_revision(kwargs) is not None
-
-        def export_with_capture_policy() -> None:
-            token = _suppress_config_content.set(restricted)
-            try:
-                export()
-            finally:
-                _suppress_config_content.reset(token)
-
         if policy.owner_id:
             context, span = self._get_span_context(kwargs)  # pyright: ignore[reportUnknownMemberType]  # OTel leaves context untyped.
-            self._queue_owner_export(policy, export_with_capture_policy, span or trace.get_current_span(context))
+            self._queue_owner_export(policy, export, span or trace.get_current_span(context))
         else:
-            export_with_capture_policy()
+            export()
 
     def _handle_success(
         self,

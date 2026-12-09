@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
-from logging import DEBUG, WARNING
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
@@ -2424,8 +2423,6 @@ class Logging(LiteLLMLoggingBaseClass):
         Prints the RAW curl command sent from LiteLLM
         """
         if is_debugging_on() or self.litellm_request_debug:
-            if self._has_lens_config_revision():
-                return
             if litellm.json_logs:
                 masked_headers: Final = self._get_masked_headers(headers or {})
                 masked_api_base: Final = self._get_masked_api_base(str(api_base or ""))
@@ -2457,11 +2454,6 @@ class Logging(LiteLLMLoggingBaseClass):
                     )  # .warning ensures this shows up in all environments
                 else:
                     verbose_logger.debug("\x1b[92m%s\x1b[0m\n", curl_command)
-
-    def _has_lens_config_revision(self) -> bool:
-        from litellm.integrations.lens.sdk_callback import LensLogger
-
-        return LensLogger._config_revision(self.model_call_details) is not None
 
     def _get_request_body(self, data: Mapping[str, object]) -> str:
         return str(data)
@@ -2518,14 +2510,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 attr = "debug"
 
             callattr: Final = verbose_logger.warning if attr == "warning" else verbose_logger.debug
-            if (
-                verbose_logger.isEnabledFor(WARNING if attr == "warning" else DEBUG)
-                and not self._has_lens_config_revision()
-            ):
-                callattr(
-                    "RAW RESPONSE:\n%s\n\n",
-                    self._model_call_details_view.get("original_response", self._model_call_details_view),
-                )
+            callattr(
+                "RAW RESPONSE:\n%s\n\n",
+                self._model_call_details_view.get("original_response", self._model_call_details_view),
+            )
             if getattr(self, "logger_fn", None) and callable(self.logger_fn):
                 try:
                     self.logger_fn(

@@ -129,7 +129,7 @@ def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.
 
 
 @pytest.mark.parametrize("linked", [True, False])
-def test_gateway_debug_content_is_omitted_only_for_linked_requests(
+def test_gateway_debug_content_does_not_depend_on_prompt_linkage(
     linked: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     logger = Logging(
@@ -149,13 +149,19 @@ def test_gateway_debug_content_is_omitted_only_for_linked_requests(
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         logger.pre_call(input=marker, api_key=None, additional_args={"complete_input_dict": {"prompt": marker}})
         logger.post_call(original_response={"text": marker})
-    assert (marker in caplog.text) is not linked
+    assert marker in caplog.text
 
 
-@pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata", "proxy_server_request"))
-def test_lens_exports_config_revision_attributes_without_prompt_content(
-    metadata_field: str, requests_mock: requests_mock.Mocker
+@pytest.mark.parametrize("metadata_field", (None, "metadata", "litellm_metadata", "proxy_server_request"))
+@pytest.mark.parametrize("turn_off_message_logging", (False, True))
+def test_lens_message_capture_does_not_depend_on_prompt_linkage(
+    metadata_field: str | None,
+    turn_off_message_logging: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
 ) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
     metadata: Final = {"lens.config.id": "agent-config/team/support", "lens.config.version": 2}
@@ -170,6 +176,8 @@ def test_lens_exports_config_revision_attributes_without_prompt_content(
         }
         if metadata_field == "proxy_server_request"
         else {metadata_field: metadata}
+        if metadata_field
+        else {}
     )
     marker = "synthetic prompt content"
     with callback.tracer.start_as_current_span("configured completion") as span:
@@ -187,9 +195,13 @@ def test_lens_exports_config_revision_attributes_without_prompt_content(
     batch: Final = ExportTraceServiceRequest.FromString(endpoint.last_request.body)
     (exported,) = _spans_in_batch(batch)
     attributes: Final = {attribute.key: attribute.value for attribute in exported.attributes}
-    assert attributes["lens.config.id"].string_value == "agent-config/team/support"
-    assert attributes["lens.config.version"].int_value == 2
-    assert marker.encode() not in endpoint.last_request.body
+    if metadata_field:
+        assert attributes["lens.config.id"].string_value == "agent-config/team/support"
+        assert attributes["lens.config.version"].int_value == 2
+    else:
+        assert "lens.config.id" not in attributes
+        assert "lens.config.version" not in attributes
+    assert (marker.encode() in endpoint.last_request.body) is not turn_off_message_logging
 
 
 @pytest.mark.asyncio
