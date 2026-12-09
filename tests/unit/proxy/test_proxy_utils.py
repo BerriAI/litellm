@@ -4734,8 +4734,9 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails_in", ["async_logging_hook", "should_run_guardrail"])
 async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_log_masking_guardrail_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fails_in: str
 ) -> None:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -4758,6 +4759,15 @@ async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_lo
         ) -> tuple[dict[str, object], object]:
             raise ConnectionError("masking service unreachable")
 
+    class MisconfiguredLogMasking(CustomGuardrail):
+        def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
+            raise ValueError("unknown guardrail mode")
+
+    failing_guardrail: Final = {
+        "async_logging_hook": UnreachableLogMasking,
+        "should_run_guardrail": MisconfiguredLogMasking,
+    }[fails_in]
+
     class LogMasking(CustomGuardrail):
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
@@ -4770,8 +4780,8 @@ async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_lo
         litellm,
         "_async_failure_callback",
         [
-            UnreachableLogMasking(
-                guardrail_name="unreachable-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+            failing_guardrail(
+                guardrail_name="failing-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
             ),
             LogMasking(guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True),
         ],

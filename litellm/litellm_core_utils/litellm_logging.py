@@ -3809,14 +3809,23 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failure_payload_before_billing = True
 
     def _logging_only_guardrail_would_mask(self) -> bool:
-        from litellm.types.guardrails import GuardrailEventHooks
-
         return any(
-            isinstance(callback, CustomGuardrail)
-            and callback.should_run_guardrail(data=self.model_call_details, event_type=GuardrailEventHooks.logging_only)
-            is True
+            isinstance(callback, CustomGuardrail) and self._would_run_on_logging_only(callback)
             for callback in self._async_failure_callbacks()
         )
+
+    def _would_run_on_logging_only(self, guardrail: CustomGuardrail) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        try:
+            return (
+                guardrail.should_run_guardrail(
+                    data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
+                )
+                is True
+            )
+        except Exception:  # noqa: BLE001  # a broken guardrail check must not drop the refused stream's failure log
+            return True
 
     def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
