@@ -1,3 +1,4 @@
+import functools
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stream_cost_injection_requested,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, retry_on_timeout
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
@@ -481,7 +482,7 @@ class PassThroughStreamingHandler:
         return parse_anthropic_error_event(complete_frames)
 
     @staticmethod
-    async def route_streaming_logging_to_handler(
+    def route_streaming_logging_to_handler(
         litellm_logging_obj: LiteLLMLoggingObj,
         passthrough_success_handler_obj: PassThroughEndpointLogging,
         url_route: str,
@@ -491,7 +492,35 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None = None,
-    ):
+    ) -> Coroutine[None, None, None]:
+        """The stream's success log. An Anthropic one the LoggingWorker cancels at its timeout is logged again from
+        the collected chunks, and `dispatch_success_handlers` keeps a stream to one success log."""
+        log: Final = functools.partial(
+            PassThroughStreamingHandler._log_collected_stream,
+            litellm_logging_obj=litellm_logging_obj,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            model=model,
+        )
+        return retry_on_timeout(log(), log) if endpoint_type == EndpointType.ANTHROPIC else log()
+
+    @staticmethod
+    async def _log_collected_stream(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: dict[str, object],
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: Sequence[bytes],
+        end_time: datetime,
+        model: str | None = None,
+    ) -> None:
         """
         Route the logging for the collected chunks to the appropriate handler
 

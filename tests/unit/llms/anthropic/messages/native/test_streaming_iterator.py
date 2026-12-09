@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import threading
 import tracemalloc
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
@@ -10,9 +11,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import LoggingWorker
 from litellm.llms.anthropic.messages.native import streaming_iterator as streaming_iterator_module
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
@@ -32,6 +33,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
 from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 from litellm.llms.anthropic.messages.safeguards import SafeguardsEvaluator
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.types.utils import Choices, Message, ModelResponse
 
 
@@ -2310,3 +2312,77 @@ async def test_pump_gives_up_on_the_end_sentinel_and_a_resumed_client_still_gets
     assert len(frames) == remaining_events + 1
     assert frames[-1].startswith(b"event: message_stop\n")
     assert not any(frame.startswith(b"event: error\n") for frame in frames)
+
+
+class _StallingSuccessRecorder(CustomLogger):
+    """Counts success logs. The first `slow` of them never return, like a spend write on a starved host."""
+
+    def __init__(self, slow: int) -> None:
+        super().__init__()
+        self.slow: Final = slow
+        self.started = 0
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.started += 1
+        if self.started <= self.slow:
+            await asyncio.Event().wait()
+
+
+async def _success_logs_after_worker_drains(recorder: _StallingSuccessRecorder) -> int:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test_stream_success_log_retry",
+        function_id="test_stream_success_log_retry",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj._on_deferred_stream_complete = lambda *_: None
+    iterator: Final = BaseAnthropicMessagesStreamingIterator(litellm_logging_obj=logging_obj, request_body={})
+    await iterator._handle_streaming_logging(
+        [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (*_STREAM_PREFIX, *_STREAM_TAIL)]
+    )
+    (success_log,) = logging_obj._deferred_stream_complete_args
+    worker: Final = LoggingWorker(timeout=1.0)
+    worker.start()
+    try:
+        worker.enqueue(success_log)
+
+        async def logged() -> None:
+            while not recorder.started:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(logged(), timeout=30)
+        assert worker._queue is not None
+        await asyncio.wait_for(worker._queue.join(), timeout=30)
+        return recorder.started
+    finally:
+        await worker.stop(discard_pending=True)
+
+
+@pytest.mark.asyncio
+async def test_stream_success_log_cancelled_at_the_worker_timeout_before_dispatch_is_retried() -> None:
+    build: Final = PassThroughStreamingHandler._build_passthrough_logging_result
+    release_first_build: Final = threading.Event()
+    builds: Final = iter((release_first_build.wait,))
+
+    def first_build_hangs(*args, **kwargs):
+        next(builds, lambda: None)()
+        return build(*args, **kwargs)
+
+    try:
+        with patch.object(PassThroughStreamingHandler, "_build_passthrough_logging_result", first_build_hangs):
+            assert await _success_logs_after_worker_drains(_StallingSuccessRecorder(slow=0)) == 1
+    finally:
+        release_first_build.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_success_logs", (0, 1))
+async def test_stream_success_log_is_dispatched_once_even_when_dispatch_outlives_the_worker_timeout(
+    slow_success_logs: int,
+) -> None:
+    assert await _success_logs_after_worker_drains(_StallingSuccessRecorder(slow=slow_success_logs)) == 1

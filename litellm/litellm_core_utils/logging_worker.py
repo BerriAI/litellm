@@ -6,10 +6,11 @@ import atexit
 import contextvars
 import inspect
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from typing import Final
+from typing import Final, TypeVar
 
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -18,6 +19,7 @@ from litellm.constants import (
     LOGGING_WORKER_CONCURRENCY,
     LOGGING_WORKER_MAX_QUEUE_SIZE,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
+    LOGGING_WORKER_MAX_TIMEOUT_RETRIES,
     LOGGING_WORKER_TIMEOUT_SUMMARY_WINDOW_SECONDS,
     MAX_ITERATIONS_TO_CLEAR_QUEUE,
     MAX_TIME_TO_CLEAR_QUEUE,
@@ -37,6 +39,20 @@ def optional_callback_budget(maximum: float, *, fraction: float = 0.25) -> float
     )
 
 
+_CoroutineT = TypeVar("_CoroutineT", bound=Coroutine[object, None, object])
+_TIMEOUT_RETRIES: Final[
+    "weakref.WeakKeyDictionary[Coroutine[object, None, object], Callable[[], Coroutine[object, None, object]]]"
+] = weakref.WeakKeyDictionary()
+
+
+def retry_on_timeout(coroutine: _CoroutineT, retry: Callable[[], Coroutine[object, None, object]]) -> _CoroutineT:
+    """A LoggingWorker that cancels `coroutine` at its timeout enqueues `retry()` in its place, at most
+    LOGGING_WORKER_MAX_TIMEOUT_RETRIES times and each time after a longer wait, so a busy host gets time to recover. `retry()` runs after a partly finished attempt, so it must not repeat
+    a side effect that attempt already made."""
+    _TIMEOUT_RETRIES[coroutine] = retry
+    return coroutine
+
+
 def _coroutine_name(coroutine: Coroutine[object, None, object]) -> str:
     return getattr(coroutine, "__qualname__", None) or getattr(coroutine, "__name__", None) or type(coroutine).__name__
 
@@ -49,6 +65,8 @@ class LoggingTask(TypedDict):
 
     coroutine: Coroutine[object, None, object]
     context: contextvars.Context
+    retry: NotRequired[Callable[[], Coroutine[object, None, object]]]
+    timeouts: NotRequired[int]
 
 
 class LoggingWorker:
@@ -211,6 +229,7 @@ class LoggingWorker:
                 except asyncio.TimeoutError as e:
                     if callback_task.cancelled():
                         self._record_callback_timeout(task["coroutine"])
+                        self._retry_timed_out(task)
                     else:
                         verbose_logger.exception("LoggingWorker error: %s", e)
                 except Exception as e:
@@ -221,6 +240,17 @@ class LoggingWorker:
         finally:
             # Always release semaphore, even if queue is None
             sem.release()
+
+    def _retry_timed_out(self, task: LoggingTask) -> None:
+        retry: Final = task.get("retry")
+        timeouts: Final = task.get("timeouts", 0) + 1
+        if retry is None or timeouts > LOGGING_WORKER_MAX_TIMEOUT_RETRIES:
+            return
+        context: Final = task["context"]
+        asyncio.get_running_loop().call_later(
+            self.timeout * timeouts,
+            lambda: self._enqueue_task(LoggingTask(coroutine=retry(), context=context, retry=retry, timeouts=timeouts)),
+        )
 
     def _record_callback_timeout(self, coroutine: Coroutine[object, None, object]) -> None:
         """Count a callback timeout and arm a debounced summary, so a burst of timeouts
@@ -288,7 +318,13 @@ class LoggingWorker:
             return
 
         # Capture the current context when enqueueing
-        task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context())
+        retry: Final = _TIMEOUT_RETRIES.pop(coroutine, None)
+        context: Final = contextvars.copy_context()
+        task: Final = (
+            LoggingTask(coroutine=coroutine, context=context)
+            if retry is None
+            else LoggingTask(coroutine=coroutine, context=context, retry=retry)
+        )
 
         self._enqueue_task(task)
 

@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS
-from litellm.litellm_core_utils.logging_worker import LoggingWorker
+from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS, LOGGING_WORKER_MAX_TIMEOUT_RETRIES
+from litellm.litellm_core_utils.logging_worker import LoggingWorker, retry_on_timeout
 
 
 @pytest.mark.asyncio
@@ -1080,3 +1080,69 @@ class TestLoggingWorker:
             assert worker._timeout_burst_count == 0, "stale burst count must reset on loop change"
 
         asyncio.run(rebind_on_second_loop())
+
+
+class _SlowAttempts:
+    """A callback whose first `slow` attempts never finish, and whose later attempts record that they ran."""
+
+    def __init__(self, slow: int) -> None:
+        self.slow: Final = slow
+        self.started = 0
+        self.finished = 0
+
+    async def attempt(self) -> None:
+        self.started += 1
+        if self.started <= self.slow:
+            await asyncio.Event().wait()
+        self.finished += 1
+
+    async def started_at_least(self, attempts: int) -> None:
+        while self.started < attempts:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_callback_cancelled_at_the_timeout_is_retried_and_finishes_once() -> None:
+    worker: Final = LoggingWorker(timeout=0.05)
+    callback: Final = _SlowAttempts(slow=1)
+    worker.start()
+    try:
+        worker.enqueue(retry_on_timeout(callback.attempt(), callback.attempt))
+        assert worker._queue is not None
+        await asyncio.wait_for(callback.started_at_least(2), timeout=5)
+        await asyncio.wait_for(worker._queue.join(), timeout=5)
+        assert (callback.started, callback.finished) == (2, 1)
+    finally:
+        await worker.stop(discard_pending=True)
+
+
+@pytest.mark.asyncio
+async def test_callback_that_always_times_out_stops_being_retried() -> None:
+    worker: Final = LoggingWorker(timeout=0.02)
+    callback: Final = _SlowAttempts(slow=LOGGING_WORKER_MAX_TIMEOUT_RETRIES + 5)
+    worker.start()
+    try:
+        worker.enqueue(retry_on_timeout(callback.attempt(), callback.attempt))
+        assert worker._queue is not None
+        await asyncio.wait_for(callback.started_at_least(1 + LOGGING_WORKER_MAX_TIMEOUT_RETRIES), timeout=5)
+        await asyncio.wait_for(worker._queue.join(), timeout=5)
+        await asyncio.sleep(worker.timeout * (LOGGING_WORKER_MAX_TIMEOUT_RETRIES + 3))
+        assert (callback.started, callback.finished) == (1 + LOGGING_WORKER_MAX_TIMEOUT_RETRIES, 0)
+        assert worker.pending_count == 0
+    finally:
+        await worker.stop(discard_pending=True)
+
+
+@pytest.mark.asyncio
+async def test_callback_without_a_retry_is_not_rerun_after_a_timeout() -> None:
+    worker: Final = LoggingWorker(timeout=0.02)
+    callback: Final = _SlowAttempts(slow=1)
+    worker.start()
+    try:
+        worker.enqueue(callback.attempt())
+        assert worker._queue is not None
+        await asyncio.wait_for(worker._queue.join(), timeout=5)
+        await asyncio.sleep(worker.timeout * 3)
+        assert (callback.started, callback.finished) == (1, 0)
+    finally:
+        await worker.stop(discard_pending=True)
