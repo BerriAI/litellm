@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, path::PathBuf};
 
 use litellm_env::Lookup;
 use litellm_secret_value::SecretValue;
@@ -8,6 +8,7 @@ use url::{Host, Url};
 use crate::{
     Error, Expected,
     query::{Key, Query, SslModeText},
+    tls::{Server, Tls},
 };
 
 pub const WRITER_URL: &str = "DATABASE_URL";
@@ -26,9 +27,20 @@ pub(crate) struct Location {
     pub password: Option<SecretValue>,
     pub database: String,
     pub query: Query,
+    pub tls: Tls,
 }
 
 impl Location {
+    pub(crate) fn server(&self) -> Server {
+        match self.query.get(Key::Host) {
+            Some(path) => Server::Socket(PathBuf::from(path)),
+            None => Server::Tcp {
+                host: self.host.clone(),
+                port: self.port,
+            },
+        }
+    }
+
     pub(crate) fn from_url(source: &'static str, text: &str) -> Result<Self, Error> {
         let (text, hostless) = with_a_host(text);
         let url = Url::parse(&text).map_err(|_| Error::Url { setting: source })?;
@@ -70,6 +82,7 @@ impl Location {
             } else {
                 database
             },
+            tls: Tls::read(&query),
             query,
         })
     }
@@ -170,6 +183,14 @@ impl Fields {
         let sslmode = self
             .sslmode
             .or_else(|| self.sslrootcert.as_ref().map(|_| verified.to_owned()));
+        let query: Query = [
+            (Key::Schema, self.schema),
+            (Key::Sslmode, sslmode),
+            (Key::Sslrootcert, self.sslrootcert),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect();
         Ok(Some(Location {
             source,
             host: host.to_lowercase(),
@@ -177,14 +198,8 @@ impl Fields {
             username,
             password: self.password.map(SecretValue::new),
             database,
-            query: [
-                (Key::Schema, self.schema),
-                (Key::Sslmode, sslmode),
-                (Key::Sslrootcert, self.sslrootcert),
-            ]
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .collect(),
+            tls: Tls::read(&query),
+            query,
         }))
     }
 }

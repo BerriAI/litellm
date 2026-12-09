@@ -1,4 +1,4 @@
-use std::{iter, path::PathBuf};
+use std::iter;
 
 use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_python_compat::number;
@@ -6,14 +6,14 @@ use litellm_python_compat::number;
 use crate::{
     Error, Expected, Ignored,
     location::Location,
-    query::{Key, Query, SslModeText},
+    query::{Key, Query},
+    tls::{Server, SettledTls},
 };
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
-const STRICT: &str = "strict";
 /// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
 /// timeout: `0` (no timeout) vs v6's `5s`", https://www.prisma.io/docs/orm/overview/databases/postgresql
 /// (read 2026-12-05).
@@ -47,64 +47,14 @@ pub struct Overlay {
     pub client_identity: Option<ClientIdentity>,
 }
 
-struct Tls<'a> {
-    mode: SslModeText,
-    strict: bool,
-    root_cert: Option<&'a str>,
-}
-
-impl<'a> Tls<'a> {
-    fn read(query: &'a Query) -> Self {
-        let mode = query.ssl_mode();
-        let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
-        let root_cert = query.get(Key::Sslrootcert);
-        Self {
-            mode,
-            strict: query
-                .get(Key::Sslaccept)
-                .map_or(verifies || root_cert.is_some(), |accept| accept == STRICT),
-            root_cert: query.get(Key::Sslcert).or(root_cert),
-        }
-    }
-
-    fn needs_probe(&self) -> bool {
-        self.mode == SslModeText::Prefer && self.strict
-    }
-
-    fn ssl(&self, tls_offered: bool) -> (SslMode, Option<PathBuf>) {
-        if self.mode == SslModeText::Disable || (self.needs_probe() && !tls_offered) {
-            return (SslMode::Disable, None);
-        }
-        if self.strict {
-            let verified = match self.mode {
-                SslModeText::VerifyCa => SslMode::VerifyCa,
-                _ => SslMode::VerifyFull,
-            };
-            return (verified, self.root_cert.map(PathBuf::from));
-        }
-        match self.mode {
-            SslModeText::Require | SslModeText::VerifyCa | SslModeText::VerifyFull => {
-                (SslMode::Require, None)
-            }
-            SslModeText::Disable | SslModeText::Prefer | SslModeText::Unknown => {
-                (SslMode::Prefer, None)
-            }
-        }
-    }
-}
-
-pub(crate) fn needs_tls_probe(location: &Location) -> bool {
-    Tls::read(&location.query).needs_probe() && location.query.get(Key::Host).is_none()
-}
-
 pub(crate) fn endpoint(
     location: &Location,
     overlay: &Overlay,
-    tls_offered: bool,
+    tls: SettledTls,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let query = &location.query;
     let limits = &overlay.limits;
-    let (ssl_mode, ssl_root_cert) = Tls::read(query).ssl(tls_offered);
+    let (ssl_mode, ssl_root_cert) = tls.ssl();
     let (options, unsent) = session_options(query, &overlay.session_timeouts);
     let max_connections = match (limits.max_connections, query.get(Key::ConnectionLimit)) {
         (Rule::UnderUrl(_), Some(text)) => text
@@ -144,7 +94,10 @@ pub(crate) fn endpoint(
     let endpoint = ConnectOptions {
         host: location.host.clone(),
         port: location.port,
-        socket: query.get(Key::Host).map(PathBuf::from),
+        socket: match location.server() {
+            Server::Socket(path) => Some(path),
+            Server::Tcp { .. } => None,
+        },
         username: location.username.clone(),
         password: location.password.clone(),
         database: location.database.clone(),
