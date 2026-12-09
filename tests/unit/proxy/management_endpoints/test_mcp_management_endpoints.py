@@ -6739,6 +6739,28 @@ def test_sanitize_virtual_key_clears_oauth_settings():
     assert sanitized.token_exchange_profile is None
 
 
+@pytest.mark.parametrize(
+    "sanitizer_name",
+    ["_sanitize_mcp_server_for_non_admin", "_sanitize_mcp_server_for_virtual_key"],
+)
+def test_non_admin_and_virtual_key_sanitizers_clear_token_claim_checks(sanitizer_name: str) -> None:
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server: Final = generate_mock_mcp_server_db_record()
+    server.accepted_audiences = ("api://internal-billing",)
+    server.accepted_scopes = ("Billing.Read",)
+    server.required_scopes = ("Billing.Audit",)
+    server.scopes_jwt_field = "roles"
+
+    sanitized: Final = getattr(mgmt, sanitizer_name)(server)
+
+    assert sanitized.accepted_audiences == ()
+    assert sanitized.accepted_scopes == ()
+    assert sanitized.required_scopes == ()
+    assert sanitized.scopes_jwt_field is None
+    assert server.accepted_audiences == ("api://internal-billing",)
+
+
 def _server_with_env_vars(server_id: str = "srv-env"):
     base = generate_mock_mcp_server_db_record(server_id=server_id)
     return LiteLLM_MCPServerTable(
