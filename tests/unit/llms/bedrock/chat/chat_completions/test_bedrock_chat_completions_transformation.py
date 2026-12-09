@@ -2100,6 +2100,48 @@ def test_route_for_request_skips_non_string_drop_entries(local_cost_map: None, m
     assert bedrock_route_for_request(model, params, drops, model_info) == "chat_completions"
 
 
+@pytest.mark.parametrize("model_id", ["us.moonshotai.kimi-k3.1", "openai.gpt-oss-120b-1:0"])
+@pytest.mark.parametrize("written, parsed", [("true", True), ("false", False)])
+def test_deployment_flag_written_as_string_routes_like_the_boolean(
+    local_cost_map: None, model_id: str, written: str, parsed: bool
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high"}
+    assert bedrock_route_for_request(model, params, None, {flag: written}) == bedrock_route_for_request(
+        model, params, None, {flag: parsed}
+    )
+
+@pytest.mark.parametrize(
+    "reasoning_effort, deployment_levels, route",
+    [
+        ("minimal", None, "converse"),
+        ({"effort": "minimal"}, None, "converse"),
+        ("low", None, "chat_completions"),
+        ({"effort": "low"}, None, "chat_completions"),
+        ("minimal", ["minimal", "low"], "chat_completions"),
+    ],
+)
+def test_deployment_flag_keeps_effort_the_catalog_leaves_out_on_converse(
+    local_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning_effort: object,
+    deployment_levels: list[str] | None,
+    route: str,
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    for model_id in ("us.moonshotai.kimi-k3.1", "moonshotai.kimi-k3.1"):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model_id,
+            {**litellm.model_cost[model_id], flag: False, "reasoning_effort_levels": ["low", "high"]},
+        )
+    levels: Final = {} if deployment_levels is None else {"reasoning_effort_levels": deployment_levels}
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": reasoning_effort}
+    model_info: Final = {flag: True, **levels}
+    assert bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, model_info) == route
+
+
 def test_gpt_oss_response_format_goes_to_converse_with_json_tool_call(local_cost_map, fake_aws_env):
     requests, client = _recording_client(json=CONVERSE_JSON)
     litellm.completion(

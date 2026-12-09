@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.aws_partition import (
     get_bedrock_host_region,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     decoded_json_object,
     int_of,
@@ -1363,6 +1364,27 @@ def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
 
 
+def _lists_effort_levels(raw: object) -> bool:
+    return isinstance(raw, Sequence) and not isinstance(raw, (str, bytes))
+
+
+def _catalog_leaves_out_reasoning_effort(
+    model: str, reasoning_effort: object, model_info: Mapping[str, object] | None
+) -> bool:
+    if _lists_effort_levels((model_info or {}).get("reasoning_effort_levels")):
+        return False
+    fields: Final = as_str_mapping(reasoning_effort)
+    level: Final = fields.get("effort") if fields is not None else reasoning_effort
+    catalog_levels: Final = tuple(
+        levels
+        for levels in (
+            as_object_list(entry.get("reasoning_effort_levels")) for entry in _bedrock_price_map_entries(model) if entry
+        )
+        if levels is not None
+    )
+    return isinstance(level, str) and bool(catalog_levels) and all(level not in levels for levels in catalog_levels)
+
+
 def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
     arn_profile_id: Final = extract_model_name_from_bedrock_arn(strip_bedrock_routing_prefix(model))
     return (*_bedrock_price_map_entries(model), _model_cost_entry(arn_profile_id))
@@ -1608,8 +1630,9 @@ def bedrock_request_needs_converse(
     written onto the Converse body,
     function tools (``tools`` or legacy ``functions``) on a model without
     ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` (a boolean in the deployment's
-    ``model_info`` overrides the catalog's) are rejected there unless
-    ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
+    ``model_info`` overrides the catalog's, though a deployment's ``true`` keeps a ``reasoning_effort`` the
+    catalog's ``reasoning_effort_levels`` leave out on Converse unless the deployment lists its own levels) are
+    rejected there unless ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
     ``{"type": "json_schema", "json_schema": ...}`` (a pydantic model is converted to that) on a model with
     ``supports_bedrock_runtime_chat_completions_response_format``: a schema on any other model is only
     honored by Converse, and every ``json_object`` form (``response_schema`` included) keeps Converse's
@@ -1623,13 +1646,15 @@ def bedrock_request_needs_converse(
         or request_params.get("reasoning_effort") == "none"
     ):
         return False
-    declared: Final = (model_info or {}).get("supports_bedrock_runtime_chat_completions_tools_with_reasoning")
+    declared: Final = lax_bool((model_info or {}).get("supports_bedrock_runtime_chat_completions_tools_with_reasoning"))
     if declared is False:
         return True
     catalog_serves: Final = bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
     if declared is True and not catalog_serves:
         extra_body: Final = as_str_mapping(request_params.get("extra_body"))
-        return extra_body is not None and _bedrock_body_needs_converse(model, extra_body)
+        return (extra_body is not None and _bedrock_body_needs_converse(model, extra_body)) or (
+            _catalog_leaves_out_reasoning_effort(model, request_params.get("reasoning_effort"), model_info)
+        )
     return not catalog_serves
 
 
