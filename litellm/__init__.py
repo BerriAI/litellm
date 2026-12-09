@@ -751,6 +751,7 @@ oci_models: Set[str] = set()
 vercel_ai_gateway_models: Set[str] = set()
 edenai_models: Set[str] = set()
 volcengine_models: Set[str] = set()
+byteplus_models: Set[str] = set()
 wandb_models: Set[str] = set(WANDB_MODELS)
 ovhcloud_models: Set[str] = set()
 ovhcloud_embedding_models: Set[str] = set()
@@ -934,6 +935,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "cometapi": cometapi_models,
             "oci": oci_models,
             "volcengine": volcengine_models,
+            "byteplus": byteplus_models,
             "wandb": wandb_models,
             "ovhcloud": ovhcloud_models,
             "ovhcloud-embedding-models": ovhcloud_embedding_models,
@@ -1247,6 +1249,7 @@ def _known_models() -> frozenset[str]:
         | vercel_ai_gateway_models
         | edenai_models
         | volcengine_models
+        | byteplus_models
         | wandb_models
         | ovhcloud_models
         | lemonade_models
@@ -1388,6 +1391,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "cometapi": cometapi_models,
         "oci": oci_models,
         "volcengine": volcengine_models,
+        "byteplus": byteplus_models,
         "wandb": wandb_models,
         "ovhcloud": ovhcloud_models | ovhcloud_embedding_models,
         "lemonade": lemonade_models,
