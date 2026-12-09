@@ -1,0 +1,28 @@
+name: Database TLS matrix
+on:
+  schedule:
+    - cron: "27 9 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  database-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+      - name: Install clients and build the bridge
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-client libpq-dev
+          uv sync --frozen --python 3.12 --no-dev
+          npm install --prefix "$RUNNER_TEMP/prisma-cli" prisma@5.4.2
+      - name: Check each client and server
+        run: PATH="$RUNNER_TEMP/prisma-cli/node_modules/.bin:$PWD/.venv/bin:$PATH" bash .github/scripts/ci/database_tls/run.sh
