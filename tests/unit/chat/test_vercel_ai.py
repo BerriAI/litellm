@@ -129,6 +129,18 @@ def _client(chat, authorize_model, *, max_message_chars=32_768) -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.parametrize("decision", [False, True, {"allowed": True}])
+def test_model_authorizer_must_return_none_to_allow(decision: object) -> None:
+    authorize = AsyncMock(return_value=decision)
+    chat = Chat(default_model="default", store=InMemoryChatStore())
+    with _client(chat, authorize) as client:
+        response = client.post("/conversations", json={})
+        assert response.status_code == 403, response.text
+        assert client.get("/conversations").json()["items"] == []
+
+    authorize.assert_awaited_once_with("owner", "default")
+
+
 @pytest.mark.parametrize("selector", ["example/https://example.invalid", "https:example.invalid", "//example.invalid"])
 def test_url_model_selectors_are_rejected_before_authorization(selector) -> None:
     authorize = AsyncMock()
@@ -149,7 +161,7 @@ def test_url_model_selectors_are_rejected_before_authorization(selector) -> None
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_message_limit_counts_all_text_parts_and_skips_discarded_history(monkeypatch, legacy) -> None:
-    authorize = AsyncMock()
+    authorize = AsyncMock(return_value=None)
     completion = AsyncMock(
         return_value=ProviderStream(
             ModelResponseStream(model="resolved", choices=[{"delta": {"content": "Hi"}, "finish_reason": "stop"}])

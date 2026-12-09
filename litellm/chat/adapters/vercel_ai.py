@@ -210,12 +210,13 @@ def _response(stream: AsyncGenerator[str, None]) -> "StreamingResponse":
     )
 
 
-async def _check_model(owner: str, model: str, authorize_model: Callable[[str, str], Awaitable[None]]) -> None:
+async def _check_model(owner: str, model: str, authorize_model: Callable[[str, str], Awaitable[object]]) -> None:
     from fastapi import HTTPException
 
     if _URL_SELECTOR.search(model):
         raise HTTPException(422, "Expected a model selector, not a URL")
-    await authorize_model(owner, model)
+    if await authorize_model(owner, model) is not None:
+        raise HTTPException(403, "Model denied")
 
 
 def _checked_principal(principal: Callable[..., object]) -> Callable[..., Awaitable[str]]:
@@ -240,6 +241,9 @@ def create_chat_router(
     max_message_chars: int = 32_768,
 ) -> "APIRouter":
     """Mount the chat endpoints with a character limit on the submitted user message.
+
+    In `authorize_model`, allow exact selectors, not prefixes: routing uses the full model string.
+    Return None to allow an exact selector and raise to deny it. Any other return value is denied.
 
     Set a request byte limit at ASGI or ingress to reject oversized bodies before FastAPI buffers them.
     """
