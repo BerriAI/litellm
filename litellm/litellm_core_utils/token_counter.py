@@ -51,7 +51,7 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, repair_surrogates
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     OPENAI_TOOL_CHOICE_TOKENS,
     ChatTemplateToolSection,
@@ -1435,6 +1435,7 @@ def _resolve_exact_count(
         tokenizer: Final[HuggingFace] = tokenizer_json["tokenizer"]
 
         def count_tokens(text: str) -> int:
+            text = repair_surrogates(text)
             if isinstance(tokenizer, HuggingFaceTokenizer):
                 return tokenizer.count(text)
             return len(tokenizer.encode_batch_fast([text])[0])

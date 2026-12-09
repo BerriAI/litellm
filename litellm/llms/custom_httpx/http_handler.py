@@ -2,7 +2,6 @@ import asyncio
 import concurrent.futures
 import inspect
 import os
-import re
 import socket
 import ssl
 import sys
@@ -43,6 +42,7 @@ from litellm.constants import (
     DEFAULT_SSL_CIPHERS,
     HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
 )
+from litellm.litellm_core_utils.core_helpers import repair_surrogates as _repair_surrogates
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
@@ -377,15 +377,6 @@ _STREAMING_ERROR_BODY_READ_EXECUTOR: Final = concurrent.futures.ThreadPoolExecut
     max_workers=50,
     thread_name_prefix="litellm-streaming-error-body-read",
 )
-
-
-_SURROGATE_RE: Final = re.compile(r"[\ud800-\udfff]")
-
-
-def _repair_surrogates(value: str) -> str:
-    if not _SURROGATE_RE.search(value):
-        return value
-    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
 
 
 def _prepare_request_data_and_content(

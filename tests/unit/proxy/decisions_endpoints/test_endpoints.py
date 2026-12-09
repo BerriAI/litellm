@@ -584,6 +584,23 @@ _OPENAI_FORMAT_ANSWERS: Final = [
 
 
 @pytest.mark.parametrize("endpoint", ("/v1/decisions", "/decisions"))
+def test_openai_format_decisions_rejects_state_before_routing(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(
+        json=_SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST
+    )
+
+    response: Final = client.post(endpoint, json={**_OPENAI_FORMAT_REQUEST, "state": "legacy state"})
+
+    assert response.status_code == 400, response.text
+    assert "/v1/systemone" in response.json()["error"]["message"]
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/decisions", "/decisions"))
 def test_openai_format_decisions_translate_through_systemone(
     client: TestClient,
     respx_mock: respx.MockRouter,

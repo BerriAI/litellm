@@ -236,6 +236,24 @@ fn routed_wildcard(
         .collect()
 }
 
+fn route_wildcard_id(deployment: Arc<Deployment>, name: &str) -> Arc<Deployment> {
+    if !deployment.params.model.contains('*') {
+        return deployment;
+    }
+    let public_pattern = deployment.model_info.team_public_model_name.as_deref();
+    for pattern in public_pattern
+        .into_iter()
+        .chain([deployment.model_name.as_str()])
+    {
+        if pattern.contains('*')
+            && let Some(groups) = regex_match(&pattern_to_regex(pattern), name)
+        {
+            return routed_deployment(&deployment, &groups, name);
+        }
+    }
+    deployment
+}
+
 /// `get_pattern` for `model`: the most specific pattern matching it as spelled, else its
 /// provider-prefixed spelling, with the pattern's deployments serving that request.
 fn wildcard_route(
@@ -381,6 +399,10 @@ pub fn resolve_request(
             return Ok(None);
         }
         let kept = filter_reserved_deployments(&litellm_model, accessible, caller, now)?;
+        let kept = kept
+            .into_iter()
+            .map(|deployment| route_wildcard_id(deployment, name))
+            .collect();
         return resolved(ResolveKind::Id, &group, kept);
     }
     let aliased = registry.alias_of(name);
@@ -608,6 +630,37 @@ mod tests {
             "litellm_params": {"model": "openai/*"},
             "model_info": {"id": "w", "supports_prompt_cache_breakpoint": true},
         }])
+    }
+
+    #[rstest]
+    #[case::matching("openai/chat", "openai/routed-chat")]
+    #[case::nonmatching("deployment", "openai/routed-*")]
+    fn a_deployment_id_fills_only_its_matching_wildcard(
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        let registry = registry(json!([{
+            "model_name": "openai/*",
+            "litellm_params": {"model": "openai/routed-*"},
+            "model_info": {"id": name},
+        }]));
+        let resolution = resolve_request(
+            &registry,
+            name,
+            false,
+            Caller::default(),
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolution.kind, ResolveKind::Id);
+        assert_eq!(resolution.deployments[0].params.model, expected);
+        assert_eq!(
+            registry.deployment(name).unwrap().params.model,
+            "openai/routed-*"
+        );
     }
 
     #[test]

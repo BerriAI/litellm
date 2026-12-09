@@ -45,6 +45,14 @@ else:
 
 
 _CODEX_CLIENT_PREFIX_RE: Final = re.compile(r"^codex[-_ /]", re.IGNORECASE)
+_SURROGATE_RE: Final = re.compile(r"[\ud800-\udfff]")
+
+
+def repair_surrogates(value: str) -> str:
+    """Join surrogate pairs and replace unpaired surrogates before UTF-8 encoding."""
+    if not _SURROGATE_RE.search(value):
+        return value
+    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
 
 
 def prompt_management_callback_names(callbacks: Iterable[str]) -> Iterator[str]:

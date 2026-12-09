@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_urls_to_base64,
     convert_url_to_base64,
 )
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
@@ -366,6 +367,8 @@ def _drops_params(kwargs: Mapping[str, object]) -> bool:
 def _request_safety_identifier(
     safety_identifier: object, provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]
 ) -> str | None:
+    if "safety_identifier" in drop_policy(kwargs).additional_drop_params:
+        return None
     if not _drops_params(kwargs):
         return _SAFETY_IDENTIFIER_ADAPTER.validate_python(safety_identifier)
     if isinstance(safety_identifier, str) and provider_config.supports_safety_identifier:
