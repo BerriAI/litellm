@@ -1798,6 +1798,45 @@ _USAGELESS_CHUNK: Final = {
 }
 
 
+class RecordingChunkStream:
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        self._chunks: Final = iter(chunks)
+        self.closed: Final = Event()
+
+    def __iter__(self) -> Iterator[object]:
+        return self
+
+    def __next__(self) -> object:
+        return next(self._chunks)
+
+    def __aiter__(self) -> AsyncIterator[object]:
+        return self
+
+    async def __anext__(self) -> object:
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    def close(self) -> None:
+        self.closed.set()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+class ClosableStreamContentLLM(CustomLLM):
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        super().__init__()
+        self.stream: Final = RecordingChunkStream(chunks)
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        return self.stream
+
+    def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        return self.stream
+
+
 class ReplayingStreamContentLLM(CustomLLM):
     def __init__(self, chunks: tuple[object, ...]) -> None:
         super().__init__()
@@ -1856,9 +1895,11 @@ _BOOKING_TOOLS: Final = (
 
 
 async def _billed_tokens(
-    monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object], chunk: Mapping[str, object] = _USAGELESS_CHUNK
+    monkeypatch: pytest.MonkeyPatch,
+    request: Mapping[str, object],
+    chunks: tuple[Mapping[str, object], ...] = (_USAGELESS_CHUNK,),
 ) -> tuple[int, int]:
-    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((chunk,)))
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM(chunks))
     recorder: Final = StreamLogRecorder()
     stream: Final = await _open_custom_stream(
         True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
@@ -1885,15 +1926,17 @@ async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bill
     reported_usage: Final = {"candidatesTokenCount": 4, "thoughtsTokenCount": 2, "totalTokenCount": 4}
     estimated: Final = await _billed_prompt_tokens(monkeypatch, request)
     without_prompt_count: Final = await _billed_tokens(
-        monkeypatch, request, {**_USAGELESS_CHUNK, "usageMetadata": reported_usage}
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": reported_usage},)
     )
     with_estimated_prompt_count: Final = await _billed_tokens(
         monkeypatch,
         request,
-        {
-            **_USAGELESS_CHUNK,
-            "usageMetadata": {**reported_usage, "promptTokenCount": estimated, "totalTokenCount": 4 + estimated},
-        },
+        (
+            {
+                **_USAGELESS_CHUNK,
+                "usageMetadata": {**reported_usage, "promptTokenCount": estimated, "totalTokenCount": 4 + estimated},
+            },
+        ),
     )
     assert estimated > 0
     assert without_prompt_count == with_estimated_prompt_count
@@ -1909,7 +1952,23 @@ async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bill
     billed: Final = await _billed_tokens(
         monkeypatch,
         request,
-        {**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4, "promptTokensDetails": modality_counts}},
+        ({**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4, "promptTokensDetails": modality_counts}},),
+    )
+    assert billed == (7 + 258, 4)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_keeps_the_per_modality_prompt_counts_an_earlier_chunk_reported(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    first_chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Booked two"}]}}],
+        "usageMetadata": {"candidatesTokenCount": 2, "promptTokensDetails": modality_counts},
+    }
+    last_chunk: Final = {**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4}}
+    billed: Final = await _billed_tokens(
+        monkeypatch, {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}, (first_chunk, last_chunk)
     )
     assert billed == (7 + 258, 4)
 
@@ -1922,7 +1981,7 @@ async def test_custom_native_stream_bills_a_chunk_whose_text_ends_in_a_lone_surr
         "candidates": [{"content": {"role": "model", "parts": [{"text": "Booked \ud83d"}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3, "totalTokenCount": 12},
     }
-    billed: Final = await _billed_tokens(monkeypatch, {"contents": _PARIS_PROMPT}, chunk)
+    billed: Final = await _billed_tokens(monkeypatch, {"contents": _PARIS_PROMPT}, (chunk,))
     assert billed == (9, 3)
 
 
@@ -1984,7 +2043,8 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
     chunks: tuple[object, ...],
     error: str,
 ) -> None:
-    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM(chunks))
+    handler: Final = ClosableStreamContentLLM(chunks)
+    _use_custom_handler(monkeypatch, handler)
     recorder: Final = ContentFailureRecorder()
     hook: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
 
@@ -2000,6 +2060,7 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     await _logs_flushed()
     assert recorder.calls == (hook,)
+    assert handler.stream.closed.is_set()
 
 
 _GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(

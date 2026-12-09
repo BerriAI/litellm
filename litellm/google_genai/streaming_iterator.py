@@ -4,7 +4,6 @@ import json
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from datetime import datetime
-from functools import cache
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 import httpx
@@ -273,18 +272,9 @@ def _bodies_billing_prompt_tokens(bodies: Sequence[str], count_prompt_tokens: Ca
     reported: Final = tuple(usage for usage in usages if usage is not None)
     if not reported or any("promptTokenCount" in usage for usage in reported):
         return tuple(bodies)
-    estimated_prompt_tokens: Final = cache(count_prompt_tokens)
+    prompt_tokens: Final = max(_modality_prompt_tokens(usage) for usage in reported) or count_prompt_tokens()
     return tuple(
-        body
-        if usage is None
-        else json.dumps(
-            {
-                **chunk,
-                "usageMetadata": _with_prompt_tokens(
-                    usage, _modality_prompt_tokens(usage) or estimated_prompt_tokens()
-                ),
-            }
-        )
+        body if usage is None else json.dumps({**chunk, "usageMetadata": _with_prompt_tokens(usage, prompt_tokens)})
         for body, chunk, usage in zip(bodies, chunks, usages)
     )
 

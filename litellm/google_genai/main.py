@@ -596,9 +596,14 @@ async def _open_async_custom_stream(
             f"{setup_result.custom_llm_provider} agenerate_content_stream must return an async iterator, "
             f"got {type(stream).__name__}"
         )
-    first: Final = _first_stream_wire_chunk(
-        await anext(stream, _STREAM_END), setup_result.custom_llm_provider, "agenerate_content_stream"
-    )
+    try:
+        first: Final = _first_stream_wire_chunk(
+            await anext(stream, _STREAM_END), setup_result.custom_llm_provider, "agenerate_content_stream"
+        )
+    except BaseException:
+        if isinstance(stream, AsyncClosable):
+            await stream.aclose()
+        raise
     return AsyncCustomGenerateContentStreamingIterator(
         chunks=_async_wire_chunks(first, stream),
         source=stream if isinstance(stream, AsyncClosable) else None,
@@ -620,9 +625,14 @@ def _open_custom_stream(
             f"{setup_result.custom_llm_provider} generate_content_stream must return an iterator, "
             f"got {type(hook_result).__name__}"
         )
-    first: Final = _first_stream_wire_chunk(
-        next(hook_result, _STREAM_END), setup_result.custom_llm_provider, "generate_content_stream"
-    )
+    try:
+        first: Final = _first_stream_wire_chunk(
+            next(hook_result, _STREAM_END), setup_result.custom_llm_provider, "generate_content_stream"
+        )
+    except BaseException:
+        if isinstance(hook_result, Closable):
+            hook_result.close()
+        raise
     return CustomGenerateContentStreamingIterator(
         chunks=_wire_chunks(first, hook_result),
         source=hook_result if isinstance(hook_result, Closable) else None,
