@@ -16527,6 +16527,34 @@ class TestDetachedStreamFailureHook:
         assert failures_reported_when_budget_released == [1]
 
     @pytest.mark.asyncio
+    async def test_client_leaving_while_a_guardrail_holds_provider_output_reports_no_499_failure(self):
+        recorder: Final = _FailureHookRecorder()
+        guardrail_holds_provider_output: Final = asyncio.Event()
+
+        async def self_billing_provider_stream():
+            yield b"event: message_start\n\n"
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(*, response, **_kwargs):
+                held: Final = [chunk async for chunk in response]
+                guardrail_holds_provider_output.set()
+                await asyncio.Event().wait()
+                for chunk in held:
+                    yield chunk
+
+            return iterator_hook
+
+        _, stream = self._armed_stream(recorder, iterator_hook_for, self_billing_provider_stream())
+
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+
+        assert recorder.calls == [], "the provider stream bills its own output, so a 499 row would bill it twice"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("response", "reported_statuses"),
         [
