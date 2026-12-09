@@ -1220,6 +1220,19 @@ class _SyncChatStream(FallbackAwareStreamWrapper):
             self._hidden_params = dict(hidden_params)
         self._sync_generator: Final = generator
 
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            close_source = getattr(self._source_stream, "close", None)
+            if callable(close_source):
+                try:
+                    close_source()
+                except BaseException as close_error:  # noqa: BLE001  # closing is best-effort
+                    verbose_router_logger.debug(
+                        "stream_with_fallbacks: error closing: %s", close_error
+                    )
+
     def __iter__(self) -> "_SyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator
         return self
 
