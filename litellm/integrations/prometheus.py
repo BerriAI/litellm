@@ -3977,29 +3977,44 @@ class PrometheusLogger(CustomLogger):
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
             remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
 
+            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+                "api_call_start_time"
+            )
+            llm_call_started_at_seconds: Final = (
+                llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
+            )
+            overhead_starts_at_proxy_receive: Final = isinstance(
+                _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
+            )
+
             if litellm_overhead_time_ms := standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms"):
+                # A receive-anchored overhead spans the guardrails that ran before the LLM call;
+                # this metric is documented to exclude guardrail time, so take those out.
+                pre_call_guardrail_seconds: Final = (
+                    self._get_guardrail_overhead_seconds(standard_logging_payload)
+                    - self._get_guardrail_overhead_seconds(
+                        standard_logging_payload,
+                        overhead_starts_at_proxy_receive=True,
+                        llm_call_started_at=llm_call_started_at_seconds,
+                    )
+                    if overhead_starts_at_proxy_receive
+                    else 0.0
+                )
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_overhead_latency_metric"),
                     enum_values=enum_values,
                     label_context=label_context,
                 )
                 self.litellm_overhead_latency_metric.labels(**_labels).observe(
-                    litellm_overhead_time_ms / 1000
+                    max(0.0, litellm_overhead_time_ms / 1000 - pre_call_guardrail_seconds)
                 )  # set as seconds
 
-            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
-                "api_call_start_time"
-            )
             self._set_overhead_with_guardrails_metric(
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
                 label_context=label_context,
-                overhead_starts_at_proxy_receive=isinstance(
-                    _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
-                ),
-                llm_call_started_at=(
-                    llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
-                ),
+                overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive,
+                llm_call_started_at=llm_call_started_at_seconds,
             )
 
             gauge_context: Final = gauge_label_context if gauge_label_context is not None else label_context
