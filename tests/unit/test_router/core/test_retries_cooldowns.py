@@ -643,16 +643,17 @@ def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_
     assert len(host.calls_to("completion")) == 4
 
 
-def test_a_sync_call_to_a_deployment_that_streams_by_its_own_params_runs_unbounded_under_a_total_timeout_keyword(
-    make_core: MakeCore, host: ScriptedHost
+@pytest.mark.parametrize(("budget", "attempts"), [(5, 1), (100, 4)])
+def test_a_sync_attempt_to_a_deployment_that_streams_by_its_own_params_keeps_its_timeout_but_retries_only_in_budget(
+    make_core: MakeCore, host: ScriptedHost, budget: float, attempts: int
 ) -> None:
     core: Final = make_core(model_list=[deployment("g", "a", stream=True, timeout=600)], num_retries=3)
     host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
 
-    failure: Final = attempt_sync(core, total_timeout=5)
+    failure: Final = attempt_sync(core, total_timeout=budget)
 
     assert isinstance(failure, litellm.RateLimitError)
-    assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [600] * 4
+    assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [600] * attempts
 
 
 @pytest.mark.parametrize(

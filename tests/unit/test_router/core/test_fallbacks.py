@@ -1313,23 +1313,29 @@ def test_sync_completion_falls_back_like_async(make_core: MakeCore, host: Script
 
 
 @pytest.mark.parametrize(
-    ("budget", "fallback", "deployments_called", "outcome_type"),
+    ("budget", "model_list", "deployments_called", "outcome_type"),
     [
-        (5, deployment("b", "b"), ["a"], litellm.RateLimitError),
-        (5, deployment("b", "b", stream=True), ["a"], litellm.RateLimitError),
-        (100, deployment("b", "b"), ["a", "b"], litellm.ModelResponse),
+        (5, [deployment("a", "a"), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a"), deployment("b", "b", stream=True)], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a", stream=True), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (100, [deployment("a", "a"), deployment("b", "b")], ["a", "b"], litellm.ModelResponse),
     ],
-    ids=["fallback_past_the_budget", "streaming_fallback_past_the_budget", "fallback_within_the_budget"],
+    ids=[
+        "fallback_past_the_budget",
+        "streaming_fallback_past_the_budget",
+        "fallback_past_the_budget_after_a_streaming_attempt",
+        "fallback_within_the_budget",
+    ],
 )
 def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
     make_core: MakeCore,
     host: ScriptedHost,
     budget: float,
-    fallback: Mapping[str, object],
+    model_list: list[Mapping[str, object]],
     deployments_called: list[str],
     outcome_type: type,
 ) -> None:
-    core = build(make_core, model_list=[deployment("a", "a"), fallback], fallbacks=[{"a": ["b"]}])
+    core = build(make_core, model_list=model_list, fallbacks=[{"a": ["b"]}])
     host.answer("openai/a", rate_limit())
 
     with sync_total_deadline(budget, clock=lambda: 10.0 * len(host.calls_to("completion"))):

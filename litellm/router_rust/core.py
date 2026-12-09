@@ -6045,7 +6045,6 @@ class _Driver:
                 raise call.refused
             if _total_timeout_spent():
                 return _total_timeout_error(self)
-            enforce_total_timeout_scope(call.kwargs)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
