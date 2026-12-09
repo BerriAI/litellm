@@ -17,6 +17,7 @@ const DEFAULT_DATABASE: &str = "postgres";
 /// The text retained for dialect writers. The head can contain credentials.
 pub(crate) struct UrlText {
     pub(crate) head: SecretValue,
+    pub(crate) has_query: bool,
     pub(crate) fragment: Option<SecretValue>,
 }
 
@@ -72,6 +73,7 @@ impl DatabaseUrl {
             authority,
             text: Some(UrlText {
                 head: SecretValue::new(head),
+                has_query: !raw_query.is_empty(),
                 fragment: fragment
                     .filter(|value| !value.is_empty())
                     .map(SecretValue::new),

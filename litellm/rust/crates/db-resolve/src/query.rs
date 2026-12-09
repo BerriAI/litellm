@@ -15,8 +15,8 @@ pub(crate) enum SslModeText {
     Unknown,
 }
 
-/// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
-/// or an ignored setting names it the way the url does.
+/// Every query key the pool or libpq reads, spelled in snake case. A key is named through its variant, so an
+/// error or an ignored setting names it the way the url does.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
 )]
@@ -29,6 +29,8 @@ pub(crate) enum Key {
     LibpqSslmode,
     Sslcert,
     Sslrootcert,
+    Sslkey,
+    Sslpassword,
     Sslidentity,
     ConnectionLimit,
     PoolTimeout,
@@ -39,6 +41,44 @@ pub(crate) enum Key {
     StatementCacheSize,
     ApplicationName,
     Options,
+    ClientEncoding,
+    Service,
+    Gssencmode,
+    Krbsrvname,
+    TargetSessionAttrs,
+}
+
+impl Key {
+    /// Whether libpq reads the key. It refuses a url that carries any other, so a url for a libpq client
+    /// keeps only these.
+    pub(crate) const fn read_by_libpq(self) -> bool {
+        match self {
+            Self::Host
+            | Self::Sslmode
+            | Self::Sslcert
+            | Self::Sslrootcert
+            | Self::Sslkey
+            | Self::Sslpassword
+            | Self::ConnectTimeout
+            | Self::ApplicationName
+            | Self::Options
+            | Self::ClientEncoding
+            | Self::Service
+            | Self::Gssencmode
+            | Self::Krbsrvname
+            | Self::TargetSessionAttrs => true,
+            Self::Schema
+            | Self::Sslaccept
+            | Self::LibpqSslmode
+            | Self::Sslidentity
+            | Self::ConnectionLimit
+            | Self::PoolTimeout
+            | Self::SocketTimeout
+            | Self::MaxIdleConnectionLifetime
+            | Self::Pgbouncer
+            | Self::StatementCacheSize => false,
+        }
+    }
 }
 
 /// The pairs of a url's query, as written. A value may be a secret such as `sslpassword`.

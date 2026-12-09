@@ -2310,6 +2310,7 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
+def libpq_url(original: str, head: str, query: str, fragment: str) -> str: ...
 def quaint_url(head: str, query: str, fragment: str, resolve_root_cert: Callable[[str], str]) -> str | None: ...
 
 @final
@@ -3000,6 +3001,7 @@ __all__ = [
     "jwt_is_jwt",
     "jwt_presents_claims",
     "jwt_unverified_claims",
+    "libpq_url",
     "messages",
     "messages_optional_params",
     "ocr",
