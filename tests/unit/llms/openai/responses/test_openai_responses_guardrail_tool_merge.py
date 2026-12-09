@@ -408,6 +408,72 @@ def test_editing_more_same_named_members_than_the_proxy_compares_never_forwards_
     assert merged is None or merged == ({**namespace, "tools": edited},)
 
 
+def _many_members_differing_only_in_description():
+    return [_function("lookup", f"Look up shard {index:02d}") for index in range(24)]
+
+
+@pytest.mark.parametrize("dropped", [0, 11, 23], ids=["first_dropped", "middle_dropped", "last_dropped"])
+def test_editing_more_same_named_members_than_the_proxy_compares_applies_the_edits_when_only_descriptions_differ(
+    dropped,
+):
+    members = _many_members_differing_only_in_description()
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    returned = [_scanned(tool) for index, tool in enumerate(_flat(groups)) if index != dropped]
+
+    merged = merge_guardrailed_tools([namespace], groups, returned)
+
+    edited = [
+        {**member, "description": f"{member['description']} (scanned)"}
+        for index, member in enumerate(members)
+        if index != dropped
+    ]
+    assert merged == ({**namespace, "tools": edited},)
+
+
+def test_keeping_more_same_named_members_than_the_proxy_compares_unchanged_but_one_applies_that_one_edit():
+    members = _many_members_differing_only_in_description()
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    returned = [_scanned(flat[1]), *flat[2:]]
+
+    merged = merge_guardrailed_tools([namespace], groups, returned)
+
+    edited = {**members[1], "description": f"{members[1]['description']} (scanned)"}
+    assert merged == ({**namespace, "tools": [edited, *members[2:]]},)
+
+
+def test_a_member_without_a_description_never_gains_one_when_too_many_members_share_its_name():
+    undescribed = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    members = [undescribed, *_many_members_differing_only_in_description()]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    limited = {"type": "object", "maxProperties": 1}
+    edited = [{**tool, "function": {**tool["function"], "parameters": limited}} for tool in _flat(groups)]
+
+    merged = merge_guardrailed_tools([namespace], groups, [edited[2], edited[0], *edited[3:]])
+
+    kept = [{**member, "parameters": limited} for index, member in enumerate(members) if index != 1]
+    assert merged is None or merged == ({**namespace, "tools": kept},)
+
+
+def test_removing_descriptions_from_more_same_named_members_than_the_proxy_compares_is_refused():
+    namespace = {
+        "type": "namespace",
+        "name": "crm",
+        "description": "CRM",
+        "tools": _many_members_differing_only_in_description(),
+    }
+    groups = _groups([namespace])
+    undescribed = [
+        {**tool, "function": {key: value for key, value in tool["function"].items() if key != "description"}}
+        for tool in _flat(groups)[1:]
+    ]
+
+    assert merge_guardrailed_tools([namespace], groups, undescribed) is None
+
+
 def test_editing_half_of_many_same_named_namespace_members_reads_each_tool_a_bounded_number_of_times() -> None:
     reads: Final[Counter[int]] = Counter()
 

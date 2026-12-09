@@ -2,7 +2,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, groupby, repeat
+from itertools import accumulate, chain, groupby, islice, repeat
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -203,10 +203,15 @@ def _with_nearest(
 @dataclass(frozen=True, slots=True)
 class _Claim:
     candidates: tuple[int, ...]
-    certain: bool
+    certain: Callable[[], bool]
 
 
 Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], _Claim]
+Certain: TypeAlias = Callable[[Sequence[int], Sequence[int]], bool]
+
+
+def _picks_forwarded_the_same(forwarded: Forwarded, picks: Sequence[_Pick]) -> bool:
+    return all(_forwarded_the_same(forwarded, pick.equally_close, pick.kept) for pick in picks)
 
 
 def _nearest_claim(distance: Distance, forwarded: Forwarded, kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
@@ -214,12 +219,60 @@ def _nearest_claim(distance: Distance, forwarded: Forwarded, kept: Sequence[int]
     picks: Final = reduce(partial(_with_nearest, candidates, distance), kept, no_picks)
     return _Claim(
         candidates=tuple(sorted(pick.candidate for pick in picks)),
-        certain=all(_forwarded_the_same(forwarded, pick.equally_close, pick.kept) for pick in picks),
+        certain=partial(_picks_forwarded_the_same, forwarded, picks),
     )
 
 
-def _ordered_claim(kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
-    return _Claim(candidates=tuple(candidates[: len(kept)]), certain=False)
+def _ordered_claim(certain: Certain, kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
+    return _Claim(candidates=tuple(candidates[: len(kept)]), certain=partial(certain, kept, candidates))
+
+
+def _description(tool: Tool) -> object:
+    return _function_fields(tool).get("description")
+
+
+def _forwarded_undescribed(forward: Forward, tool: Tool, function: Tool) -> str:
+    return forward({**tool, "function": {**function, "description": "\0"}})
+
+
+def _forwarded_the_same_for_any_pick(
+    forwards: Sequence[Forward], by_description: Mapping[str, int], kept: Tool
+) -> bool:
+    description: Final = _description(kept)
+    if not isinstance(description, str):
+        return False
+    described: Final = by_description.get(description)
+    if described is None:
+        return True
+    other: Final = next(
+        (candidate for key, candidate in islice(by_description.items(), 2) if key != description), described
+    )
+    return forwards[described](kept) == forwards[other](kept)
+
+
+def _forwarded_the_same_whichever_picked(
+    forwards: Sequence[Forward],
+    originals: Sequence[Tool],
+    kept_tools: Sequence[Tool],
+    kept: Sequence[int],
+    candidates: Sequence[int],
+) -> bool:
+    functions: Final = tuple(_function_fields(originals[candidate]) for candidate in candidates)
+    descriptions: Final = tuple(function.get("description") for function in functions)
+    undescribed: Final = (
+        _forwarded_undescribed(forwards[candidate], originals[candidate], function)
+        for candidate, function in zip(candidates, functions)
+    )
+    if len(set(undescribed)) != 1:
+        return False
+    by_description: Final = MappingProxyType(
+        {
+            description: candidate
+            for description, candidate in zip(descriptions, candidates)
+            if isinstance(description, str)
+        }
+    )
+    return all(_forwarded_the_same_for_any_pick(forwards, by_description, kept_tools[index]) for index in kept)
 
 
 def _class_resolution(
@@ -237,9 +290,9 @@ def _class_resolution(
         )
     claimed: Final = claim(kept, candidates)
     if (
-        not claimed.certain
-        and any(rebuildable[candidate] is None for candidate in candidates)
+        any(rebuildable[candidate] is None for candidate in candidates)
         and not look_alike(candidates)
+        and not claimed.certain()
     ):
         return None
     rebuilt: Final = any(rebuildable[candidate] != rebuildable[candidates[0]] for candidate in candidates)
@@ -319,14 +372,17 @@ def _positioned_matches(
     originals: Final = tuple(map(flattened.__getitem__, flattened_positions))
     kept_tools: Final = tuple(map(guardrailed.__getitem__, guardrailed_positions))
     order_breaks: Final = partial(_order_breaks, anchors, guardrailed_positions, flattened_positions)
+    candidate_forwards: Final = tuple(map(forwards.__getitem__, flattened_positions))
     claim: Final[Claim] = (
         partial(
             _nearest_claim,
             partial(_kept_distance, kept_tools, originals, order_breaks),
-            partial(_forwarded_view, tuple(map(forwards.__getitem__, flattened_positions)), kept_tools),
+            partial(_forwarded_view, candidate_forwards, kept_tools),
         )
         if scored
-        else _ordered_claim
+        else partial(
+            _ordered_claim, partial(_forwarded_the_same_whichever_picked, candidate_forwards, originals, kept_tools)
+        )
     )
     matches: Final = _content_matches(
         originals,
