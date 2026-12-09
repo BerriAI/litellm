@@ -51,3 +51,12 @@ def test_a_breach_with_no_finding_on_a_changed_line_still_says_so() -> None:
 def test_format_targets_match_the_files_ci_formats() -> None:
     files: Final = ("litellm/deploy/a.py", "litellm/cli/b.py", "litellm/scripts/c.py", "litellm/main.py", "tests/t.py")
     assert light.format_targets(files) == ("litellm/deploy/a.py", "litellm/main.py")
+
+
+def test_any_growth_alone_passes_and_every_other_growth_or_reformat_fails() -> None:
+    any_growth: Final = light.Breach("basedpyright", "reportAny", 3, 4, ())
+    real_growth: Final = light.Breach("type-discipline", "LIT010", 0, 1, ())
+    assert light.exit_code((), ()) == 0
+    assert light.exit_code((any_growth,), ()) == 0
+    assert light.exit_code((any_growth, real_growth), ()) == 1
+    assert light.exit_code((), ("litellm/main.py",)) == 1

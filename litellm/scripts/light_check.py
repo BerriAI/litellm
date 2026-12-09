@@ -298,6 +298,10 @@ def run_checks(scope: Scope, changed: Mapping[str, frozenset[int]], base_root: P
     )
 
 
+def exit_code(found: Sequence[Breach], reformat: Sequence[str]) -> int:
+    return 1 if reformat or any(b.rule not in ANY_CAPS for b in found) else 0
+
+
 def main() -> int:
     parser: Final = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", default=None, help="Comparison ref (default: origin's default branch)")
@@ -323,7 +327,6 @@ def main() -> int:
             scope, parse_changed_lines(git("diff", base_point, "--unified=0", "--no-color", "--", "*.py")), base_root
         )
     reformat: Final = unformatted(scope.head)
-    failing: Final = tuple(b for b in found if b.rule not in ANY_CAPS)
     for breach in found:
         print(render(breach))
         if breach.rule in ANY_CAPS:
@@ -331,7 +334,7 @@ def main() -> int:
     for path in reformat:
         print(f"ruff-format: {path} would be reformatted (fix: uv run --no-sync ruff format {path})")
     elapsed: Final = f"{time.monotonic() - started:.0f}s"
-    if failing or reformat:
+    if exit_code(found, reformat):
         print(f"check-light: FAIL in {elapsed}")
         return 1
     print(f"check-light: PASS in {elapsed}. CI still runs the whole-tree gates.")
