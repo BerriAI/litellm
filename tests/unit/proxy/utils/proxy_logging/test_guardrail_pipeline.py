@@ -2932,7 +2932,10 @@ async def test_streaming_iterator_hook_delivers_a_flat_guardrail_block_on_a_text
 ):
     seen: Final[Dict[str, Any]] = {}
     flat: Final = _FlatBlockGuardrail(
-        guardrail_name="flat-block", event_hook=GuardrailEventHooks.post_call, default_on=True
+        guardrail_name="flat-block",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+        streaming_buffer_until_moderated=False,
     )
     monkeypatch.setattr(litellm, "callbacks", [flat, _live_scan_guardrail(seen)])
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
@@ -4256,4 +4259,3 @@ async def test_live_pipeline_disconnect_scan_that_cannot_run_records_every_step_
     assert seen.get("count") is None
     assert _post_call_statuses(data) == ["guardrail_failed_to_respond"]
     assert any("cut short" in message and "RuntimeError" in message for message in _warnings(caplog))
-
