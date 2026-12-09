@@ -78,6 +78,19 @@ async def test_env_ref_agent_key_resolves_at_request_time(monkeypatch: pytest.Mo
     assert header == {"Authorization": "Bearer resolved-secret-value"}
 
 
+@pytest.mark.parametrize("bad_ref", ("os.environ/oidc/env_path/token", "os.environ/", "os.environ/123BAD"))
+async def test_env_ref_rejects_non_variable_subpaths(bad_ref: str) -> None:
+    with pytest.raises(ValueError, match="single valid environment variable"):
+        await resolve_a2a_hop_auth_header({"api_key": bad_ref}, None)
+
+
+async def test_env_ref_rejects_multiline_secret_without_echoing_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_TEST_MULTILINE_KEY", "super-secret-value\ninjected-header: 1")
+    with pytest.raises(ValueError, match="invalid newline characters") as exc_info:
+        await resolve_a2a_hop_auth_header({"api_key": "os.environ/LITELLM_TEST_MULTILINE_KEY"}, None)
+    assert "super-secret-value" not in str(exc_info.value)
+
+
 @pytest.mark.parametrize("provider", ("azure_ai", "databricks_agent"))
 async def test_completion_bridge_api_key_is_not_used_for_a2a_hop(provider: str) -> None:
     assert await resolve_a2a_hop_auth_header({"api_key": "secret"}, provider) is None

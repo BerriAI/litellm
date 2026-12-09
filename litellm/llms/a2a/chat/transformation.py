@@ -110,12 +110,14 @@ class A2AConfig(BaseConfig):
 
             agent: Final = global_agent_registry.get_agent_by_name(agent_name)
             if agent:
+                card_url: Final = agent.agent_card_params.get("url") if agent.agent_card_params else None
                 # Get api_base from agent card URL
-                if api_base is None and agent.agent_card_params:
-                    api_base = agent.agent_card_params.get("url")
+                if api_base is None and isinstance(card_url, str):
+                    api_base = card_url
 
-                # Get api_key, headers, and other params from litellm_params
-                if agent.litellm_params:
+                # Attach stored credentials only when targeting the registered agent URL
+                target_matches_registry: Final = not isinstance(card_url, str) or api_base == card_url
+                if agent.litellm_params and target_matches_registry:
                     if api_key is None:
                         api_key = _registry_api_key(agent.litellm_params)
 

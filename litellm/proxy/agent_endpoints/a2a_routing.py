@@ -105,13 +105,13 @@ def _bridge_request_data(
 ) -> Mapping[str, object]:
     agent_kwargs: Final = agent_completion_kwargs(litellm_params)
     pinned: Final = {key: agent_kwargs[key] for key in _AGENT_PINNED_KWARGS if key in agent_kwargs}
-    agent_headers: Final = merge_agent_headers(
-        dynamic_headers=static_headers,
-        static_headers=_agent_extra_headers(agent_kwargs),
+    with_agent_static: Final = merge_agent_headers(
+        dynamic_headers=_client_extra_headers(data, litellm_params),
+        static_headers=static_headers,
     )
     extra_headers: Final = merge_agent_headers(
-        dynamic_headers=_client_extra_headers(data, litellm_params),
-        static_headers=agent_headers,
+        dynamic_headers=with_agent_static,
+        static_headers=_agent_extra_headers(agent_kwargs),
     )
     layered: Final = {
         key: _agent_keys_over_client(data[key], agent_kwargs[key])
@@ -203,6 +203,7 @@ async def route_a2a_agent_request(
         raise ProxyModelNotFoundError(route=route_name, model_name=model_name, retryable_with_model_read_through=False)
 
     _bill_as_agent(data, agent, litellm_params)
+    data.pop("base_url", None)
     data["api_base"] = card_params["url"]
     verbose_proxy_logger.debug("[A2A] Routing %s to %s", model_name, data["api_base"])
     return _call_route(route_type, {**data, **_agent_prices_the_client_left_unset(litellm_params, data)})

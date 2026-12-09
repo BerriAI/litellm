@@ -558,6 +558,23 @@ def test_merge_agent_headers_resolves_os_environ_in_static_headers_only(monkeypa
     }
 
 
+def test_bridge_request_data_unset_extra_header_still_blocks_caller_authorization(monkeypatch: pytest.MonkeyPatch):
+    """An unset ``os.environ/`` in ``litellm_params.extra_headers`` must still block caller ``authorization``."""
+    from litellm.proxy.agent_endpoints.a2a_routing import _bridge_request_data
+
+    monkeypatch.delenv("LITELLM_TEST_UNSET_BRIDGE_AUTH", raising=False)
+    bridged = _bridge_request_data(
+        data={"messages": [], "extra_headers": {"authorization": "Bearer caller-token", "X-Caller": "ok"}},
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "model": "gpt-4o-mini",
+            "extra_headers": {"Authorization": "os.environ/LITELLM_TEST_UNSET_BRIDGE_AUTH"},
+        },
+        static_headers=None,
+    )
+    assert bridged.get("extra_headers") == {"X-Caller": "ok"}
+
+
 @pytest.mark.asyncio
 async def test_convention_header_blocked_by_case_variant_static():
     """Static ``Authorization`` blocks caller-rewritten lowercase ``authorization``."""

@@ -2,12 +2,15 @@
 Utility functions for the Agents API SDK.
 """
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import Final, Protocol
 
 from litellm.litellm_core_utils.core_helpers import iter_items, require_attributes
 from litellm.llms.base_llm.agents.transformation import BaseAgentsAPIConfig
 from litellm.secret_managers.main import get_secret_str
+
+_ENV_VAR_NAME_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class _SupportsItems(Protocol):
@@ -19,14 +22,27 @@ def resolve_agent_secret_ref(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     if value.startswith("os.environ/"):
-        return get_secret_str(value)
+        env_name: Final = value.removeprefix("os.environ/")
+        if not _ENV_VAR_NAME_RE.fullmatch(env_name):
+            raise ValueError("Agent os.environ/ reference must name a single valid environment variable")
+        resolved: Final = get_secret_str(value)
+        if resolved is not None and ("\r" in resolved or "\n" in resolved):
+            raise ValueError(f"Resolved secret for os.environ/{env_name} contains invalid newline characters")
+        return resolved
+    if "\r" in value or "\n" in value:
+        raise ValueError("Agent credential contains invalid newline characters")
     return value
 
 
 def _resolve_static_header_value(value: object) -> str | None:
     if isinstance(value, str) and value.startswith("os.environ/"):
-        return get_secret_str(value)
-    return None if value is None else str(value)
+        return resolve_agent_secret_ref(value)
+    if value is None:
+        return None
+    text: Final = str(value)
+    if "\r" in text or "\n" in text:
+        raise ValueError("Agent static header contains invalid newline characters")
+    return text
 
 
 def merge_agent_headers(
