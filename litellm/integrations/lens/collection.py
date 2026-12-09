@@ -13,6 +13,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.types.utils import PROMPT_QUOTING_ROUTING_DECISION_FIELDS
 
 CONFIG_NAME: Final = "lens_gateway_collection"
 REFRESH_SECONDS: Final = 5.0
@@ -226,6 +227,7 @@ _QUOTED_METADATA: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
         "mcp_tool_call_metadata": frozenset(("arguments", "result")),
         "prompt_management_metadata": frozenset(("prompt_variables",)),
+        "routing_decision": PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
         "vector_store_request_metadata": frozenset(("query", "vector_store_search_response")),
     }
 )
@@ -246,8 +248,8 @@ def quotes_content(metadata: str) -> bool:
 
 
 def without_quoted_content(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    """Request metadata without what can quote the conversation: prompt template inputs and the arguments, results,
-    and searches of tool calls. Names and ids stay."""
+    """Request metadata without what can quote the conversation: prompt template inputs, the arguments, results,
+    and searches of tool calls, and the routing fields that repeat prompt text. Names and ids stay."""
     return {
         key: _unquoted(value, _QUOTED_METADATA[key]) if key in _QUOTED_METADATA else value
         for key, value in metadata.items()

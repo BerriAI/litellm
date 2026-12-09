@@ -651,6 +651,9 @@ _QUOTED_CONTENT: Final = (
     b"private-template-input",
     b"private-search-query",
     b"private-search-result",
+    b"private-routing-keyword",
+    b"private-routing-crux",
+    b"private-routing-signal",
 )
 
 
@@ -709,6 +712,12 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
                                 "vector_store_search_response": {"data": ["private-search-result"]},
                             }
                         ],
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                            "classifier_crux": "private-routing-crux",
+                            "signals": ["private-routing-signal"],
+                        },
                     },
                 },
             },
@@ -721,4 +730,5 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
     body: Final = b"".join(sent)
     assert exporter.rows_written == 1
     assert b"ticket-search" in body and b"handbook-store" in body and b"support-reply" in body
+    assert b"routed-model-name" in body
     assert tuple(text in body for text in _QUOTED_CONTENT) == (keeps_content,) * len(_QUOTED_CONTENT)
