@@ -879,10 +879,33 @@ def _block_has_one_hour_cache_control(block: object) -> bool:
     return any(map(_block_has_one_hour_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
 
 
-def _message_has_one_hour_cache_control(message: AllMessageValues, answered_tool_ids: Container[str]) -> bool:
-    if _message_mark_reaches_provider(message) and _block_has_one_hour_cache_control(message):
-        return True
-    if any(map(_block_has_one_hour_cache_control, _as_object_list(_attribute_or_key(message, "content")) or ())):
+def _is_blank_text(value: object) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator[object]:
+    """The message and its content blocks whose client mark the provider request keeps.
+
+    A developer message's own mark is never sent, and Bedrock Converse sends no mark from blank text.
+    """
+    content: Final = _attribute_or_key(message, "content")
+    if (
+        _message_mark_reaches_provider(message)
+        and string_field(message, "role") != "developer"
+        and not (converse and _is_blank_text(content))
+    ):
+        yield message
+    for block in _as_object_list(content) or ():
+        if not (
+            converse and _attribute_or_key(block, "type") == "text" and _is_blank_text(_attribute_or_key(block, "text"))
+        ):
+            yield block
+
+
+def _message_has_one_hour_cache_control(
+    message: AllMessageValues, answered_tool_ids: Container[str], converse: bool = False
+) -> bool:
+    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, converse))):
         return True
     return any(
         _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -903,10 +926,10 @@ def _block_has_short_cache_control(block: object) -> bool:
     return any(map(_block_has_short_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
 
 
-def _message_has_short_cache_control(message: AllMessageValues, answered_tool_ids: Container[str]) -> bool:
-    if _message_mark_reaches_provider(message) and _block_has_short_cache_control(message):
-        return True
-    if any(map(_block_has_short_cache_control, _as_object_list(_attribute_or_key(message, "content")) or ())):
+def _message_has_short_cache_control(
+    message: AllMessageValues, answered_tool_ids: Container[str], converse: bool = False
+) -> bool:
+    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, converse))):
         return True
     return any(
         _block_has_short_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -915,7 +938,7 @@ def _message_has_short_cache_control(message: AllMessageValues, answered_tool_id
 
 
 def _ids_after_first_short_cache_control(
-    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool
+    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool, converse: bool
 ) -> frozenset[int]:
     first_short: Final = (
         -1
@@ -924,7 +947,7 @@ def _ids_after_first_short_cache_control(
             (
                 index
                 for index, message in enumerate(ordered)
-                if _message_has_short_cache_control(message, answered_tool_ids)
+                if _message_has_short_cache_control(message, answered_tool_ids, converse)
             ),
             len(ordered),
         )
@@ -939,13 +962,13 @@ def _control_without_ttl(control: ChatCompletionCachedContent) -> ChatCompletion
 
 
 def _last_one_hour_cache_control_index(
-    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset()
+    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset(), converse: bool = False
 ) -> int:
     return next(
         (
             index
             for index in reversed(range(len(messages)))
-            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids)
+            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, converse)
         ),
         -1,
     )
@@ -1189,7 +1212,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 trailing_one_hour
                 or (
                     bool(remaining_points)
-                    and _last_one_hour_cache_control_index(processed_messages, answered_tool_ids) >= 0
+                    and _last_one_hour_cache_control_index(
+                        processed_messages, answered_tool_ids, _uses_bedrock_converse(model, custom_llm_provider)
+                    )
+                    >= 0
                 ),
             ),
             *carried_message_points,
@@ -1377,6 +1403,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
+        converse: Final = model is not None and _uses_bedrock_converse(model, provider)
         # A client's shorter mark is never rewritten, so a one-hour point landing after it
         # is placed at the default TTL instead of drawing the provider's ordering error.
         injects_one_hour: Final = not openai_dialect and any(
@@ -1387,6 +1414,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 _messages_in_cache_order(messages, model, provider, provisional_order),
                 client_answers,
                 leading_short_mark,
+                converse,
             )
             if injects_one_hour
             else frozenset[int]()
@@ -1441,7 +1469,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         if short_injections or may_promote_carried:
             ordered: Final = _messages_in_cache_order(messages, model, provider, provisional_order)
             last_one_hour: Final = (
-                len(ordered) if trailing_one_hour else _last_one_hour_cache_control_index(ordered, client_answers)
+                len(ordered)
+                if trailing_one_hour
+                else _last_one_hour_cache_control_index(ordered, client_answers, converse)
             )
             earlier_message_ids: Final = frozenset(map(id, ordered[: max(0, last_one_hour)]))
             for target_index, injected_control in short_injections:

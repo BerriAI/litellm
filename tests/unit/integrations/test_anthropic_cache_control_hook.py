@@ -6085,3 +6085,69 @@ def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(in
         {"role": "assistant", "content": [{"type": "text", "text": "two", "cache_control": client_mark}]},
         {"role": "user", "content": "three", **({"cache_control": placed} if index == -1 else {})},
     ]
+
+
+_CONVERSE_SONNET: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("model", "marked_message", "placed"),
+    [
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "developer", "content": "Be brief.", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            {"type": "ephemeral"},
+            id="developer-message-mark-is-never-sent",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {
+                "role": "developer",
+                "content": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            },
+            {"type": "ephemeral", "ttl": "1h"},
+            id="developer-block-mark-is-sent",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "three"},
+                    {"type": "text", "text": " ", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                ],
+            },
+            {"type": "ephemeral"},
+            id="converse-drops-a-blank-text-mark",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "three"},
+                    {"type": "text", "text": " ", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                ],
+            },
+            {"type": "ephemeral", "ttl": "1h"},
+            id="anthropic-keeps-a-blank-text-mark",
+        ),
+    ],
+)
+def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_receives(
+    model: str, marked_message: dict[str, object], placed: dict[str, str]
+) -> None:
+    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model=model,
+        messages=[
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+            marked_message,
+        ],
+        non_default_params={"cache_control_injection_points": [{"location": "message", "index": 0}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert messages[0] == {"role": "user", "content": "one", "cache_control": placed}
