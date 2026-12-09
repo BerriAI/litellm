@@ -7,8 +7,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from typing_extensions import Self
+
+from litellm._logging import verbose_logger
 
 from .providers import provider_entities
 from .settings import BilledBy, FocusBillingSettings
@@ -105,6 +107,9 @@ class _DeploymentInfo(Protocol):
     @property
     def model_extra(self) -> Mapping[str, object] | None: ...
 
+    @property
+    def team_id(self) -> str | None: ...
+
 
 class _Deployment(Protocol):
     @property
@@ -128,20 +133,26 @@ class SupportsListDeployments(Protocol):
 
 
 def deployment_overrides(router: SupportsGetDeployment | None, model_id: str) -> FocusDeploymentOverrides | None:
-    """Read and validate ``model_info.focus`` for a deployment the router knows about."""
+    """Read and validate ``model_info.focus`` for a deployment the router knows about. A team deployment's block is
+    ignored, since team admins can write its model_info, and an invalid block is logged and ignored so one
+    deployment can't stop the export for everyone."""
     deployment: Final = router.registry().deployment(model_id) if router is not None else None
     extra: Final = deployment.model_info.model_extra if deployment is not None else None
     raw: Final = extra.get("focus") if extra is not None else None
-    if raw is None:
+    if deployment is None or raw is None:
+        return None
+    if deployment.model_info.team_id is not None:
+        verbose_logger.warning("Ignoring model_info.focus on team deployment %s", model_id)
         return None
     try:
         return FocusDeploymentOverrides.model_validate(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid model_info.focus on deployment {model_id}: {exc}") from exc
+    except ValidationError as exc:
+        verbose_logger.warning("Ignoring invalid model_info.focus on deployment %s: %s", model_id, exc)
+        return None
 
 
 def deployments_with_overrides(router: SupportsListDeployments | None) -> tuple[str, ...]:
-    """Validate every ``model_info.focus`` block and return the ids of the deployments that have one."""
+    """Return the ids of the deployments whose ``model_info.focus`` block the export will apply."""
     if router is None:
         return ()
     return tuple(

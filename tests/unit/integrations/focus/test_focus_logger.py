@@ -13,7 +13,7 @@ from litellm.integrations.focus.focus_logger import (
     check_deployment_overrides,
     last_closed_window,
 )
-from litellm.integrations.focus.overrides import deployments_with_overrides
+from litellm.integrations.focus.overrides import deployment_overrides, deployments_with_overrides
 from litellm.integrations.focus.settings import FocusExportSettings
 from litellm.integrations.focus.spend_logs_database import FocusSpendLogsDatabase
 from litellm.litellm_core_utils import litellm_logging
@@ -264,26 +264,38 @@ async def test_export_range_exports_each_aligned_window_in_order() -> None:
     assert [export.rows for export in exports] == [4, 0, 4]
 
 
-def _router(focus_block: dict[str, str]) -> Router:
+def _router(focus_block: dict[str, str], *, team_id: str | None = None) -> Router:
     return Router(
         model_list=[
             {
                 "model_name": "spark",
                 "litellm_params": {"model": "hosted_vllm/spark", "api_base": "http://localhost:1"},
-                "model_info": {"id": "spark-1", "focus": focus_block},
+                "model_info": {"id": "spark-1", "focus": focus_block, "team_id": team_id},
             }
         ]
     )
 
 
-def test_a_broken_focus_block_is_rejected_when_the_job_is_registered() -> None:
-    with pytest.raises(ValueError, match="deployment spark-1"):
-        check_deployment_overrides(SPEND_LOGS, _router({"region_id": "on-prem"}))
+def test_a_broken_focus_block_is_ignored_and_does_not_stop_startup() -> None:
+    router = _router({"region_id": "on-prem"})
+
+    check_deployment_overrides(SPEND_LOGS, router)
+    assert deployment_overrides(router, "spark-1") is None
 
 
-def test_focus_blocks_need_the_spend_logs_source() -> None:
-    with pytest.raises(ValueError, match="spark-1 needs FOCUS_SOURCE=spend_logs"):
+def test_focus_blocks_without_the_spend_logs_source_are_logged_and_do_not_stop_startup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM"):
         check_deployment_overrides(FocusExportSettings(), _router({"billed_by": "vendor"}))
+
+    assert "Ignoring model_info.focus on deployments spark-1" in caplog.text
+
+
+def test_a_team_deployment_cannot_set_focus_columns() -> None:
+    router = _router({"billed_by": "vendor", "billing_account_id": "elsewhere"}, team_id="team-1")
+
+    assert (deployment_overrides(router, "spark-1"), deployments_with_overrides(router)) == (None, ())
 
 
 def test_valid_focus_blocks_are_found_by_deployment() -> None:

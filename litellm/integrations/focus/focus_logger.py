@@ -106,14 +106,15 @@ def aligned_windows(
 
 
 def check_deployment_overrides(settings: FocusExportSettings, router: SupportsListDeployments | None) -> None:
-    """Validate every ``model_info.focus`` block, and reject them unless the spend_logs source can apply them."""
+    """Log every ``model_info.focus`` block the export will ignore, without stopping proxy startup."""
     from .overrides import deployments_with_overrides
 
     with_overrides: Final = deployments_with_overrides(router)
     if with_overrides and settings.source != "spend_logs":
-        raise ValueError(
-            f"model_info.focus on deployments {', '.join(with_overrides)} needs FOCUS_SOURCE=spend_logs, since the "
-            "daily spend table has no deployment id"
+        verbose_logger.warning(
+            "Ignoring model_info.focus on deployments %s: it needs FOCUS_SOURCE=spend_logs, since the daily spend "
+            "table has no deployment id",
+            ", ".join(with_overrides),
         )
 
 
