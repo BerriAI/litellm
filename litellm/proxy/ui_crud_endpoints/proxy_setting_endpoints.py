@@ -1903,7 +1903,9 @@ async def new_chat_ui_enabled() -> bool:
     """Whether the deployment opted into the new Chat, from config first and saved UI settings otherwise."""
     from litellm.proxy.proxy_server import general_settings
 
-    configured: object = general_settings.get("enable_new_chat_ui")
+    configured: Final = cast(Mapping[str, object], general_settings).get(  # cast-ok: proxy_server declares general_settings as bare dict
+        "enable_new_chat_ui"
+    )
     if configured is not None:
         return configured is True
     return (await get_ui_settings_cached()).get("enable_new_chat_ui") is True
