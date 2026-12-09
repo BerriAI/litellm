@@ -749,7 +749,7 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
             "headers": [],
             "query_string": b"",
         }
-        delivered = await get_generation_content(created.id, Request(scope), Response(), busy_key)
+        delivered: Final = await get_generation_content(created.id, Request(scope), Response(), busy_key)
         assert isinstance(delivered, Response)
         return delivered
 
@@ -771,7 +771,7 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, object]) -> None:
-        body = message.get("body")
+        body: Final = message.get("body")
         if isinstance(body, bytes):
             sent.append(body)
 
