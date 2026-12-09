@@ -112,6 +112,16 @@ pub(crate) fn libpq_url(url: &str) -> PyResult<String> {
     Ok(rewritten.map_or_else(|| url.to_owned(), |rewritten| rewritten.expose().to_owned()))
 }
 
+/// The `server_tls_sslmode` PgBouncer connects to Postgres with for `url`, and the CA file the url names.
+#[pyfunction]
+pub(crate) fn pgbouncer_server_tls(url: &str) -> PyResult<(&'static str, Option<String>)> {
+    let tls = litellm_db_resolve::pgbouncer::server_tls(url).map_err(resolve_error)?;
+    let ca_source = tls
+        .ca_source()
+        .map(|path| path.to_string_lossy().into_owned());
+    Ok((tls.sslmode(), ca_source))
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);
