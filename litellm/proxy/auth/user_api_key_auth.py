@@ -3159,7 +3159,10 @@ async def run_centralized_common_checks(
     # _tag_max_budget_check inside common_checks only inspects request_data;
     # without this pre-merge, header-supplied tags bypass tag-budget
     # enforcement.
+    from litellm.proxy.litellm_pre_call_utils import strip_caller_system_tags
+
     for tag_target in LiteLLMProxyRequestSetup.pre_auth_tag_merge_targets(request, request_data):
+        strip_caller_system_tags(tag_target)
         LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=tag_target, route=route)
         LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
             request=request,
