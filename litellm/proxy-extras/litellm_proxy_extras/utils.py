@@ -706,6 +706,24 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
+    def raise_if_daily_team_spend_merge_pending(connect: LensCheckConnect | None = None) -> None:
+        if ProxyExtrasDBManager._legacy_schema_object_exists(
+            "SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid "
+            "JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=%s AND c.relname='LiteLLM_DailyTeamSpend' "
+            "AND a.attname='ai_tool' AND NOT a.attisdropped LIMIT 1",
+            "daily team spend",
+            connect,
+        ):
+            raise RuntimeError(
+                "LiteLLM_DailyTeamSpend still has the ai_tool column, so its rows are split per member and AI tool. "
+                "Syncing the schema would drop that split without copying it to LiteLLM_DailyScopeSpend, and then "
+                "fail to restore the table's unique key over the split rows. Apply the shipped "
+                "20261208000000_add_daily_scope_spend migration to this database schema before retrying. "
+                "Deployments with migration history upgrade without this step."
+            )
+
+    @staticmethod
     def spend_logs_is_partitioned() -> bool:
         """True when the connected database's LiteLLM_SpendLogs is a
         partitioned table in Prisma's target schema (the `schema` URL param,
@@ -1109,6 +1127,7 @@ class ProxyExtrasDBManager:
         if not use_migrate:
             ProxyExtrasDBManager.raise_if_lens_rename_pending()
             ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+            ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
             if ProxyExtrasDBManager.spend_logs_is_partitioned():
                 raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
             original_dir = os.getcwd()
@@ -1716,6 +1735,7 @@ class ProxyExtrasDBManager:
                                 "Database schema is not empty, creating baseline migration. In read-only file system, please set an environment variable `LITELLM_MIGRATION_DIR` to a writable directory to enable migrations. Learn more - https://docs.litellm.ai/docs/proxy/prod#read-only-file-system"
                             )
                             ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+                            ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
                             ProxyExtrasDBManager._create_baseline_migration(schema_path)
                             logger.info("Baseline migration created, resolving all migrations")
                             ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path)
@@ -1809,6 +1829,7 @@ class ProxyExtrasDBManager:
                     # Use prisma db push with increased timeout
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+                    ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
                     prisma_toolchain.run_prisma(
                         [_get_prisma_command(), "db", "push", "--accept-data-loss"],
                         timeout=prisma_command_timeout(),

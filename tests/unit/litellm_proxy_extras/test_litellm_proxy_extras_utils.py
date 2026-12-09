@@ -856,6 +856,26 @@ class TestCustomerMemberBudgetRenamePendingCheck:
         assert "FATAL:  sorry, too many clients already" in str(err.value)
 
 
+class TestDailyTeamSpendMergePendingCheck:
+    _DATABASE_URL: Final = "postgresql://litellm@localhost:5432/litellm?schema=tenant_a"
+
+    def test_team_rows_still_split_per_member_and_ai_tool_refuse_the_push(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
+        executed: Final[list[tuple[str, tuple[str]]]] = []
+
+        def split_column_present(
+            conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
+        ) -> _FakePsycopgConn:
+            return _FakePsycopgConn(executed)
+
+        with pytest.raises(RuntimeError) as err:
+            ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending(connect=split_column_present)
+        assert "20261208000000_add_daily_scope_spend" in str(err.value)
+        assert executed[0][1] == ("tenant_a",)
+
+
 class TestSpendLogsPartitionDetectionSchemaScope:
     """A same-named LiteLLM_SpendLogs in another schema must not trip the
     detector: the catalog lookup has to be scoped to Prisma's target schema."""

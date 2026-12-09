@@ -5,6 +5,7 @@ from typing import Final
 
 import psycopg
 import pytest
+from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
 from litellm.proxy.db.daily_scope_spend import build_scope_upsert, scope_row_id, scope_rows
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
@@ -110,6 +111,7 @@ def test_a_database_that_never_split_team_rows_keeps_the_key_the_previous_releas
         connection.execute(_TEAM_TABLE)
         connection.execute(_PREVIOUS_RELEASE_UPSERT, ("team", "2026-12-01", 1.0))
 
+        ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
         _migrate(connection)
         _migrate(connection)
         connection.execute(_PREVIOUS_RELEASE_UPSERT, ("team", "2026-12-01", 2.0))
@@ -152,9 +154,12 @@ def test_a_database_with_team_rows_split_per_member_and_tool_is_merged_back_with
             )
         with pytest.raises(psycopg.errors.InvalidColumnReference):
             connection.execute(_PREVIOUS_RELEASE_UPSERT, ("team", "2026-12-01", 16.0))
+        with pytest.raises(RuntimeError, match="20261208000000_add_daily_scope_spend"):
+            ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
 
         _migrate(connection)
         _migrate(connection)
+        ProxyExtrasDBManager.raise_if_daily_team_spend_merge_pending()
         connection.execute(_PREVIOUS_RELEASE_UPSERT, ("team", "2026-12-01", 16.0))
         _write(connection, (_transaction("bob", "cürsor", 32.0),))
 
