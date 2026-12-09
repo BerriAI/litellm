@@ -12,7 +12,7 @@ from litellm.integrations.meteroid.events import (
     identities_of_call,
     token_counts,
 )
-from litellm.types.integrations.meteroid import MeteroidSettings
+from litellm.types.integrations.meteroid import DEFAULT_CUSTOMER_SOURCES, MeteroidSettings
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -204,6 +204,12 @@ def test_an_sdk_call_names_its_customer_by_the_request_s_user():
     proxied_call = LoggedCall.model_validate({"end_user": "acme", "model_parameters": {"user": "upstream-id"}})
 
     assert identities_of_call(sdk_call).end_user == identities_of_call(proxied_call).end_user == "acme"
+
+
+def test_by_default_a_team_is_billed_by_its_id_not_its_name():
+    team = replace(_NO_ONE, team_id="team-7f3a", team_alias="acme")
+
+    assert customer_of(team, DEFAULT_CUSTOMER_SOURCES) == "team-7f3a"
 
 
 @pytest.mark.parametrize(

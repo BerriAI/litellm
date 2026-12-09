@@ -742,6 +742,12 @@ def add_configured_callback_to_specific_event(callback: str, logging_event: Lite
 def register_custom_logger_for_event(
     callback: str, callback_class: CustomLogger, logging_event: Literal["success", "failure"]
 ) -> None:
+    if (
+        logging_event == "success"
+        and isinstance(callback_class, CustomLogger)
+        and callback_class.runs_pre_call_hooks_from_logging_registration
+    ):
+        litellm.logging_callback_manager.add_litellm_callback(callback_class)
     if logging_event == "success" and _custom_logger_class_exists_in_success_callbacks(callback_class) is False:
         litellm.logging_callback_manager.add_litellm_success_callback(callback_class)
         litellm.logging_callback_manager.add_litellm_async_success_callback(callback_class)

@@ -21,6 +21,7 @@ from litellm.integrations.meteroid.settings import resolve_settings
 from litellm.types.integrations.meteroid import MeteroidInitParams
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse, Usage
+from litellm.utils import register_custom_logger_for_event
 
 ACME_CALL_CLASSES = ("input", "output", "cache_read", "reasoning")
 
@@ -379,33 +380,39 @@ def test_a_no_log_call_is_still_billed():
     assert {event["customer"] for batch in meteroid.batches for event in batch["events"]} == {"acme"}
 
 
-def test_with_a_check_set_a_logging_only_registration_also_checks_calls(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "callbacks", [])
+@pytest.fixture
+def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils import litellm_logging
+
+    for name in ("callbacks", "success_callback", "_async_success_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+
+
+@pytest.mark.usefixtures("empty_callback_lists")
+def test_registered_proxy_wide_for_logging_it_also_checks_calls():
     logger = _gated(Wallet())
 
-    logger.install_access_check()
-    logger.install_access_check()
+    register_custom_logger_for_event("meteroid", logger, "success")
+    register_custom_logger_for_event("meteroid", logger, "success")
 
     assert litellm.callbacks == [logger]
 
 
-@pytest.mark.parametrize("listed", [["meteroid"], "the logger"])
-def test_a_callback_already_listed_is_not_listed_twice(monkeypatch: pytest.MonkeyPatch, listed: object):
-    logger = _gated(Wallet())
-    callbacks = [logger] if listed == "the logger" else list(listed)
-    monkeypatch.setattr(litellm, "callbacks", callbacks)
+@pytest.mark.usefixtures("empty_callback_lists")
+def test_a_request_naming_the_callback_does_not_make_it_check_calls(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("METEROID_API_KEY", "test-key")
+    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    monkeypatch.setenv("METEROID_ACCESS_CHECK", "balance")
 
-    logger.install_access_check()
+    litellm.completion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        mock_response="Hi",
+        success_callback=["meteroid"],
+    )
 
-    assert litellm.callbacks == callbacks
-
-
-def test_without_a_check_nothing_is_listed(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "callbacks", [])
-
-    _logger(Meteroid()).install_access_check()
-
-    assert litellm.callbacks == []
+    assert not [callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger)]
 
 
 def test_a_full_synchronous_batch_goes_out_without_waiting_for_the_flush_interval():
@@ -504,9 +511,7 @@ async def _refusal_of(call: Coroutine[object, object, object]) -> tuple[int, str
 
 async def _call_for(logger: MeteroidLogger, customer: str = "acme", cache: DualCache | None = None) -> dict | None:
     data = {"model": "test-model", "messages": []}
-    return await logger.async_pre_call_hook(
-        UserAPIKeyAuth(team_alias=customer), cache or DualCache(), data, "acompletion"
-    )
+    return await logger.async_pre_call_hook(UserAPIKeyAuth(team_id=customer), cache or DualCache(), data, "acompletion")
 
 
 async def test_a_callers_user_does_not_choose_the_customer_by_default():
@@ -514,7 +519,7 @@ async def test_a_callers_user_does_not_choose_the_customer_by_default():
     logger = _gated(wallet)
     data = {"model": "test-model", "user": "someone-else", "messages": []}
 
-    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_alias="acme"), DualCache(), data, "acompletion")
+    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_id="acme"), DualCache(), data, "acompletion")
 
     assert [request.url.path for request in wallet.requests] == ["/api/v2/customers/acme/wallets/check"]
 
@@ -526,10 +531,10 @@ async def test_customer_metadata_in_the_request_body_does_not_choose_the_custome
         "model": "test-model",
         "messages": [],
         "litellm_metadata": {"user_api_key_customer_org_alias": "funded-customer"},
-        "metadata": {"user_api_key_team_alias": "funded-customer"},
+        "metadata": {"user_api_key_team_id": "funded-customer"},
     }
 
-    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_alias="acme"), DualCache(), data, "acompletion")
+    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_id="acme"), DualCache(), data, "acompletion")
 
     assert [request.url.path for request in wallet.requests] == ["/api/v2/customers/acme/wallets/check"]
 
@@ -592,7 +597,7 @@ async def test_a_call_naming_no_customer_is_refused_when_calls_are_checked():
 
     refusal = await _refusal_of(logger.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion"))
 
-    assert refusal == (403, "Meteroid: the call names no customer, looked at customer_org_alias, team_alias")
+    assert refusal == (403, "Meteroid: the call names no customer, looked at customer_org_alias, team_id")
     assert wallet.requests == []
 
 
@@ -674,9 +679,7 @@ async def _sized_call_for(logger: MeteroidLogger, cache: DualCache | None = None
         "messages": [{"role": "user", "content": "Hello there"}],
         "max_tokens": 100,
     }
-    return await logger.async_pre_call_hook(
-        UserAPIKeyAuth(team_alias="acme"), cache or DualCache(), data, "acompletion"
-    )
+    return await logger.async_pre_call_hook(UserAPIKeyAuth(team_id="acme"), cache or DualCache(), data, "acompletion")
 
 
 async def test_a_feature_check_asks_whether_the_customer_is_still_within_the_limit():

@@ -224,7 +224,7 @@
       "METEROID_CUSTOMER_FROM": {
         "type": "text",
         "ui_name": "Customer Identity Sources",
-        "description": "Comma-separated identities that name the Meteroid customer alias, first match wins. Leave blank to use customer_org_alias,end_user,team_alias",
+        "description": "Comma-separated identities that name the Meteroid customer alias, first match wins. Leave blank to use customer_org_alias,team_id",
         "required": false
       }
     },

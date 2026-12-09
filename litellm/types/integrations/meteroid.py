@@ -26,8 +26,9 @@ CustomerSource: TypeAlias = Literal[
     "user_id",
     "key_alias",
 ]
-# Only what the key belongs to: a caller can name any `user`, so billing by it is opt-in.
-DEFAULT_CUSTOMER_SOURCES: Final[tuple[CustomerSource, ...]] = ("customer_org_alias", "team_alias")
+# Only what the key belongs to, by what can't be copied: a caller can name any `user`, and whoever
+# creates a team can name it after any customer.
+DEFAULT_CUSTOMER_SOURCES: Final[tuple[CustomerSource, ...]] = ("customer_org_alias", "team_id")
 
 
 class MeteroidInitParams(StandardCustomLoggerInitParams):

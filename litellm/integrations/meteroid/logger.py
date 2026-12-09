@@ -118,6 +118,8 @@ class MeteroidLogger(CustomBatchLogger):
     preserve_events_added_during_flush = True
     # Usage is billed, not merely logged: a `no-log` request is billed like any other.
     runs_on_no_log_requests: ClassVar[bool] = True
+    # Added from the Admin UI, the callback is registered for success logging only: it still checks calls.
+    runs_pre_call_hooks_from_logging_registration: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -150,17 +152,6 @@ class MeteroidLogger(CustomBatchLogger):
             self._start_periodic_flush_task() if start_periodic_flush else None
         )
         atexit.register(self.flush_at_exit)
-
-    def install_access_check(self) -> None:
-        """The proxy asks only `litellm.callbacks` before a call. Added from the Admin UI, the callback is
-        registered for logging alone, so with a check set it registers itself there too."""
-        import litellm
-
-        if self.settings.access_check is None or any(
-            callback == "meteroid" or isinstance(callback, MeteroidLogger) for callback in litellm.callbacks
-        ):
-            return
-        litellm.logging_callback_manager.add_litellm_callback(self)
 
     @property
     def settings(self) -> MeteroidSettings:
