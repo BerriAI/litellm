@@ -78,24 +78,6 @@ def test_a_long_conversation_keeps_its_usage_and_opening_turn_and_says_it_was_cu
     assert upload.params["event_count"] == str(len(lines))
 
 
-def test_long_tool_output_is_cut_and_images_are_left_out() -> None:
-    tool_result = {"type": "tool_result", "tool_use_id": "t1", "content": "y" * 5000}
-    image = {"type": "image", "source": {"type": "base64", "data": "aGk="}}
-    messages = (
-        {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": [tool_result, image]},
-    )
-
-    upload = build_upload("conv-tools", _conversation(messages), SETTINGS)
-
-    assert upload is not None
-    blocks = _lines(upload.body)[3]["message"]["content"]
-    assert blocks[0]["tool_use_id"] == "t1"
-    assert blocks[0]["content"] == "y" * 2000 + "\n[cut 3000 chars]"
-    assert blocks[1] == {"type": "text", "text": "[image]"}
-
-
 def test_system_prompts_are_left_out() -> None:
     messages = (
         {"role": "system", "content": "secret rules"},

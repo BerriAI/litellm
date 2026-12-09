@@ -1,9 +1,11 @@
 import pytest
 
 import litellm
-from litellm.integrations.corveil.conversation import conversation_after, logged_request
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.integrations.corveil.conversation import caller_conversation_id, conversation_after, logged_request
 
 NOW = 1_760_000_000.0
+MAX_CHARS = 2000
 UNLISTED_MODEL = "corveil-test-model-not-in-the-price-map"
 
 
@@ -22,7 +24,7 @@ def _payload(model: str, cost: object, **fields: object) -> dict[str, object]:
 
 
 def _cost(payload: dict[str, object]) -> float | None:
-    request = logged_request(payload, NOW)
+    request = logged_request(payload, "conv", NOW, MAX_CHARS)
     assert request is not None
     return request.cost
 
@@ -50,9 +52,12 @@ def test_a_positive_cost_counts_for_any_model() -> None:
 
 
 def test_unknown_costs_add_no_cost_and_bad_token_counts_add_nothing() -> None:
-    priced = logged_request(_payload(UNLISTED_MODEL, 0.25), NOW)
+    priced = logged_request(_payload(UNLISTED_MODEL, 0.25), "conv", NOW, MAX_CHARS)
     unpriced = logged_request(
-        _payload(UNLISTED_MODEL, 0.0, prompt_tokens="many", completion_tokens=-3, total_tokens=None), NOW
+        _payload(UNLISTED_MODEL, 0.0, prompt_tokens="many", completion_tokens=-3, total_tokens=None),
+        "conv",
+        NOW,
+        MAX_CHARS,
     )
     assert priced is not None
     assert unpriced is not None
@@ -65,6 +70,33 @@ def test_unknown_costs_add_no_cost_and_bad_token_counts_add_nothing() -> None:
 
 
 def test_a_payload_without_a_conversation_is_ignored() -> None:
-    assert logged_request(_payload(UNLISTED_MODEL, 0.1, trace_id=""), NOW) is None
-    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages=[]), NOW) is None
-    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages="hi"), NOW) is None
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1), "", NOW, MAX_CHARS) is None
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages=[]), "conv", NOW, MAX_CHARS) is None
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages="hi"), "conv", NOW, MAX_CHARS) is None
+
+
+GENERATED = {SESSION_ID_GENERATED_METADATA_KEY: True}
+
+
+@pytest.mark.parametrize(
+    ("payload", "litellm_params", "expected"),
+    [
+        # request_correlation_in_logs on: session_id is the caller's, trace_id names one request
+        ({"session_id": "conv-s", "trace_id": "request-1"}, {"litellm_session_id": "conv-s"}, "conv-s"),
+        # off (the default): the caller's session id is logged as trace_id
+        ({"trace_id": "conv-t"}, {"litellm_session_id": "conv-t"}, "conv-t"),
+        # the router gives every request a trace id of its own, so a trace id alone names nothing
+        ({"trace_id": "request-1"}, {"litellm_trace_id": "request-1"}, ""),
+        # the caller named nothing, so trace_id is a fresh id for this request alone
+        ({"trace_id": "request-1"}, {}, ""),
+        ({"trace_id": "request-1"}, {"litellm_session_id": None, "litellm_trace_id": ""}, ""),
+        # missing_session_id: generate minted an id for this one request
+        ({"session_id": "minted"}, {"litellm_session_id": "minted", "metadata": GENERATED}, ""),
+        ({"trace_id": "minted"}, {"litellm_session_id": "minted", "litellm_metadata": GENERATED}, ""),
+        ({}, {"litellm_session_id": "conv-t"}, ""),
+    ],
+)
+def test_only_an_id_the_caller_gave_names_a_conversation(
+    payload: dict[str, object], litellm_params: dict[str, object], expected: str
+) -> None:
+    assert caller_conversation_id(payload, litellm_params) == expected

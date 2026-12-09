@@ -1,5 +1,6 @@
 """Turn LiteLLM's standard logging payloads into Corveil conversations."""
 
+import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
@@ -8,12 +9,17 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.types.integrations.corveil import MAX_MODELS_PER_CONVERSATION, Conversation, LoggedRequest
 
 _REDACTED_MESSAGES: Final = ({"role": "user", "content": "redacted-by-litellm"},)
 _EMPTY_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _FIELDS: Final = TypeAdapter(Mapping[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
+_TRANSCRIPT_ROLES: Final = frozenset(("user", "assistant"))
+_FILE_BLOCKS: Final = frozenset(
+    ("image", "image_url", "input_image", "input_audio", "audio", "document", "file", "input_file")
+)
 
 
 def fields(value: object) -> Mapping[str, object]:
@@ -107,14 +113,76 @@ def _known_cost(payload: Mapping[str, object], model: str, provider: str) -> flo
     return None
 
 
-def logged_request(payload: Mapping[str, object], now: float) -> LoggedRequest | None:
+def caller_conversation_id(payload: Mapping[str, object], litellm_params: Mapping[str, object]) -> str:
     """
-    The request a conversation keeps, or ``None`` when it carries no conversation.
+    The conversation id the caller gave this request, or ``""`` when it gave none.
 
-    ``session_id`` is the caller's conversation id when the proxy runs with ``request_correlation_in_logs``,
-    and ``trace_id`` then names a single request.
+    With ``request_correlation_in_logs`` the caller's id is the payload's ``session_id``. Otherwise LiteLLM
+    logs it as ``trace_id``, and when the caller named no session, ``trace_id`` is a fresh id for this request
+    alone. Grouping by that would make every request its own conversation, so such a request belongs to none.
+
+    Only ``litellm_session_id`` tells the two apart. The router gives every request a ``litellm_trace_id`` of
+    its own, so that one is set whether or not the caller named anything. A session header, a
+    ``litellm_session_id`` parameter, Claude Code's session id and a session or trace id in the request's
+    metadata all reach ``litellm_session_id``. An id the proxy generated under ``missing_session_id: generate``
+    names one request too.
     """
-    conversation_id: Final = _text(payload.get("session_id")) or _text(payload.get("trace_id"))
+    params: Final = fields(litellm_params)
+    metadata: Final = (fields(params.get("metadata")), fields(params.get("litellm_metadata")))
+    if not params.get("litellm_session_id") or any(
+        entries.get(SESSION_ID_GENERATED_METADATA_KEY) for entries in metadata
+    ):
+        return ""
+    return _text(payload.get("session_id")) or _text(payload.get("trace_id"))
+
+
+def _compacted_block(block: object, max_chars: int) -> object:
+    """Cut long tool output and replace files and images with a placeholder, since neither belongs in a transcript."""
+    block_fields: Final = fields(block)
+    kind: Final = block_fields.get("type")
+    if kind in _FILE_BLOCKS:
+        return {"type": "text", "text": "[image]" if "image" in str(kind) else f"[{kind}]"}
+    if kind != "tool_result":
+        return block
+    inner: Final = block_fields.get("content")
+    text: Final = inner if isinstance(inner, str) else json.dumps(inner, default=str)
+    if len(text) <= max_chars:
+        return block
+    return {**block_fields, "content": text[:max_chars] + f"\n[cut {len(text) - max_chars} chars]"}
+
+
+def _compacted_message(message: object, max_chars: int) -> object:
+    """
+    The part of one message a conversation keeps.
+
+    Only user and assistant turns reach the transcript, so every other message keeps just its role, which
+    still lets a replayed history line up with the stored one.
+    """
+    message_role: Final = role(message)
+    if message_role not in _TRANSCRIPT_ROLES:
+        return {"role": message_role}
+    content: Final = fields(message).get("content")
+    blocks: Final = objects(content)
+    if not isinstance(content, list):
+        return {"role": message_role, "content": content}
+    return {"role": message_role, "content": [_compacted_block(block, max_chars) for block in blocks]}
+
+
+def compacted_messages(messages: Sequence[object], max_chars: int) -> tuple[object, ...]:
+    """
+    The messages as a conversation stores them.
+
+    Compacting when a request is recorded, not at upload, keeps images, files and long tool output out of the
+    proxy's memory while the conversation waits to go quiet. The same request always compacts the same way, so
+    a client that replays its history still matches what is stored.
+    """
+    return tuple(_compacted_message(message, max_chars) for message in messages)
+
+
+def logged_request(
+    payload: Mapping[str, object], conversation_id: str, now: float, max_tool_result_chars: int
+) -> LoggedRequest | None:
+    """The request a conversation keeps, or ``None`` when it carries no conversation."""
     messages: Final = objects(payload.get("messages"))
     if not conversation_id or not messages or messages == _REDACTED_MESSAGES:
         return None
@@ -125,7 +193,7 @@ def logged_request(payload: Mapping[str, object], now: float) -> LoggedRequest |
     completion_tokens: Final = _count(payload.get("completion_tokens"))
     return LoggedRequest(
         conversation_id=conversation_id,
-        messages=messages,
+        messages=compacted_messages(messages, max_tool_result_chars),
         response_text=_response_text(payload.get("response")),
         started=_timestamp(payload.get("startTime"), now),
         ended=_timestamp(payload.get("endTime"), now),
@@ -200,6 +268,11 @@ def _models_with(models: tuple[str, ...], model: str) -> tuple[str, ...]:
     return (*models, model)
 
 
+def _size(messages: tuple[object, ...], final: str) -> int:
+    """About how many bytes a conversation holds, as its JSON would be."""
+    return len(json.dumps(messages, default=str)) + len(final)
+
+
 def conversation_after(previous: Conversation | None, request: LoggedRequest, now: float) -> Conversation:
     """The conversation once this request is added, with its tokens and cost as LiteLLM computed them."""
     conversation: Final = previous if previous is not None else _started_conversation(request, now)
@@ -223,6 +296,7 @@ def conversation_after(previous: Conversation | None, request: LoggedRequest, no
         last_seen=now,
         attempts=conversation.attempts,
         retry_at=conversation.retry_at,
+        size=_size(messages, request.response_text),
     )
 
 

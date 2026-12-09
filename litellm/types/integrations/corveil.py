@@ -20,6 +20,7 @@ class CorveilSettings:
     teams: frozenset[str] = frozenset()
     max_tool_result_chars: int = 2000
     max_upload_bytes: int = 8_000_000
+    max_buffered_bytes: int = 100_000_000
     dry_run: bool = False
 
 
@@ -52,7 +53,8 @@ class Conversation:
 
     ``times`` holds one timestamp per entry of ``messages``. ``final`` is the latest answer, which no
     request has replayed yet, so it is not in ``messages``. ``cost`` stays ``None`` until some request
-    reports a cost LiteLLM actually knows.
+    reports a cost LiteLLM actually knows. ``size`` is about how many bytes it holds, which the logger counts
+    against ``CORVEIL_MAX_BUFFERED_BYTES``.
     """
 
     messages: tuple[object, ...]
@@ -73,6 +75,7 @@ class Conversation:
     last_seen: float
     attempts: int = 0
     retry_at: float = 0.0
+    size: int = 0
 
 
 @dataclass(frozen=True, slots=True)

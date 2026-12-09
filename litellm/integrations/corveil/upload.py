@@ -13,7 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
-from litellm.integrations.corveil.conversation import fields, objects, role, user_turns
+from litellm.integrations.corveil.conversation import fields, role, user_turns
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.corveil import DEFAULT_CORVEIL_URL, Conversation, CorveilSettings, CorveilUpload
 
@@ -74,41 +74,20 @@ def corveil_settings_from_env() -> CorveilSettings:
         teams=frozenset(team.strip() for team in os.getenv("CORVEIL_TEAMS", "").split(",") if team.strip()),
         max_tool_result_chars=_env_int("CORVEIL_MAX_TOOL_RESULT_CHARS", 2000),
         max_upload_bytes=_env_int("CORVEIL_MAX_UPLOAD_BYTES", 8_000_000),
+        max_buffered_bytes=_env_int("CORVEIL_MAX_BUFFERED_BYTES", 100_000_000),
         dry_run=os.getenv("CORVEIL_DRY_RUN", "") == "1",
     )
-
-
-def _trimmed_block(block: object, max_chars: int) -> object:
-    """Cut long tool output, which bloats the upload, and replace images with a placeholder."""
-    block_fields: Final = fields(block)
-    kind: Final = block_fields.get("type")
-    if kind == "image":
-        return {"type": "text", "text": "[image]"}
-    if kind != "tool_result":
-        return block
-    inner: Final = block_fields.get("content")
-    text: Final = inner if isinstance(inner, str) else json.dumps(inner, default=str)
-    if len(text) <= max_chars:
-        return block
-    return {**block_fields, "content": text[:max_chars] + f"\n[cut {len(text) - max_chars} chars]"}
-
-
-def _trimmed_content(content: object, max_chars: int) -> object:
-    blocks: Final = objects(content)
-    if not isinstance(content, list):
-        return content
-    return [_trimmed_block(block, max_chars) for block in blocks]
 
 
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _transcript_line(message: object, timestamp: float, max_chars: int) -> str | None:
+def _transcript_line(message: object, timestamp: float) -> str | None:
     message_role: Final = role(message)
     if message_role not in ("user", "assistant"):
         return None
-    content: Final = _trimmed_content(fields(message).get("content"), max_chars)
+    content: Final = fields(message).get("content")
     line: Final = {
         "type": message_role,
         "timestamp": _iso(timestamp),
@@ -117,11 +96,14 @@ def _transcript_line(message: object, timestamp: float, max_chars: int) -> str |
     return json.dumps(line, default=str)
 
 
-def _transcript_lines(conversation: Conversation, max_chars: int) -> tuple[str, ...]:
-    """User and assistant turns, oldest first, then the latest answer. System prompts are left out."""
+def _transcript_lines(conversation: Conversation) -> tuple[str, ...]:
+    """
+    User and assistant turns, oldest first, then the latest answer. System prompts are left out.
+
+    The messages were compacted when each request was recorded, so they are sent as stored.
+    """
     turns: Final = (
-        _transcript_line(message, timestamp, max_chars)
-        for message, timestamp in zip(conversation.messages, conversation.times)
+        _transcript_line(message, timestamp) for message, timestamp in zip(conversation.messages, conversation.times)
     )
     kept: Final = tuple(line for line in turns if line is not None)
     if not conversation.final:
@@ -169,7 +151,7 @@ def build_upload(conversation_id: str, conversation: Conversation, settings: Cor
         return None
     if user_turns(conversation.messages) < settings.min_user_turns:
         return None
-    lines: Final = _transcript_lines(conversation, settings.max_tool_result_chars)
+    lines: Final = _transcript_lines(conversation)
     body, turns, truncated = _fitted_body(_usage_line(conversation), lines, settings.max_upload_bytes)
     is_claude: Final = conversation.call_type == "anthropic_messages" or conversation.provider == "anthropic"
     who: Final = conversation.email or conversation.key_alias or "someone"

@@ -1,9 +1,10 @@
 """
 Corveil logging integration.
 
-Groups the requests of each conversation by LiteLLM's ``session_id`` or ``trace_id``, and uploads every
-conversation once to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``. Requests still
-go straight to the providers, this only reads a copy of each log after the response is sent.
+Groups the requests of each conversation by the session id the caller gave, and uploads every conversation
+once to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``. A request that names no session
+is not sent. Requests still go straight to the providers, this only reads a copy of each log after the
+response is sent.
 """
 
 import asyncio
@@ -18,7 +19,7 @@ from typing import Final
 import httpx
 
 from litellm._logging import verbose_logger
-from litellm.integrations.corveil.conversation import conversation_after, fields, logged_request
+from litellm.integrations.corveil.conversation import caller_conversation_id, conversation_after, fields, logged_request
 from litellm.integrations.corveil.upload import (
     build_upload,
     corveil_settings_from_env,
@@ -77,6 +78,9 @@ class CorveilLogger(CustomLogger):
         self.shutdown_client: Final = shutdown_client
         self.clock: Final = clock
         self.conversations: dict[str, Conversation] = {}  # mutable-ok: copying up to 5000 entries per request
+        self.buffered_bytes: int = 0
+        self._warned_unnamed: bool = False
+        self._warned_full: bool = False
         self._flusher: asyncio.Task[None] | None = None
         self._flush_at_exit_registered: bool = False
         if not self.settings.api_key and not self.settings.keys_by_email and not self.settings.dry_run:
@@ -114,21 +118,55 @@ class CorveilLogger(CustomLogger):
         end_time: datetime,
     ) -> None:
         try:
-            self.record(fields(kwargs.get("standard_logging_object")))
+            self.record(fields(kwargs.get("standard_logging_object")), fields(kwargs.get("litellm_params")))
         except Exception:  # noqa: BLE001  # logging must never break the request path
             verbose_logger.exception("corveil: could not record a request")
 
-    def record(self, payload: Mapping[str, object]) -> None:
-        """Add one request to its conversation."""
+    def record(self, payload: Mapping[str, object], litellm_params: Mapping[str, object]) -> None:
+        """Add one request to its conversation, unless it names none or the buffer is full."""
+        conversation_id: Final = caller_conversation_id(payload, litellm_params)
+        if not conversation_id:
+            self._warn_unnamed_once()
+            return
         now: Final = self.clock()
-        request: Final = logged_request(payload, now)
+        request: Final = logged_request(payload, conversation_id, now, self.settings.max_tool_result_chars)
         if request is None or not self._team_included(request):
             return
-        previous: Final = self.conversations.get(request.conversation_id)
+        previous: Final = self.conversations.get(conversation_id)
         if previous is None and len(self.conversations) >= MAX_BUFFERED_CONVERSATIONS:
+            self._warn_full_once()
+            return
+        conversation: Final = conversation_after(previous, request, now)
+        grown: Final = conversation.size - (previous.size if previous is not None else 0)
+        if self.buffered_bytes + grown > self.settings.max_buffered_bytes:
+            self._warn_full_once()
             return
         self._ensure_flusher()
-        self.conversations[request.conversation_id] = conversation_after(previous, request, now)
+        self.conversations[conversation_id] = conversation
+        self.buffered_bytes += grown
+
+    def _warn_unnamed_once(self) -> None:
+        if self._warned_unnamed:
+            return
+        self._warned_unnamed = True
+        verbose_logger.warning(
+            "corveil: requests that name no session are not sent to Corveil. Send an x-litellm-session-id "
+            "header or litellm_session_id to group a conversation (Claude Code sends its own session id)"
+        )
+
+    def _warn_full_once(self) -> None:
+        """Warn when the buffer first fills. It warns again only after uploads have made room."""
+        if self._warned_full:
+            return
+        self._warned_full = True
+        verbose_logger.warning(
+            "corveil: buffer is full (%d conversations, %d bytes, limits %d and CORVEIL_MAX_BUFFERED_BYTES=%d), "
+            "requests are not recorded until buffered conversations are sent",
+            len(self.conversations),
+            self.buffered_bytes,
+            MAX_BUFFERED_CONVERSATIONS,
+            self.settings.max_buffered_bytes,
+        )
 
     def _team_included(self, request: LoggedRequest) -> bool:
         teams: Final = self.settings.teams
@@ -164,9 +202,17 @@ class CorveilLogger(CustomLogger):
         )
         for conversation_id in due:
             conversation = self.conversations.pop(conversation_id)
+            self.buffered_bytes -= conversation.size
             retry = await self._send(conversation_id, conversation, settings)
-            if retry is not None:
-                _ = self.conversations.setdefault(conversation_id, retry)
+            if retry is not None and self.conversations.setdefault(conversation_id, retry) is retry:
+                self.buffered_bytes += retry.size
+        if self._warned_full and self._has_room(settings):
+            self._warned_full = False
+
+    def _has_room(self, settings: CorveilSettings) -> bool:
+        return (
+            len(self.conversations) < MAX_BUFFERED_CONVERSATIONS and self.buffered_bytes < settings.max_buffered_bytes
+        )
 
     async def _send(
         self, conversation_id: str, conversation: Conversation, settings: CorveilSettings

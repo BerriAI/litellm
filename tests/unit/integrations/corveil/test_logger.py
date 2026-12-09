@@ -12,6 +12,7 @@ import pytest
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.integrations.corveil import CorveilLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.corveil import CorveilSettings
@@ -34,6 +35,9 @@ METADATA: Final = MappingProxyType(
         "user_api_key_alias": "dana-laptop",
     }
 )
+# What litellm_params carry when the caller named the conversation. Without request_correlation_in_logs, LiteLLM
+# then logs that id as the payload's trace_id, which is how _payload names each conversation.
+NAMED: Final = MappingProxyType({"litellm_session_id": "named-by-the-caller"})
 
 
 def _settings(**overrides: object) -> CorveilSettings:
@@ -132,9 +136,9 @@ def _payload(
 def _two_turns(logger: CorveilLogger, conversation_id: str, **fields: object) -> None:
     first: Final = {"role": "user", "content": QUESTIONS[0]}
     second: Final = {"role": "user", "content": QUESTIONS[1]}
-    logger.record(_payload(conversation_id, [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, **fields))
+    logger.record(_payload(conversation_id, [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, **fields), NAMED)
     replayed: Final = [first, {"role": "assistant", "content": "answer 1"}, second]
-    logger.record(_payload(conversation_id, replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, **fields))
+    logger.record(_payload(conversation_id, replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, **fields), NAMED)
 
 
 def _in_event_loop(test: Callable[[], None]) -> None:
@@ -233,9 +237,13 @@ def test_requests_are_grouped_by_session_id_when_each_has_its_own_trace_id() -> 
     first: Final = {"role": "user", "content": QUESTIONS[0]}
 
     def record() -> None:
-        logger.record(_payload("request-1", [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, session_id="conv-s"))
+        logger.record(
+            _payload("request-1", [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, session_id="conv-s"), NAMED
+        )
         replayed: Final = [first, {"role": "assistant", "content": "answer 1"}, {"role": "user", "content": "more"}]
-        logger.record(_payload("request-2", replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, session_id="conv-s"))
+        logger.record(
+            _payload("request-2", replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, session_id="conv-s"), NAMED
+        )
 
     _in_event_loop(record)
 
@@ -250,10 +258,10 @@ def test_a_client_that_resends_only_the_new_question_still_builds_the_whole_conv
 
     async def run() -> None:
         logger.record(
-            _payload("conv-n", [{"role": "user", "content": QUESTIONS[0]}], "a1", FIRST_ASKED, FIRST_ANSWERED)
+            _payload("conv-n", [{"role": "user", "content": QUESTIONS[0]}], "a1", FIRST_ASKED, FIRST_ANSWERED), NAMED
         )
         logger.record(
-            _payload("conv-n", [{"role": "user", "content": QUESTIONS[1]}], "a2", SECOND_ASKED, SECOND_ANSWERED)
+            _payload("conv-n", [{"role": "user", "content": QUESTIONS[1]}], "a2", SECOND_ASKED, SECOND_ANSWERED), NAMED
         )
         clock.now = SECOND_ANSWERED + 61
         await logger.flush_idle()
@@ -273,9 +281,167 @@ def test_traffic_with_message_logging_off_is_not_kept() -> None:
     logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED))
     redacted: Final = [{"role": "user", "content": "redacted-by-litellm"}]
 
-    _in_event_loop(lambda: logger.record(_payload("conv-r", redacted, "", FIRST_ASKED, FIRST_ANSWERED)))
+    _in_event_loop(lambda: logger.record(_payload("conv-r", redacted, "", FIRST_ASKED, FIRST_ANSWERED), NAMED))
 
     assert logger.conversations == {}
+
+
+def _warnings(caplog: pytest.LogCaptureFixture, text: str) -> int:
+    """How many warnings mention ``text``. The capture handler can see one record twice, so records count once."""
+    return len(
+        {id(record) for record in caplog.records if record.levelname == "WARNING" and text in record.getMessage()}
+    )
+
+
+def test_a_request_that_names_no_session_is_not_kept_and_says_so_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Without a caller's id, LiteLLM's trace_id is new for every request, so grouping by it would keep each alone."""
+    logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED))
+    first: Final = {"role": "user", "content": QUESTIONS[0]}
+
+    def record() -> None:
+        for trace_id in ("request-1", "request-2", "request-3"):
+            logger.record(_payload(trace_id, [first], "answer", FIRST_ASKED, FIRST_ANSWERED), {})
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("WARNING", logger=verbose_logger.name):
+            _in_event_loop(record)
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert logger.conversations == {}
+    assert logger.buffered_bytes == 0
+    assert _warnings(caplog, "requests that name no session are not sent") == 1
+
+
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+def test_a_session_id_the_proxy_generated_for_one_request_is_not_a_conversation(metadata_key: str) -> None:
+    logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED))
+    generated: Final = {"litellm_session_id": "minted", metadata_key: {SESSION_ID_GENERATED_METADATA_KEY: True}}
+
+    _in_event_loop(
+        lambda: logger.record(
+            _payload("minted", [{"role": "user", "content": QUESTIONS[0]}], "a", FIRST_ASKED, FIRST_ANSWERED),
+            generated,
+        )
+    )
+
+    assert logger.conversations == {}
+
+
+@pytest.mark.parametrize("session_id", [None, "conv-router"])
+def test_router_requests_are_kept_only_when_they_name_a_session(
+    monkeypatch: pytest.MonkeyPatch, session_id: str | None
+) -> None:
+    """
+    Drives real requests through litellm's Router, as the proxy does.
+
+    The Router gives every request a litellm_trace_id of its own, which must not count as naming a conversation.
+    """
+    logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED))
+    seen: list[str] = []
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(logger, "_warn_unnamed_once", lambda: seen.append("unnamed"))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-unused", "mock_response": "answer"},
+            }
+        ]
+    )
+    session: Final = {} if session_id is None else {"litellm_session_id": session_id}
+
+    async def run() -> None:
+        _ = await router.acompletion(
+            model="chat", messages=[{"role": "user", "content": QUESTIONS[0]}], metadata=dict(METADATA), **session
+        )
+        deadline: Final = time.monotonic() + 10
+        while not seen and not logger.conversations and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+    if session_id is None:
+        assert (seen, logger.conversations) == (["unnamed"], {})
+    else:
+        assert (seen, tuple(logger.conversations)) == ([], (session_id,))
+
+
+def test_images_files_and_long_tool_output_are_compacted_when_recorded() -> None:
+    """The buffer holds what will be uploaded, not the request as sent, and a replayed history still lines up."""
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 50_000}}
+    pdf: Final = {"type": "document", "source": {"type": "base64", "data": "B" * 50_000}}
+    tool_result: Final = {"type": "tool_result", "tool_use_id": "t1", "content": "y" * 5000}
+    first: Final = [
+        {"role": "system", "content": "s" * 10_000},
+        {"role": "user", "content": [{"type": "text", "text": QUESTIONS[0]}, image, pdf]},
+    ]
+    replayed: Final = [
+        *first,
+        {"role": "assistant", "content": "answer 1", "tool_calls": [{"id": "t1", "arguments": "z" * 10_000}]},
+        {"role": "user", "content": [tool_result]},
+    ]
+
+    async def run() -> None:
+        logger.record(_payload("conv-big", first, "answer 1", FIRST_ASKED, FIRST_ANSWERED), NAMED)
+        logger.record(_payload("conv-big", replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED), NAMED)
+        stored = logger.conversations["conv-big"]
+        assert stored.calls == 2
+        assert [message["role"] for message in stored.messages] == ["system", "user", "assistant", "user"]
+        assert stored.size < 3000
+        assert logger.buffered_bytes == stored.size
+        clock.now = SECOND_ANSWERED + 61
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    _, opening, answer, tool_turn, _final = corveil.lines()
+    assert opening["message"]["content"] == [
+        {"type": "text", "text": QUESTIONS[0]},
+        {"type": "text", "text": "[image]"},
+        {"type": "text", "text": "[document]"},
+    ]
+    assert answer["message"]["content"] == "answer 1"
+    assert tool_turn["message"]["content"] == [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "y" * 2000 + "\n[cut 3000 chars]"}
+    ]
+    assert logger.buffered_bytes == 0
+
+
+def test_the_buffer_stops_at_its_byte_limit_and_warns_once_until_uploads_make_room(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    async def run() -> None:
+        _two_turns(logger, "conv-a")
+        logger.settings = replace(logger.settings, max_buffered_bytes=logger.buffered_bytes + 10)
+        _two_turns(logger, "conv-b")
+        _two_turns(logger, "conv-b")
+        assert tuple(logger.conversations) == ("conv-a",)
+        clock.now = SECOND_ANSWERED + 61
+        await logger.flush_idle()
+        assert (logger.conversations, logger.buffered_bytes) == ({}, 0)
+        _two_turns(logger, "conv-c")
+        _two_turns(logger, "conv-d")
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("WARNING", logger=verbose_logger.name):
+            asyncio.run(run())
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert [request.url.path for request in corveil.requests] == ["/api/crow-sessions/litellm-conv-a/artifacts"]
+    assert tuple(logger.conversations) == ("conv-c",)
+    assert logger.buffered_bytes == logger.conversations["conv-c"].size
+    assert _warnings(caplog, "buffer is full") == 2
 
 
 @pytest.mark.parametrize(
@@ -301,7 +467,9 @@ def test_a_conversation_shorter_than_the_minimum_is_dropped_without_an_upload() 
     logger: Final = _logger(corveil, clock)
 
     async def run() -> None:
-        logger.record(_payload("conv-1t", [{"role": "user", "content": "hi"}], "hello", FIRST_ASKED, FIRST_ANSWERED))
+        logger.record(
+            _payload("conv-1t", [{"role": "user", "content": "hi"}], "hello", FIRST_ASKED, FIRST_ANSWERED), NAMED
+        )
         clock.now = FIRST_ANSWERED + 61
         await logger.flush_idle()
 
