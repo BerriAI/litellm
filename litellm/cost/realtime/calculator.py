@@ -378,6 +378,10 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
+# Providers that bill a realtime session by the minute while it's open
+_WALL_CLOCK_BILLED_REALTIME_PROVIDERS: Final = frozenset({LlmProviders.XAI.value, LlmProviders.ZOOM_AI.value})
+
+
 def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
     if litellm_logging_obj is None:
         return 0.0
@@ -643,7 +647,7 @@ def handle_realtime_stream_cost_calculation(
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
         else _live_session_wall_clock_seconds(litellm_logging_obj)
-        if custom_llm_provider == LlmProviders.XAI.value
+        if custom_llm_provider in _WALL_CLOCK_BILLED_REALTIME_PROVIDERS
         else 0.0
     )
     audio_duration_cost: Final = xai_audio_seconds * _first_live_model_rate(
