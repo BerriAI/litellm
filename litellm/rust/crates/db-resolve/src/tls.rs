@@ -88,8 +88,8 @@ impl Pending {
 }
 
 impl Requested {
-    pub(crate) fn read(query: &Query) -> Self {
-        let quaint_cert = query.get(Key::Sslcert);
+    pub(crate) fn read(query: &Query, libpq_identity: bool) -> Self {
+        let quaint_cert = query.get(Key::Sslcert).filter(|_| !libpq_identity);
         let libpq_root = query.get(Key::Sslrootcert);
         let system = quaint_cert.is_none() && libpq_root == Some("system");
         let mode = match query.ssl_mode() {
@@ -97,10 +97,12 @@ impl Requested {
             _ if system => SslModeText::VerifyFull,
             mode => mode,
         };
-        let strict = query.last(Key::Sslaccept).map_or(
-            matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull) || libpq_root.is_some(),
-            |accept| accept.parse() != Ok(SslAccept::AcceptInvalidCerts),
-        );
+        let libpq_verifies =
+            matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull) || libpq_root.is_some();
+        let strict = (libpq_identity && libpq_verifies)
+            || query.last(Key::Sslaccept).map_or(libpq_verifies, |accept| {
+                accept.parse() != Ok(SslAccept::AcceptInvalidCerts)
+            });
         let verify = strict.then(|| {
             match quaint_cert
                 .or(libpq_root.filter(|_| !system))

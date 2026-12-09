@@ -105,6 +105,7 @@ async fn resolve_endpoint(
     location: &DatabaseUrl,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    location.check_identity()?;
     let tls = probe::settle(
         location
             .tls

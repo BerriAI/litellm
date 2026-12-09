@@ -77,7 +77,9 @@ impl Observer for PythonEvents {
 #[pyfunction]
 pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyResult<String> {
     let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
-    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&parsed) else {
+    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&parsed)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
+    else {
         return Ok(url.to_owned());
     };
     let sslcert = unpinned

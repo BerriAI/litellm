@@ -14,6 +14,62 @@ use crate::{
 pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 
+/// TLS keywords which identify the writer's dialect. Shared keywords leave the dialect open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spelling {
+    Shared,
+    Libpq,
+    Quaint,
+    Mixed,
+}
+
+impl Spelling {
+    fn of(query: &Query) -> Self {
+        let mut libpq = false;
+        let mut quaint = false;
+        for (name, value) in query.pairs() {
+            match (name, value) {
+                ("sslrootcert" | "sslkey", _)
+                | ("sslmode", "allow" | "verify-ca" | "verify-full") => libpq = true,
+                (key, _) if libpq_only_tls_option(key) => libpq = true,
+                ("sslaccept" | "sslidentity", _) => quaint = true,
+                _ => {}
+            }
+        }
+        match (libpq, quaint) {
+            (false, false) => Self::Shared,
+            (true, false) => Self::Libpq,
+            (false, true) => Self::Quaint,
+            (true, true) => Self::Mixed,
+        }
+    }
+}
+
+fn libpq_only_tls_option(name: &str) -> bool {
+    matches!(
+        name,
+        "sslcrl"
+            | "sslcrldir"
+            | "sslsni"
+            | "ssl_min_protocol_version"
+            | "ssl_max_protocol_version"
+            | "sslcompression"
+            | "sslnegotiation"
+            | "requirepeer"
+            | "sslcertmode"
+    )
+}
+
+/// Verification modes and sslrootcert also occur in historical Prisma URLs with an explicit CA override.
+fn libpq_identity(query: &Query, spelling: Spelling) -> bool {
+    query.get(Key::Sslkey).is_some()
+        || (spelling == Spelling::Libpq
+            && query.get(Key::Sslcert).is_some()
+            && query
+                .pairs()
+                .any(|(key, value)| !value.is_empty() && libpq_only_tls_option(key)))
+}
+
 /// The text retained for dialect writers. The head can contain credentials.
 pub(crate) struct UrlText {
     pub(crate) head: SecretValue,
@@ -37,6 +93,7 @@ pub struct DatabaseUrl {
     pub(crate) tls: Requested,
     authority: Result<Authority, Error>,
     pub(crate) tcp: Server,
+    pub(crate) libpq_identity: bool,
     pub(crate) text: Option<UrlText>,
 }
 
@@ -82,9 +139,12 @@ impl DatabaseUrl {
             },
         };
         let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
+        let spelling = Spelling::of(&query);
+        let libpq_identity = libpq_identity(&query, spelling);
         Self {
             source,
-            tls: Requested::read(&query),
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             authority,
             tcp,
@@ -107,6 +167,8 @@ impl DatabaseUrl {
     }
 
     pub(crate) fn from_fields(source: &'static str, authority: Authority, query: Query) -> Self {
+        let spelling = Spelling::of(&query);
+        let libpq_identity = libpq_identity(&query, spelling);
         Self {
             source,
             tcp: Server::Tcp {
@@ -114,10 +176,20 @@ impl DatabaseUrl {
                 port: authority.port,
             },
             authority: Ok(authority),
-            tls: Requested::read(&query),
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             text: None,
         }
+    }
+
+    pub(crate) fn check_identity(&self) -> Result<(), Error> {
+        if self.libpq_identity {
+            return Err(Error::LibpqIdentity {
+                setting: self.source,
+            });
+        }
+        Ok(())
     }
 
     /// `Err` where `urlsplit` raises for the brackets around the host: a bracket left unclosed, text beside
@@ -266,4 +338,24 @@ fn is_scheme(text: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DatabaseUrl, Spelling};
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::shared("sslmode=require&sslcert=client.pem", Spelling::Shared)]
+    #[case::shared_channel_binding("channel_binding=prefer&sslcert=ca.pem", Spelling::Shared)]
+    #[case::libpq("sslmode=verify-ca", Spelling::Libpq)]
+    #[case::quaint("sslaccept=strict", Spelling::Quaint)]
+    #[case::mixed("sslidentity=c.p12&sslrootcert=ca.pem", Spelling::Mixed)]
+    fn the_spelling_records_dialect_specific_evidence(
+        #[case] query: &str,
+        #[case] expected: Spelling,
+    ) {
+        let url = DatabaseUrl::parse("DATABASE_URL", &format!("postgres://app@db/name?{query}"));
+        assert_eq!(Spelling::of(&url.query), expected);
+    }
 }

@@ -1,5 +1,9 @@
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "{setting} specifies a libpq client certificate or private key that this consumer cannot load"
+    )]
+    LibpqIdentity { setting: &'static str },
     #[error("{setting} is not a URL the database pool can read")]
     Url { setting: &'static str },
     #[error("{setting} uses unsupported scheme '{scheme}', the database must be PostgreSQL")]

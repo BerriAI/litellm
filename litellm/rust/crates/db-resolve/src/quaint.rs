@@ -138,7 +138,12 @@ impl fmt::Display for ConnectOptions {
 
 /// `None` when the url spells TLS in no way that only libpq reads. Otherwise the keys `Tls` is read from are
 /// dropped and written again as `QuaintTls` from the `Tls` the url means. Every other key is kept as it is.
-pub fn connect_options(url: &DatabaseUrl) -> Option<Unpinned> {
+pub fn connect_options(url: &DatabaseUrl) -> Result<Option<Unpinned>, crate::Error> {
+    url.check_identity()?;
+    Ok(rewrite(url))
+}
+
+fn rewrite(url: &DatabaseUrl) -> Option<Unpinned> {
     let text = url.text.as_ref()?;
     let query = &url.query;
     if !spelled_for_libpq(query) {
@@ -192,18 +197,28 @@ mod tests {
     use super::{RootCert, Unpinned};
     use crate::{
         DatabaseUrl,
-        query::Query,
         tls::{Requested, Roots, Tls, Verify},
     };
 
     fn connect_options(url: &str) -> Option<Unpinned> {
-        super::connect_options(&DatabaseUrl::parse(crate::WRITER_URL, url))
+        super::connect_options(&DatabaseUrl::parse(crate::WRITER_URL, url)).unwrap()
+    }
+
+    #[rstest]
+    #[case("sslkey=/client.key&sslcert=/client.pem")]
+    #[case("sslsni=1&sslcert=/client.pem")]
+    fn a_libpq_client_certificate_cannot_be_written_as_a_quaint_ca(#[case] query: &str) {
+        let url = DatabaseUrl::parse(crate::WRITER_URL, &format!("{BASE}?{query}"));
+        assert!(matches!(
+            super::connect_options(&url),
+            Err(crate::Error::LibpqIdentity { .. })
+        ));
     }
 
     const BASE: &str = "postgresql://u@db.example.com:6543/litellm";
 
     fn tls(url: &str) -> Requested {
-        Requested::read(&Query::from_url(&Url::parse(url).unwrap()))
+        DatabaseUrl::parse(crate::WRITER_URL, url).tls
     }
 
     fn quaint_checks_the_host_too(tls: Requested) -> Requested {
