@@ -1149,9 +1149,10 @@ async def test_completed_job_is_charged_once_when_its_download_fails(
 
     assert len(settled) == 1
     assert logging.enqueue_deferred_logging is None
-    assert logging.finalized_cost is not None
-    assert logging.prepared_cost is None
-    assert logging.finalized_cost.amount == 10 * rate
+    assert logging.finalized_cost is None
+    cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
+    assert cost is not None
+    assert cost.amount == 10 * rate
 
 
 @pytest.mark.asyncio
