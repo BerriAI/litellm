@@ -5231,6 +5231,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "litellm-auth-types",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-secret-value",
  "rstest",
