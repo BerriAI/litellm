@@ -1950,10 +1950,19 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
 async def test_proxy_startup_loads_models_from_config_bucket(
     monkeypatch: pytest.MonkeyPatch, worker_config: str | None
 ) -> None:
-    from litellm.proxy.common_utils import load_config_utils
-
-    bucket_config: Final = {
-        "model_list": [{"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}]
+    s3_client: Final = MagicMock()
+    s3_client.get_object.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=yaml.safe_dump(
+                    {
+                        "model_list": [
+                            {"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}
+                        ]
+                    }
+                ).encode()
+            )
+        )
     }
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     if worker_config is None:
@@ -1965,16 +1974,17 @@ async def test_proxy_startup_loads_models_from_config_bucket(
     monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
     monkeypatch.setattr(proxy_server_module, "llm_router", None)
     monkeypatch.setattr(proxy_server_module, "scheduler", None)
-    monkeypatch.setattr(
-        load_config_utils,
-        "s3_object_reader",
-        lambda bucket_name: lambda object_key: bucket_config if object_key == "config.yaml" else None,
-    )
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
 
-    async with proxy_server_module.proxy_startup_event(FastAPI()):
-        router: Final = proxy_server_module.llm_router
-        assert router is not None
-        assert list(router.registry().names()) == ["bucket-only-model"]
+    with patch("boto3.client", return_value=s3_client):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert list(router.registry().names()) == ["bucket-only-model"]
+
+    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="config.yaml")
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
