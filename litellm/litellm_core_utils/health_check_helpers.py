@@ -341,9 +341,9 @@ class HealthCheckHelpers:
             get_audio_file_for_health_check,
         )
         from litellm.litellm_core_utils.health_check_utils import (
-            DECISIONS_CALL_PARAMS,
-            EXTRACTION_CALL_PARAMS,
             _filter_model_params,
+            decisions_call_params_adapter,
+            extraction_call_params_adapter,
         )
         from litellm.realtime_api.main import realtime_health_check
 
@@ -422,7 +422,7 @@ class HealthCheckHelpers:
                 document=_ocr_health_check_document(model=model, custom_llm_provider=custom_llm_provider),
             ),
             "decisions": lambda: litellm.asystemone(
-                **DECISIONS_CALL_PARAMS.validate_python(
+                **decisions_call_params_adapter().validate_python(
                     {
                         "state": prompt or "health check",
                         "questions": _decisions_health_check_questions(
@@ -433,7 +433,7 @@ class HealthCheckHelpers:
                 )
             ),
             "extraction": lambda: litellm.aextraction(
-                **EXTRACTION_CALL_PARAMS.validate_python(
+                **extraction_call_params_adapter().validate_python(
                     {
                         "state": prompt or "health check",
                         "fields": EXTRACTION_HEALTH_CHECK_FIELDS,

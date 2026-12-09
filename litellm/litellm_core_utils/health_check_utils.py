@@ -3,6 +3,7 @@ Utils used for litellm.ahealth_check()
 """
 
 from collections.abc import Mapping
+from functools import cache
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -10,9 +11,17 @@ from pydantic import TypeAdapter
 from litellm.types.decisions import DecisionsCallParams
 from litellm.types.extraction import ExtractionCallParams
 
-DECISIONS_CALL_PARAMS: Final[TypeAdapter[DecisionsCallParams]] = TypeAdapter(DecisionsCallParams)
-EXTRACTION_CALL_PARAMS: Final[TypeAdapter[ExtractionCallParams]] = TypeAdapter(ExtractionCallParams)
 OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+
+
+@cache
+def decisions_call_params_adapter() -> TypeAdapter[DecisionsCallParams]:
+    return TypeAdapter(DecisionsCallParams)
+
+
+@cache
+def extraction_call_params_adapter() -> TypeAdapter[ExtractionCallParams]:
+    return TypeAdapter(ExtractionCallParams)
 
 
 def _filter_model_params(model_params: dict) -> dict:

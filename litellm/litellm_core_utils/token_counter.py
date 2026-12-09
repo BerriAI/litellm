@@ -10,7 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -2219,7 +2219,11 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "text_editor_code_execution_tool_result_error": ("error_code", "error_message"),
     }
 )
-_ANTHROPIC_DOCUMENT: Final = TypeAdapter(AnthropicMessagesDocumentParam)
+
+
+@cache
+def _anthropic_document_adapter() -> TypeAdapter[AnthropicMessagesDocumentParam]:
+    return TypeAdapter(AnthropicMessagesDocumentParam)
 
 
 def _count_anthropic_content(
@@ -2242,7 +2246,7 @@ def _count_anthropic_content(
     content_type: Final = content.get("type")
     if content_type == "document":
         return _count_document_tokens(
-            _ANTHROPIC_DOCUMENT.validate_python(content),
+            _anthropic_document_adapter().validate_python(content),
             count_function,
             use_default_image_token_count,
             default_token_count,

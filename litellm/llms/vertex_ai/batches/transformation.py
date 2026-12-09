@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Final, Protocol
 from urllib.parse import unquote
 
@@ -21,9 +22,15 @@ from litellm.types.llms.vertex_ai import *
 from litellm.types.llms.vertex_ai import GenerateContentResponseBody, VertexPartnerProvider, VertexRpcStatus
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 
-_NATIVE_VERTEX_RESPONSE: Final = TypeAdapter(GenerateContentResponseBody)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
+
+
+@cache
+def _native_vertex_response_adapter() -> TypeAdapter[GenerateContentResponseBody]:
+    return TypeAdapter(GenerateContentResponseBody)
+
+
 _ANTHROPIC_PUBLISHER_MODEL_PATH: Final = "publishers/anthropic/models/"
 
 
@@ -129,7 +136,7 @@ def _native_vertex_row_usage(
         prompt_tokens: Final = vertex_embedding_prompt_token_count(response_body)
         return Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
     try:
-        completion_response: Final = _NATIVE_VERTEX_RESPONSE.validate_python(response_body)
+        completion_response: Final = _native_vertex_response_adapter().validate_python(response_body)
     except ValidationError as e:
         verbose_logger.debug("vertex_ai batch row response is not a GenerateContentResponse: %s", str(e))
         return None
