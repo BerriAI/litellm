@@ -5,12 +5,53 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from openai import AsyncOpenAI
 from openai.types import CreateEmbeddingResponse, Embedding
 from openai.types.create_embedding_response import Usage as EmbeddingUsage
 
 import litellm
 from litellm import ModelResponse, completion
+from litellm.messages.dispatch import anthropic_messages
 from tests.capturing_transport import CapturingTransport
+
+
+async def test_nim_messages_replay_sends_reasoning_text_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    base: Final = "https://integrate.api.nvidia.com/v1"
+    model: Final = "thinkingmachines/inkling-2-small"
+    reasoning: Final = "I should look up the weather."
+    transport: Final = _nim_chat_transport()
+    client: Final = AsyncOpenAI(api_key="<API_KEY>", base_url=base, http_client=httpx.AsyncClient(transport=transport))
+    await anthropic_messages(
+        model=f"nvidia_nim/{model}",
+        api_base=base,
+        api_key="<API_KEY>",
+        client=client,
+        max_tokens=128,
+        drop_params=True,
+        messages=[
+            {"role": "user", "content": "Check the weather in Taipei."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": reasoning, "signature": ""},
+                    {"type": "tool_use", "id": "weather_1", "name": "weather", "input": {"city": "Taipei"}},
+                ],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "weather_1", "content": "Cloudy."}]},
+        ],
+    )
+    sent: Final = transport.request_bodies[0]["messages"]
+    assert sent[1] == {
+        "role": "assistant",
+        "reasoning_content": reasoning,
+        "tool_calls": [
+            {"id": "weather_1", "type": "function", "function": {"name": "weather", "arguments": '{"city": "Taipei"}'}}
+        ],
+    }
+    assert sent[2] == {"role": "tool", "tool_call_id": "weather_1", "content": "Cloudy."}
 
 
 def test_embedding_nvidia_nim():

@@ -26,6 +26,54 @@ from litellm.llms.openrouter.chat.transformation import (
 )
 
 
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_openrouter_replays_ordered_reasoning_details_at_message_level(
+    respx_mock: respx.MockRouter, as_dict: bool
+) -> None:
+    details: Final = [
+        {"type": "reasoning.text", "text": "Check the weather.", "signature": "text-signature", "index": 0},
+        {"type": "reasoning.encrypted", "data": "opaque reasoning", "index": 1},
+    ]
+    route: Final = respx_mock.post("https://openrouter.ai/api/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "openrouter-reply",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "anthropic/claude-sonnet-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning_details": details,
+                        "tool_calls": [
+                            {"id": "weather_1", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                        ],
+                    },
+                }
+            ],
+        },
+    )
+    model: Final = "openrouter/anthropic/claude-sonnet-4"
+    question: Final = {"role": "user", "content": "Check the weather."}
+    first: Final = litellm.completion(model=model, messages=[question], api_key="<API_KEY>")
+    message: Final = first.choices[0].message
+    assert message.provider_specific_fields == {"reasoning_details": details}
+    replay: Final = message.model_dump() if as_dict else message
+    litellm.completion(
+        model=model,
+        messages=[question, replay, {"role": "tool", "tool_call_id": "weather_1", "content": "Cloudy."}],
+        api_key="<API_KEY>",
+    )
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1]["reasoning_details"] == details
+    assert "reasoning_details" not in (sent[1].get("provider_specific_fields") or {})
+    assert sent[2] == {"role": "tool", "tool_call_id": "weather_1", "content": "Cloudy."}
+
+
 class TestOpenRouterChatCompletionStreamingHandler:
     def test_chunk_parser_successful(self):
         handler = OpenRouterChatCompletionStreamingHandler(

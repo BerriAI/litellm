@@ -1583,7 +1583,7 @@ class CustomStreamWrapper:
         """
         Handle special delta attributes (audio, image) by copying them to model_response.
         """
-        special_attributes: Final = [AUDIO_ATTRIBUTE, IMAGE_ATTRIBUTE]
+        special_attributes: Final = (AUDIO_ATTRIBUTE, IMAGE_ATTRIBUTE, "provider_specific_fields")
         for attribute in special_attributes:
             if self._has_special_delta_attribute(delta, attribute):
                 self._copy_delta_attribute(delta, model_response.choices[0].delta, attribute)

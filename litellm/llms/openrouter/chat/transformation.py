@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Final, cast
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, without
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -65,6 +65,24 @@ class CacheControlSupportedModels(str, Enum):
     MINIMAX = "minimax"
     GLM = "glm"
     ZAI = "z-ai"
+
+
+def _replay_reasoning_details(message: AllMessageValues) -> AllMessageValues:
+    fields: Final[Mapping[str, object]] = message
+    if fields.get("role") != "assistant":
+        return message
+    provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
+    if provider_fields is None or "reasoning_details" not in provider_fields:
+        return message
+    remaining_fields: Final = without(provider_fields, "reasoning_details")
+    return cast(  # cast-ok: preserves the assistant message and moves one provider extension
+        AllMessageValues,
+        {
+            **without(fields, "provider_specific_fields"),
+            **({"provider_specific_fields": remaining_fields} if remaining_fields else {}),
+            "reasoning_details": fields.get("reasoning_details", provider_fields["reasoning_details"]),
+        },
+    )
 
 
 def openrouter_model_supports_cache_control(model: str) -> bool:
@@ -183,11 +201,17 @@ class OpenrouterConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        if self._supports_cache_control_in_content(model):
-            messages = self._move_cache_control_to_content(messages)
+        replayable_messages: Final = [_replay_reasoning_details(message) for message in messages]
+        transformed_messages: Final = (
+            self._move_cache_control_to_content(replayable_messages)
+            if self._supports_cache_control_in_content(model)
+            else replayable_messages
+        )
 
         extra_body: Final = optional_params.pop("extra_body", {})
-        response: Final = super().transform_request(model, messages, optional_params, litellm_params, headers)
+        response: Final = super().transform_request(
+            model, transformed_messages, optional_params, litellm_params, headers
+        )
         response.update(extra_body)
 
         # ALWAYS add usage parameter to get cost data from OpenRouter

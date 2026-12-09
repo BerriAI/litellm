@@ -3,8 +3,6 @@ Nvidia NIM endpoint: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-i
 
 This is OpenAI compatible
 
-This file only contains param mapping logic
-
 API calling is done using the OpenAI SDK with an api_base
 """
 
@@ -13,9 +11,10 @@ from typing import Final, cast  # noqa: TID251  # litellm.model_cost is an untyp
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, without
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
+from litellm.types.llms.openai import AllMessageValues
 
 
 def _serves_logprobs(model: str) -> bool:
@@ -41,6 +40,22 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
 
     The class `NvidiaNimConfig` provides configuration for the Nvidia NIM's Chat Completions API interface. Below are the parameters:
     """
+
+    def transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: inherited request contract
+        optional_params: dict[str, object],  # mutable-ok: inherited request contract
+        litellm_params: dict[str, object],  # mutable-ok: inherited request contract
+        headers: dict[str, object],  # mutable-ok: inherited request contract
+    ) -> dict[str, object]:  # mutable-ok: inherited request contract
+        replayable_messages: Final = [
+            cast(AllMessageValues, without(message, "thinking_blocks"))  # cast-ok: drops an optional assistant field
+            if message.get("role") == "assistant" and "thinking_blocks" in message
+            else message
+            for message in messages
+        ]
+        return super().transform_request(model, replayable_messages, optional_params, litellm_params, headers)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
