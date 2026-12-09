@@ -323,6 +323,24 @@ def carries_tpm_counts_cached_tokens(metadata: object) -> bool:
     return _usage_field(_usage_field(metadata, "model_info"), TPM_COUNTS_CACHED_TOKENS_KEY) is not None
 
 
+def _cache_reads_every_report_agrees_on(usage: object) -> int:
+    reported: Final = tuple(
+        tokens
+        for tokens in (
+            _usage_field(_usage_field(usage, "prompt_tokens_details"), "cached_tokens"),
+            _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
+            _usage_field(usage, "cache_read_input_tokens"),
+        )
+        if tokens is not None
+    )
+    counts: Final = tuple(
+        int(tokens)
+        for tokens in reported
+        if isinstance(tokens, int | float) and not isinstance(tokens, bool) and 0 <= tokens < float("inf")
+    )
+    return min(counts) if counts and len(counts) == len(reported) else 0
+
+
 def _prompt_tokens_holding_cache_reads(usage: object) -> object:
     prompt_tokens: Final = _usage_field(usage, "prompt_tokens")
     if prompt_tokens is not None or _usage_field(usage, "input_tokens_details") is None:
@@ -335,7 +353,7 @@ def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int
     usage: Final = _readable_openai_shaped_usage(
         logged if logged is not None else _extract_response_usage(response_obj)
     )
-    cached: Final = _cached_prompt_tokens(usage)
+    cached: Final = _cache_reads_every_report_agrees_on(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
     if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
         return 0

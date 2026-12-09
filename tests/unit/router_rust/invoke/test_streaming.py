@@ -302,3 +302,15 @@ def test_a_usage_record_the_normalizer_cannot_read_takes_no_cache_reads_off() ->
     }
 
     assert _usage_cache_read_tokens(malformed) == 0
+
+
+def test_a_usage_record_whose_cache_read_reports_disagree_takes_the_smallest_off() -> None:
+    disagreeing: Final = {
+        "input_tokens": 45,
+        "input_tokens_details": {"cached_tokens": 0},
+        "prompt_tokens_details": {"cached_tokens": 30},
+        "output_tokens": 5,
+        "total_tokens": 50,
+    }
+
+    assert _usage_cache_read_tokens(disagreeing) == 0
