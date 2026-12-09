@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_gateway_auth_core::Token;
 use litellm_redis_store::auth_cache::{AuthCache, Settings};
@@ -190,7 +190,7 @@ pub fn unreachable() -> Database {
 
 fn connected(url: &str, events: Arc<KeyReads>) -> Database {
     let options = Url::parse(url).unwrap();
-    let endpoint = Endpoint {
+    let endpoint = ConnectOptions {
         host: options.host_str().unwrap().to_owned(),
         port: options.port().unwrap(),
         socket: None,
@@ -201,6 +201,7 @@ fn connected(url: &str, events: Arc<KeyReads>) -> Database {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

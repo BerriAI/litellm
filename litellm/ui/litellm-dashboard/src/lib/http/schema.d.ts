@@ -2330,108 +2330,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/budget/scope/delete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Delete Scopes
-         * @description Delete the selected budget scopes without deleting their budgets.
-         */
-        post: operations["delete_scopes_budget_scope_delete_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/budget/scope/info": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Scope Info
-         * @description Read a scope's limit and spend for the current UTC budget window.
-         */
-        get: operations["scope_info_budget_scope_info_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/budget/scope/list": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Scopes
-         * @description List budget scopes with current-window spend, optionally for one team or organization.
-         */
-        get: operations["list_scopes_budget_scope_list_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/budget/scope/new": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Scope
-         * @description Create a budget scope for a team or its members, optionally limited to AI tools.
-         */
-        post: operations["create_scope_budget_scope_new_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/budget/scope/update": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Update Scope
-         * @description Update a scope's request match, grouping, or limit. Limit fields change the linked budget,
-         *     so every scope sharing that budget gets the new limit. Changing the match or grouping returns
-         *     the scope under a new scope_id.
-         */
-        post: operations["update_scope_budget_scope_update_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/budget/settings": {
         parameters: {
             query?: never;
@@ -9785,6 +9683,113 @@ export interface paths {
          * @description Remove an admin exclusion without changing the user's own Lens preference.
          */
         delete: operations["remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Collection
+         * @description The gateway's Lens collection default and whether message text is captured.
+         */
+        get: operations["read_collection_lens_collection_get"];
+        /**
+         * Set Collection
+         * @description Choose who is collected by default: everyone, only the scopes turned on, or nobody.
+         */
+        put: operations["set_collection_lens_collection_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Message Content
+         * @description Turn the capture of prompts and responses on or off for everything the gateway collects.
+         */
+        put: operations["set_message_content_lens_collection_content_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * My Collection
+         * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
+         *     may change the Lens switch on a key or team. Once a default is saved only an administrator may.
+         */
+        get: operations["my_collection_lens_collection_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Collection Rules
+         * @description An administrator sees every key, team, user, and organization that has its own setting, narrowed to one kind
+         *     when asked, or one of them by kind and id. Anyone else sees their own virtual keys, or one of them by id.
+         */
+        get: operations["collection_rules_lens_collection_rules_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules/{kind}/{entity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Collection Rule
+         * @description Turn collection on or off for one user or organization. A null value removes the rule. A key or team is
+         *     switched with lens_enabled on the key or team itself.
+         */
+        put: operations["set_collection_rule_lens_collection_rules__kind___entity_id__put"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -33639,7 +33644,7 @@ export interface components {
             blocked_file_extensions?: string[] | null;
             /**
              * Cancel On Disconnect
-             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure
+             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says
              */
             cancel_on_disconnect?: boolean | null;
             /**
@@ -34561,6 +34566,11 @@ export interface components {
             type: "reasoning_text";
         } & {
             [key: string]: unknown;
+        };
+        /** ContentChange */
+        ContentChange: {
+            /** Enabled */
+            enabled: boolean;
         };
         /**
          * ContentFilterAction
@@ -36217,6 +36227,13 @@ export interface components {
              */
             type?: "message";
         };
+        /** EffectiveCollection */
+        EffectiveCollection: {
+            /** Enabled */
+            enabled: boolean;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
         /**
          * EmailEvent
          * @enum {string}
@@ -36336,6 +36353,21 @@ export interface components {
             };
             /** Template Id */
             template_id: string;
+        };
+        /** EntityRule */
+        EntityRule: {
+            effective: components["schemas"]["EffectiveCollection"];
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "user" | "team" | "organization";
+            /** Name */
+            name: string;
+            /** Setting */
+            setting: boolean | null;
         };
         /** EntraIdentityConfig */
         EntraIdentityConfig: {
@@ -36885,6 +36917,15 @@ export interface components {
          * @enum {string}
          */
         GUARDRAIL_DEFINITION_LOCATION: "db" | "config";
+        /** GatewayCollection */
+        GatewayCollection: {
+            /** Content Locked */
+            content_locked: boolean;
+            /** Message Content */
+            message_content: boolean;
+            /** Mode */
+            mode: ("selected" | "everyone" | "paused") | null;
+        };
         /**
          * GatewayRequestActivityResponse
          * @description Response for GET /gateway/daily/activity.
@@ -40251,6 +40292,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -43201,6 +43244,14 @@ export interface components {
                 [key: string]: string | string[];
             };
         };
+        /** ModeChange */
+        ModeChange: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "selected" | "everyone" | "paused";
+        };
         /** ModelAccessWindow */
         ModelAccessWindow: {
             /**
@@ -43618,6 +43669,17 @@ export interface components {
              * @constant
              */
             type: "mutualTLS";
+        };
+        /** MyCollection */
+        MyCollection: {
+            /** Can Change Switches */
+            can_change_switches: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Gateway Default */
+            gateway_default: ("selected" | "everyone" | "paused") | null;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
         /**
          * NamespaceTool
@@ -50013,6 +50075,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** RuleChange */
+        RuleChange: {
+            /** Enabled */
+            enabled: boolean | null;
+        };
         /**
          * Run
          * @description Represents a run from the OpenAI Evals API
@@ -50514,76 +50581,6 @@ export interface components {
              * @default 300
              */
             window_seconds: number;
-        };
-        /** ScopeChange */
-        ScopeChange: {
-            /** Budget Duration */
-            budget_duration?: string | null;
-            /** Budget Id */
-            budget_id?: string | null;
-            /** Group By */
-            group_by?: string[] | null;
-            /** Match */
-            match?: {
-                [key: string]: string[];
-            } | null;
-            /** Max Budget */
-            max_budget?: number | null;
-        };
-        /** ScopeDelete */
-        ScopeDelete: {
-            /** Scope Ids */
-            scope_ids: string[];
-        };
-        /** ScopeMatch */
-        ScopeMatch: {
-            /** Ai Tool */
-            ai_tool?: string[] | null;
-            /** Org Id */
-            org_id?: string[] | null;
-            /** Team Id */
-            team_id: string[];
-            /** User Id */
-            user_id?: string[] | null;
-        };
-        /** ScopeUpdate */
-        ScopeUpdate: {
-            /** Budget Duration */
-            budget_duration?: string | null;
-            /** Budget Id */
-            budget_id?: string | null;
-            /** Group By */
-            group_by?: string[] | null;
-            /** Match */
-            match?: {
-                [key: string]: string[];
-            } | null;
-            /** Max Budget */
-            max_budget?: number | null;
-            /** Scope Id */
-            scope_id: string;
-        };
-        /** ScopeView */
-        ScopeView: {
-            /** Budget Duration */
-            budget_duration: string;
-            /** Budget Id */
-            budget_id: string;
-            /** By User */
-            by_user: {
-                [key: string]: number;
-            };
-            /** Group By */
-            group_by: "user_id"[];
-            match: components["schemas"]["ScopeMatch"];
-            /** Max Budget */
-            max_budget: number;
-            /** Resets At */
-            resets_at: string;
-            /** Scope Id */
-            scope_id: string;
-            /** Spend */
-            spend: number;
         };
         /** ScoreAnswer */
         ScoreAnswer: {
@@ -58104,6 +58101,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -61870,168 +61869,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_scopes_budget_scope_delete_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ScopeDelete"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": number;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    scope_info_budget_scope_info_get: {
-        parameters: {
-            query: {
-                scope_id: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeView"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_scopes_budget_scope_list_get: {
-        parameters: {
-            query?: {
-                team_id?: string | null;
-                org_id?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeView"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_scope_budget_scope_new_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ScopeChange"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeView"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_scope_budget_scope_update_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ScopeUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeView"];
                 };
             };
             /** @description Validation Error */
@@ -72220,6 +72057,182 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_collection_lens_collection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+        };
+    };
+    set_collection_lens_collection_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModeChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_message_content_lens_collection_content_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    my_collection_lens_collection_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyCollection"];
+                };
+            };
+        };
+    };
+    collection_rules_lens_collection_rules_get: {
+        parameters: {
+            query?: {
+                kind?: ("key" | "user" | "team" | "organization") | null;
+                entity_id?: string | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_collection_rule_lens_collection_rules__kind___entity_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "user" | "organization";
+                entity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"];
                 };
             };
             /** @description Validation Error */
@@ -85478,7 +85491,6 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
-                ai_tools?: boolean;
             };
             header?: never;
             path?: never;

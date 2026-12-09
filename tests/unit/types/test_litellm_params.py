@@ -170,6 +170,7 @@ OPTION_NAMES: Final = (
     "rpd",
     "tpd",
     "daily_reset_time",
+    "tpm_counts_cached_tokens",
     "itpm",
     "otpm",
     "default_api_key_rpm_limit",
