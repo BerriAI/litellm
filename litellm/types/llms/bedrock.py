@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, TypeAdapter
@@ -1177,6 +1178,26 @@ class AwsAuthParams(LiteLLMBaseModel):
 
 
 AWS_AUTH_PARAM_KEYS: Final[tuple[str, ...]] = tuple(AwsAuthParams.model_fields)
+
+AWS_PARAM_AMBIENT_ENV_VARS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "aws_access_key_id": "AWS_ACCESS_KEY_ID",
+        "aws_secret_access_key": "AWS_SECRET_ACCESS_KEY",
+        "aws_session_token": "AWS_SESSION_TOKEN",
+        "aws_region_name": "AWS_REGION_NAME",
+        "aws_session_name": "AWS_SESSION_NAME",
+        "aws_profile_name": "AWS_PROFILE_NAME",
+        "aws_role_name": "AWS_ROLE_NAME",
+        "aws_web_identity_token": "AWS_WEB_IDENTITY_TOKEN",
+        "aws_sts_endpoint": "AWS_STS_ENDPOINT",
+        "aws_external_id": "AWS_EXTERNAL_ID",
+    }
+)
+
+
+def names_ambient_aws_env_var(param_name: str, reference: str) -> bool:
+    ambient_env_var: Final = AWS_PARAM_AMBIENT_ENV_VARS.get(param_name)
+    return ambient_env_var is not None and reference == f"os.environ/{ambient_env_var}"
 
 
 class BedrockCreateBatchRequest(TypedDict, total=False):

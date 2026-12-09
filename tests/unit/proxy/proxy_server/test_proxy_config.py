@@ -1711,6 +1711,21 @@ _POINTERS: Final = {
             {"a": 1, "b": True, "c": None, "d": 1.5}, {"a": 1, "b": True, "c": None, "d": 1.5}, id="non_strings"
         ),
         pytest.param(
+            {"aws_access_key_id": "os.environ/AWS_ACCESS_KEY_ID", "aws_region_name": "os.environ/AWS_REGION_NAME"},
+            {"aws_access_key_id": None, "aws_region_name": None},
+            id="blank_ambient_aws_reference",
+        ),
+        pytest.param(
+            {"aws_access_key_id": "os.environ/PROBE_EMPTY", "a": "os.environ/AWS_ACCESS_KEY_ID"},
+            {"aws_access_key_id": "", "a": ""},
+            id="blank_reference_to_another_variable",
+        ),
+        pytest.param(
+            {"aws_secret_access_key": "os.environ/AWS_SECRET_ACCESS_KEY"},
+            {"aws_secret_access_key": "set-secret"},
+            id="set_ambient_aws_reference",
+        ),
+        pytest.param(
             {"environment_variables": {"CFG_ONLY": "from-config", "CFG_REF": "os.environ/PROBE_SET"}},
             {"environment_variables": {"CFG_ONLY": "from-config", "CFG_REF": "set-value"}},
             id="environment_variables_read_the_process_environment",
@@ -1728,6 +1743,9 @@ def test_ProxyConfig__check_for_os_environ_vars_matches_rust_config_load(
         "PROBE_NUM": "42",
         "PROBE_SPACE": " true ",
         "PROBE_YES": "yes",
+        "AWS_ACCESS_KEY_ID": "",
+        "AWS_REGION_NAME": "",
+        "AWS_SECRET_ACCESS_KEY": "set-secret",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("PROBE_UNSET", raising=False)
@@ -3941,6 +3959,25 @@ def test_ProxyConfig__resolve_db_litellm_param_skips_non_string_values(monkeypat
     pc = ProxyConfig()
 
     assert pc._resolve_db_litellm_param(key="tpm", value=100) == 100
+
+
+@pytest.mark.parametrize(
+    ("key", "reference", "expected"),
+    [
+        ("aws_access_key_id", "os.environ/AWS_ACCESS_KEY_ID", None),
+        ("aws_access_key_id", "os.environ/TEAM_AWS_ACCESS_KEY_ID", ""),
+        ("api_key", "os.environ/AWS_ACCESS_KEY_ID", ""),
+    ],
+)
+def test_ProxyConfig__resolve_db_litellm_param_blank_aws_reference(monkeypatch, key, reference, expected):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("TEAM_AWS_ACCESS_KEY_ID", "")
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.decrypt_value_helper",
+        lambda value, key, return_original_value: value,
+    )
+
+    assert ProxyConfig()._resolve_db_litellm_param(key=key, value=reference) == expected
 
 
 def test_ProxyConfig__add_deployment_resolves_env_refs_for_aws_bedrock_auth_params(

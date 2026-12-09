@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_config::{Object, Value};
-use litellm_router_types::holds_secret_pointer;
+use litellm_router_types::{holds_secret_pointer, names_ambient_aws_env_var};
 use litellm_secrets::{Secret, SecretResolver};
 use serde_yaml_ng::Mapping;
 
@@ -91,7 +91,16 @@ async fn resolve_value(
         Value::String(text)
             if text.starts_with(PREFIX) && !key.as_str().is_some_and(holds_secret_pointer) =>
         {
-            read(&text, secrets).await
+            let resolved = read(&text, secrets).await?;
+            let blank_ambient_aws = resolved.as_str() == Some("")
+                && key
+                    .as_str()
+                    .is_some_and(|param| names_ambient_aws_env_var(param, &text));
+            Ok(if blank_ambient_aws {
+                Value::Null
+            } else {
+                resolved
+            })
         }
         value => Ok(value),
     }
@@ -135,6 +144,8 @@ mod tests {
                     "PROBE_NUM" => "42",
                     "PROBE_SPACE" => " true ",
                     "PROBE_YES" => "yes",
+                    "AWS_ACCESS_KEY_ID" | "AWS_REGION_NAME" => "",
+                    "AWS_SECRET_ACCESS_KEY" => "set-secret",
                     _ => return None,
                 };
                 Some(value.to_owned())
@@ -186,6 +197,18 @@ mod tests {
         "{anthropic_issuer_signing_key_ref: os.environ/PROBE_SET, anthropic_keycloak_client_secret_ref: os.environ/PROBE_SET, x: {anthropic_issuer_signing_key_ref: os.environ/PROBE_SET}}"
     )]
     #[case::non_strings("{a: 1, b: true, c: null, d: 1.5}", "{a: 1, b: true, c: null, d: 1.5}")]
+    #[case::blank_ambient_aws_reference(
+        "{aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID, aws_region_name: os.environ/AWS_REGION_NAME}",
+        "{aws_access_key_id: null, aws_region_name: null}"
+    )]
+    #[case::blank_reference_to_another_variable(
+        "{aws_access_key_id: os.environ/PROBE_EMPTY, a: os.environ/AWS_ACCESS_KEY_ID}",
+        "{aws_access_key_id: '', a: ''}"
+    )]
+    #[case::set_ambient_aws_reference(
+        "aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY",
+        "aws_secret_access_key: set-secret"
+    )]
     #[case::environment_variables_read_the_process_environment(
         "environment_variables: {CFG_ONLY: from-config, CFG_REF: os.environ/PROBE_SET}",
         "environment_variables: {CFG_ONLY: from-config, CFG_REF: set-value}"
