@@ -5269,7 +5269,9 @@ def test_an_encoded_path_that_stays_inside_the_allowed_route_is_still_allowed(ro
     assert _check_route_with_registered_routes(route=route, valid_token=valid_token) is True
 
 
-@pytest.mark.parametrize("segment", ["public", "a%09", "a%3F"], ids=["plain", "after-an-encoded-tab", "after-an-encoded-query-mark"])
+@pytest.mark.parametrize(
+    "segment", ["public", "a%09", "a%3F"], ids=["plain", "after-an-encoded-tab", "after-an-encoded-query-mark"]
+)
 def test_a_path_still_encoded_after_the_decode_limit_is_refused(segment: str) -> None:
     valid_token: Final = UserAPIKeyAuth(
         user_id="test_user",

@@ -2,6 +2,7 @@ import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
 from itertools import accumulate, chain, pairwise, product, takewhile
+from types import MappingProxyType
 from typing import Final, cast
 from urllib.parse import unquote
 
@@ -148,22 +149,25 @@ def _dot_segments_resolved(subpath: str) -> str:
     return posixpath.normpath(subpath.lstrip("/"))
 
 
+_ENCODED_DOT_SEGMENTS: Final[Mapping[str, str]] = MappingProxyType(
+    {"%2e": ".", "%2e.": "..", ".%2e": "..", "%2e%2e": ".."}
+)
+
+
 def _encoded_dot_segments_resolved(subpath: str) -> str:
     return _dot_segments_resolved(
-        "/".join(decoded if (decoded := unquote(segment)) in (".", "..") else segment for segment in subpath.split("/"))
+        "/".join(_ENCODED_DOT_SEGMENTS.get(segment.lower(), segment) for segment in subpath.split("/"))
     )
 
 
 def _next_hop_readings(path: str) -> tuple[str, ...]:
-    return (
-        unquote(path),
-        *(
-            unquote(resolve(reading))
-            for reading, resolve in product(
-                (path, path.replace("\\", "/")), (_dot_segments_resolved, _encoded_dot_segments_resolved)
-            )
-        ),
+    resolved: Final = (
+        resolve(reading)
+        for reading, resolve in product(
+            dict.fromkeys((path, path.replace("\\", "/"))), (_dot_segments_resolved, _encoded_dot_segments_resolved)
+        )
     )
+    return tuple(map(unquote, dict.fromkeys((path, *resolved))))
 
 
 def _readings_one_hop_on(forwarded: tuple[str, ...], _: int) -> tuple[str, ...]:
@@ -182,7 +186,7 @@ def _readings_per_hop(path: str) -> tuple[tuple[str, ...], ...]:
     hops: Final = pairwise(
         accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), _readings_one_hop_on, initial=(path,))
     )
-    return (next(hops)[1], *(readings for forwarded, readings in takewhile(lambda hop: hop[0] != hop[1], hops)))
+    return (next(hops)[1], *(hop[1] for hop in takewhile(lambda hop: hop[0] != hop[1], hops)))
 
 
 def _url_path(path: str) -> str:
