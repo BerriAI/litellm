@@ -3638,7 +3638,8 @@ async def update_model(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Old endpoint for model update. Makes a PUT request.
+    Old endpoint for model update. A litellm_params key the request leaves out keeps its stored value.
+    Sending a key that is not a declared field as null removes it.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
@@ -3762,8 +3763,13 @@ async def update_model(
             )
 
             ### MERGE WITH EXISTING DATA ###
+            cleared_keys: Final = frozenset(
+                key for key, value in (model_params.litellm_params.model_extra or {}).items() if value is None
+            )
             stored_params: Final = {
-                key: value for key, value in _existing_litellm_params_dict.items() if value is not None
+                key: value
+                for key, value in _existing_litellm_params_dict.items()
+                if value is not None and key not in cleared_keys
             }
             merged_dictionary: Final = {**stored_params, **encrypted_params}
 

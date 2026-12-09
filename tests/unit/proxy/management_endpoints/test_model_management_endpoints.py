@@ -1782,6 +1782,30 @@ class TestUpdateModel:
         assert {key: db.row.litellm_params.get(key) for key in expected} == expected
 
     @pytest.mark.asyncio
+    async def test_update_model_removes_undeclared_litellm_params_the_request_sends_as_null(self):
+        stored: Final = {
+            **_AZURE_DEPLOYMENT_PARAMS,
+            "guardrails": ["pii-mask"],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "request_timeout": 600,
+        }
+
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1"),
+            litellm_params=stored,
+            incoming_params={"guardrails": None, "thinking": None, "api_key": None},
+        )
+
+        persisted: Final = db.row.litellm_params
+        assert {key: persisted.get(key) for key in ("guardrails", "thinking", "api_key", "request_timeout")} == {
+            "guardrails": None,
+            "thinking": None,
+            "api_key": stored["api_key"],
+            "request_timeout": 600,
+        }
+
+    @pytest.mark.asyncio
     async def test_update_model_replaces_stored_litellm_params_the_request_sends(self):
         stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "guardrails": ["pii-mask"], "request_timeout": 600}
 
