@@ -680,9 +680,14 @@ async def test_resolve_litellm_executed_provider_asks_the_router_for_the_team_sc
     router = MagicMock(spec=Router)
     router.registry.return_value.credentials.return_value = credentials
     assert (
-        await resolve_litellm_executed_provider(router, BATCH_MODEL, "team-1", FakeFilesApiProbe(True, [])) == expected
+        await resolve_litellm_executed_provider(
+            router, BATCH_MODEL, "team-1", FakeFilesApiProbe(True, []), allowed_models=("team-model",)
+        )
+        == expected
     )
-    router.registry.return_value.credentials.assert_called_once_with(BATCH_MODEL, form="with_provider", team_id="team-1")
+    router.registry.return_value.credentials.assert_called_once_with(
+        BATCH_MODEL, form="with_provider", team_id="team-1", allowed_models=("team-model",)
+    )
 
 
 async def test_create_stores_a_validating_batch_and_completes_it_in_the_background() -> None:

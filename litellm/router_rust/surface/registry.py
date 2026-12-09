@@ -48,6 +48,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
@@ -70,7 +71,7 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.access_windows import access_windows_config_error
+from litellm.litellm_core_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -104,6 +105,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
     warn_on_provider_credential_mismatch,
+    wildcard_rank,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
@@ -2227,7 +2229,9 @@ class HostRegistry(HostModelInfo):
                 ]
             return self._rows(self._lookup().lookup_model_list(model_name, team_id, self._list_scope(model_name)))
 
-    def _core_wildcard_route_deployments(self, model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
+    def _core_wildcard_route_deployments(
+        self, model: str, team_id: str | None, allowed_models: Sequence[str] | None = None
+    ) -> Sequence[Mapping[str, object]]:
         with self._deployment_index_lock:
             from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
@@ -2238,17 +2242,55 @@ class HostRegistry(HostModelInfo):
                 )
                 return team_owned or self._core_pattern_router.get_deployments_by_pattern(model=model)
             rows: Final = self._lookup().lookup_wildcard_route(
-                model, team_id, [model, f"{inferred_provider(model)}/{model}"]
+                model,
+                team_id,
+                [model, f"{inferred_provider(model)}/{model}"],
+                None if allowed_models is None else list(allowed_models),
             )
             routed: Final = cast(Sequence[Mapping[str, object]], rows)  # cast-ok: router-core's wildcard rows
             return [cast(Mapping[str, object], row["pattern"]) for row in routed]  # cast-ok: its routed copy
 
-    def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]:
-        team_router: Final = self._core_team_pattern_routers.get(team_id) if team_id is not None else None
-        team_owned: Final = (
-            team_router.get_models_by_pattern(model=model) if team_router is not None else frozenset[str]()
+    def _proxy_wide_serving_instead(
+        self,
+        team_owned: Sequence[Mapping[str, object]],
+        proxy_wide: Sequence[Mapping[str, object]],
+        team_id: str | None,
+        model: str,
+        allowed_models: Sequence[str] | None,
+    ) -> frozenset[int] | None:
+        """The identities of the proxy-wide wildcard deployments open to the team that serve it in place of its own
+        wildcard route, which they do only on a lower ``wildcard_order`` and for a caller whose ``allowed_models``
+        grant them apart from the team's own wildcard public names."""
+        if team_id is None or not team_owned or wildcard_rank(proxy_wide)[0]:
+            return None
+        open_to_team: Final = self._open_to_team(proxy_wide, team_id)
+        granted: Final = frozenset(
+            self._lookup().lookup_granted_ahead_of_team_wildcard(
+                model,
+                team_id,
+                [str(_model_info_of(deployment).get("id")) for deployment in open_to_team],
+                None if allowed_models is None else list(allowed_models),
+            )
         )
-        return team_owned or self._core_pattern_router.get_models_by_pattern(model=model)
+        shared: Final = tuple(d for d in open_to_team if str(_model_info_of(d).get("id")) in granted)
+        if wildcard_rank(shared) < wildcard_rank(self._open_to_team(team_owned, team_id)):
+            return frozenset(id(deployment) for deployment in shared)
+        return None
+
+    def _open_to_team(
+        self, route: Iterable[Mapping[str, object]], team_id: str | None
+    ) -> tuple[Mapping[str, object], ...]:
+        usable: Final = tuple(d for d in route if self._core_deployment_usable_by_team(d, team_id))
+        return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
+
+    def _core_wildcard_routed_models(
+        self, model: str, team_id: str | None, allowed_models: Sequence[str] | None = None
+    ) -> frozenset[str]:
+        return frozenset(
+            routed_model
+            for deployment in self._core_wildcard_route_deployments(model, team_id, allowed_models)
+            if isinstance(routed_model := _params_of(deployment).get("model"), str)
+        )
 
     def _core_config_deployments(self) -> Iterator[Mapping[str, object]]:
         """A generator, as the Python core's: the rows are read when iteration starts."""
@@ -2364,7 +2406,9 @@ class HostRegistry(HostModelInfo):
             self._raise_at(raw)
             return None if position is None else Deployment(**self._core_model_list[position])  # pyright: ignore[reportArgumentType]  # a stored entry
 
-    def _get_wildcard_deployment_usable_by_team(self, model_id: str, team_id: str | None) -> Deployment | None:
+    def _get_wildcard_deployment_usable_by_team(
+        self, model_id: str, team_id: str | None, allowed_models: Sequence[str] | None
+    ) -> Deployment | None:
         team_router: Final = self._core_team_pattern_routers.get(team_id) if team_id is not None else None
         team_models: Final = team_router.route(model_id) if team_router else None
         global_models: Final = tuple(
@@ -2372,7 +2416,14 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        candidates: Final = team_models or global_models
+        shared: Final = self._proxy_wide_serving_instead(
+            team_models or (), global_models, team_id, model_id, allowed_models
+        )
+        candidates: Final = (
+            tuple(model for model in global_models if id(model) in shared)
+            if shared is not None
+            else team_models or global_models
+        )
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts
@@ -2381,21 +2432,23 @@ class HostRegistry(HostModelInfo):
             return deployment
         return deployment.model_copy(update={"litellm_params": deployment.litellm_params.model_copy(update=live)})
 
-    def _core_get_credential_deployment(self, model_id: str, team_id: str | None = None) -> Deployment | None:
+    def _core_get_credential_deployment(
+        self, model_id: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
+    ) -> Deployment | None:
         deployment: Final = (
             self._core_get_deployment(model_id=model_id)
             or self._get_model_group_deployment_usable_by_team(model_group_name=model_id, team_id=team_id)
             or self._get_team_public_name_deployment(model_id=model_id, team_id=team_id)
-            or self._get_wildcard_deployment_usable_by_team(model_id=model_id, team_id=team_id)
+            or self._get_wildcard_deployment_usable_by_team(model_id, team_id, allowed_models)
         )
         if deployment is None or self._core_is_deployment_blocked(deployment):
             return None
         return deployment
 
     def _core_get_deployment_credentials_with_provider(
-        self, model_id: str, team_id: str | None = None
+        self, model_id: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
     ) -> UntypedEntry | None:
-        deployment: Final = self._core_get_credential_deployment(model_id=model_id, team_id=team_id)
+        deployment: Final = self._core_get_credential_deployment(model_id, team_id, allowed_models)
         if deployment is None:
             return None
         base: Final = CredentialLiteLLMParams.model_validate(
@@ -2482,7 +2535,9 @@ class HostRegistry(HostModelInfo):
         builds an Anthropic Messages request, else None (``get_search_tool_support``)."""
         return tuple(_search_tool_support(deployment) for deployment in self._routable_deployments(model_name, team_id))
 
-    def _core_get_candidate_model_ids_for_route(self, model: str, team_id: str | None = None) -> frozenset[str]:
+    def _core_get_candidate_model_ids_for_route(
+        self, model: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
+    ) -> frozenset[str]:
         """The deployment ids that could serve ``model`` for ``team_id``: the alias target, then a
         routing group, then a team public name or wildcard route for a name that is no model
         group, then the model group (``get_candidate_model_ids_for_route``). Read-only."""
@@ -2496,6 +2551,7 @@ class HostRegistry(HostModelInfo):
                 team_id,
                 None if group is None else list(group.models),
                 [resolved, f"{inferred_provider(resolved)}/{resolved}"],
+                None if allowed_models is None else list(allowed_models),
             )
             self._raise_at(raw)
             return frozenset(ids)

@@ -40,7 +40,7 @@ def missing_project_model_quota(
             model,
             unmet_limits(required_limits(policy, model, route_of(model)), _limits_set_for(model, rpm_set, tpm_set)),
         )
-        for model in models
+        for model in dict.fromkeys(models)
     )
     return tuple(gap for gap in gaps if gap.limits)
 

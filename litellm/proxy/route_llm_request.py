@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, wildcard_rank
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -58,6 +58,7 @@ MOCK_TESTING_CONFIG_KEY: Final = "dangerously_allow_mock_testing_request_params"
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
+    from litellm.types.router import DeploymentTypedDict
 
     LitellmRouter = _Router
 else:
@@ -162,12 +163,45 @@ def _is_a2a_agent_model(model_name: object) -> bool:
     return isinstance(model_name, str) and model_name.startswith("a2a/")
 
 
-def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object, team_id: str | None) -> None:
+def _model_info_field(deployment: Mapping[str, object], field: str) -> object:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    return model_info.get(field) if model_info is not None else None
+
+
+def _proxy_wide_wildcard_winner(
+    llm_router: LitellmRouter,
+    data: Mapping[str, object],
+    route_type: str,
+    team_id: str | None,
+    listed: "Sequence[DeploymentTypedDict]",
+) -> "Sequence[DeploymentTypedDict]":
+    """The listed proxy-wide wildcard route a lower ``wildcard_order`` serves the team's request by in place of its
+    own listed wildcard route, so its pause is read as it is where it is the only route. Empty in every other case."""
+    proxy_wide: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "team_id") is None)
+    if team_id is None or len(proxy_wide) == len(listed) or wildcard_rank(proxy_wide)[0]:
+        return ()
+    metadata: Final = as_str_mapping(data.get("metadata")) or {}
+    request: Final = {**data, "metadata": {**metadata, "user_api_key_team_id": team_id}}
+    routable: Final = llm_router.registry().deployments(
+        str(data.get("model")), source="routable", request=request, call_type=route_type
+    )
+    proxy_wide_ids: Final = {_model_info_field(deployment, "id") for deployment in proxy_wide}
+    serves_the_request: Final = bool(routable) and all(
+        _model_info_field(deployment, "id") in proxy_wide_ids for deployment in routable
+    )
+    return proxy_wide if serves_the_request else ()
+
+
+def _raise_if_model_fully_blocked(
+    llm_router: LitellmRouter, data: Mapping[str, object], route_type: str, team_id: str | None
+) -> None:
+    model_name: Final = data.get("model")
     if not isinstance(model_name, str) or not model_name:
         return
     if not isinstance(llm_router, litellm.Router):
         return
-    deployments: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
+    listed: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
+    deployments: Final = _proxy_wide_wildcard_winner(llm_router, data, route_type, team_id, listed) or listed
     if llm_router.health().all_blocked(deployments):
         raise litellm.PermissionDeniedError(
             message="Model is blocked",
@@ -1090,7 +1124,7 @@ async def _route_request_single_attempt(
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:
-        _raise_if_model_fully_blocked(llm_router=llm_router, model_name=data.get("model"), team_id=team_id)
+        _raise_if_model_fully_blocked(llm_router=llm_router, data=data, route_type=route_type, team_id=team_id)
         # Evals API: always route to litellm directly (not through router)
         # But extract model credentials if a model is provided
         if route_type in [

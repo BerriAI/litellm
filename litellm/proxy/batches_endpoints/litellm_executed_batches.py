@@ -266,8 +266,11 @@ async def resolve_litellm_executed_provider(
     model: str,
     team_id: str | None,
     lacks_files_api: FilesApiProbe = upstream_lacks_files_api,
+    allowed_models: Sequence[str] | None = None,
 ) -> str | None:
-    credentials: Final = llm_router.registry().credentials(model, form="with_provider", team_id=team_id)
+    credentials: Final = llm_router.registry().credentials(
+        model, form="with_provider", team_id=team_id, allowed_models=allowed_models
+    )
     return None if credentials is None else await litellm_executed_provider_for(credentials, lacks_files_api)
 
 

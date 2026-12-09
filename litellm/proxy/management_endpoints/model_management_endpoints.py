@@ -121,6 +121,7 @@ from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     ModelQuotaPolicy,
     QuotaLimit,
+    TeamRouteWrite,
     deployment_route,
     exempts_any_route,
     limits_added_by_team_write,
@@ -1198,6 +1199,7 @@ async def _raise_if_team_write_leaves_projects_short(
     public_name: str,
     replaced_id: str | None,
     written_params: Mapping[str, object] | None,
+    written_model_info: Mapping[str, object] | None,
 ) -> None:
     if team_id is None:
         return
@@ -1206,14 +1208,17 @@ async def _raise_if_team_write_leaves_projects_short(
         return
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
-    served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))
+    write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+    served: Final = sorted(
+        model for model in listed if team_write_serves(llm_router, team_id, public_name, model, write)
+    )
     shortfall: Final = next(
         (
             (model, added, short)
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, written_params, model
+                    policy, llm_router, team_id, public_name, replaced_id, written_params, model, write
                 )
             )
             and (short := _projects_short_on(projects, model, added))
@@ -1236,6 +1241,24 @@ async def _raise_if_team_write_leaves_projects_short(
     )
 
 
+def _patch_clears_wildcard_order(model_info: ModelInfo | None) -> bool:
+    return (
+        model_info is not None and "wildcard_order" in model_info.model_fields_set and model_info.wildcard_order is None
+    )
+
+
+def model_info_after_update(
+    existing: ModelInfo, incoming: ModelInfo | None, *, clears_wildcard_order: bool
+) -> Mapping[str, object]:
+    merged: Final = {
+        **_dump_without_none(existing),
+        **(_dump_without_none(incoming) if incoming else _EMPTY_MODEL_INFO),
+    }
+    return MappingProxyType(
+        {k: v for k, v in merged.items() if k != "wildcard_order"} if clears_wildcard_order else merged
+    )
+
+
 async def _raise_if_team_update_leaves_projects_short(
     *,
     prisma_client: PrismaClient,
@@ -1246,6 +1269,8 @@ async def _raise_if_team_update_leaves_projects_short(
     written_name: str,
     incoming_params: GenericLiteLLMParams | None,
     remaining_params: GenericLiteLLMParams,
+    incoming_model_info: ModelInfo | None,
+    clears_wildcard_order: bool,
 ) -> None:
     if written_team_id is None and existing.model_info.team_id is None:
         return
@@ -1258,6 +1283,9 @@ async def _raise_if_team_update_leaves_projects_short(
         public_name=written_name,
         replaced_id=existing.model_info.id,
         written_params=_written_routing_params(incoming_params, remaining_params),
+        written_model_info=model_info_after_update(
+            existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
+        ),
     )
     if (written_team_id, written_name) == (existing.model_info.team_id, stored_name):
         return
@@ -1269,6 +1297,7 @@ async def _raise_if_team_update_leaves_projects_short(
         public_name=stored_name,
         replaced_id=existing.model_info.id,
         written_params=None,
+        written_model_info=None,
     )
 
 
@@ -1813,6 +1842,8 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
         for field in _explicitly_cleared_ptu_fields(updated_patch.model_info):
             merged_model_info.pop(field, None)
+        if _patch_clears_wildcard_order(updated_patch.model_info):
+            merged_model_info.pop("wildcard_order", None)
 
     for field in _param_keys_to_remove(updated_patch):
         merged_litellm_params.pop(field, None)
@@ -2099,6 +2130,8 @@ async def patch_model(
             written_name=written_name,
             incoming_params=incoming_params,
             remaining_params=remaining_params,
+            incoming_model_info=effective_patch.model_info,
+            clears_wildcard_order=_patch_clears_wildcard_order(effective_patch.model_info),
         )
 
         effective_params: Final = _effective_complexity_router_params(incoming_params, remaining_params)
@@ -3278,6 +3311,7 @@ async def delete_model(
             public_name=model_params.model_info.team_public_model_name or model_params.model_name,
             replaced_id=model_params.model_info.id,
             written_params=None,
+            written_model_info=None,
         )
 
         # update DB
@@ -3514,6 +3548,7 @@ async def add_new_model(
             public_name=model_params.model_name,
             replaced_id=None,
             written_params=_written_routing_params(model_params.litellm_params, None),
+            written_model_info=_dump_without_none(model_params.model_info),
         )
 
         clean_model_info: Final = ModelInfo.model_validate(
@@ -3734,6 +3769,8 @@ async def update_model(
             written_name=written_name,
             incoming_params=model_params.litellm_params,
             remaining_params=deployment.litellm_params,
+            incoming_model_info=model_params.model_info,
+            clears_wildcard_order=False,
         )
         effective_params: Final = _effective_complexity_router_params(
             model_params.litellm_params, deployment.litellm_params

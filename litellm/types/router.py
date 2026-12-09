@@ -330,6 +330,7 @@ class ModelInfo(MirroredPricingParams):
     discoverable: bool | None = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
+    wildcard_order: Annotated[StrictInt, Field(ge=-(2**63), le=2**63 - 1)] | None = None
 
     # Bounds live on the model rather than litellm.constants: names there reach
     # litellm/__init__ through several modules' star re-exports, and a Final rebound that

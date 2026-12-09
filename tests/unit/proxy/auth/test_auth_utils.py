@@ -881,7 +881,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -5857,6 +5861,74 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
             )
             return
         with pytest.raises(ValueError, match="vertex_location"):
+            is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions", team_id="team-one")
+
+    @pytest.mark.parametrize(
+        "team_members,shared_order,shared_opted_in,is_allowed",
+        [
+            pytest.param(((None, None),), None, False, True, id="no-orders"),
+            pytest.param(((None, None),), 1, False, False, id="lower-proxy-wide-order"),
+            pytest.param(((None, None),), 1, True, True, id="lower-proxy-wide-order-opted-in"),
+            pytest.param(
+                ((1, ["/v1/embeddings"]), (3, None)), 2, False, False, id="proxy-wide-order-between-team-endpoints"
+            ),
+        ],
+    )
+    def test_team_wildcard_opt_in_counts_only_when_the_ordered_proxy_wide_wildcard_carries_it_too(
+        self,
+        team_members: tuple[tuple[int | None, list[str] | None], ...],
+        shared_order: int | None,
+        shared_opted_in: bool,
+        is_allowed: bool,
+    ) -> None:
+        opt_in: Final = [{"api_base": ".*"}]
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": f"team-or-{index}",
+                    "litellm_params": {
+                        "model": "openrouter/*",
+                        "api_key": "team-key",
+                        "configurable_clientside_auth_params": opt_in,
+                    },
+                    "model_info": {
+                        "id": f"team-{index}",
+                        "team_id": "team-one",
+                        "team_public_model_name": "or/*",
+                        **({} if order is None else {"wildcard_order": order}),
+                        **(
+                            {}
+                            if endpoints is None
+                            else {"supported_endpoints": endpoints, "enforce_supported_endpoints": True}
+                        ),
+                    },
+                }
+                for index, (order, endpoints) in enumerate(team_members)
+            ]
+            + [
+                {
+                    "model_name": "or/google/*",
+                    "litellm_params": {
+                        "model": "openrouter/google/*",
+                        "api_key": "shared-key",
+                        **({"configurable_clientside_auth_params": opt_in} if shared_opted_in else {}),
+                    },
+                    "model_info": {
+                        "id": "shared",
+                        **({} if shared_order is None else {"wildcard_order": shared_order}),
+                    },
+                }
+            ]
+        )
+        model: Final = "or/google/gemini"
+        request_body: Final = {"model": model, "api_base": "https://caller.example"}
+        if is_allowed:
+            assert (
+                is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions", team_id="team-one")
+                is True
+            )
+            return
+        with pytest.raises(ValueError, match="api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions", team_id="team-one")
 
     @pytest.mark.parametrize("fallback_setting", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])

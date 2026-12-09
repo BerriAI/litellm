@@ -43,6 +43,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.outcomes import Patch
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs, set_item
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+from litellm.router_rust.steps.access import request_allowed_models
 from litellm.router_rust.steps.selection import pick_async, picked_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
@@ -229,7 +230,9 @@ class OptionalChecks:
             if model_group is None or self._is_priority_group(model_group):
                 return
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
-                model=model_group, team_id=get_request_team_id(litellm_params)
+                model=model_group,
+                team_id=get_request_team_id(litellm_params),
+                allowed_models=request_allowed_models(litellm_params),
             )
             cooldown_ids: Final = frozenset(
                 model_id

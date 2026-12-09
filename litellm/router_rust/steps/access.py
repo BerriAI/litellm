@@ -30,12 +30,23 @@ def _admin_model(request: Mapping[str, object]) -> object:
     return request.get("model") or metadata.get("model_group") or litellm_metadata.get("model_group")
 
 
+def caller_allowed_models(auth: object) -> tuple[str, ...]:
+    """The caller's ``models`` plus ``team_models``, empty when it may use every model."""
+    return tuple(sorted({*_names(getattr(auth, "models", None)), *_names(getattr(auth, "team_models", None))}))
+
+
+def request_allowed_models(request: Mapping[str, object] | None) -> tuple[str, ...]:
+    """What routing reads as the request's ``allowed_models``, which is every model for a request without a caller."""
+    auth: Final[object] = request_user_api_key_auth(request) if request is not None else None
+    return () if auth is None else caller_allowed_models(auth)
+
+
 def caller_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     """``proxy_admin``, ``allowed_models`` and ``admin_model`` for the Rust request document."""
     auth: Final[object] = request_user_api_key_auth(request)
     if auth is None:
         return {}
-    allowed: Final = sorted({*_names(getattr(auth, "models", None)), *_names(getattr(auth, "team_models", None))})
+    allowed: Final = list(caller_allowed_models(auth))
     admin: Final = is_proxy_admin_request(request)
     model: Final = _admin_model(request) if admin else None
     return {

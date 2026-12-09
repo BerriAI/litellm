@@ -167,7 +167,11 @@ def caller_team_for(router: Router | None, model: str, auth: UserAPIKeyAuth | No
     team_id: Final = auth.team_id if auth is not None else None
     if team_id is None or router is None or judge_target(router, model).via != "nothing":
         return None
-    team_route: Final = router.registry().names(model, kind="route_candidates", team_id=team_id)
+    from litellm.router_rust.steps.access import caller_allowed_models
+
+    team_route: Final = router.registry().names(
+        model, kind="route_candidates", team_id=team_id, allowed_models=caller_allowed_models(auth)
+    )
     return team_id if team_route and all(_named_route(router, deployment_id) for deployment_id in team_route) else None
 
 
