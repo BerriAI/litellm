@@ -8,7 +8,7 @@ mod settings;
 mod tls;
 
 use litellm_config::GeneralSettings;
-use litellm_db::{ClientIdentity, ConnectOptions};
+use litellm_db::ConnectOptions;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
@@ -72,12 +72,10 @@ impl ConfiguredDatabase {
     }
 
     async fn resolve(&self) -> Result<Database, Error> {
-        let (writer, writer_ignored) =
-            resolve_endpoint(&self.writer, &self.pool.writer(), None).await?;
+        let (writer, writer_ignored) = resolve_endpoint(&self.writer, &self.pool.writer()).await?;
         let (reader, reader_ignored) = match &self.reader {
             Some(location) => {
-                let (endpoint, ignored) =
-                    resolve_endpoint(location, &self.pool.replica(), None).await?;
+                let (endpoint, ignored) = resolve_endpoint(location, &self.pool.replica()).await?;
                 (Some(endpoint), ignored)
             }
             None => (None, Vec::new()),
@@ -97,16 +95,14 @@ pub async fn interpret(
     url: &str,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let location = Location::from_url(source, url)?;
-    let client_identity = identity::read(&location).await?;
-    resolve_endpoint(&location, overlay, client_identity).await
+    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
 }
 
 async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
-    client_identity: Option<ClientIdentity>,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    let client_identity = identity::read(location).await?;
     let tls = probe::settle(location.tls.clone().settling(location.server())).await;
     endpoint::endpoint(location, overlay, client_identity, tls)
 }

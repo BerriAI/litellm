@@ -18,14 +18,13 @@ The crate has two layers, like `redis-resolve`
 - `?host=` follows libpq. A value starting with `/` is a Unix socket directory, which the pool connects through and never asks about TLS, so verify-if-offered settles there as if the server offered it. Any other value is a TCP host that replaces the url's host on the url's port, and verify-if-offered asks that host. An empty `?host=` is unset like every other key, so the url's host stays. libpq takes a comma separated list of hosts, but the pool connects to one server, so a list is `Error::Invalid` naming `?host` rather than a silent pick of one
 - An error names the setting it came from and never the URL, because the URL carries the password
 - A setting the pool cannot carry is returned in `Database::ignored` for the host to log. Only a malformed value, a non-PostgreSQL scheme or a token auth toggle fails
-- `sslidentity` is read like Python's `cryptography` reads it, whenever `sslmode` is not `disable`, so a server that refuses TLS still fails on a file that cannot be read. The pick is OpenSSL's: the first private key, the first certificate that key signs for, then every other certificate in file order. A file that cannot be read, a password that does not open it, or a missing key or certificate is `Error::ClientIdentity`
+- `sslidentity` is read on both hosts like Python's `cryptography` read it, whenever `sslmode` is not `disable`, so a server that refuses TLS still fails on a file that cannot be read. The pick is OpenSSL's: the first private key, the first certificate that key signs for, then every other certificate in file order. A file that cannot be read, a password that does not open it, or a missing key or certificate is `Error::ClientIdentity`. Only a url that spells `sslmode=disable` but turns TLS on through `libpq_sslmode` skips the file and sends no certificate, and that is reported as ignored
 
 ## Differences between the two hosts on purpose
 
 | Setting | Python host | Rust gateway |
 | --- | --- | --- |
 | `IAM_TOKEN_DB_AUTH`, `AZURE_POSTGRESQL_AUTH` | Mints a token and refreshes it | `Error::TokenAuth`, since nothing in Rust mints one yet. The gateway logs it and runs without a pool |
-| `sslidentity`, `sslpassword` | `interpret` reads the PKCS#12 file the url names into the PEM the pool sends | `resolve` reads none, so they are ignored with a warning and no client certificate is sent |
 | `sslrootcert` holding several roots | Pinned down to the server's root, since Prisma takes one certificate | Passed as it is, since rustls trusts every certificate in the file |
 | Configured statement, lock and idle-in-transaction timeouts | Appended to the `options` text unless a regex finds the setting there | Added unless the parsed `options` already set it, so a quoted setting still wins and an unreadable `options` still gets the timeouts |
 | `DATABASE_DISABLE_PREPARED_STATEMENTS` with `pgbouncer=false` on the URL | The URL wins | Statements stay unnamed |

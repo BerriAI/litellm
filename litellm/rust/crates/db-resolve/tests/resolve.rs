@@ -453,7 +453,7 @@ async fn only_an_operator_application_name_is_kept(#[case] query: &str, #[case] 
 #[tokio::test]
 async fn settings_the_pool_cannot_carry_are_reported() {
     let database = resolve_url(&format!(
-        "{WRITER}?sslidentity=/client.p12&options=-c%20lock_timeout%3D10%20-x"
+        "{WRITER}?sslmode=disable&libpq_sslmode=require&sslidentity=/client.p12&options=-c%20lock_timeout%3D10%20-x"
     ))
     .await;
 

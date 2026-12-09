@@ -1,10 +1,12 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+use litellm_config::Config;
 use litellm_db::ConnectOptions;
 use litellm_db_resolve::{
     Error, IdentityProblem, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
-    interpret,
+    interpret, resolve,
 };
+use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
 use p12_keystore::{
     Certificate, EncryptionAlgorithm, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain,
 };
@@ -247,4 +249,48 @@ async fn an_identity_read_for_a_url_that_settles_without_tls_is_not_sent() {
     .unwrap();
 
     assert_eq!(endpoint.ssl_client, None);
+}
+
+#[tokio::test]
+async fn the_gateway_sends_the_identity_its_database_urls_name() {
+    let client = issued("client");
+    let bundle = Bundle::write(
+        vec![("client", key_chain(&client, vec![certificate(&client)]))],
+        &password(),
+        EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+    );
+    let url = format!(
+        "postgresql://u@db/proxy?sslmode=require&sslidentity={}&sslpassword={}",
+        bundle.path(),
+        password()
+    );
+    let variables = BTreeMap::from([
+        ("DATABASE_URL".to_owned(), url.clone()),
+        ("DATABASE_URL_READ_REPLICA".to_owned(), url),
+    ]);
+    let secrets = SecretResolver::new_python_compatible(
+        Arc::new(SecretManagerState::default()),
+        Arc::new(move |name: &str| variables.get(name).cloned()),
+        OidcResolver::new(litellm_http::Client::for_test()),
+    );
+
+    let database = resolve(
+        &Config::from_yaml("model_list: []")
+            .unwrap()
+            .general_settings,
+        &secrets,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let sent = [Some(database.writer), database.reader]
+        .map(|endpoint| certificate_ders(&endpoint.unwrap().ssl_client.unwrap().cert_pem));
+    assert_eq!(
+        sent,
+        [
+            vec![client.cert.der().clone()],
+            vec![client.cert.der().clone()]
+        ]
+    );
 }
