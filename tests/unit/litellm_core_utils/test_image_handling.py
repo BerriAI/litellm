@@ -15,7 +15,7 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from httpx import Client, MockTransport, Request, Response
+from httpx import AsyncClient, Client, MockTransport, Request, Response
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -966,6 +966,43 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
     assert peak < 5 * limit
 
 
+@pytest.mark.parametrize(
+    ("encoding", "compression", "refusal"),
+    (
+        ("gzip", "gzip", "remaining request budget"),
+        ("deflate", "zlib", "remaining request budget"),
+        ("br", "brotli", "after 3 attempts"),
+    ),
+)
+async def test_an_async_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
+    monkeypatch, encoding, compression, refusal
+):
+    limit: Final = 200_000
+    body: Final = pytest.importorskip(compression).compress(bytes(20 * limit))
+
+    async def streamed():
+        yield body
+
+    transport: Final = MockTransport(
+        lambda request: Response(
+            200, headers={"content-type": "image/png", "content-encoding": encoding}, content=streamed()
+        )
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(image_handling, "async_safe_get", url_utils.async_safe_get)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(client=AsyncClient(transport=transport)))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ImageFetchError, match=refusal):
+            await async_convert_url_to_base64(f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 5 * limit
+
+
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):
     url: Final = probe_server.serve(
         f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY, drip_every=0.05)
@@ -1060,6 +1097,13 @@ async def test_serves_pdf_makes_no_request_when_url_downloads_are_disabled(probe
 
     assert await _serves_pdf(mode, url) is False
     assert probe_server.seen == []
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_serves_pdf_treats_a_corrupt_compressed_body_as_a_failed_probe(probe_server, mode):
+    url: Final = probe_server.serve(f"/{uuid.uuid4()}", _Served(body=PDF_BODY, content_encoding="gzip"))
+
+    assert await _serves_pdf(mode, url) is False
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
