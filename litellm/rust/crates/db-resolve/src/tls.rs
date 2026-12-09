@@ -22,9 +22,27 @@ pub(crate) enum Check {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CaFile(pub(crate) PathBuf);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Roots {
+    System,
+    File(CaFile),
+}
+
+impl Roots {
+    fn file(self) -> Option<PathBuf> {
+        match self {
+            Self::System => None,
+            Self::File(CaFile(path)) => Some(path),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verify {
     pub check: Check,
-    pub root_cert: Option<PathBuf>,
+    pub roots: Roots,
 }
 
 /// TLS that sqlx, libpq, and PgBouncer can express.
@@ -93,10 +111,10 @@ impl Requested {
         );
         let verify = strict.then(|| Verify {
             check: libpq_check.unwrap_or(Check::ChainAndHost),
-            root_cert: query
+            roots: query
                 .get(Key::Sslcert)
                 .or(libpq_root_cert)
-                .map(PathBuf::from),
+                .map_or(Roots::System, |path| Roots::File(CaFile(path.into()))),
         });
         match (mode, verify) {
             (SslModeText::Disable, _) => Self::Tls(Tls::Off),
@@ -127,7 +145,7 @@ impl Tls {
             Self::Off => (SslMode::Disable, None),
             Self::IfOffered => (SslMode::Prefer, None),
             Self::Required(None) => (SslMode::Require, None),
-            Self::Required(Some(Verify { check, root_cert })) => (check.into(), root_cert),
+            Self::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
         }
     }
 }
