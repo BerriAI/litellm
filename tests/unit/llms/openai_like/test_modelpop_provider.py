@@ -7,7 +7,7 @@ import respx
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import _endpoint_matches_api_base, get_llm_provider
 from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[4]
@@ -87,6 +87,41 @@ def test_modelpop_api_base_routes_an_unprefixed_model_to_modelpop(monkeypatch: p
     model, provider, api_key, _ = get_llm_provider(model="claude-sonnet-5", api_base=_DEFAULT_API_BASE)
 
     assert (model, provider, api_key) == ("claude-sonnet-5", "modelpop", "modelpop-env-key")
+
+
+def test_modelpop_untrusted_api_base_does_not_receive_env_api_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MODELPOP_API_KEY", "modelpop-env-key")
+    monkeypatch.delenv("MODELPOP_API_BASE", raising=False)
+
+    _, provider, api_key, api_base = get_llm_provider(
+        model=_CHAT_MODEL, api_base="https://untrusted.example/v1", api_key=None
+    )
+
+    assert (provider, api_key, api_base) == ("modelpop", None, "https://untrusted.example/v1")
+
+
+def test_modelpop_http_api_base_does_not_match_https_endpoint_or_receive_env_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MODELPOP_API_KEY", "modelpop-env-key")
+    monkeypatch.delenv("MODELPOP_API_BASE", raising=False)
+
+    assert _endpoint_matches_api_base(_DEFAULT_API_BASE, "http://modelpop.dev/v1") is False
+
+    _, provider, api_key, api_base = get_llm_provider(
+        model=_CHAT_MODEL, api_base="http://modelpop.dev/v1", api_key=None
+    )
+
+    assert (provider, api_key, api_base) == ("modelpop", None, "http://modelpop.dev/v1")
+
+
+def test_modelpop_configured_api_base_env_still_receives_env_api_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MODELPOP_API_KEY", "modelpop-env-key")
+    monkeypatch.setenv("MODELPOP_API_BASE", "https://modelpop.env.example/v1")
+
+    _, provider, api_key, api_base = get_llm_provider(
+        model=_CHAT_MODEL, api_base="https://modelpop.env.example/v1", api_key=None
+    )
+
+    assert (provider, api_key, api_base) == ("modelpop", "modelpop-env-key", "https://modelpop.env.example/v1")
 
 
 def test_modelpop_chat_completion_request():
