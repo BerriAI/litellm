@@ -47,14 +47,6 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     PrometheusSeriesLimits,
 )
 from litellm.integrations.prometheus_helpers.metrics_export_mode import metrics_export_mode
-from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
-    MetricsExporter,
-    OtlpMetricsPusher,
-    PushedSeriesStore,
-    build_otlp_metric_exporter,
-    push_interval_seconds,
-    pushed_metric_classes,
-)
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
@@ -124,6 +116,7 @@ if TYPE_CHECKING:
     from prometheus_client import Gauge
     from prometheus_client.metrics import MetricWrapperBase
 
+    from litellm.integrations.prometheus_helpers.otlp_push_metrics import MetricsExporter, OtlpMetricsPusher
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
 else:
@@ -784,6 +777,16 @@ class PrometheusLogger(CustomLogger):
                 self._histogram_factory = self._create_metric_factory(Histogram)
                 self.otlp_metrics_pusher: OtlpMetricsPusher | None = None
             else:
+                # Imported here because it imports prometheus_client, which the proxy must start without and
+                # which fixes its single or multi-process mode when first imported
+                from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
+                    OtlpMetricsPusher,
+                    PushedSeriesStore,
+                    build_otlp_metric_exporter,
+                    push_interval_seconds,
+                    pushed_metric_classes,
+                )
+
                 _push_store: Final = PushedSeriesStore(
                     gauge_ttl_seconds=_positive_or_ignored(
                         "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
