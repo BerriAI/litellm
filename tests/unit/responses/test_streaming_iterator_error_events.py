@@ -22,7 +22,7 @@ Pydantic ValidationError (previously typed as Optional[str]).
 import json
 from datetime import datetime
 from importlib import import_module
-from typing import Final
+from typing import Final, cast
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -31,6 +31,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -48,6 +49,7 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponsesAPIStreamEvents,
 )
+from litellm.types.utils import StandardLoggingPayload
 
 
 def _make_iterator() -> BaseResponsesAPIStreamingIterator:
@@ -551,7 +553,7 @@ def test_handle_logging_failed_response_logs_content_policy_violation():
 
 
 def test_handle_logging_failed_response_records_usage_and_cost():
-    """Usage on a response.failed event must reach failure spend accounting via combined_usage_object."""
+    """Usage on a response.failed event must reach failure spend accounting."""
     iterator = _make_iterator()
     usage = ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15)
     chunk = _make_failed_chunk(
@@ -565,27 +567,60 @@ def test_handle_logging_failed_response_records_usage_and_cost():
         patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
     ):
         iterator._handle_logging_failed_response()
-    combined_usage = iterator.logging_obj.model_call_details["combined_usage_object"]
+    (combined_usage, response_cost), _ = iterator.logging_obj.record_partial_usage_for_failure.call_args
     assert isinstance(combined_usage, litellm.Usage)
     assert combined_usage.prompt_tokens == 10
     assert combined_usage.completion_tokens == 5
     assert combined_usage.total_tokens == 15
-    assert iterator.logging_obj.model_call_details["response_cost"] == 0.0042
+    assert response_cost == 0.0042
     iterator.logging_obj.response_cost_calculator.assert_called_once_with(result=chunk.response)
 
 
-def test_handle_logging_failed_response_without_usage_skips_recording():
-    iterator = _make_iterator()
+class _FailureRowCapture(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[StandardLoggingPayload, ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        row: Final = kwargs.get("standard_logging_object")
+        assert isinstance(row, dict)
+        self.rows = (*self.rows, cast(StandardLoggingPayload, row))
+
+
+def test_a_failed_response_without_usage_logs_a_failure_row_that_bills_nothing():
+    capture: Final = _FailureRowCapture()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="failed-without-usage",
+        function_id="failed-without-usage",
+        dynamic_async_failure_callbacks=[capture],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    iterator: Final = BaseResponsesAPIStreamingIterator(
+        response=Mock(headers={}),
+        model="gpt-5",
+        responses_api_provider_config=Mock(spec=BaseResponsesAPIConfig),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
     iterator.completed_response = _make_failed_chunk(
         {"type": "server_error", "code": "server_error", "message": "boom"}
     )
-    with (
-        patch.object(import_module("litellm.responses.streaming_iterator"), "run_async_function"),
-        patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
-    ):
+    with patch.object(import_module("litellm.responses.streaming_iterator"), "executor"):
         iterator._handle_logging_failed_response()
-    assert "combined_usage_object" not in iterator.logging_obj.model_call_details
-    iterator.logging_obj.response_cost_calculator.assert_not_called()
+
+    (row,) = capture.rows
+    assert row["status"] == "failure"
+    assert (row["prompt_tokens"], row["completion_tokens"], row["response_cost"]) == (0, 0, 0)
+    assert "boom" in (row["error_str"] or "")
 
 
 def test_sync_iterator_raises_mid_stream_fallback_on_rate_limit_error_event():
