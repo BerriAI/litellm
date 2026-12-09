@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.models.team import Member
 from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerName, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.management_endpoints import team_endpoints
 from litellm.proxy.mcp_server import access_request_service
@@ -105,6 +107,7 @@ class Database:
         self.litellm_mcpaccessrequest = RequestTable()
         self.litellm_teamtable = SimpleNamespace(
             find_unique=AsyncMock(side_effect=self.find_team),
+            find_many=AsyncMock(side_effect=self.find_teams),
             update=AsyncMock(side_effect=self.link_permission),
         )
         self.litellm_mcpservertable = SimpleNamespace(find_many=AsyncMock(return_value=[]))
@@ -117,6 +120,10 @@ class Database:
         self.permission: LiteLLM_ObjectPermissionTable | None = None
         self.user_permission_id: str | None = None
         self.team_permission_id: str | None = None
+        self.team_roster: tuple[Member, ...] = (
+            Member(user_id="member", role="user"),
+            Member(user_id="team-admin", role="admin"),
+        )
         self.committed = False
 
     @asynccontextmanager
@@ -148,10 +155,15 @@ class Database:
                 "team_id": "team",
                 "team_alias": "Platform",
                 "object_permission": permission,
-                "members_with_roles": [{"user_id": "member", "role": "user"}],
+                "members_with_roles": self.team_roster,
                 "admins": ["team-admin"],
+                "members": ["member"],
             },
         )
+
+    async def find_teams(self, where: Mapping[str, Mapping[str, list[str]]]) -> list[SimpleNamespace]:
+        team: Final = await self.find_team({"team_id": "team"}, {})
+        return [team] if team is not None and "team" in where["team_id"]["in"] else []
 
     async def find_user(
         self, where: Mapping[str, str], include: Mapping[str, bool] | None = None
@@ -196,9 +208,19 @@ class Database:
 
 class CatalogManager(MCPServerManager):
     tool_names: tuple[str, ...] | None = ()
+    probe_calls = 0
+    probes_in_flight = 0
+    peak_probes_in_flight = 0
 
     @override
     async def get_tools_from_server(self, server: MCPServer, *args: object, **kwargs: object) -> list[MCPTool]:
+        self.probe_calls += 1
+        self.probes_in_flight += 1
+        self.peak_probes_in_flight = max(self.peak_probes_in_flight, self.probes_in_flight)
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self.probes_in_flight -= 1
         if self.tool_names is None:
             raise MCPServerListError(ConnectionError("Upstream is unavailable"), server.name)
         return [
@@ -265,6 +287,26 @@ async def test_catalog_lists_tool_names_on_a_cold_worker(
     workflow.manager.tool_names = ("read", "lookup", "find") if upstream_available else None
     catalog: Final = await service.list_catalog(MEMBER, client, search="Open")
     assert [(item.access_status, item.tool_names) for item in catalog.servers] == [("not_granted", expected_names)]
+    cached_catalog: Final = await service.list_catalog(MEMBER, client, search="Open")
+    assert cached_catalog == catalog
+    assert workflow.manager.probe_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_catalog_bounds_concurrent_upstream_tool_probes(workflow: Workflow) -> None:
+    cap: Final = 8
+    probe_count: Final = 2 * cap
+    workflow.manager.registry = {
+        server_id: MCPServer(server_id=server_id, name=server_id, transport="http", discoverable=True)
+        for server_id in (f"probe-{index}" for index in range(probe_count))
+    }
+    workflow.manager.tool_names = ("lookup",)
+
+    catalog: Final = await workflow.service.list_catalog(MEMBER, workflow.client)
+
+    assert catalog.total == workflow.manager.probe_calls == probe_count
+    assert all(item.tool_names == ("lookup",) for item in catalog.servers)
+    assert workflow.manager.peak_probes_in_flight == cap
 
 
 @pytest.mark.asyncio
@@ -461,6 +503,30 @@ async def test_list_only_exposes_own_team_or_reviewable_requests(
     assert {record.request_id for record in result.requests if record.can_review} == reviewable
     assert result.total == len(ids)
     assert result.approved_count == int("own" in ids)
+
+
+@pytest.mark.asyncio
+async def test_demoted_admin_cannot_request_team_access_with_stale_legacy_role(workflow: Workflow) -> None:
+    workflow.db.team_roster = (Member(user_id="team-admin", role="user"),)
+    body: Final = CreateMCPAccessRequestBody(server_id="search", team_id="team")
+
+    with pytest.raises(HTTPException, match="Only a team admin") as denied:
+        await workflow.service.create_request(TEAM_ADMIN, workflow.client, body)
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_removed_member_cannot_list_team_requests_with_stale_membership(workflow: Workflow) -> None:
+    workflow.db.team_roster = (Member(user_id="team-admin", role="admin"),)
+    workflow.db.litellm_mcpaccessrequest.rows = {
+        "teammates-request": _row(request_id="teammates-request", requested_by="teammate"),
+    }
+
+    result: Final = await workflow.service.list_requests(MEMBER, workflow.client, team_id="team")
+
+    assert result.requests == ()
+    assert result.total == 0
 
 
 @pytest.mark.asyncio

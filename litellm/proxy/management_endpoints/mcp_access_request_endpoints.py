@@ -1,4 +1,5 @@
-from typing import Annotated, Final, TypeAlias
+from functools import lru_cache
+from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -15,6 +16,9 @@ from litellm.proxy.mcp_server.access_request_models import (
 from litellm.proxy.mcp_server.access_request_service import MCPAccessRequestService
 from litellm.proxy.utils import PrismaClient
 
+if TYPE_CHECKING:
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
 router: Final = APIRouter(prefix="/v1/mcp", tags=["MCP"])
 Caller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
 
@@ -27,10 +31,15 @@ def _get_database() -> PrismaClient:
     return prisma_client
 
 
-def _get_service() -> MCPAccessRequestService:
+@lru_cache(maxsize=1)
+def _service_for_manager(manager: "MCPServerManager") -> MCPAccessRequestService:
+    return MCPAccessRequestService(manager)
+
+
+async def _get_service() -> MCPAccessRequestService:
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
-    return MCPAccessRequestService(global_mcp_server_manager)
+    return _service_for_manager(global_mcp_server_manager)
 
 
 Database: TypeAlias = Annotated[PrismaClient, Depends(_get_database)]

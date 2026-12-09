@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
 import anyio
+from cachetools import TTLCache
 from fastapi import HTTPException
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.management.teams.authz import is_team_admin, is_team_member
 from litellm.proxy.management_helpers.object_permission_utils import (
     _resolve_team_allowed_mcp_servers,  # pyright: ignore[reportPrivateUsage]  # shared object-permission resolver
     get_team_allowed_mcp_servers,
@@ -47,6 +49,11 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.mcp_server.tool_registry import MCPTool
+
+
+_MAX_CONCURRENT_TOOL_PROBES: Final = 8
+_TOOL_PROBE_CACHE_TTL_SECONDS: Final = 5
+_TOOL_PROBE_CACHE_MAX_SERVERS: Final = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,11 +121,9 @@ async def _team_for_caller(
 def _validate_team_membership(
     caller: UserAPIKeyAuth, team: "LiteLLM_TeamTableCachedObj", *, require_admin: bool
 ) -> None:
-    role_matches: Final = tuple(member.role for member in team.members_with_roles if member.user_id == caller.user_id)
-    is_team_admin: Final = caller.user_id is not None and (caller.user_id in team.admins or "admin" in role_matches)
-    if require_admin and not (_is_admin(caller) or is_team_admin):
+    if require_admin and not (_is_admin(caller) or is_team_admin(caller, team)):
         raise HTTPException(status_code=403, detail="Only a team admin can request access for this team.")
-    if not (_is_admin(caller) or _is_team_member(caller, team)):
+    if not (_is_admin(caller) or is_team_member(caller, team)):
         raise HTTPException(status_code=403, detail="You are not a member of the requested team.")
 
 
@@ -135,15 +140,7 @@ async def _catalog_member_teams(
         if _can_see_team(caller, team_id)
     )
     teams: Final = tuple([LiteLLM_TeamTableCachedObj.model_validate(row.model_dump()) async for row in rows if row])
-    return tuple(team for team in teams if _is_team_member(caller, team))
-
-
-def _is_team_member(caller: UserAPIKeyAuth, team: "LiteLLM_TeamTableCachedObj") -> bool:
-    return caller.user_id is not None and (
-        caller.user_id in team.members
-        or caller.user_id in team.admins
-        or any(member.user_id == caller.user_id for member in team.members_with_roles)
-    )
+    return tuple(team for team in teams if is_team_member(caller, team))
 
 
 def _server_label(server: "MCPServer") -> str:
@@ -301,6 +298,10 @@ async def _find_user(db: "PrismaTransaction", user_id: str | None) -> "prisma_mo
 class MCPAccessRequestService:
     def __init__(self, manager: "MCPServerManager") -> None:
         self.manager = manager
+        self._tool_probe_slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_TOOL_PROBES)
+        self._tool_probe_cache: Final[TTLCache[tuple[str, str], tuple[str, ...]]] = TTLCache(
+            maxsize=_TOOL_PROBE_CACHE_MAX_SERVERS, ttl=_TOOL_PROBE_CACHE_TTL_SECONDS
+        )
 
     async def _permission_grants(
         self, permission: LiteLLM_ObjectPermissionTable | None, client: "PrismaClient"
@@ -336,7 +337,7 @@ class MCPAccessRequestService:
         return open_servers.union(await self._permission_grants(permission, client))
 
     async def _catalog_tool_names(
-        self, server: "MCPServer", registered_tools: Mapping[str, "MCPTool"]
+        self, server: "MCPServer", registered_tools: Mapping[str, "MCPTool"], catalog_identity: str
     ) -> tuple[str, ...]:
         if server_applies_tool_allowlist(server):
             return tuple(
@@ -351,12 +352,25 @@ class MCPAccessRequestService:
         if registered_names:
             return tuple(sorted({name for name in registered_names if is_tool_allowed_for_server(name, server)}))
 
-        try:
-            with anyio.fail_after(2):
-                tools: Final = await self.manager.get_tools_from_server(server, add_prefix=False)
-        except (MCPServerListError, MCPUpstreamAuthError, TimeoutError):
-            return ()
-        return tuple(sorted({tool.name for tool in tools if is_tool_allowed_for_server(tool.name, server)}))
+        upstream_names: Final = await self._probe_tool_names(server, catalog_identity)
+        return tuple(sorted({name for name in upstream_names if is_tool_allowed_for_server(name, server)}))
+
+    async def _probe_tool_names(self, server: "MCPServer", catalog_identity: str) -> tuple[str, ...]:
+        key: Final = (catalog_identity, server.server_id)
+        if (cached := self._tool_probe_cache.get(key)) is not None:
+            return cached
+        async with self._tool_probe_slots:
+            if (queued_result := self._tool_probe_cache.get(key)) is not None:
+                return queued_result
+            try:
+                with anyio.fail_after(2):
+                    tools: Final = await self.manager.get_tools_from_server(server, add_prefix=False)
+                names: Final = tuple(tool.name for tool in tools)
+            except (MCPServerListError, MCPUpstreamAuthError, TimeoutError):
+                self._tool_probe_cache[key] = ()
+                return ()
+            self._tool_probe_cache[key] = names
+            return names
 
     async def list_catalog(
         self,
@@ -403,11 +417,13 @@ class MCPAccessRequestService:
             team_grants: Final = await asyncio.gather(
                 *(self._granted(prisma_client, team=member_team) for member_team in member_teams)
             )
+            live_team_ids: Final = frozenset(member_team.team_id for member_team in member_teams)
             context_grants: Final = (
                 await asyncio.gather(
                     *(
                         self.manager.get_allowed_mcp_servers(context)
                         for context in await build_effective_auth_contexts(caller)
+                        if context.team_id is None or context.team_id in live_team_ids or _is_admin(caller)
                     )
                 )
                 if team is None
@@ -424,7 +440,7 @@ class MCPAccessRequestService:
                 and _matches(server, (search or "").casefold())
             )
             tool_names: Final = await asyncio.gather(
-                *(self._catalog_tool_names(server, snapshot.tools) for server in visible_servers)
+                *(self._catalog_tool_names(server, snapshot.tools, snapshot.identity) for server in visible_servers)
             )
             servers: Final = tuple(
                 _catalog_item(server, server.server_id in granted, pending_by_server.get(server.server_id, ()), names)
@@ -564,6 +580,8 @@ async def _visible_requests(
     team_id: str | None,
     server_id: str | None,
 ) -> tuple["prisma_models.LiteLLM_MCPAccessRequest", ...]:
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+
     table: Final = db.litellm_mcpaccessrequest
     where: Final = {
         **({"team_id": team_id} if team_id is not None else {}),
@@ -575,13 +593,22 @@ async def _visible_requests(
         return ()
     user: Final = await db.litellm_usertable.find_unique(where={"user_id": caller.user_id})
     own_rows: Final = await table.find_many(where={**where, "requested_by": caller.user_id})
-    team_rows: Final = await find_many_in(
-        table,
+    candidate_teams: Final = await find_many_in(
+        db.litellm_teamtable,
         "team_id",
         (
             candidate
             for candidate in (user.teams if user is not None else ())
             if _can_see_team(caller, candidate) and (team_id is None or candidate == team_id)
+        ),
+    )
+    team_rows: Final = await find_many_in(
+        table,
+        "team_id",
+        (
+            team.team_id
+            for team in candidate_teams
+            if is_team_member(caller, LiteLLM_TeamTableCachedObj.model_validate(team.model_dump()))
         ),
         where={"server_id": server_id} if server_id is not None else None,
     )
