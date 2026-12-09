@@ -8287,7 +8287,7 @@ def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mappi
     return MappingProxyType({})
 
 
-def use_custom_pricing_for_model(litellm_params: Mapping[str, object] | None) -> bool:
+def use_custom_pricing_for_model(litellm_params: object) -> bool:
     """
     Check if the model uses custom pricing
 
@@ -8295,13 +8295,12 @@ def use_custom_pricing_for_model(litellm_params: Mapping[str, object] | None) ->
     any custom pricing or deployment-scoped pricing field (such as
     ``off_peak_pricing``) is present in the metadata ``model_info``
     """
-    if litellm_params is None:
-        return False
-    if any(litellm_params.get(key) is not None for key in _CUSTOM_PRICING_KEYS):
+    params: Final = as_str_mapping(litellm_params) or {}
+    if any(params.get(key) is not None for key in _CUSTOM_PRICING_KEYS):
         return True
     return any(
         any(model_info.get(key) is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS)
-        for model_info in _router_model_infos(litellm_params)
+        for model_info in _router_model_infos(params)
     )
 
 
