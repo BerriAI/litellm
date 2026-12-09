@@ -15,6 +15,14 @@ pub(crate) enum SslModeText {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum ChannelBinding {
+    Disable,
+    Prefer,
+    Require,
+}
+
 /// Every query key the pool or libpq reads, spelled in snake case. A key is named through its variant, so an
 /// error or an ignored setting names it the way the url does.
 #[derive(
