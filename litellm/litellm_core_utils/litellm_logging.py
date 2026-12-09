@@ -5324,7 +5324,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
                 )
         finally:
-            self._release_held_sync_success()
+            self.release_held_sync_success()
             self._restore_correlation_context()
 
     async def _async_success_handler_body(
@@ -5555,7 +5555,7 @@ class Logging(LiteLLMLoggingBaseClass):
         result = prepared.result  # rebind-ok: logging hooks may replace the result
 
         self.mark_logging_complete(event_type="async_success")
-        self._release_held_sync_success()
+        self.release_held_sync_success()
 
         await _deliver_attempt_ended(
             delivery_callbacks,
@@ -6404,7 +6404,7 @@ class Logging(LiteLLMLoggingBaseClass):
             and any(_reads_messages_before_masking(callback, self.call_type) for callback in async_callbacks)
         )
 
-    def _release_held_sync_success(self) -> None:
+    def release_held_sync_success(self) -> None:
         held: Final = self._held_sync_success
         if held is None:
             return

@@ -2074,7 +2074,8 @@ async def _client_async_logging_helper(
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
         GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-            async_coroutine=logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+            async_coroutine=logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time),
+            on_discard=logging_obj.release_held_sync_success,
         )
 
 

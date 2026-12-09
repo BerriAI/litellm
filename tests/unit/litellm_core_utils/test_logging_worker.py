@@ -7,11 +7,11 @@ import contextvars
 import io
 import logging
 from typing import Final
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS
+from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS, MAX_ITERATIONS_TO_CLEAR_QUEUE
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
 
@@ -130,6 +130,99 @@ async def test_stop_does_not_replay_a_callback_dequeued_before_its_processor_sta
     assert not executed.is_set()
     assert worker._queue is not None
     await asyncio.wait_for(worker._queue.join(), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dequeued", (False, True), ids=("queued", "dequeued"))
+async def test_stop_tells_the_owner_of_each_discarded_callback_once(dequeued: bool) -> None:
+    worker: Final = LoggingWorker(concurrency=1)
+    started: Final = asyncio.Event()
+    blocked_discarded: Final = Mock()
+    waiting_discarded: Final = Mock()
+
+    async def blocked() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def waiting() -> None:
+        return None
+
+    if dequeued:
+        worker.ensure_initialized_and_enqueue(waiting(), on_discard=waiting_discarded)
+        await asyncio.sleep(0)
+    else:
+        worker.ensure_initialized_and_enqueue(blocked(), on_discard=blocked_discarded)
+        await started.wait()
+        worker.enqueue(waiting(), on_discard=waiting_discarded)
+    await worker.stop(discard_pending=True)
+    worker._flush_on_exit()
+
+    waiting_discarded.assert_called_once_with()
+    blocked_discarded.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_callback_that_runs_never_reports_a_discard() -> None:
+    worker: Final = LoggingWorker()
+    ran: Final = asyncio.Event()
+    discarded: Final = Mock()
+
+    async def callback() -> None:
+        ran.set()
+
+    worker.ensure_initialized_and_enqueue(callback(), on_discard=discarded)
+    await asyncio.wait_for(ran.wait(), timeout=5)
+    await worker.stop(discard_pending=True)
+
+    discarded.assert_not_called()
+
+
+def test_a_callback_enqueued_before_the_worker_has_a_queue_reports_its_discard() -> None:
+    discarded: Final = Mock()
+
+    async def callback() -> None:
+        return None
+
+    LoggingWorker().enqueue(callback(), on_discard=discarded)
+
+    discarded.assert_called_once_with()
+
+
+def test_a_callback_that_overflows_the_queue_outside_an_event_loop_reports_its_discard() -> None:
+    worker: Final = LoggingWorker(max_queue_size=1)
+    worker._queue = asyncio.Queue(maxsize=1)
+    queued_discarded: Final = Mock()
+    overflow_discarded: Final = Mock()
+
+    async def callback() -> None:
+        return None
+
+    worker.enqueue(callback(), on_discard=queued_discarded)
+    worker.enqueue(callback(), on_discard=overflow_discarded)
+    worker._flush_on_exit()
+
+    queued_discarded.assert_not_called()
+    overflow_discarded.assert_called_once_with()
+
+
+def test_the_exit_flush_tells_the_owner_of_each_callback_it_leaves_behind() -> None:
+    worker: Final = LoggingWorker(max_queue_size=MAX_ITERATIONS_TO_CLEAR_QUEUE + 1)
+    worker._queue = asyncio.Queue(maxsize=MAX_ITERATIONS_TO_CLEAR_QUEUE + 1)
+    ran: Final = Mock()
+    flushed_discarded: Final = Mock()
+    left_behind_discarded: Final = Mock()
+
+    async def callback() -> None:
+        ran()
+
+    for _ in range(MAX_ITERATIONS_TO_CLEAR_QUEUE):
+        worker.enqueue(callback(), on_discard=flushed_discarded)
+    worker.enqueue(callback(), on_discard=left_behind_discarded)
+    worker._flush_on_exit()
+
+    assert ran.call_count == MAX_ITERATIONS_TO_CLEAR_QUEUE
+    flushed_discarded.assert_not_called()
+    left_behind_discarded.assert_called_once_with()
 
 
 @pytest.mark.asyncio

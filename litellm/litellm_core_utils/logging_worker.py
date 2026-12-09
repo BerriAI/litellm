@@ -9,7 +9,7 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Final
 
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -49,6 +49,7 @@ class LoggingTask(TypedDict):
 
     coroutine: Coroutine[object, None, object]
     context: contextvars.Context
+    on_discard: ReadOnly[Callable[[], None] | None]
 
 
 class LoggingWorker:
@@ -279,18 +280,25 @@ class LoggingWorker:
             # Attempt to clear remaining items to prevent "never awaited" warnings
             await self.clear_queue()
 
-    def enqueue(self, coroutine: Coroutine[object, None, object]) -> None:
+    def enqueue(self, coroutine: Coroutine[object, None, object], on_discard: Callable[[], None] | None = None) -> None:
         """
         Add a coroutine to the logging queue.
         Hot path: never blocks, aggressively clears queue if full.
         """
+        # Capture the current context when enqueueing
+        task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context(), on_discard=on_discard)
         if self._queue is None:
+            self._discard(task)
             return
 
-        # Capture the current context when enqueueing
-        task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context())
-
         self._enqueue_task(task)
+
+    @staticmethod
+    def _discard(task: LoggingTask) -> None:
+        task["coroutine"].close()
+        on_discard: Final = task["on_discard"]
+        if on_discard is not None:
+            on_discard()
 
     def _enqueue_task(self, task: LoggingTask) -> None:
         if self._queue is None:
@@ -390,7 +398,8 @@ class LoggingWorker:
             self._start_overflow_task(self._retry_enqueue_task(task, delay))
         except RuntimeError:
             # No event loop, drop the task as we can't schedule a retry
-            pass
+            self._pending_enqueues.pop(id(task), None)
+            self._discard(task)
 
     async def _retry_enqueue_task(self, task: LoggingTask, delay: float) -> None:
         """
@@ -465,12 +474,14 @@ class LoggingWorker:
             self._untrack_dequeued(task)
             self._queue.task_done()
 
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
+    def ensure_initialized_and_enqueue(
+        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
+    ) -> None:
         """
         Ensure the logging worker is initialized and enqueue the coroutine.
         """
         self.start()
-        self.enqueue(async_coroutine)
+        self.enqueue(async_coroutine, on_discard)
 
     @property
     def pending_count(self) -> int:
@@ -485,7 +496,7 @@ class LoggingWorker:
         if discard_pending and self._queue is not None:
             discarded: Final = self._drain_pending(self._queue)
             for task in discarded:
-                task["coroutine"].close()
+                self._discard(task)
                 self._queue.task_done()
             if discarded:
                 verbose_logger.warning("LoggingWorker shutdown: %d queued callbacks discarded", len(discarded))
@@ -498,7 +509,7 @@ class LoggingWorker:
             rejected: Final = tuple(self._pending_enqueues.values())
             self._pending_enqueues.clear()
             for task in rejected:
-                task["coroutine"].close()
+                self._discard(task)
             if rejected:
                 verbose_logger.warning("LoggingWorker shutdown: %d overflow callbacks discarded", len(rejected))
 
@@ -522,7 +533,7 @@ class LoggingWorker:
 
         if discard_pending and self._queue is not None:
             for task in self._unstarted_dequeued_tasks():
-                task["coroutine"].close()
+                self._discard(task)
                 self._untrack_dequeued(task)
                 self._queue.task_done()
         if self._worker_task is not None and self._worker_task.done():
@@ -695,6 +706,8 @@ class LoggingWorker:
                     finally:
                         # Clear reference to prevent memory leaks
                         task = None
+                for leftover in (*self._unstarted_dequeued_tasks(), *self._drain_pending(self._queue)):
+                    self._discard(leftover)
             finally:
                 logging.raiseExceptions = previous_raise_exceptions
 
