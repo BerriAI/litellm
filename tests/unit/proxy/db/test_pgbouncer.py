@@ -4,6 +4,7 @@ import errno
 import json
 import logging
 import os
+import queue
 import signal
 import socket
 import stat
@@ -358,13 +359,16 @@ def _wait_until(condition: Callable[[], bool], timeout_seconds: float = 5.0) -> 
     return False
 
 
-def _unix_probe_raising_once(monkeypatch: pytest.MonkeyPatch, error: BaseException) -> threading.Event:
+def _unix_probe_raising_once(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, before_raising: Callable[[], None] = lambda: None
+) -> threading.Event:
     """Make the next ``socket.socket(AF_UNIX)`` in this process raise ``error``; the event is set once it did."""
     raised: Final = threading.Event()
     real_socket: Final = socket.socket
 
     def socket_raising_once(*args: int, **kwargs: int) -> socket.socket:
         if args[:1] == (socket.AF_UNIX,) and not raised.is_set():
+            before_raising()
             raised.set()
             raise error
         return real_socket(*args, **kwargs)
@@ -480,6 +484,7 @@ class TestPgBouncerProcess:
         pooler.stop()
         assert _wait_until(lambda: not _listening(port))
 
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
     def test_a_replacement_whose_readiness_check_raises_is_ended_and_replaced_again(
         self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ):
@@ -493,11 +498,11 @@ class TestPgBouncerProcess:
         assert pooler.start() is None
         first_pid: Final = pooler.pid
         assert first_pid is not None
-        check_raised: Final = _unix_probe_raising_once(monkeypatch, MemoryError("probe"))
+        probed_pids: Final = queue.SimpleQueue[int | None]()
+        _unix_probe_raising_once(monkeypatch, MemoryError("probe"), lambda: probed_pids.put(pooler.pid))
         with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
             os.kill(first_pid, signal.SIGKILL)
-            assert _wait_until(check_raised.is_set)
-            unverified_pid: Final = pooler.pid
+            unverified_pid: Final = probed_pids.get(timeout=5)
             assert unverified_pid not in (None, first_pid)
             assert _wait_until(
                 lambda: any(

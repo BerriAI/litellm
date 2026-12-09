@@ -582,12 +582,6 @@ class PgBouncerProcess:
             f"within {self.ready_timeout_seconds:.0f}s"
         )
 
-    def _not_ready(self, process: subprocess.Popen[bytes]) -> PgBouncerError | None:
-        try:
-            return self._wait_ready(process)
-        except Exception as check_error:
-            return PgBouncerError(f"the pgbouncer readiness check raised {check_error!r}")
-
     def start(self) -> PgBouncerError | None:
         """Spawn PgBouncer, wait until it listens on port and unix socket, then supervise it from a daemon thread."""
         process: Final = self._spawn()
@@ -596,7 +590,7 @@ class PgBouncerProcess:
         if isinstance(process, PgBouncerError):
             return process
         try:
-            not_ready: Final = self._not_ready(process)
+            not_ready: Final = self._wait_ready(process)
         except BaseException:
             self.stop()
             raise
@@ -631,7 +625,12 @@ class PgBouncerProcess:
         if isinstance(process, PgBouncerError):
             self._retry_restart(process.reason)
             return
-        not_ready: Final = self._not_ready(process)
+        try:
+            not_ready: Final = self._wait_ready(process)
+        except BaseException as check_error:
+            _end(process)
+            self._retry_restart(f"the pgbouncer readiness check raised {check_error!r}")
+            raise
         if not_ready is None:
             self._watch(process)
             return
