@@ -35,6 +35,8 @@ _ASSET_CHUNK_BYTES: Final = 64 * 1024
 _TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
 _HITEM3D_COMMANDS_FLAG: Final = "ark_3d_hitem3d_commands"
 _FLAGS: Final = TypeAdapter(Mapping[str, object])
+_IMAGE_PREFIXES: Final = ("https://", "data:image/")
+_IMAGE_PROBLEM: Final = "Pass the image as an https URL or an image data URL"
 _SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
 _HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
 _HYPER3D_COMMANDS: Final = frozenset(
@@ -120,8 +122,6 @@ def _flagged(provider: str, model: str, flag: str, name_prefix: str) -> bool:
 def _image_content(image: str | None) -> tuple[Mapping[str, object], ...]:
     if image is None:
         return ()
-    if not image.startswith(("https://", "data:image/")):
-        raise ValueError("Pass the image as an https URL or an image data URL")
     return ({"type": "image_url", "image_url": {"url": image}},)
 
 
@@ -132,15 +132,17 @@ def _seed3d_payload(
     output_format: OutputFormat3D,
     detail: Detail3D,
     options: Mapping[str, object],
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | str:
     if not image:
-        raise ValueError("Seed3D requires an image URL or an image data URL")
+        return "Seed3D requires an image URL or an image data URL"
+    if not image.startswith(_IMAGE_PREFIXES):
+        return _IMAGE_PROBLEM
     if prompt is not None:
-        raise ValueError("Seed3D does not accept a text prompt")
+        return "Seed3D does not accept a text prompt"
     if output_format not in _SEED3D_FORMATS:
-        raise ValueError("Seed3D supports output_format glb, obj, usd, or usdz")
+        return "Seed3D supports output_format glb, obj, usd, or usdz"
     if options.keys() & {"model", "content", "file_format", "subdivision_level"}:
-        raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
     return {
         **options,
         "model": model,
@@ -157,17 +159,19 @@ def _hyper3d_payload(
     output_format: OutputFormat3D,
     detail: Detail3D,
     options: Mapping[str, object],
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | str:
     if not image and not prompt:
-        raise ValueError("Hyper3D requires an image, a text prompt, or both")
+        return "Hyper3D requires an image, a text prompt, or both"
+    if image and not image.startswith(_IMAGE_PREFIXES):
+        return _IMAGE_PROBLEM
     if prompt and "--" in prompt:
-        raise ValueError("Pass Hyper3D parameters as provider options instead of -- commands in the prompt")
+        return "Pass Hyper3D parameters as provider options instead of -- commands in the prompt"
     if output_format not in _HYPER3D_FORMATS:
-        raise ValueError("Hyper3D supports output_format glb, obj, stl, fbx, or usdz")
+        return "Hyper3D supports output_format glb, obj, stl, fbx, or usdz"
     if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
-        raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
     if any(isinstance(value, str) and "--" in value for name, value in options.items() if name in _HYPER3D_COMMANDS):
-        raise ValueError("Hyper3D provider options cannot contain -- commands")
+        return "Hyper3D provider options cannot contain -- commands"
     commands: Final = {
         "fileformat": output_format,
         "subdivisionlevel": detail,
@@ -196,24 +200,22 @@ def _hitem3d_payload(
     output_format: OutputFormat3D,
     detail: Detail3D,
     options: Mapping[str, object],
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | str:
     if not image or not image.startswith("https://"):
-        raise ValueError("Hitem3D requires an image URL")
+        return "Hitem3D requires an image URL"
     if prompt is not None:
-        raise ValueError("Hitem3D does not accept a text prompt")
+        return "Hitem3D does not accept a text prompt"
     format_code: Final = _HITEM3D_FORMAT_CODES.get(output_format)
     if format_code is None:
-        raise ValueError("Hitem3D supports output_format glb, obj, stl, fbx, or usdz")
+        return "Hitem3D supports output_format glb, obj, stl, fbx, or usdz"
     if options.keys() & _HITEM3D_RESERVED_FIELDS:
-        raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
     try:
         command: Final = _Hitem3DCommand.model_validate(
             {key: value for key, value in options.items() if key in _HITEM3D_COMMAND_FIELDS}
         )
-    except ValidationError as exc:
-        raise ValueError(
-            "Hitem3D accepts resolution 1536 or 1536pro, request_type 1 or 3, and face 100000 to 2000000"
-        ) from exc
+    except ValidationError:
+        return "Hitem3D accepts resolution 1536 or 1536pro, request_type 1 or 3, and face 100000 to 2000000"
     face: Final = command.face if command.face is not None else _HITEM3D_FACES[detail]
     text: Final = (
         f"--resolution {command.resolution} --request_type {command.request_type} --ff {format_code} --face {face}"
@@ -227,7 +229,9 @@ def _hitem3d_payload(
 
 def _payload_builder(
     provider: str, model: str
-) -> Callable[[str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object]]:
+) -> Callable[
+    [str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object] | str
+]:
     if _flagged(provider, model, _HITEM3D_COMMANDS_FLAG, "hitem3d-"):
         return _hitem3d_payload
     return _hyper3d_payload if _flagged(provider, model, _TEXT_COMMANDS_FLAG, "hyper3d-") else _seed3d_payload
@@ -293,10 +297,10 @@ class Ark3DConfig:
         provider_options: Mapping[str, object],
     ) -> Mapping[str, object]:
         build: Final = _payload_builder(self.provider, model)
-        try:
-            return build(model, image, prompt, output_format, detail, provider_options)
-        except ValueError as exc:
-            raise self.bad_request(model, str(exc)) from exc
+        built: Final = build(model, image, prompt, output_format, detail, provider_options)
+        if isinstance(built, str):
+            raise self.bad_request(model, built)
+        return built
 
     async def create(
         self,
