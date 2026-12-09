@@ -3796,7 +3796,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     async def build_failure_payload_before_billing(self, exception: Exception, traceback_exception: str | None) -> None:
         """Build the failure payload from what the request has billed so far, for the hooks that answer the client
-        while the billing runs. The failure log rebuilds it once the billing ends."""
+        while the billing runs, masked by the logging-only guardrails as the failure log is. The failure log rebuilds it
+        once the billing ends."""
+        await self.mask_refused_stream_failure_log()
         _ = self._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
         if self._should_estimate_failed_prompt():
             self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = await self._offloaded_prompt_token_estimate()

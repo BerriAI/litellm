@@ -4802,7 +4802,7 @@ async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_lo
 
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.rows[0][3] > 0
-    assert masked_by == ["log-masking"]
+    assert set(masked_by) == {"log-masking"}
 
 
 @pytest.mark.asyncio
@@ -5051,6 +5051,7 @@ class _BridgedMessagesStreamRefusal:
     slot_freed_once_the_provider_finished: list[bool]
     failure_spend_rows: list[tuple[bool, object]]
     failure_hook_payloads: list[tuple[str, int, int, float]]
+    failure_hook_logged_messages: list[object]
 
 
 def _bridged_messages_stream_refused_at_its_fourth_read(
@@ -5084,6 +5085,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
 
     failure_hooks: Final[list[tuple[str, bool]]] = []
     failure_hook_payloads: Final[list[tuple[str, int, int, float]]] = []
+    failure_hook_logged_messages: Final[list[object]] = []
 
     class FailureHook(CustomLogger):
         async def async_post_call_failure_hook(
@@ -5095,6 +5097,8 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
         ) -> HTTPException | None:
             failure_hooks.append((type(original_exception).__name__, provider_finished.is_set()))
             failure_hook_payloads.append(_SpendRows()._row("failure", request_data))
+            logged: Final = request_data.get("standard_logging_object")
+            failure_hook_logged_messages.append(logged.get("messages") if isinstance(logged, dict) else None)
             return failure_hook_answer
 
     slot_freed_once_the_provider_finished: Final[list[bool]] = []
@@ -5183,6 +5187,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
         slot_freed_once_the_provider_finished,
         failure_spend_rows,
         failure_hook_payloads,
+        failure_hook_logged_messages,
     )
 
 
@@ -5286,6 +5291,53 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
     assert refused.failure_spend_rows == [(True, 20)]
     assert [row[:3] for row in rows_once_shutdown_drained] == [("failure", 30, 20)]
     assert rows_once_shutdown_drained[0][3] == pytest.approx(_all_upstream_tokens_cost(model, custom_llm_provider))
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_before_the_provider_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    masked_messages: Final = [{"role": "user", "content": "Repeat my <PHONE_NUMBER>"}]
+
+    class PhoneNumberLogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            return {**kwargs, "messages": masked_messages}, result
+
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    provider_finished: Final = asyncio.Event()
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+        relays_before_refusing=True,
+        provider_finished=provider_finished,
+        custom_llm_provider="bedrock",
+        model=_BEDROCK_SONNET,
+    )
+    monkeypatch.setattr(
+        litellm,
+        "_async_failure_callback",
+        [
+            PhoneNumberLogMasking(
+                guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+            )
+        ],
+    )
+
+    _ = await asyncio.wait_for(_read_all(refused.relayed), timeout=5)
+    provider_finished.set()
+    await asyncio.wait_for(GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01), timeout=10)
+    await worker.stop()
+    GracefulShutdownManager.reset()
+
+    assert refused.failure_hooks == [("BlockedPiiEntityError", False)]
+    assert refused.failure_hook_logged_messages == [masked_messages]
 
 
 @pytest.mark.asyncio
