@@ -164,14 +164,14 @@ This section is for internal LiteLLM contributors only. If you're an external co
      plain <details> block with GitHub's default Details label.
      Use the commit the run tested. A passing pre-merge run must cover the latest
      production-code-changing commit or later. Leave the box unchecked until the skill passes.
-     Self-stamp fills the Bugbot row at the current PR head and links the clean GitHub review:
-     - [x] Bugbot NO CONCERNS on <full PR head SHA> [Details](<Bugbot GitHub review URL>)
+     Comment @litellm-stampbot when Bugbot reports Low Risk at the current commit
+     or when the Validation Suite and the Bugbot and Veria reviews pass.
+     Stampbot reads Bugbot and Veria results from GitHub and comments if approval is blocked.
      The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
 
 - [ ] /live-pr-risk Pending
 - [ ] /qa Pending
 - [ ] /caveats Pending
-- [ ] Bugbot Pending
 - [ ] /audit Pending after merge
 - [ ] /gauntlet Pending nightly review
 

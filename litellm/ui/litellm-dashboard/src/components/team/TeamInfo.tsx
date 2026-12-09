@@ -1951,6 +1951,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       children: (
         <LensControls
           kind="team"
+          entityId={canEditAsProxyAdmin ? teamId : undefined}
           policy={readLensPolicy(info.metadata)}
           canEdit={canEditAsProxyAdmin}
           href={lensEntityHref({ kind: "team", teamId })}
