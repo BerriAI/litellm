@@ -1103,7 +1103,11 @@ async def _managed_authorization_scope(
     kept_scope: Final = (
         None
         if prior_grant is None or asks_for_wildcard(scope)
-        else " ".join(name for name in prior_scopes if not requestable or requestable.issuperset(name.split(",")))
+        else " ".join(
+            name
+            for name in prior_scopes
+            if not requestable or name in requestable or requestable.issuperset(name.split(","))
+        )
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
