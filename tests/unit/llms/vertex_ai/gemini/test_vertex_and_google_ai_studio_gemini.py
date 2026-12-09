@@ -7266,9 +7266,9 @@ def test_vertex_ai_usage_metadata_video_tokens_with_caching():
 
 
 def test_vertex_ai_usage_metadata_never_reports_negative_uncached_video_tokens():
-    v = VertexGeminiConfig()
+    v: Final = VertexGeminiConfig()
 
-    result = v.calculate_usage(
+    result: Final = v.calculate_usage(
         completion_response={
             "usageMetadata": {
                 "promptTokenCount": 40615,
