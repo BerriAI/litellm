@@ -15,6 +15,7 @@ Reading it from the outer body passed ``logging_obj=None`` to
 """
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Mapping
 from typing import Final
@@ -33,6 +34,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import PassthroughBlockNotStreamed
 from litellm.proxy.proxy_server import chat_completion, completion
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -203,6 +205,24 @@ class _BlockEveryRequestAskingToBeLogged(CustomGuardrail):
     ) -> None:
         self.logged = (*self.logged, "success")
         self.first_logged.set()
+
+
+class _BlockAskingToBeLoggedWithRequestDataTheChatStreamCannotBeBuiltFrom(_BlockEveryRequestAskingToBeLogged):
+    def __init__(self, released: asyncio.Event) -> None:
+        super().__init__()
+        self.released: Final = released
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        await self.released.wait()
+        raise ModifyResponseException(
+            message=_BLOCK_TEXT,
+            model="gpt-4o",
+            request_data={key: value for key, value in data.items() if key != "litellm_logging_obj"},
+            guardrail_name=self.guardrail_name,
+            log_as_failure=True,
+        )
 
 
 class _RejectEveryRequest(CustomLogger):
@@ -403,6 +423,27 @@ async def test_a_blocked_prompt_that_asks_to_be_logged_reaches_the_logging_callb
     await GLOBAL_LOGGING_WORKER.flush()
 
     assert blocker.logged == logged
+
+
+@pytest.mark.asyncio
+@KEEPALIVE_INTERVALS
+async def test_a_blocked_chat_stream_that_asks_to_be_logged_is_logged_once_when_its_reply_cannot_be_built(
+    keepalive_interval: float | None,
+) -> None:
+    released: Final = asyncio.Event()
+    if keepalive_interval is None:
+        released.set()
+    blocker: Final = _BlockAskingToBeLoggedWithRequestDataTheChatStreamCannotBeBuiltFrom(released)
+    path: Final = "/v1/chat/completions"
+
+    with contextlib.suppress(PassthroughBlockNotStreamed):
+        await _reply(
+            path, {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, keepalive_interval, route=path
+        )
+    await asyncio.wait_for(blocker.first_logged.wait(), timeout=10)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert blocker.logged == ("failure",)
 
 
 @pytest.mark.asyncio

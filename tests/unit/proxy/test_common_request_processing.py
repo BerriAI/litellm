@@ -17,7 +17,7 @@ from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, TypeAlias, TypeVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.parse import unquote_plus
 
 import anthropic
@@ -69,6 +69,7 @@ from litellm.proxy.common_request_processing import (
     RESPONSES_LATE_SSE_FRAMING,
     CostBreakdownHeaderValues,
     FirstChunkSseFraming,
+    PassthroughBlockReply,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
     _anthropic_messages_cache_key_header,
@@ -85,7 +86,6 @@ from litellm.proxy.common_request_processing import (
     _UpstreamClosingStreamingResponse,
     attach_guardrail_information,
     await_llm_call_cancelling_on_disconnect,
-    build_after_block_audit,
     create_response,
     include_guardrail_response_requested,
     is_azure_model_router_request,
@@ -16048,20 +16048,25 @@ async def _drain_releasing(response: StreamingResponse, release: asyncio.Event) 
 async def test_a_late_passthrough_block_streams_the_routes_block_response_instead_of_an_error_frame():
     block_frames: Final = ('data: {"choices": [{"delta": {"content": "blocked by policy"}}]}\n\n', "data: [DONE]\n\n")
     release: Final = asyncio.Event()
-    stream_block: Final = AsyncMock(side_effect=lambda _block: _sse_response(block_frames))
+    audit_block: Final = AsyncMock(return_value=None)
     record_failure: Final = AsyncMock(return_value=None)
+
+    async def build_reply() -> Response:
+        return _sse_response(block_frames)
 
     response: Final = await open_sse_before_first_byte(
         _block_once_released(release),
         ping_interval_seconds=0.05,
         on_late_failure=record_failure,
-        on_passthrough_block=stream_block,
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=build_reply, audit=lambda *, reply_built: audit_block(block.message, reply_built=reply_built)
+        ),
     )
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
     assert [chunk for chunk in collected if chunk != TTFT_PING] == [frame.encode() for frame in block_frames]
-    assert [call.args[0].message for call in stream_block.await_args_list] == ["blocked by policy"]
+    assert audit_block.await_args_list == [call("blocked by policy", reply_built=True)]
     record_failure.assert_not_awaited()
 
 
@@ -16102,14 +16107,18 @@ async def test_a_late_block_whose_own_audit_raises_is_audited_once_by_the_relay_
 ):
     release: Final = asyncio.Event()
     failing_audit: Final = AsyncMock(side_effect=audit_failure)
-    build_reply: Final = AsyncMock()
     record_failure: Final = AsyncMock(return_value=relay_hook_answer)
+
+    async def build_reply() -> Response:
+        return _sse_response(('data: {"choices": [{"delta": {"content": "blocked by policy"}}]}\n\n',))
 
     response: Final = await open_sse_before_first_byte(
         _block_once_released(release),
         ping_interval_seconds=0.05,
         on_late_failure=record_failure,
-        on_passthrough_block=lambda block: build_after_block_audit(failing_audit(block), build_reply),
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=build_reply, audit=lambda *, reply_built: failing_audit(block)
+        ),
     )
     collected: Final = await _drain_releasing(response, release)
 
@@ -16120,8 +16129,8 @@ async def test_a_late_block_whose_own_audit_raises_is_audited_once_by_the_relay_
     assert "block audit unavailable" not in error_frame
     assert "eu-internal-2" not in error_frame
     assert collected[-1] == b"data: [DONE]\n\n"
-    assert [call.args[0].message for call in record_failure.await_args_list] == ["blocked by policy"]
-    build_reply.assert_not_awaited()
+    assert [recorded.args[0].message for recorded in record_failure.await_args_list] == ["blocked by policy"]
+    assert b"blocked by policy" not in b"".join(collected)
 
 
 async def _raise_block_stream_unavailable() -> Response:
@@ -16151,7 +16160,10 @@ async def test_a_late_block_whose_reply_fails_after_its_audit_ends_with_that_aud
         _block_once_released(release),
         ping_interval_seconds=0.05,
         on_late_failure=record_failure,
-        on_passthrough_block=lambda block: build_after_block_audit(audit_block(block), _raise_block_stream_unavailable),
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=_raise_block_stream_unavailable,
+            audit=lambda *, reply_built: audit_block(block.message, reply_built=reply_built),
+        ),
     )
     collected: Final = await _drain_releasing(response, release)
 
@@ -16160,7 +16172,7 @@ async def test_a_late_block_whose_reply_fails_after_its_audit_ends_with_that_aud
     assert (error["message"], error["code"]) == expected_frame
     assert "eu-internal-2" not in error_frame
     assert collected[-1] == b"data: [DONE]\n\n"
-    assert [call.args[0].message for call in audit_block.await_args_list] == ["blocked by policy"]
+    assert audit_block.await_args_list == [call("blocked by policy", reply_built=False)]
     record_failure.assert_not_awaited()
 
 

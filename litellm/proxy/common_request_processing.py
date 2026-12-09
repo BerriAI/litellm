@@ -264,7 +264,6 @@ _LlmCallT = TypeVar("_LlmCallT")
 _ResponseT = TypeVar("_ResponseT")
 _ChunkT = TypeVar("_ChunkT")
 _ProcessedT = TypeVar("_ProcessedT")
-_BlockReplyT = TypeVar("_BlockReplyT", bound=Response)
 
 KNOWN_PROXY_ROUTES: Final = frozenset(
     route for member in LiteLLMRoutes for route in member.value if route.startswith("/")
@@ -2249,19 +2248,27 @@ class PassthroughBlockNotStreamed(Exception):
         self.client_error: Final = client_error
 
 
-async def build_after_block_audit(
-    audit_block: Awaitable[HTTPException | None], build_reply: Callable[[], Awaitable[_BlockReplyT]]
-) -> _BlockReplyT:
-    client_error: Final = await audit_block
-    try:
-        return await build_reply()
-    except Exception as build_failure:  # noqa: BLE001  # the block is already audited, so the relay must frame the hook's answer instead of auditing again
-        raise PassthroughBlockNotStreamed(client_error) from build_failure
+class AuditPassthroughBlock(Protocol):
+    def __call__(self, *, reply_built: bool) -> Awaitable[HTTPException | None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PassthroughBlockReply:
+    build: Callable[[], Awaitable[Response]]
+    audit: AuditPassthroughBlock
+
+    async def send(self) -> Response:
+        try:
+            reply: Final = await self.build()
+        except Exception as build_failure:  # noqa: BLE001  # the unsent block is audited once here, so the relay frames that audit's answer instead of auditing again
+            raise PassthroughBlockNotStreamed(await self.audit(reply_built=False)) from build_failure
+        _ = await self.audit(reply_built=True)
+        return reply
 
 
 async def _late_block_or_failure(
     exc: Exception,
-    on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None,
+    on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None,
     on_late_failure: "Callable[[Exception], Awaitable[HTTPException | None]] | None",
 ) -> Response | Exception:
     if not isinstance(exc, ModifyResponseException) or on_passthrough_block is None:
@@ -2270,7 +2277,7 @@ async def _late_block_or_failure(
         # never fire and the failure would go unaudited.
         return await _sanitized_late_failure(exc, on_late_failure)
     try:
-        return await on_passthrough_block(exc)
+        return await on_passthrough_block(exc).send()
     except PassthroughBlockNotStreamed as block_not_streamed:
         verbose_proxy_logger.exception(
             "the guardrail block could not be streamed after its SSE keepalive had opened the response: %s",
@@ -2322,7 +2329,7 @@ async def open_sse_before_first_byte(
     media_type: str = "text/event-stream",
     on_late_failure: Callable[[Exception], Awaitable[HTTPException | None]] | None = None,
     late_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
-    on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
+    on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None = None,
 ) -> _LateResponseT | StreamingResponse:
     """Write SSE keepalive comments while the upstream LLM call is still in flight.
 
@@ -2340,11 +2347,11 @@ async def open_sse_before_first_byte(
     as an HTTP error status, and LiteLLM's own `x-litellm-*` response headers are
     not yet known. Both are why this stays off until an operator sets an interval.
     A passthrough guardrail block is not a failure: when the route passes
-    `on_passthrough_block`, the stream it builds for the block is relayed. That
-    builder audits the block itself through `build_after_block_audit`, so a
-    builder that raises ends the stream with the failure hook's answer for the
-    block, or a generic 500 error frame, and no second `on_late_failure` audit.
-    Only when the block's own audit raised does `on_late_failure` record the block.
+    `on_passthrough_block`, the reply it describes for the block is sent, which
+    builds the reply and then audits the block once. A reply that cannot be built
+    ends the stream with the failure hook's answer for the block, or a generic 500
+    error frame, and no second `on_late_failure` audit. Only when the block's own
+    audit raised does `on_late_failure` record the block.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
@@ -4303,7 +4310,7 @@ class ProxyBaseLLMRequestProcessing:
         skip_pre_call_logic: bool = False,
         read_stream_on_after_disconnect: bool = True,
         sse_framing: SseFraming = OPENAI_SSE_FRAMING,
-        on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
+        on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None = None,
     ) -> object:
         """Run the request, sending SSE keepalives while the upstream is still silent.
 

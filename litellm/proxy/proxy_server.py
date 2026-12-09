@@ -557,12 +557,12 @@ from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.caching_routes import router as caching_router
 from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # legacy module exports
     KNOWN_PROXY_ROUTES,
+    PassthroughBlockReply,
     ProxyBaseLLMRequestProcessing,
     _is_azure_model_router_request,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _should_return_raw_model_name,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     arm_disconnect_drain,
     bill_detached_stream_drains_on_shutdown,
-    build_after_block_audit,
     close_guarded_stream,
     create_response,
     is_azure_model_router_request,
@@ -13423,9 +13423,9 @@ async def _record_passthrough_block(
     )
 
 
-async def _stream_chat_passthrough_block(
+def _chat_passthrough_block_reply(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
-) -> StreamingResponse:
+) -> PassthroughBlockReply:
     # Read before post_call_failure_hook, which pops it from the request data.
     logging_obj: Final = e.request_data.get("litellm_logging_obj")
 
@@ -13449,15 +13449,16 @@ async def _stream_chat_passthrough_block(
             status_code=200,
         )
 
-    # The stream wrapper logs this reply as a success event once it has been sent.
-    return await build_after_block_audit(
-        _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True), build_reply
-    )
+    async def audit(*, reply_built: bool) -> HTTPException | None:
+        # A built reply's stream wrapper logs it as a success event once it has been sent.
+        return await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=reply_built)
+
+    return PassthroughBlockReply(build=build_reply, audit=audit)
 
 
-async def _stream_text_completion_passthrough_block(
+def _text_completion_passthrough_block_reply(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
-) -> StreamingResponse:
+) -> PassthroughBlockReply:
     async def build_reply() -> StreamingResponse:
         streaming_response: Final = litellm.TextCompletionStreamWrapper(
             completion_stream=litellm.utils.ModelResponseIterator(
@@ -13476,7 +13477,10 @@ async def _stream_text_completion_passthrough_block(
             status_code=200,
         )
 
-    return await build_after_block_audit(_record_passthrough_block(e, user_api_key_dict), build_reply)
+    async def audit(*, reply_built: bool) -> HTTPException | None:
+        return await _record_passthrough_block(e, user_api_key_dict)
+
+    return PassthroughBlockReply(build=build_reply, audit=audit)
 
 
 @router.post(
@@ -13568,7 +13572,7 @@ async def chat_completion(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
-            on_passthrough_block=lambda block: _stream_chat_passthrough_block(block, user_api_key_dict, request),
+            on_passthrough_block=lambda block: _chat_passthrough_block_reply(block, user_api_key_dict, request),
         )
         if isinstance(result, BaseModel):
             return model_dump_with_preserved_fields(result, exclude_unset=True)
@@ -13576,7 +13580,7 @@ async def chat_completion(
             return result
     except ModifyResponseException as e:
         if data.get("stream") is True:
-            return await _stream_chat_passthrough_block(e, user_api_key_dict, request)
+            return await _chat_passthrough_block_reply(e, user_api_key_dict, request).send()
         _ = await _record_passthrough_block(e, user_api_key_dict)
         return _passthrough_block_response(e)
     except RejectedRequestError as e:
@@ -13692,13 +13696,13 @@ async def completion(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
-            on_passthrough_block=lambda block: _stream_text_completion_passthrough_block(
+            on_passthrough_block=lambda block: _text_completion_passthrough_block_reply(
                 block, user_api_key_dict, request
             ),
         )
     except ModifyResponseException as e:
         if e.request_data.get("stream") is True:
-            return await _stream_text_completion_passthrough_block(e, user_api_key_dict, request)
+            return await _text_completion_passthrough_block_reply(e, user_api_key_dict, request).send()
         _ = await _record_passthrough_block(e, user_api_key_dict)
         text_completion_response: Final = litellm.TextCompletionResponse()
         text_completion_response.choices[0].text = e.message
