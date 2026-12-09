@@ -32,8 +32,11 @@ class _HFTemplateFn(Protocol):
 
 def _accepts_param(model: str, param: str) -> bool:
     """Reads `supports_<param>` from the cost map. An unmapped `mistral-large-2512` answers 400 `extra_forbidden`."""
-    flag: Final = _get_model_cost_entry_for_provider_config(model, LlmProviders.WATSONX).get(f"supports_{param}")
-    return flag if isinstance(flag, bool) else "mistral-large-2512" not in model
+    for key in (f"watsonx/{model}", model):
+        flag = _get_model_cost_entry_for_provider_config(key, LlmProviders.WATSONX).get(f"supports_{param}")
+        if isinstance(flag, bool):
+            return flag
+    return "mistral-large-2512" not in model
 
 
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):

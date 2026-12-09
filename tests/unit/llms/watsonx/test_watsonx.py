@@ -642,6 +642,7 @@ def test_watsonx_chat_keeps_dropping_params_mistral_large_2512_rejects(param: di
 def test_watsonx_chat_param_support_follows_the_cost_map_flags(
     monkeypatch: pytest.MonkeyPatch, model: str, flags: dict[str, bool], forwarded: dict[str, object]
 ) -> None:
+    monkeypatch.setitem(litellm.model_cost, model, {"mode": "chat"})
     monkeypatch.setitem(litellm.model_cost, f"watsonx/{model}", flags)
 
     optional_params: Final = litellm.get_optional_params(
