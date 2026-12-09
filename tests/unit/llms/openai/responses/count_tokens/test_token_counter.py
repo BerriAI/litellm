@@ -3,6 +3,7 @@ import json
 import operator
 from collections.abc import Mapping
 from itertools import chain
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -241,6 +242,7 @@ async def _generated_and_counted(
     system: str | tuple[Mapping[str, JsonValue], ...] | None,
     model_info: Mapping[str, JsonValue] | None = None,
     sibling_model_info: Mapping[str, JsonValue] | None = None,
+    tools: tuple[Mapping[str, JsonValue], ...] = (),
 ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     params: Final = {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", **configured}
@@ -255,30 +257,111 @@ async def _generated_and_counted(
     router: Final = litellm.Router(
         model_list=[{"model_name": "qa-rules", **configured_deployment}, *siblings], num_retries=0
     )
-    messages: Final = [{"role": "user", "content": "hi"}]
     system_kwargs: Final = {} if system is None else {"system": system if isinstance(system, str) else list(system)}
+    tool_kwargs: Final = {"tools": [dict(tool) for tool in tools]} if tools else {}
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=GENERATED_RESPONSE)
         )
         await router.aanthropic_messages(
-            model="qa-rules", max_tokens=64, messages=messages, **system_kwargs, **requested
+            model="qa-rules",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            **system_kwargs,
+            **tool_kwargs,
+            **requested,
         )
-        generated: Final = json.loads(generation.calls.last.request.content)
-        deployment: Final = _deployment_with_request_drop_settings(
-            configured_deployment, _count_tokens_body_options(requested, False)["request_litellm_params"]
-        )
+    return json.loads(generation.calls.last.request.content), await _counted_body(
+        configured_deployment, requested, system_kwargs.get("system"), tools
+    )
+
+
+async def _counted_body(
+    configured_deployment: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+    system: object,
+    tools: tuple[Mapping[str, JsonValue], ...],
+) -> dict[str, JsonValue]:
+    params: Final = configured_deployment["litellm_params"]
+    assert isinstance(params, Mapping)
+    body_options: Final = _count_tokens_body_options(requested, False)
+    with respx.mock:
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
         await OpenAITokenCounter().count_tokens(
             model_to_use=str(params["model"]).removeprefix("openai/"),
-            messages=messages,
+            messages=[{"role": "user", "content": "hi"}],
             contents=None,
-            deployment=deployment,
+            deployment=_deployment_with_request_drop_settings(
+                configured_deployment, body_options["request_litellm_params"]
+            ),
             request_model=str(params["model"]),
-            system=system_kwargs.get("system"),
+            tools=[dict(tool) for tool in tools] or None,
+            system=system,
             messages_format="anthropic",
+            count_options=body_options["count_options"],
         )
-    return generated, json.loads(route.calls.last.request.content)
+    return json.loads(route.calls.last.request.content)
+
+
+WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather in a city.",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+STOPS_AT_END: Final = {"stop_sequences": ["END"]}
+CHAT_GENERATED_RESPONSE: Final = {
+    "id": "chatcmpl_rules",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-6.2-sol",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "QA_OK"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested",
+    [
+        {**STOPS_AT_END, "instructions": "Be kind.", "extra_body": {"instructions": CALLER_RULES}},
+        {
+            **STOPS_AT_END,
+            "extra_body": {"instructions": CALLER_RULES},
+            "additional_drop_params": ["extra_body.instructions"],
+        },
+        {**STOPS_AT_END, "instructions": CALLER_RULES},
+        {**STOPS_AT_END, "instructions": CALLER_RULES, "truncation": "auto"},
+    ],
+)
+async def test_count_sends_what_the_chat_route_stop_sequences_take_sends_to_responses(
+    monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, JsonValue]
+) -> None:
+    generated, counted = await _generated_and_counted(
+        monkeypatch, {"drop_params": True}, requested, "Be brief.", tools=(WEATHER_TOOL,)
+    )
+
+    assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
+
+
+@pytest.mark.asyncio
+async def test_count_leaves_out_caller_instructions_when_stop_sequences_send_generation_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = {"litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", "drop_params": True}}
+    requested: Final = {**STOPS_AT_END, "instructions": CALLER_RULES}
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=CHAT_GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[{"model_name": "qa-rules", **deployment}], num_retries=0).aanthropic_messages(
+            model="qa-rules", max_tokens=64, system="Be brief.", messages=[{"role": "user", "content": "hi"}], **requested
+        )
+
+    assert chat.called
+    assert await _counted_body(deployment, requested, "Be brief.", ()) == await _counted_body(
+        deployment, STOPS_AT_END, "Be brief.", ()
+    )
 
 
 async def _count(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> TokenCountResponse | None:
@@ -675,7 +758,10 @@ def _chat_deployment(configured: Mapping[str, object], model_info: Mapping[str, 
 
 
 async def _openai_format_count_body(
-    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, object],
+    tools: tuple[Mapping[str, JsonValue], ...] = (),
+    chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> dict[str, JsonValue]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock:
@@ -686,7 +772,9 @@ async def _openai_format_count_body(
             contents=None,
             deployment=deployment,
             request_model="openai/gpt-6.2-sol",
+            tools=[dict(tool) for tool in tools] or None,
             messages_format="openai",
+            chat_params=chat_params,
         )
     return json.loads(route.calls.last.request.content)
 
@@ -732,15 +820,73 @@ async def test_openai_format_count_sends_the_instructions_the_chat_to_responses_
     )
 
 
+CHAT_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Look up the weather in a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
+}
+
+
 @pytest.mark.asyncio
-async def test_openai_format_count_leaves_out_deployment_instructions_when_chat_goes_to_chat_completions(
+@pytest.mark.parametrize(
+    ("model", "chat_params"),
+    [("openai/gpt-6.2-sol", {}), ("openai/gpt-5.5", {"reasoning_effort": "high"})],
+)
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"instructions": DEPLOYMENT_RULES},
+        {"extra_body": {"instructions": DEPLOYMENT_RULES}},
+        {"instructions": DEPLOYMENT_RULES, "additional_drop_params": ["instructions"]},
+    ],
+)
+async def test_openai_format_count_sends_the_instructions_a_tool_request_takes_through_the_chat_bridge(
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    chat_params: Mapping[str, JsonValue],
+    configured: Mapping[str, object],
 ) -> None:
-    with_rules: Final = await _openai_format_count_body(
-        monkeypatch, _chat_deployment({"instructions": DEPLOYMENT_RULES}, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = _chat_deployment({"model": model, **configured}, {})
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[deployment], num_retries=0).acompletion(
+            model="qa-chat",
+            messages=[dict(message) for message in CHAT_MESSAGES],
+            tools=[CHAT_WEATHER_TOOL],
+            **chat_params,
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = await _openai_format_count_body(monkeypatch, deployment, (CHAT_WEATHER_TOOL,), chat_params)
+
+    assert (counted.get("instructions"), _system_turns(counted)) == (
+        generated.get("instructions"),
+        _system_turns(generated),
     )
 
-    assert with_rules == await _openai_format_count_body(monkeypatch, _chat_deployment({}, {}))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools"),
+    [
+        ("openai/gpt-6.2-sol", ()),
+        ("openai/gpt-5.5", (CHAT_WEATHER_TOOL,)),
+        ("openai/gpt-4o", (CHAT_WEATHER_TOOL,)),
+    ],
+)
+async def test_openai_format_count_leaves_out_deployment_instructions_when_chat_goes_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch, model: str, tools: tuple[Mapping[str, JsonValue], ...]
+) -> None:
+    with_rules: Final = await _openai_format_count_body(
+        monkeypatch, _chat_deployment({"model": model, "instructions": DEPLOYMENT_RULES}, {}), tools
+    )
+
+    assert with_rules == await _openai_format_count_body(monkeypatch, _chat_deployment({"model": model}, {}), tools)
 
 
 @pytest.mark.asyncio
@@ -1172,3 +1318,38 @@ async def test_native_count_answers_openais_rejection_with_its_status_and_text(
 
     assert result is not None
     assert (result.error, result.status_code, result.error_message) == (True, 400, rejection)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "policy"),
+    [
+        ({"extra_body": {"instructions": CALLER_RULES}}, _KEEP_ALL),
+        ({"instructions": "Be kind.", "extra_body": {"instructions": CALLER_RULES}}, _KEEP_ALL),
+        (
+            {"extra_body": {"instructions": CALLER_RULES}, "additional_drop_params": ["instructions"]},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"instructions"})),
+        ),
+        (
+            {"instructions": CALLER_RULES, "additional_drop_params": ["instructions"]},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"instructions"})),
+        ),
+    ],
+)
+async def test_native_count_sends_the_instructions_responses_generation_sends(
+    monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, JsonValue], policy: DropPolicy
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await litellm.aresponses(model="openai/gpt-4o", input="hi", api_key="sk-test", **requested)
+    generated: Final = json.loads(generation.calls.last.request.content)
+
+    _, sent = await _native_count(
+        monkeypatch, {"model": "my-gpt", "input": "hi", **requested}, policy, httpx.Response(200, json={"input_tokens": 1})
+    )
+
+    assert isinstance(sent, dict)
+    assert sent.get("instructions") == generated.get("instructions")

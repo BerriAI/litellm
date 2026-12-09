@@ -314,6 +314,7 @@ _COUNTED_LITELLM_PARAMS: Final = (
     "conversation",
     "truncation",
     "instructions",
+    "stop_sequences",
 )
 
 

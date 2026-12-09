@@ -15547,7 +15547,7 @@ from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCoun
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
-from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
@@ -15737,6 +15737,7 @@ def _deployment_with_request_drop_settings(
             "conversation",
             "truncation",
             "instructions",
+            "stop_sequences",
         )
         if name in sent_params
     }
@@ -16324,13 +16325,16 @@ def _count_context_management(
 _GATEWAY_EDIT_ROUTES: Final = frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES})
 
 
-def _messages_route(deployment: _TokenCountDeployment, request_model: str) -> Target:
+def _messages_route(
+    deployment: _TokenCountDeployment, request_model: str, request_params: Mapping[str, object]
+) -> Target:
     params: Final = deployment.get("litellm_params", {})
     return messages_target(
         _non_empty_str(params.get("model")) or request_model,
         _non_empty_str(params.get("custom_llm_provider")),
         deployment.get("model_info"),
         _deployment_api_base(deployment),
+        stop_sequences=tuple(map(str, as_object_list(request_params.get("stop_sequences")) or ())),
     )
 
 
@@ -16659,19 +16663,17 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     return message
 
 
-def _chat_ends_in_responses(deployment: _TokenCountDeployment, request_model: str) -> bool:
-    from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
-
-    params: Final = deployment.get("litellm_params", {})
-    try:
-        return chat_completion_ends_in_responses_api(
-            _non_empty_str(params.get("model")) or request_model,
-            _non_empty_str(params.get("custom_llm_provider")),
-            deployment.get("model_info"),
-            api_base=_deployment_api_base(deployment),
-        )
-    except ValueError:
-        return False
+def _chat_request_params(
+    deployment: _TokenCountDeployment, request_model: str, params: Mapping[str, object]
+) -> Mapping[str, object]:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    return {
+        **params,
+        "model": _non_empty_str(deployment.get("litellm_params", {}).get("model")) or request_model,
+        "custom_llm_provider": None if resolved is None else resolved[1],
+        "model_info": deployment.get("model_info"),
+        "api_base": _deployment_api_base(deployment),
+    }
 
 
 def _responses_system_instructions(
@@ -16692,6 +16694,7 @@ def _sent_system_and_instructions(
     request_model: str,
     params: Mapping[str, object],
     system: object,
+    chat_ends_in_responses: Callable[[], bool],
 ) -> tuple[object, str | None]:
     from litellm.llms.anthropic.messages.responses_adapters.handler import reached_instructions
     from litellm.responses.bridge_check import chat_bridge_instructions
@@ -16705,9 +16708,38 @@ def _sent_system_and_instructions(
             )
         case Target.CHAT_COMPLETIONS:
             bridged: Final = chat_bridge_instructions(params)
-            return system, bridged if bridged and _chat_ends_in_responses(deployment, request_model) else None
+            return system, bridged if bridged and chat_ends_in_responses() else None
         case _:
             return system, None
+
+
+def _responses_request_with_deployment_instructions(
+    deployment: Mapping[str, object] | None, responses_request: Mapping[str, object]
+) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    inference: Final = _inference_params(litellm_params, responses_request)
+    return {
+        **responses_request,
+        **{name: inference[name] for name in ("instructions", "extra_body") if name in inference},
+    }
+
+
+def _responses_instructions_left_out(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> str | None:
+    from litellm.llms.anthropic.messages.responses_adapters.handler import (
+        caller_instructions,
+        instructions_survive_drop,
+    )
+
+    params: Final = _inference_params(deployment.get("litellm_params", {}), responses_request)
+    top_level: Final = params.get("instructions")
+    sent: Final = (
+        (caller_instructions(params) if instructions_survive_drop(params) else None)
+        if _serves_native_responses(deployment, request_model, responses_request)
+        else (top_level if isinstance(top_level, str) else None)
+    )
+    return None if sent == responses_request.get("instructions") else sent
 
 
 @router.post(
@@ -16752,6 +16784,7 @@ async def token_counter(
                             for name, value in (
                                 ("drop_params", counted_request.drop_params),
                                 ("additional_drop_params", counted_request.additional_drop_params),
+                                ("instructions", counted_request.instructions),
                             )
                             if value is not None
                         }
@@ -17033,7 +17066,7 @@ async def _count_request_tokens(
     )
     context_edits: Final = _count_context_management(context_management, count_route, request_litellm_params)
     route: Final = (
-        _messages_route(deployment_view, request.model)
+        _messages_route(deployment_view, request.model, count_litellm_params)
         if request_messages is not None and messages_format == "anthropic"
         else None
     )
@@ -17063,7 +17096,11 @@ async def _count_request_tokens(
     contents_estimable: Final = not contents or (bool(messages) and _estimable_contents(contents))
     routed_deployment: Final = _ROUTED_DEPLOYMENT.validate_python(deployment)
     routed_request: Final = (
-        None if responses_request is None else with_provider_file_ids(responses_request, routed_deployment)
+        None
+        if responses_request is None
+        else _responses_request_with_deployment_instructions(
+            routed_deployment, with_provider_file_ids(responses_request, routed_deployment)
+        )
     )
     refused_input: Final = (
         None if routed_request is None else _bridged_input_error(deployment_view, request.model, routed_request)
@@ -17245,12 +17282,25 @@ async def _count_request_tokens(
             _with_get(model_info).get("custom_tokenizer", None),
         )
     system_message: Final = _system_message(local_system)
-    sent_system, sent_instructions = _sent_system_and_instructions(
-        route if messages_format == "anthropic" else Target.CHAT_COMPLETIONS if responses_request is None else None,
-        deployment_view,
-        request.model,
-        count_litellm_params,
-        local_system,
+    sent_system, sent_instructions = (
+        _sent_system_and_instructions(
+            route if messages_format == "anthropic" else Target.CHAT_COMPLETIONS,
+            deployment_view,
+            request.model,
+            count_litellm_params,
+            local_system,
+            partial(
+                chat_ends_in_responses,
+                messages_format,
+                _chat_request_params(deployment_view, request.model, count_litellm_params),
+                count_tools,
+                chat_params,
+                forwarded_count_options,
+                output_format,
+            ),
+        )
+        if responses_request is None
+        else (local_system, _responses_instructions_left_out(deployment_view, request.model, responses_request))
     )
     leading_messages: Final = tuple(
         message for message in (_system_message(sent_system), _system_message(sent_instructions)) if message is not None
