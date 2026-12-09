@@ -78,6 +78,19 @@ async def test_a_credential_with_no_user_or_scoped_to_named_servers_or_opted_out
 
 
 @pytest.mark.asyncio
+async def test_a_session_that_names_its_mcp_servers_gets_no_artifact_tools_and_its_calls_go_upstream(prisma):
+    """A client on ``/{server}/mcp`` or sending ``x-mcp-servers`` asked for those servers only. A tool of theirs
+    named ``publish_artifact`` has to reach them, not the gateway's own."""
+    scoped_to = ("github",)
+    publish = {"html": "<p>x</p>", "title": "t"}
+
+    assert await artifact_tool_definitions(OWNER_KEY, scoped_to) == ()
+    assert await dispatch_artifact_tool("publish_artifact", publish, OWNER_KEY, scoped_to=scoped_to) is None
+    assert prisma.db.litellm_artifacttable.rows == {}
+    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 3
+
+
+@pytest.mark.asyncio
 async def test_a_pre_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_stored(prisma, monkeypatch):
     seen = []
 

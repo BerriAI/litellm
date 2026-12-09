@@ -531,31 +531,62 @@ async def test_with_s3_a_replaced_or_deleted_page_is_removed_from_the_bucket(mon
 
 
 @pytest.mark.asyncio
+async def test_two_updates_of_one_artifact_at_the_same_moment_leave_one_page_in_the_bucket(monkeypatch):
+    """Each update deletes the object it replaced, as read once the row is locked. Deleting the one it saw
+    before its upload instead left the other update's page behind."""
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=s3_settings())
+
+        async def the_other_update_lands() -> None:
+            await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>theirs</p>")
+
+        prisma.db.litellm_artifacttable.before_write = the_other_update_lands
+        await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>ours</p>")
+
+        assert list(objects.values()) == [b"<p>ours</p>"]
+        assert await _page(prisma, OWNER, published.artifact_id, s3_settings()) == "<p>ours</p>"
+
+
+@pytest.mark.asyncio
+async def test_a_write_the_database_refuses_takes_its_uploaded_page_back_out_of_the_bucket(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        prisma.db.litellm_artifacttable.fail_next_write = True
+
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await _publish(prisma, config=s3_settings())
+
+        assert (objects, prisma.db.litellm_artifacttable.rows) == ({}, {})
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_committed_before_its_answer_was_lost_keeps_the_page_its_row_names(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        prisma.db.litellm_artifacttable.lose_next_answer = True
+
+        with pytest.raises(RuntimeError, match="connection lost"):
+            await _publish(prisma, config=s3_settings())
+        (row,) = prisma.db.litellm_artifacttable.rows.values()
+
+        assert list(objects.values()) == [b"<p>v1</p>"]
+        assert await _page(prisma, OWNER, row.artifact_id, s3_settings()) == "<p>v1</p>"
+
+
+@pytest.mark.asyncio
 async def test_a_page_stored_as_opaque_bytes_so_a_bucket_opened_to_the_web_would_not_render_it(monkeypatch):
-    stored_as = []
-
-    def record(request: httpx.Request) -> httpx.Response:
-        stored_as.append(request.headers["content-type"])
-        return httpx.Response(200)
-
-    with fake_s3(monkeypatch):
-        handler = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(record)))
-        monkeypatch.setattr(s3_storage_backend, "get_async_httpx_client", lambda **_: handler)
+    with fake_s3(monkeypatch) as objects:
         await _publish(fake_prisma(), config=s3_settings())
 
-    assert stored_as == ["application/octet-stream"]
+    assert list(objects.content_types.values()) == ["application/octet-stream"]
 
 
 @pytest.mark.asyncio
 async def test_a_storage_failure_refuses_the_publish_without_naming_the_bucket_and_stores_no_row(monkeypatch):
     prisma = fake_prisma()
-    failing = SimpleNamespace(
-        client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(500, text="secret-bucket"))
-        )
-    )
-    with fake_s3(monkeypatch):
-        monkeypatch.setattr(s3_storage_backend, "get_async_httpx_client", lambda **_: failing)
+    with fake_s3(monkeypatch) as objects:
+        objects.failing = True
         refused = _refusal(await _try_publish(prisma, config=s3_settings()))
 
     assert refused == "The page could not be stored. Ask the gateway admin to check artifact storage."

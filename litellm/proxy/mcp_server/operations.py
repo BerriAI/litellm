@@ -3759,7 +3759,7 @@ async def _execute_handle_list_tools(
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
             return ListToolsResult(
                 tools=[
-                    *(await artifact_tool_definitions(user_api_key_auth)),
+                    *(await artifact_tool_definitions(user_api_key_auth, mcp_servers)),
                     *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
                 ]
             )
@@ -3775,7 +3775,7 @@ async def _execute_handle_list_tools(
         assert isinstance(result, ListToolsResult)
         if params.cursor is None:
             return result.model_copy(
-                update={"tools": [*(await artifact_tool_definitions(user_api_key_auth)), *result.tools]}
+                update={"tools": [*(await artifact_tool_definitions(user_api_key_auth, mcp_servers)), *result.tools]}
             )
         return result
     except MCPError:
@@ -3841,7 +3841,12 @@ async def _execute_mcp_server_tool_call(
             from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
 
             artifact_tool_result: Final = await dispatch_artifact_tool(
-                params.name, params.arguments, user_api_key_auth, raw_headers=raw_headers, client_ip=_client_ip
+                params.name,
+                params.arguments,
+                user_api_key_auth,
+                scoped_to=mcp_servers,
+                raw_headers=raw_headers,
+                client_ip=_client_ip,
             )
             if artifact_tool_result is not None:
                 return artifact_tool_result

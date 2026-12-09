@@ -5,10 +5,11 @@ import ArtifactPage from "./page";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 
-const { session, link, redirectToLoginMock } = vi.hoisted(() => ({
+const { session, link, redirectToLoginMock, clearTokenCookiesMock } = vi.hoisted(() => ({
   session: { signedIn: true, loading: false },
   link: { search: "?id=art-1" },
   redirectToLoginMock: vi.fn(),
+  clearTokenCookiesMock: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -19,6 +20,7 @@ vi.mock("@/contexts/AuthContext", () => ({
   useAuth: () => ({ authLoading: session.loading, token: session.signedIn ? "session-token" : null }),
 }));
 vi.mock("@/app/(dashboard)/hooks/redirectToLogin", () => ({ redirectToLogin: redirectToLoginMock }));
+vi.mock("@/utils/cookieUtils", () => ({ clearTokenCookies: clearTokenCookiesMock, getCookie: () => null }));
 
 const PAGE = `<!doctype html><h1 id="q4">Q4</h1><script>document.title = "ran"</script>`;
 const ARTIFACT = {
@@ -106,12 +108,23 @@ describe("Artifact viewer page", () => {
     expect(screen.queryByText("This artifact cannot be opened")).not.toBeInTheDocument();
   });
 
+  it("sends a viewer whose session the gateway no longer accepts back to sign in, without the old cookie", async () => {
+    answers["/artifact/art-1"] = { status: 401, body: { detail: "Authentication Error" } };
+
+    renderWithProviders(<ArtifactPage />);
+
+    await waitFor(() => expect(redirectToLoginMock).toHaveBeenCalledTimes(1));
+    expect(clearTokenCookiesMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("This artifact cannot be opened")).not.toBeInTheDocument();
+  });
+
   it("tells a signed-in viewer the artifact cannot be opened, without saying whether it exists", async () => {
     renderWithProviders(<ArtifactPage />);
 
     expect(await screen.findByText("This artifact cannot be opened")).toBeInTheDocument();
     expect(screen.getByText("It does not exist, or it has not been shared with you.")).toBeInTheDocument();
     expect(redirectToLoginMock).not.toHaveBeenCalled();
+    expect(clearTokenCookiesMock).not.toHaveBeenCalled();
   });
 
   it("asks the gateway for nothing when the link names no artifact", async () => {

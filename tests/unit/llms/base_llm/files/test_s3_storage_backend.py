@@ -1,11 +1,8 @@
 import pytest
 
-from litellm.llms.base_llm.files.s3_storage_backend import (
-    S3StorageBackend,
-    S3StorageError,
-    S3StorageSettings,
-    _object_url,
-)
+from botocore.exceptions import ClientError
+
+from litellm.llms.base_llm.files.s3_storage_backend import S3StorageBackend, S3StorageSettings, s3_client
 from tests.unit.llms.base_llm.files.fake_s3 import FAKE_S3_ENDPOINT, fake_s3
 
 
@@ -44,7 +41,7 @@ async def test_deleted_file_is_gone_and_reading_it_fails(monkeypatch):
         await _backend().delete_file(url)
 
         assert objects == {}
-        with pytest.raises(S3StorageError, match="404"):
+        with pytest.raises(ClientError, match="NoSuchKey"):
             await _backend().download_file(url)
 
 
@@ -62,21 +59,23 @@ async def test_url_outside_the_configured_bucket_is_refused_before_any_request(m
 
 
 @pytest.mark.parametrize(
-    ("settings", "expected"),
+    ("settings", "addressing", "endpoint"),
     [
+        (S3StorageSettings(bucket="pages", region="us-west-2"), "auto", "https://s3.us-west-2.amazonaws.com"),
         (
-            S3StorageSettings(bucket="pages", region="us-west-2"),
-            "https://pages.s3.us-west-2.amazonaws.com/a/b%20c.html",
-        ),
-        (
-            S3StorageSettings(bucket="my.pages", region="us-west-2"),
-            "https://s3.us-west-2.amazonaws.com/my.pages/a/b%20c.html",
-        ),
-        (
-            S3StorageSettings(bucket="pages", region="auto", endpoint_url="https://r2.example/"),
-            "https://r2.example/pages/a/b%20c.html",
+            S3StorageSettings(bucket="pages", region="auto", endpoint_url="https://r2.example"),
+            "path",
+            "https://r2.example",
         ),
     ],
 )
-def test_object_url_addressing(settings, expected):
-    assert _object_url(settings, "a/b c.html") == expected
+def test_the_sdk_client_addresses_a_custom_endpoint_by_path_and_aws_as_the_sdk_decides(
+    monkeypatch, settings, addressing, endpoint
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-" + "secret")
+
+    client = s3_client(settings)
+
+    assert (client.meta.config.s3["addressing_style"], client.meta.endpoint_url) == (addressing, endpoint)
+    assert s3_client(settings) is client

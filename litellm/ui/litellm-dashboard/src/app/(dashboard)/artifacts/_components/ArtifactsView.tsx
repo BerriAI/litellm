@@ -15,6 +15,7 @@ import {
   updateArtifactSharing,
 } from "../api";
 import { Button } from "@/components/ui/button";
+import { ApiError } from "@/lib/http/client";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { toast } from "@/lib/toast";
@@ -43,8 +44,12 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
       return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
     },
     enabled: !!accessToken,
+    retry: false,
   };
-  const { data, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery(listQuery);
+  const { data, error, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
+    useInfiniteQuery(listQuery);
+  // The routes answer 404 until an admin sets artifact_settings.
+  const turnedOff = error instanceof ApiError && error.status === 404;
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY] }),
     [queryClient],
@@ -93,16 +98,27 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
           <PageHeaderDescription>{t("artifacts.view.intro")}</PageHeaderDescription>
         </PageHeader>
 
-        <ArtifactsTable
-          data={rows}
-          isLoading={isLoading}
-          isRefreshing={isFetching && !isLoading}
-          onRefresh={invalidateList}
-          searchValue={search}
-          onSearchChange={setSearch}
-          onShareClick={setSharing}
-          onDeleteClick={setDeleting}
-        />
+        {error ? (
+          <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
+            <div className="font-medium text-foreground">
+              {turnedOff ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
+            </div>
+            <div className="text-muted-foreground">
+              {turnedOff ? t("artifacts.view.off.description") : error.message}
+            </div>
+          </div>
+        ) : (
+          <ArtifactsTable
+            data={rows}
+            isLoading={isLoading}
+            isRefreshing={isFetching && !isLoading}
+            onRefresh={invalidateList}
+            searchValue={search}
+            onSearchChange={setSearch}
+            onShareClick={setSharing}
+            onDeleteClick={setDeleting}
+          />
+        )}
         {hasNextPage && (
           <div className="flex justify-center">
             <Button variant="outline" size="sm" disabled={isFetchingNextPage} onClick={() => fetchNextPage()}>

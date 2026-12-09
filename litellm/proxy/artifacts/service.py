@@ -244,8 +244,8 @@ def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None
             {"user_id": viewer.user_id},
             {"shares": {"some": {"user_id": viewer.user_id}}},
             *([{"visibility": ArtifactVisibility.EVERYONE.value}] if sharing.everyone else []),
-            # bounded-ok: the teams on one user row
             *(
+                # bounded-ok: the teams on one user row
                 [{"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
                 if viewer.team_ids
                 else []
@@ -272,11 +272,6 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
     )
 
 
-@lru_cache(maxsize=4)
-def _s3_backend(settings: S3StorageSettings) -> S3StorageBackend:
-    return S3StorageBackend(settings)
-
-
 @lru_cache(maxsize=1)
 def _azure_backend() -> BaseFileStorageBackend:
     from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -288,7 +283,7 @@ def _object_storage(settings: ArtifactSettings) -> BaseFileStorageBackend:
     if settings.storage_backend != "s3":
         return _azure_backend()
     assert settings.s3_bucket_name is not None and settings.s3_region_name is not None
-    return _s3_backend(
+    return S3StorageBackend(
         S3StorageSettings(
             bucket=settings.s3_bucket_name,
             region=settings.s3_region_name,
@@ -413,12 +408,24 @@ def _share_rows(invited: Sequence[str]) -> Sequence[Mapping[str, str]]:
 
 @dataclass(frozen=True, slots=True)
 class _OpenTransaction:
-    """Stands where the Prisma client does, so ``ArtifactRepository`` reads and writes through the transaction."""
-
     db: object
 
 
+@dataclass(frozen=True, slots=True)
+class _Updated:
+    row: "prisma_models.LiteLLM_ArtifactTable"
+    replaced_storage_url: str | None
+
+
+class _LockedArtifact(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    storage_url: str | None
+
+
+_LOCKED_ARTIFACT: Final = TypeAdapter(tuple[_LockedArtifact, ...])
 _OWNER_LOCK_SQL: Final = 'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR NO KEY UPDATE'
+_ARTIFACT_LOCK_SQL: Final = 'SELECT storage_url FROM "LiteLLM_ArtifactTable" WHERE artifact_id = $1 FOR UPDATE'
 _GONE: Final = Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
 
 
@@ -450,25 +457,43 @@ async def _created(
 
 
 async def _updated(
-    prisma_client: "PrismaClient",
-    existing: "prisma_models.LiteLLM_ArtifactTable",
-    fields: Mapping[str, object],
-    invited: Sequence[str] | None,
-) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
-    """One write for the row, its page and its invites, refused by a foreign key when an invited user was deleted
-    meanwhile, which is what keeps a deleted user's id from keeping any access."""
+    prisma_client: "PrismaClient", artifact_id: str, fields: Mapping[str, object], invited: Sequence[str] | None
+) -> _Updated | Refused:
+    """One write for the row, its page and its invites, with the row locked first. Two updates of one artifact
+    then land one after the other, and each learns which stored object it replaced. A foreign key refuses the
+    write when an invited user was deleted meanwhile, which keeps a deleted user's id from keeping any access."""
     from prisma.errors import ForeignKeyViolationError
 
     replaced: Final[Mapping[str, object]] = (
         {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
     )
     try:
-        updated: Final = await _table(prisma_client).update(
-            where={"artifact_id": existing.artifact_id}, data={**fields, **replaced}, include=_WITH_SHARES
-        )
+        async with prisma_client.tx() as tx:
+            locked: Final = _LOCKED_ARTIFACT.validate_python(await tx.query_raw(_ARTIFACT_LOCK_SQL, artifact_id))
+            if not locked:
+                return NOT_FOUND
+            updated: Final = await ArtifactRepository(_OpenTransaction(tx)).table.update(
+                where={"artifact_id": artifact_id}, data={**fields, **replaced}, include=_WITH_SHARES
+            )
+            return NOT_FOUND if updated is None else _Updated(updated, locked[0].storage_url)
     except ForeignKeyViolationError:
         return _GONE
-    return updated if updated is not None else NOT_FOUND
+
+
+async def _discard_unless_saved(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, artifact_id: str, storage_url: str | None
+) -> None:
+    """After a write that raised. The object it uploaded is deleted unless the row names it, which is what a
+    commit whose answer was lost leaves, and it is kept when the row cannot be read."""
+    if storage_url is None:
+        return
+    try:
+        row: Final = await _found(prisma_client, artifact_id)
+    except Exception as error:  # noqa: BLE001  # the database is what just failed, so the object is left in place
+        verbose_proxy_logger.warning("Left artifact object %s in place after a failed write: %s", storage_url, error)
+        return
+    if row is None or row.storage_url != storage_url:
+        await _discard(storage_url, settings)
 
 
 async def publish(
@@ -503,17 +528,23 @@ async def publish(
         **({"visibility": change.value} if change is not None else {}),
     }
     owned: Final = {"artifact_id": artifact_id, "user_id": viewer.user_id, "team_id": team_id}
-    saved: Final = (
-        await _created(prisma_client, limit, {**owned, **fields}, invited)
-        if existing is None
-        else await _updated(prisma_client, existing, fields, invited)
-    )
+    try:
+        saved: Final = (
+            await _created(prisma_client, limit, {**owned, **fields}, invited)
+            if existing is None
+            else await _updated(prisma_client, artifact_id, fields, invited)
+        )
+    except Exception:
+        await _discard_unless_saved(prisma_client, settings, artifact_id, _url(stored))
+        raise
     if isinstance(saved, Refused):
         await _discard(_url(stored), settings)
         return saved
-    if existing is not None and existing.storage_url != _url(stored):
-        await _discard(existing.storage_url, settings)
-    return _as_artifact(saved, viewer)
+    if not isinstance(saved, _Updated):
+        return _as_artifact(saved, viewer)
+    if saved.replaced_storage_url != _url(stored):
+        await _discard(saved.replaced_storage_url, settings)
+    return _as_artifact(saved.row, viewer)
 
 
 def _url(stored: Mapping[str, object]) -> str | None:
@@ -548,14 +579,12 @@ async def _page_of(
 
 
 async def list_own(prisma_client: "PrismaClient", viewer: Viewer, *, offset: int = 0) -> ArtifactPage:
-    """One page of the artifacts the viewer published, newest first."""
     return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset)
 
 
 async def list_visible(
     prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0
 ) -> ArtifactPage:
-    """One page of the artifacts the viewer can open, newest first."""
     return await _page_of(prisma_client, _listed_for(viewer, sharing), viewer, offset)
 
 
@@ -589,9 +618,9 @@ async def update_sharing(
     if isinstance(invited, Refused):
         return invited
     saved: Final = await _updated(
-        prisma_client, existing, {"visibility": change.value} if change is not None else {}, invited
+        prisma_client, artifact_id, {"visibility": change.value} if change is not None else {}, invited
     )
-    return saved if isinstance(saved, Refused) else _as_artifact(saved, viewer)
+    return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer)
 
 
 async def delete(

@@ -61,7 +61,8 @@ def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
 
 class FakeArtifacts:
     """``before_write`` stands for another request that commits after this one's checks and just before its
-    write: it runs once, when a new artifact's owner is locked or an existing artifact is updated."""
+    write: it runs once, when this request takes its row lock. ``fail_next_write`` is a write the database
+    refuses, and ``lose_next_answer`` one it commits before the connection drops."""
 
     def __init__(self, users: dict[str, dict[str, object]], team_ids: set[str]) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
@@ -69,6 +70,7 @@ class FakeArtifacts:
         self.users = users
         self.team_ids = team_ids
         self.fail_next_write = False
+        self.lose_next_answer = False
         self.lookups = 0
         self.page_reads = 0
 
@@ -113,6 +115,12 @@ class FakeArtifacts:
             raise ForeignKeyViolationError({"user_facing_error": {"message": "owner or team", "meta": {}}})
         return row
 
+    def _answered(self, row: SimpleNamespace, include: Mapping[str, object] | None) -> SimpleNamespace:
+        if self.lose_next_answer:
+            self.lose_next_answer = False
+            raise RuntimeError("connection lost after the commit")
+        return self._read(row, include)
+
     async def find_unique(
         self, where: Mapping[str, str], include: Mapping[str, object] | None = None
     ) -> SimpleNamespace | None:
@@ -139,12 +147,11 @@ class FakeArtifacts:
         related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
         row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))
         self.rows[row.artifact_id] = row
-        return self._read(row, include)
+        return self._answered(row, include)
 
     async def update(
         self, where: Mapping[str, str], data: Mapping[str, object], include: Mapping[str, object] | None = None
     ) -> SimpleNamespace:
-        await self.land_the_other_request()
         current = self.rows[where["artifact_id"]]
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
         related = {
@@ -153,7 +160,7 @@ class FakeArtifacts:
         }
         row = self._checked(SimpleNamespace(**{**vars(current), **fields, **related}))
         self.rows[row.artifact_id] = row
-        return self._read(row, include)
+        return self._answered(row, include)
 
     async def delete(self, where: Mapping[str, str], include: object = None) -> SimpleNamespace:
         return self.rows.pop(where["artifact_id"])
@@ -177,8 +184,8 @@ class FakeUISettings:
 
 
 class FakeTransaction:
-    """A transaction on the same tables. Of the raw queries the service sends, the one that locks an owner's row
-    answers nothing, and the other says which of these users the inviter may invite."""
+    """A transaction on the same tables. Of the raw queries the service sends, the two that lock a row let the
+    other request land first, and the third says which of these users the inviter may invite."""
 
     def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = artifacts
@@ -194,6 +201,10 @@ class FakeTransaction:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []
+        if "FOR UPDATE" in query:
+            await self.litellm_artifacttable.land_the_other_request()
+            row = self.litellm_artifacttable.rows.get(parameters[0])
+            return [] if row is None else [{"storage_url": row.storage_url}]
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [

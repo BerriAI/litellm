@@ -9,6 +9,8 @@ import { openArtifact } from "@/app/(dashboard)/artifacts/api";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { redirectToLogin } from "@/app/(dashboard)/hooks/redirectToLogin";
 import { useAuth } from "@/contexts/AuthContext";
+import { ApiError } from "@/lib/http/client";
+import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
 
 function Message({ title, body }: { title: string; body?: string }) {
@@ -38,10 +40,15 @@ function ArtifactViewer() {
   };
   const opened = useQuery(artifactQuery);
   // A visitor with no session can open only a public artifact, so anything else sends them to sign in and back.
-  const mustSignIn = !!artifactId && !signedIn && opened.isError;
+  // So does a session the gateway no longer accepts, once its cookie is cleared so sign-in does not reuse it.
+  const rejected = opened.error instanceof ApiError && opened.error.status === 401;
+  const needsSession = !signedIn || rejected;
+  const mustSignIn = !!artifactId && opened.isError && needsSession;
   useEffect(() => {
-    if (mustSignIn) redirectToLogin();
-  }, [mustSignIn]);
+    if (!mustSignIn) return;
+    if (rejected) clearTokenCookies();
+    redirectToLogin();
+  }, [mustSignIn, rejected]);
 
   if (!artifactId) return <Message title={t("artifacts.viewer.missingId")} />;
   if (authLoading || opened.isLoading || mustSignIn) {

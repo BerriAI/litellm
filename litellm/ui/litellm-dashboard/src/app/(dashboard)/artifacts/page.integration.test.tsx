@@ -49,6 +49,7 @@ const USERS = [
 
 const recorded: RecordedRequest[] = [];
 let pagedListing = false;
+let artifactsOff = false;
 let userSearchRefusal: string | null = null;
 const requests = (method: string) => recorded.filter((request) => request.method === method);
 const userSearches = () =>
@@ -71,6 +72,7 @@ const respond = async (request: Request): Promise<Response> => {
     const search = (url.searchParams.get("search") ?? "").toLowerCase();
     return json(USERS.filter((user) => `${user.user_id} ${user.user_email ?? ""}`.includes(search)));
   }
+  if (artifactsOff) return json({ detail: "Artifact not found" }, 404);
   const sharing = { allow_public_links: false, allow_sharing_with_everyone: true };
   if (request.method === "GET") {
     return json(
@@ -99,6 +101,7 @@ describe("Artifacts page", () => {
     vi.clearAllMocks();
     recorded.length = 0;
     pagedListing = false;
+    artifactsOff = false;
     userSearchRefusal = null;
     vi.stubGlobal("fetch", vi.fn(respond));
   });
@@ -112,6 +115,17 @@ describe("Artifacts page", () => {
     expect(link).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("link", { name: "Roadmap" })).toBeInTheDocument();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+
+  it("says artifacts are off when the gateway has none configured, after asking once", async () => {
+    artifactsOff = true;
+
+    renderPage();
+
+    expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
   });
 
   it("narrows the rows to the titles that match what is typed in the search box", async () => {

@@ -1,7 +1,7 @@
 """Gateway-native MCP tools that publish, list and delete artifact pages. Offered only when ``artifact_settings``
 is configured, and always acting as the authenticated caller."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import quote
@@ -128,12 +128,15 @@ def artifact_settings() -> ArtifactSettings | None:
     return service.load_artifact_settings(proxy_server.general_settings_view())
 
 
-async def caller_may_use_artifacts(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
-    """Artifact tools act as the key's user across the whole gateway, so they need a caller with a user whose
-    credential is not narrowed to named MCP servers and whose key has not opted out of MCP servers."""
+async def caller_may_use_artifacts(
+    user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
+) -> bool:
+    """Artifact tools act as the key's user across the whole gateway, so they need a caller with a user, on a
+    session and a credential that are not narrowed to named MCP servers, whose key has not opted out of MCP
+    servers. ``scoped_to`` is the servers a request names with a server path or the ``x-mcp-servers`` header."""
     if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
         return False
-    if user_api_key_auth.mcp_session_resource_server_ids is not None:
+    if scoped_to or user_api_key_auth.mcp_session_resource_server_ids is not None:
         return False
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
@@ -142,9 +145,11 @@ async def caller_may_use_artifacts(user_api_key_auth: UserAPIKeyAuth | None) -> 
     return SpecialMCPServerNames.no_mcp_servers.value not in granted
 
 
-async def artifact_tool_definitions(user_api_key_auth: UserAPIKeyAuth | None) -> tuple[Tool, ...]:
+async def artifact_tool_definitions(
+    user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
+) -> tuple[Tool, ...]:
     """The artifact tools to add to this caller's listing, empty unless artifacts are on and the caller may use them."""
-    return _ARTIFACT_TOOLS if await caller_may_use_artifacts(user_api_key_auth) else ()
+    return _ARTIFACT_TOOLS if await caller_may_use_artifacts(user_api_key_auth, scoped_to) else ()
 
 
 def artifact_url(artifact_id: str) -> str:
@@ -217,6 +222,7 @@ async def dispatch_artifact_tool(
     arguments: Mapping[str, object] | None,
     user_api_key_auth: UserAPIKeyAuth | None,
     *,
+    scoped_to: Sequence[str] | None = None,
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
 ) -> CallToolResult | None:
@@ -230,7 +236,11 @@ async def dispatch_artifact_tool(
     if name not in ARTIFACT_TOOL_NAMES:
         return None
     settings: Final = artifact_settings()
-    if settings is None or user_api_key_auth is None or not await caller_may_use_artifacts(user_api_key_auth):
+    if (
+        settings is None
+        or user_api_key_auth is None
+        or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
+    ):
         return None
     from litellm.proxy.mcp_server.operations import call_gateway_native_tool
     from litellm.proxy.proxy_server import prisma_client

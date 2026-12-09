@@ -1,36 +1,58 @@
-"""An in-memory S3 that answers the object PUT, GET and DELETE calls the S3 storage backend makes."""
+"""An in-memory S3 that stands in for the SDK client the S3 storage backend uses."""
 
+import io
 from collections.abc import Iterator
 from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import Final
 
-import httpx
+from botocore.exceptions import ClientError
 
 from litellm.llms.base_llm.files import s3_storage_backend
 
 FAKE_S3_ENDPOINT: Final = "http://s3.test"
 
 
+class StoredObjects(dict[str, bytes]):
+    """The stored objects keyed by ``<bucket>/<key>``. ``content_types`` holds what each was uploaded as, and
+    ``failing`` makes every call fail the way the service does when it refuses one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.content_types: Final[dict[str, str]] = {}
+        self.failing = False
+
+
+class FakeS3Client:
+    def __init__(self, objects: StoredObjects) -> None:
+        self.objects: Final = objects
+
+    def _refused(self, operation: str, code: str) -> ClientError:
+        return ClientError({"Error": {"Code": code, "Message": "secret-bucket"}}, operation)
+
+    def _checked(self, operation: str) -> None:
+        if self.objects.failing:
+            raise self._refused(operation, "InternalError")
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> dict[str, object]:
+        self._checked("PutObject")
+        self.objects[f"{Bucket}/{Key}"] = Body
+        self.objects.content_types[f"{Bucket}/{Key}"] = ContentType
+        return {}
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        self._checked("GetObject")
+        if f"{Bucket}/{Key}" not in self.objects:
+            raise self._refused("GetObject", "NoSuchKey")
+        return {"Body": io.BytesIO(self.objects[f"{Bucket}/{Key}"])}
+
+    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        self._checked("DeleteObject")
+        self.objects.pop(f"{Bucket}/{Key}", None)
+        return {}
+
+
 @contextmanager
-def fake_s3(monkeypatch) -> Iterator[dict[str, bytes]]:
-    """Yields the stored objects keyed by ``<bucket>/<key>``. Every request must carry a SigV4 signature."""
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-" + "secret")
-    objects: Final[dict[str, bytes]] = {}
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        if not request.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256"):
-            return httpx.Response(403)
-        path: Final = request.url.path.lstrip("/")
-        if request.method == "PUT":
-            objects[path] = request.content
-            return httpx.Response(200)
-        if request.method == "DELETE":
-            objects.pop(path, None)
-            return httpx.Response(204)
-        return httpx.Response(200, content=objects[path]) if path in objects else httpx.Response(404)
-
-    handler: Final = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-    monkeypatch.setattr(s3_storage_backend, "get_async_httpx_client", lambda **_: handler)
+def fake_s3(monkeypatch) -> Iterator[StoredObjects]:
+    objects: Final = StoredObjects()
+    monkeypatch.setattr(s3_storage_backend, "s3_client", lambda settings: FakeS3Client(objects))
     yield objects
