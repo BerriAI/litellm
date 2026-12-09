@@ -2976,6 +2976,7 @@
         "lifetimeSpend": "历史累计费用",
         "lifetimeSpendTooltip": "跨所有预算周期累计的费用，预算重置不会影响此值。全生命周期统计始于 2026-09-19 的 LiteLLM v1.103.0，更早创建的密钥仅统计升级后的费用。",
         "budgetReset": "预算重置",
+        "budgetPreset": "预算",
         "models": "模型",
         "rateLimits": "速率限制"
       },

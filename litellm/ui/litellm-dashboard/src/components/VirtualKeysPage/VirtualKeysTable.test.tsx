@@ -633,6 +633,50 @@ describe("Budget Reset column", () => {
   });
 });
 
+describe("Budget column", () => {
+  const TIER_ROW = {
+    ...mockKey,
+    budget_id: "tier-team-a",
+    litellm_budget_table: { max_budget: 50, rpm_limit: 100, budget_duration: "7d" },
+  };
+
+  const enableBudgetColumn = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("button", { name: "Columns" }));
+    await user.click(await screen.findByText("Budget Preset"));
+    await user.keyboard("{Escape}");
+  };
+
+  it("is hidden until it is turned on in the Columns menu", async () => {
+    mockUseKeys.mockReturnValue(keysResult([TIER_ROW]));
+    renderWithProviders(<VirtualKeysTable />);
+
+    expect(await screen.findByText("Test Key Alias")).toBeInTheDocument();
+    expect(screen.queryByText("tier-team-a")).not.toBeInTheDocument();
+  });
+
+  it("shows the budget's limit in the Spend / Budget column instead of Unlimited", async () => {
+    mockUseKeys.mockReturnValue(keysResult([{ ...TIER_ROW, max_budget: null }]));
+    renderWithProviders(<VirtualKeysTable />);
+
+    const row = await screen.findByRole("row", { name: /Test Key Alias/ });
+    expect(within(row).getByText(/\$50/)).toBeInTheDocument();
+    expect(within(row).queryByText(/Unlimited/)).not.toBeInTheDocument();
+  });
+
+  it("shows the budget a key is attached to with its limits, and a dash for a key without one", async () => {
+    mockUseKeys.mockReturnValue(keysResult([TIER_ROW, { ...mockKey, token: "other-token", key_alias: "Plain Key" }]));
+    const user = userEvent.setup();
+    renderWithProviders(<VirtualKeysTable />);
+    await enableBudgetColumn(user);
+
+    const tierRow = await screen.findByRole("row", { name: /Test Key Alias/ });
+    expect(within(tierRow).getByText("tier-team-a")).toBeInTheDocument();
+    expect(within(tierRow).getByText("$50.00 budget, resets every 7d, 100 RPM")).toBeInTheDocument();
+    const plainRow = screen.getByRole("row", { name: /Plain Key/ });
+    expect(within(plainRow).queryByText("tier-team-a")).not.toBeInTheDocument();
+  });
+});
+
 describe("entity links out of the key rows", () => {
   const keyRow = async () => (await screen.findByText("Test Key Alias")).closest("tr") as HTMLElement;
 

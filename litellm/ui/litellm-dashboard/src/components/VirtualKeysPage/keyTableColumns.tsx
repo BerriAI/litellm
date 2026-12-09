@@ -27,6 +27,8 @@ import {
   UserPopoverCell,
   type StatusTone,
 } from "@/components/shared/table_cells";
+import { formatBudgetPreset } from "@/components/shared/BudgetPresetSummary";
+import { keyBudgetPreset, withBudgetPreset } from "@/components/shared/keyBudgetPreset";
 import { orgDetailHref, teamDetailHref } from "@/utils/entityLinks";
 
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
@@ -338,11 +340,12 @@ export const getKeyTableColumns = (
     size: 240,
     enableSorting: true,
     cell: ({ row }) => {
+      const maxBudget = withBudgetPreset(row.original).max_budget;
       const team = allTeams.find((t) => t.team_id === row.original.team_id);
       const orgId = row.original.organization_id || row.original.org_id || team?.organization_id;
       const organization = organizations.find((o) => o.organization_id === orgId);
       const memberGate =
-        row.original.max_budget == null
+        maxBudget == null
           ? teamMemberBudgetGate(
               teamMemberBudgets[row.original.team_id ?? ""],
               row.original.user_id,
@@ -352,10 +355,10 @@ export const getKeyTableColumns = (
       return (
         <SpendBudgetCell
           spend={row.original.spend}
-          maxBudget={row.original.max_budget}
+          maxBudget={maxBudget}
           teamMemberGate={memberGate}
           inheritedGates={
-            row.original.max_budget == null
+            maxBudget == null
               ? inheritedBudgetGates(
                   team,
                   organization,
@@ -382,6 +385,25 @@ export const getKeyTableColumns = (
     enableSorting: true,
     sortDescFirst: true,
     cell: (info) => <MoneyCell value={info.getValue() as number | null | undefined} showZero />,
+  },
+  {
+    id: "budget_id",
+    accessorKey: "budget_id",
+    meta: { title: t("apiKeys.keyTableColumns.columns.budgetPreset") },
+    header: t("apiKeys.keyTableColumns.columns.budgetPreset"),
+    size: 180,
+    enableSorting: false,
+    cell: ({ row }) => {
+      const preset = keyBudgetPreset(row.original);
+      if (!preset) return "-";
+      return (
+        <IdentityCell
+          title={preset.budgetId}
+          titleClassName={ENTITY_CELL_TITLE_CLASSES}
+          subtitle={formatBudgetPreset(preset, t)}
+        />
+      );
+    },
   },
   {
     id: "budget_reset_at",
@@ -443,6 +465,7 @@ export const getKeyTableColumns = (
 export const KEY_TABLE_HIDDEN_COLUMNS: Record<string, boolean> = {
   token: false,
   organization_alias: false,
+  budget_id: false,
   created_by: false,
   updated_at: false,
   expires: false,

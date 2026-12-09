@@ -3008,6 +3008,7 @@
         "lifetimeSpend": "Lifetime Spend",
         "lifetimeSpendTooltip": "Cumulative spend across every budget period. Budget resets do not touch this value. Lifetime tracking started with LiteLLM v1.103.0 on September 19, 2026, so keys created earlier only count spend since that upgrade.",
         "budgetReset": "Budget Reset",
+        "budgetPreset": "Budget Preset",
         "models": "Models",
         "rateLimits": "Rate Limits"
       },
