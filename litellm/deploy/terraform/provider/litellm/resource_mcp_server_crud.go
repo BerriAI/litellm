@@ -36,6 +36,8 @@ func buildMCPServerRequest(d *schema.ResourceData) *MCPServerRequest {
 		Audience:              d.Get("audience").(string),
 		SubjectTokenType:      d.Get("subject_token_type").(string),
 		TokenExchangeProfile:  d.Get("token_exchange_profile").(string),
+		ForwardClientMeta:     d.Get("forward_client_meta").(bool),
+		OAuthIdentityBinding:  mcpOAuthIdentityBindingFromState(d),
 	}
 
 	// Set optional fields
@@ -185,6 +187,12 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 	d.Set("last_health_check", resp.LastHealthCheck)
 	d.Set("health_check_error", resp.HealthCheckError)
 	d.Set("command", resp.Command)
+	if resp.ForwardClientMeta != nil {
+		d.Set("forward_client_meta", *resp.ForwardClientMeta)
+	}
+	if err := d.Set("oauth_identity_binding", resp.OAuthIdentityBinding.state()); err != nil {
+		return err
+	}
 
 	// Set access groups
 	if resp.MCPAccessGroups != nil {
@@ -312,6 +320,14 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 	var body map[string]interface{}
 	if err := json.Unmarshal(encoded, &body); err != nil {
 		return err
+	}
+	if !d.HasChange("forward_client_meta") {
+		delete(body, "forward_client_meta")
+	}
+	if d.HasChange("oauth_identity_binding") {
+		body["oauth_identity_binding"] = req.OAuthIdentityBinding
+	} else {
+		delete(body, "oauth_identity_binding")
 	}
 	authChanged := d.HasChange("auth_type")
 	upstreamChanged := d.HasChange("url") || d.HasChange("issuer")

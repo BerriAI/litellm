@@ -81,6 +81,7 @@ func resourceLiteLLMProject() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "Metadata for the project.",
 			},
+			batchTokenAllocations: batchTokenAllocationsSchema(),
 			"tags": {
 				Type:        schema.TypeList,
 				Optional:    true,
@@ -194,6 +195,14 @@ func resourceLiteLLMProjectCreate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
 	projectData := buildProjectData(d)
+	if _, configured := d.GetOk(batchTokenAllocations); configured {
+		metadata, _ := projectData["metadata"].(map[string]interface{})
+		if metadata == nil {
+			metadata = make(map[string]interface{})
+		}
+		updateBatchTokenAllocations(d, metadata, false)
+		projectData["metadata"] = metadata
+	}
 	log.Printf("[DEBUG] Create project request payload: %+v", projectData)
 
 	resp, err := MakeRequest(client, "POST", endpointProjectNew, projectData)
@@ -224,30 +233,36 @@ func resourceLiteLLMProjectCreate(d *schema.ResourceData, m interface{}) error {
 	return resourceLiteLLMProjectRead(d, m)
 }
 
-func resourceLiteLLMProjectRead(d *schema.ResourceData, m interface{}) error {
-	client := m.(*Client)
-
-	log.Printf("[INFO] Reading project with ID: %s", d.Id())
-
-	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?project_id=%s", endpointProjectInfo, d.Id()), nil)
+func getProjectInfo(client *Client, projectID string) (*projectResponse, error) {
+	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?project_id=%s", endpointProjectInfo, projectID), nil)
 	if err != nil {
-		return fmt.Errorf("error reading project: %w", err)
+		return nil, fmt.Errorf("error reading project: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		log.Printf("[WARN] Project with ID %s not found, removing from state", d.Id())
-		d.SetId("")
-		return nil
+		return nil, nil
 	}
 
 	if err := handleResponse(resp, "reading project"); err != nil {
-		return err
+		return nil, err
 	}
 
 	var projResp projectResponse
 	if err := json.NewDecoder(resp.Body).Decode(&projResp); err != nil {
-		return fmt.Errorf("error decoding project info response: %w", err)
+		return nil, fmt.Errorf("error decoding project info response: %w", err)
+	}
+	return &projResp, nil
+}
+
+func resourceLiteLLMProjectRead(d *schema.ResourceData, m interface{}) error {
+	projResp, err := getProjectInfo(m.(*Client), d.Id())
+	if err != nil {
+		return err
+	}
+	if projResp == nil {
+		d.SetId("")
+		return nil
 	}
 
 	d.Set("team_id", GetStringValue(projResp.TeamID, d.Get("team_id").(string)))
@@ -258,6 +273,9 @@ func resourceLiteLLMProjectRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("models", projResp.Models)
 	}
 	setProjectMetadataAndTags(d, projResp.Metadata)
+	if err := d.Set(batchTokenAllocations, projResp.Metadata[batchTokenAllocations]); err != nil {
+		return err
+	}
 
 	d.Set("blocked", projResp.Blocked)
 	d.Set("spend", projResp.Spend)
@@ -313,6 +331,20 @@ func resourceLiteLLMProjectUpdate(d *schema.ResourceData, m interface{}) error {
 
 	projectData := buildProjectData(d)
 	projectData["project_id"] = d.Id()
+	_, sendsMetadata := projectData["metadata"]
+	if _, configured := d.GetOk(batchTokenAllocations); d.HasChange(batchTokenAllocations) || (configured && sendsMetadata) {
+		project, err := getProjectInfo(client, d.Id())
+		if err != nil {
+			return err
+		}
+		if project == nil {
+			return fmt.Errorf("project %s not found", d.Id())
+		}
+		oldMetadata, newMetadata := d.GetChange("metadata")
+		metadata := mergeKeyMetadata(project.Metadata, oldMetadata.(map[string]interface{}), newMetadata.(map[string]interface{}))
+		updateBatchTokenAllocations(d, metadata, true)
+		projectData["metadata"] = metadata
+	}
 	log.Printf("[DEBUG] Update project request payload: %+v", projectData)
 
 	resp, err := MakeRequest(client, "POST", endpointProjectUpdate, projectData)

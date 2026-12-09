@@ -72,6 +72,13 @@ func resourceKey() *schema.Resource {
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
+			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
+			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
+			"lens_enabled": {
+				Type: schema.TypeString, Optional: true, Computed: true,
+				ValidateFunc: validation.StringInSlice([]string{"true", "false", "inherit"}, false),
+				Description:  "Lens collection override for this key. Set to true, false, or inherit.",
+			},
 			loggingCallbackAttr: loggingCallbackSchema(),
 			"server_metadata": {
 				Type:        schema.TypeMap,
@@ -228,6 +235,9 @@ func resourceKeyV0Type(current map[string]*schema.Schema) cty.Type {
 		Optional: true,
 		Elem:     &schema.Schema{Type: schema.TypeFloat},
 	}
+	delete(v0, "lens_enabled")
+	delete(v0, "mcp_tool_search_ranking")
+	delete(v0, "mcp_tool_search_embedding_model")
 	return (&schema.Resource{Schema: v0}).CoreConfigSchema().ImpliedType()
 }
 
@@ -288,6 +298,11 @@ func resourceKeyCreate(ctx context.Context, d *schema.ResourceData, m interface{
 
 	key := &Key{}
 	mapResourceDataToKey(d, key)
+	key.ObjectPermission = mcpToolSearchPermission(d, false)
+	if lens := lensEnabledValue(d.Get("lens_enabled").(string)); lens != nil {
+		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
+		key.Metadata["lens_enabled"] = *lens
+	}
 	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
 		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
 		if err := writeLoggingCallbackMetadata(d, key.Metadata); err != nil {
@@ -367,6 +382,19 @@ func resourceKeyRead(ctx context.Context, d *schema.ResourceData, m interface{})
 	}
 
 	d.Set("server_metadata", serverKeyMetadata(key.Metadata))
+	if err := readMCPToolSearchPermission(d, key.ObjectPermission); err != nil {
+		return diag.FromErr(err)
+	}
+	lensEnabled := "inherit"
+	if enabled, ok := key.Metadata["lens_enabled"].(bool); ok {
+		lensEnabled = "false"
+		if enabled {
+			lensEnabled = "true"
+		}
+	}
+	if err := d.Set("lens_enabled", lensEnabled); err != nil {
+		return diag.FromErr(err)
+	}
 	if err := readLoggingCallbacks(d, key.Metadata); err != nil {
 		return diag.FromErr(err)
 	}
@@ -380,6 +408,9 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 
 	key := &Key{Key: d.Id()}
 	mapResourceDataToKey(d, key)
+	key.ObjectPermission = mcpToolSearchPermission(d, true)
+	key.UpdateLensEnabled = d.HasChange("lens_enabled")
+	key.LensEnabled = lensEnabledValue(d.Get("lens_enabled").(string))
 	if allowedRoutesNotConfigured(d) {
 		key.AllowedRoutes = nil
 	}
@@ -400,6 +431,14 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 	}
 
 	return resourceKeyRead(ctx, d, m)
+}
+
+func lensEnabledValue(mode string) *bool {
+	if mode != "true" && mode != "false" {
+		return nil
+	}
+	enabled := mode == "true"
+	return &enabled
 }
 
 // Deleting a team cascade-deletes its keys, so an apply that moves a key onto a

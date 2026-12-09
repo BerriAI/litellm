@@ -28,6 +28,8 @@ The following arguments are supported:
 
 ## Attributes Reference
 
+Each model includes its `batch_enqueued_token_limit` when the proxy returns one.
+
 In addition to all arguments above, the following attributes are exported:
 
 * `ids` - LiteLLM model IDs of the returned models.

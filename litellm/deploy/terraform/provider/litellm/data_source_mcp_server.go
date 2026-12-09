@@ -12,27 +12,29 @@ import (
 // mcpServerDetail intentionally omits env, credentials, and static_headers:
 // those may hold secrets and must never reach data source state.
 type mcpServerDetail struct {
-	ServerID         string   `json:"server_id"`
-	ServerName       string   `json:"server_name"`
-	Alias            string   `json:"alias"`
-	Description      string   `json:"description"`
-	URL              string   `json:"url"`
-	Transport        string   `json:"transport"`
-	SpecVersion      string   `json:"spec_version"`
-	AuthType         string   `json:"auth_type"`
-	MCPAccessGroups  []string `json:"mcp_access_groups"`
-	AllowedTools     []string `json:"allowed_tools"`
-	ExtraHeaders     []string `json:"extra_headers"`
-	Command          string   `json:"command"`
-	Args             []string `json:"args"`
-	AllowAllKeys     bool     `json:"allow_all_keys"`
-	Status           string   `json:"status"`
-	LastHealthCheck  string   `json:"last_health_check"`
-	HealthCheckError string   `json:"health_check_error"`
-	CreatedAt        string   `json:"created_at"`
-	CreatedBy        string   `json:"created_by"`
-	UpdatedAt        string   `json:"updated_at"`
-	UpdatedBy        string   `json:"updated_by"`
+	ForwardClientMeta    bool                     `json:"forward_client_meta"`
+	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding"`
+	ServerID             string                   `json:"server_id"`
+	ServerName           string                   `json:"server_name"`
+	Alias                string                   `json:"alias"`
+	Description          string                   `json:"description"`
+	URL                  string                   `json:"url"`
+	Transport            string                   `json:"transport"`
+	SpecVersion          string                   `json:"spec_version"`
+	AuthType             string                   `json:"auth_type"`
+	MCPAccessGroups      []string                 `json:"mcp_access_groups"`
+	AllowedTools         []string                 `json:"allowed_tools"`
+	ExtraHeaders         []string                 `json:"extra_headers"`
+	Command              string                   `json:"command"`
+	Args                 []string                 `json:"args"`
+	AllowAllKeys         bool                     `json:"allow_all_keys"`
+	Status               string                   `json:"status"`
+	LastHealthCheck      string                   `json:"last_health_check"`
+	HealthCheckError     string                   `json:"health_check_error"`
+	CreatedAt            string                   `json:"created_at"`
+	CreatedBy            string                   `json:"created_by"`
+	UpdatedAt            string                   `json:"updated_at"`
+	UpdatedBy            string                   `json:"updated_by"`
 }
 
 func dataSourceLiteLLMMCPServer() *schema.Resource {
@@ -40,6 +42,8 @@ func dataSourceLiteLLMMCPServer() *schema.Resource {
 		Read: dataSourceLiteLLMMCPServerRead,
 
 		Schema: map[string]*schema.Schema{
+			"forward_client_meta":    {Type: schema.TypeBool, Computed: true},
+			"oauth_identity_binding": mcpOAuthIdentityBindingSchema(true),
 			"server_id": {
 				Type:        schema.TypeString,
 				Required:    true,
@@ -161,6 +165,10 @@ func dataSourceLiteLLMMCPServerRead(d *schema.ResourceData, m interface{}) error
 	d.Set("transport", server.Transport)
 	d.Set("spec_version", server.SpecVersion)
 	d.Set("auth_type", server.AuthType)
+	d.Set("forward_client_meta", server.ForwardClientMeta)
+	if err := d.Set("oauth_identity_binding", server.OAuthIdentityBinding.state()); err != nil {
+		return err
+	}
 	d.Set("mcp_access_groups", server.MCPAccessGroups)
 	d.Set("allowed_tools", server.AllowedTools)
 	d.Set("extra_headers", server.ExtraHeaders)
@@ -200,18 +208,20 @@ func dataSourceLiteLLMMCPServers() *schema.Resource {
 				Computed: true,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
-						"server_id":      {Type: schema.TypeString, Computed: true},
-						"server_name":    {Type: schema.TypeString, Computed: true},
-						"alias":          {Type: schema.TypeString, Computed: true},
-						"description":    {Type: schema.TypeString, Computed: true},
-						"url":            {Type: schema.TypeString, Computed: true},
-						"transport":      {Type: schema.TypeString, Computed: true},
-						"spec_version":   {Type: schema.TypeString, Computed: true},
-						"auth_type":      {Type: schema.TypeString, Computed: true},
-						"allow_all_keys": {Type: schema.TypeBool, Computed: true},
-						"status":         {Type: schema.TypeString, Computed: true},
-						"created_at":     {Type: schema.TypeString, Computed: true},
-						"updated_at":     {Type: schema.TypeString, Computed: true},
+						"server_id":              {Type: schema.TypeString, Computed: true},
+						"server_name":            {Type: schema.TypeString, Computed: true},
+						"alias":                  {Type: schema.TypeString, Computed: true},
+						"description":            {Type: schema.TypeString, Computed: true},
+						"url":                    {Type: schema.TypeString, Computed: true},
+						"transport":              {Type: schema.TypeString, Computed: true},
+						"spec_version":           {Type: schema.TypeString, Computed: true},
+						"auth_type":              {Type: schema.TypeString, Computed: true},
+						"forward_client_meta":    {Type: schema.TypeBool, Computed: true},
+						"oauth_identity_binding": mcpOAuthIdentityBindingSchema(true),
+						"allow_all_keys":         {Type: schema.TypeBool, Computed: true},
+						"status":                 {Type: schema.TypeString, Computed: true},
+						"created_at":             {Type: schema.TypeString, Computed: true},
+						"updated_at":             {Type: schema.TypeString, Computed: true},
 					},
 				},
 			},
@@ -247,18 +257,20 @@ func dataSourceLiteLLMMCPServersRead(d *schema.ResourceData, m interface{}) erro
 	for _, server := range serverList {
 		ids = append(ids, server.ServerID)
 		servers = append(servers, map[string]interface{}{
-			"server_id":      server.ServerID,
-			"server_name":    server.ServerName,
-			"alias":          server.Alias,
-			"description":    server.Description,
-			"url":            server.URL,
-			"transport":      server.Transport,
-			"spec_version":   server.SpecVersion,
-			"auth_type":      server.AuthType,
-			"allow_all_keys": server.AllowAllKeys,
-			"status":         server.Status,
-			"created_at":     server.CreatedAt,
-			"updated_at":     server.UpdatedAt,
+			"server_id":              server.ServerID,
+			"server_name":            server.ServerName,
+			"alias":                  server.Alias,
+			"description":            server.Description,
+			"url":                    server.URL,
+			"transport":              server.Transport,
+			"spec_version":           server.SpecVersion,
+			"auth_type":              server.AuthType,
+			"forward_client_meta":    server.ForwardClientMeta,
+			"oauth_identity_binding": server.OAuthIdentityBinding.state(),
+			"allow_all_keys":         server.AllowAllKeys,
+			"status":                 server.Status,
+			"created_at":             server.CreatedAt,
+			"updated_at":             server.UpdatedAt,
 		})
 	}
 

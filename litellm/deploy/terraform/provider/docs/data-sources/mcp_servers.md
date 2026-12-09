@@ -44,6 +44,8 @@ In addition to all arguments above, the following attributes are exported:
   * `transport` - Transport type (`http`, `sse`, `stdio`).
   * `spec_version` - MCP specification version.
   * `auth_type` - Authentication type.
+  * `forward_client_meta` - Whether MCP request metadata from the client is forwarded upstream.
+  * `oauth_identity_binding` - OAuth identity binding block, when returned by the proxy. See the [resource](../resources/mcp_server.md) for the block fields.
   * `allow_all_keys` - Whether all keys can access the server.
   * `status` - Health status (`healthy`, `unhealthy`, `unknown`).
   * `created_at` - Creation timestamp.

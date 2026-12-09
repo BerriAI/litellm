@@ -159,6 +159,13 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "Environment variables for the command (stdio transport)",
 			},
+			"oauth_identity_binding": mcpOAuthIdentityBindingSchema(false),
+			"forward_client_meta": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Default:     false,
+				Description: "Copy the client's custom params._meta keys onto upstream tools/call requests. Keys the MCP protocol or the gateway own are never forwarded",
+			},
 			"mcp_info": {
 				Type:        schema.TypeList,
 				Optional:    true,

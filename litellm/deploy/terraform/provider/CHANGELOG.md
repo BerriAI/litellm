@@ -16,6 +16,13 @@ longer signal it.
 
 ### Added
 
+- Manage budget scopes with the `litellm_budget_scope` resource and read them with the `litellm_budget_scope` and `litellm_budget_scopes` data sources.
+- Configure MCP client metadata forwarding and OAuth identity binding on servers. Read both settings through the MCP server data sources, and configure MCP tool-search ranking and embedding models on keys and teams.
+- Bind agents to an Okta or Microsoft Entra identity and read the binding through the agent data sources.
+- Attach an existing budget to an organization and configure its per-model budgets.
+- Set shared batch enqueued-token pools on model deployments and per-model allocations on teams and projects.
+- Override Lens collection on keys or inherit the team default.
+
 - **jwt_key_mapping**: Optional `jwt_issuer` argument on `litellm_jwt_key_mapping`, which scopes a mapping to one issuer from `litellm_jwtauth.issuers` so the same claim value from another trusted issuer no longer resolves to its virtual key. It is sent on `/jwt/key/mapping/new` and `/jwt/key/mapping/update` and read back from `/jwt/key/mapping/info`, so an issuer changed outside Terraform shows up as drift. Changing or removing it is an in-place update. Unset keeps today's global mapping
 - **mcp_server**: Configure OAuth endpoints, flow selection, scopes, token exchange and ID-JAG settings from Terraform. Private keys and resource client secrets are write-only. Terraform tracks drift for configured fields that the proxy returns and preserves existing settings when they are omitted.
 

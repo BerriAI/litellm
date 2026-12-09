@@ -171,6 +171,12 @@ func (c *Client) UpdateKey(key *Key) (*Key, error) {
 	if key.Metadata != nil {
 		updateData["metadata"] = key.Metadata
 	}
+	if key.ObjectPermission != nil {
+		updateData["object_permission"] = key.ObjectPermission
+	}
+	if key.UpdateLensEnabled {
+		updateData["lens_enabled"] = key.LensEnabled
+	}
 	if key.ModelRPMLimit != nil {
 		updateData["model_rpm_limit"] = key.ModelRPMLimit
 	}
@@ -314,6 +320,8 @@ func (c *Client) parseKeyResponse(resp map[string]interface{}) (*Key, error) {
 			if m, ok := v.(map[string]interface{}); ok {
 				createdKey.Metadata = m
 			}
+		case "object_permission":
+			createdKey.ObjectPermission, _ = v.(map[string]interface{})
 		case "tpm_limit":
 			if i, ok := v.(float64); ok {
 				val := int(i)

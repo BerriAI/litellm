@@ -142,6 +142,39 @@ func TestUpdateKeyOmitsUnsetNewFields(t *testing.T) {
 	}
 }
 
+func TestUpdateKeySendsLensOverrideAndMCPRanking(t *testing.T) {
+	for _, mode := range []string{"false", "true", "inherit"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode update payload: %v", err)
+				}
+				var want interface{}
+				if mode != "inherit" {
+					want = mode == "true"
+				}
+				if got, present := payload["lens_enabled"]; !present || got != want {
+					t.Errorf("lens_enabled = %v (present = %v), want %v", got, present, want)
+				}
+				permission, ok := payload["object_permission"].(map[string]interface{})
+				if !ok || permission["mcp_tool_search_ranking"] != "embedding" {
+					t.Errorf("object_permission = %#v", payload["object_permission"])
+				}
+				w.Write([]byte(`{"key":"example-id"}`))
+			}))
+			defer srv.Close()
+			d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{
+				"mcp_tool_search_ranking": "embedding",
+			})
+			key := &Key{Key: "example-id", UpdateLensEnabled: true, LensEnabled: lensEnabledValue(mode), ObjectPermission: mcpToolSearchPermission(d, false)}
+			if _, err := NewClient(srv.URL, "<API_KEY>", true).UpdateKey(key); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestParseKeyResponseNewFields(t *testing.T) {
 	client := NewClient("http://localhost:4000", "test-key", true)
 	resp := map[string]interface{}{

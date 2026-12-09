@@ -207,6 +207,9 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `command` - (Optional) Command to run for stdio transport.
 * `args` - (Optional) List of arguments for the command (stdio transport only). Do not pass secrets as arguments; args are shown in plans, stored unencrypted in state, and visible in the server's process list.
 * `env` - (Optional, Sensitive) Map of environment variables for the command (stdio transport only). Hidden from plan output but still stored unencrypted in state; secure your state backend when configuring tokens here.
+* `forward_client_meta` - (Optional, default `false`) Copy the custom `params._meta` keys a client sends onto the upstream `tools/call`, for servers that read caller context from `_meta`. Keys the MCP protocol or the gateway own are never forwarded. Needs a proxy that includes [#55741](https://github.com/BerriAI/litellm/pull/55741).
+
+* `oauth_identity_binding` - (Optional) OAuth identity binding block. Set `issuer` and `audiences`, and choose `mode` from `disabled` (default), `audit`, or `enforce`. Optional fields are `jwks_url`, `principal_claim` (default `email`), `caller_field` (`user_email` by default or `user_id`), and `require_email_verified` (default `true`).
 
 ### MCP Info Block
 

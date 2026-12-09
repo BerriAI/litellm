@@ -67,6 +67,8 @@ The following arguments are supported:
 * `session_tpm_limit` - (Optional) Per-session tokens per minute limit.
 * `session_rpm_limit` - (Optional) Per-session requests per minute limit.
 
+* `identity` - (Optional) Managed Okta or Microsoft Entra identity as a JSON object. Set `jsonencode(null)` to unbind it.
+
 ## Attribute Reference
 
 In addition to all arguments above, the following attributes are exported:

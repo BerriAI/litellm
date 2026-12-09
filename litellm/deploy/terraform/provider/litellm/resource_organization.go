@@ -46,6 +46,16 @@ func resourceLiteLLMOrganization() *schema.Resource {
 				Type:     schema.TypeFloat,
 				Optional: true,
 			},
+			"budget_id": {
+				Type: schema.TypeString, Optional: true, Computed: true,
+				Description: "Budget attached to this organization. Only proxy admins can change it.",
+			},
+			"model_max_budget": {
+				Type: schema.TypeString, Optional: true, Computed: true,
+				ValidateFunc:     validateKeyModelMaxBudget,
+				DiffSuppressFunc: teamMemberModelMaxBudgetEquivalent,
+				Description:      "Per-model budgets as a JSON object keyed by model name.",
+			},
 			"budget_duration": {
 				Type:     schema.TypeString,
 				Optional: true,
@@ -71,6 +81,12 @@ func resourceLiteLLMOrganizationCreate(d *schema.ResourceData, m interface{}) er
 
 	orgID := uuid.New().String()
 	orgData := buildOrganizationData(d, orgID)
+	if budgetID, ok := d.GetOk("budget_id"); ok {
+		orgData["budget_id"] = budgetID
+	}
+	if raw, ok := d.GetOk("model_max_budget"); ok {
+		orgData["model_max_budget"] = parseKeyModelMaxBudget(raw.(string))
+	}
 
 	log.Printf("[DEBUG] Create organization request payload: %+v", orgData)
 
@@ -121,6 +137,20 @@ func resourceLiteLLMOrganizationRead(d *schema.ResourceData, m interface{}) erro
 	}
 
 	orgResp := orgResps[0]
+	if err := d.Set("budget_id", orgResp.BudgetID); err != nil {
+		return err
+	}
+	budget := ""
+	if orgResp.Budget != nil && orgResp.Budget.ModelMaxBudget != nil {
+		raw, err := json.Marshal(orgResp.Budget.ModelMaxBudget)
+		if err != nil {
+			return err
+		}
+		budget = string(raw)
+	}
+	if err := d.Set("model_max_budget", budget); err != nil {
+		return err
+	}
 
 	d.Set("organization_alias", GetStringValue(orgResp.OrganizationAlias, d.Get("organization_alias").(string)))
 
@@ -156,6 +186,12 @@ func resourceLiteLLMOrganizationUpdate(d *schema.ResourceData, m interface{}) er
 	client := m.(*Client)
 
 	orgData := buildOrganizationData(d, d.Id())
+	if budgetID, ok := d.GetOk("budget_id"); ok && d.HasChange("budget_id") {
+		orgData["budget_id"] = budgetID
+	}
+	if d.HasChange("model_max_budget") {
+		orgData["model_max_budget"] = parseKeyModelMaxBudget(d.Get("model_max_budget").(string))
+	}
 	log.Printf("[DEBUG] Update organization request payload: %+v", orgData)
 
 	resp, err := MakeRequest(client, "PATCH", endpointOrganizationUpdate, orgData)

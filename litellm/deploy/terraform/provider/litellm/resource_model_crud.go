@@ -330,6 +330,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 	}
 
 	endpoint := endpointModelNew
+	if limit, ok := d.GetOk("batch_enqueued_token_limit"); ok && (!isUpdate || d.HasChange("batch_enqueued_token_limit")) {
+		value := limit.(int)
+		modelReq.ModelInfo.BatchEnqueuedTokenLimit = &value
+	}
 	if isUpdate {
 		endpoint = endpointModelUpdate
 	}
@@ -427,6 +431,9 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("mode", GetStringValue(modelResp.ModelInfo.Mode, d.Get("mode").(string)))
 	d.Set("team_id", GetStringValue(modelResp.ModelInfo.TeamID, d.Get("team_id").(string)))
 	d.Set("display_name", modelResp.ModelInfo.DisplayName)
+	if err := d.Set("batch_enqueued_token_limit", modelResp.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
+		return err
+	}
 
 	// Preserve credential name from state since it might not be returned by API
 	d.Set("litellm_credential_name", d.Get("litellm_credential_name").(string))

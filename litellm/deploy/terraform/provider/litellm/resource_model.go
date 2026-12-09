@@ -251,6 +251,11 @@ func resourceLiteLLMModel() *schema.Resource {
 				DiffSuppressFunc: suppressEquivalentDropParams,
 				Description:      "Additional parameters to pass to litellm_params beyond the standard ones",
 			},
+			"batch_enqueued_token_limit": {
+				Type: schema.TypeInt, Optional: true, Computed: true,
+				ValidateFunc: validation.IntAtLeast(1),
+				Description:  "Shared batch enqueued-token pool for this model deployment.",
+			},
 		},
 	}
 }

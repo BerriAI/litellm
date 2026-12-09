@@ -115,6 +115,10 @@ The following arguments are supported:
 
 * `project_id` - (Optional) ID of the project this key belongs to. Changing this forces a new key to be created.
 
+* `mcp_tool_search_ranking` - (Optional) MCP tool-search ranking method, `keyword` or `embedding`.
+* `mcp_tool_search_embedding_model` - (Optional) Embedding model used for MCP tool-search ranking.
+* `lens_enabled` - (Optional) Set to `"true"` or `"false"` to override Lens collection for the key. Set to `"inherit"` to use the team default. Omit to leave the current setting unchanged.
+
 ## Attribute Reference
 
 In addition to all arguments above, the following attributes are exported:

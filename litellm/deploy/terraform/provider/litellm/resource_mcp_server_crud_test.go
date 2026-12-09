@@ -678,3 +678,71 @@ func TestMCPServerReadProducesStablePlan(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPServerForwardClientMetaRoundTrip(t *testing.T) {
+	var created map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+			t.Errorf("decode create payload: %v", err)
+		}
+		w.Write([]byte(`{"server_id":"srv-1","server_name":"crm","url":"https://mcp.example.com","transport":"http","forward_client_meta":true}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMMCPServer().Schema, map[string]interface{}{
+		"server_name":         "crm",
+		"url":                 "https://mcp.example.com",
+		"transport":           "http",
+		"forward_client_meta": true,
+	})
+	if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if created["forward_client_meta"] != true {
+		t.Fatalf("forward_client_meta not sent, got %v", created)
+	}
+
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{ServerID: "srv-1", ServerName: "crm"}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.Get("forward_client_meta").(bool) {
+		t.Fatal("a proxy that does not return forward_client_meta must not reset it in state")
+	}
+
+	off := false
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{ServerID: "srv-1", ServerName: "crm", ForwardClientMeta: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if d.Get("forward_client_meta").(bool) {
+		t.Fatal("forward_client_meta drift from the proxy was not read back")
+	}
+}
+
+func TestMCPServerOAuthIdentityBindingRoundTrip(t *testing.T) {
+	var request struct {
+		Binding map[string]interface{} `json:"oauth_identity_binding"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Write([]byte(`{"server_id":"example","oauth_identity_binding":{"mode":"enforce","issuer":"https://id.example.com","audiences":["example"],"caller_field":"user_email","principal_claim":"email","require_email_verified":false}}`))
+	}))
+	defer srv.Close()
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMMCPServer().Schema, map[string]interface{}{
+		"server_name": "example",
+		"url":         "https://mcp.example.com",
+		"oauth_identity_binding": []interface{}{map[string]interface{}{
+			"mode": "audit", "issuer": "https://id.example.com", "audiences": []interface{}{"example"}, "require_email_verified": false,
+		}},
+	})
+	if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	if request.Binding["mode"] != "audit" || request.Binding["require_email_verified"] != false {
+		t.Fatalf("identity binding request = %#v", request.Binding)
+	}
+	if got := d.Get("oauth_identity_binding.0.mode"); got != "enforce" {
+		t.Fatalf("identity binding mode in state = %v", got)
+	}
+}

@@ -53,6 +53,9 @@ In addition to all arguments above, the following attributes are exported:
 * `updated_at` - Timestamp when the server was last updated.
 * `updated_by` - User who last updated the server.
 
+* `forward_client_meta` - Whether MCP request metadata from the client is forwarded upstream.
+* `oauth_identity_binding` - OAuth identity binding block, when returned by the proxy. See the [resource](../resources/mcp_server.md) for the block fields.
+
 ## Security Note
 
 For security reasons, `env`, `credentials`, and `static_headers` are not exposed through this data source since they may hold secrets.

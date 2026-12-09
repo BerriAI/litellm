@@ -31,6 +31,7 @@ The following attributes are exported:
 * `agents` - List of agents. Each entry exports:
   * `agent_id` - The unique agent ID.
   * `agent_name` - Name of the agent.
+  * `identity` - Managed identity configuration as JSON, when active. Runtime status is omitted.
   * `tpm_limit` - Tokens per minute limit.
   * `rpm_limit` - Requests per minute limit.
   * `session_tpm_limit` - Per-session tokens per minute limit.

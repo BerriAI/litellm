@@ -195,6 +195,42 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 	update(drifted, config(), []interface{}{})
 }
 
+func TestTeamBatchAllocationsAndMCPRankingRoundTrip(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id":"example",
+		"team_info":{
+			"team_id":"example",
+			"metadata":{"model_batch_enqueued_token_limit":{"example-model":1000}},
+			"object_permission":{"mcp_tool_search_ranking":"embedding","mcp_tool_search_embedding_model":"example-embedding"}
+		}
+	}`)
+	defer srv.Close()
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"team_id": "example", "team_alias": "example",
+		"model_batch_enqueued_token_limit": map[string]interface{}{"example-model": 2000},
+		"mcp_tool_search_ranking":          "embedding", "mcp_tool_search_embedding_model": "example-embedding",
+	})
+	if err := resourceLiteLLMTeamCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	metadata, _ := captured["metadata"].(map[string]interface{})
+	allocations, _ := metadata["model_batch_enqueued_token_limit"].(map[string]interface{})
+	if allocations["example-model"] != float64(2000) {
+		t.Fatalf("batch allocations payload = %#v", metadata)
+	}
+	permission, _ := captured["object_permission"].(map[string]interface{})
+	if permission["mcp_tool_search_ranking"] != "embedding" || permission["mcp_tool_search_embedding_model"] != "example-embedding" {
+		t.Fatalf("MCP tool search payload = %#v", permission)
+	}
+	if got := d.Get("model_batch_enqueued_token_limit").(map[string]interface{})["example-model"]; got != 1000 {
+		t.Fatalf("batch allocation in state = %v", got)
+	}
+	if got := d.Get("mcp_tool_search_embedding_model"); got != "example-embedding" {
+		t.Fatalf("MCP embedding model in state = %v", got)
+	}
+}
+
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {
 	var captured map[string]interface{}
 	srv := newTeamTestServer(t, &captured, `{"team_id":"platform-team","team_info":{"team_id":"platform-team","team_alias":"platform"},"keys":[],"team_memberships":[]}`)

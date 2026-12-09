@@ -794,6 +794,34 @@ func TestResourceLiteLLMModelUpdateSkipsPatchWhenDisplayNameUnchanged(t *testing
 	}
 }
 
+func TestModelBatchTokenLimitRoundTrip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var request map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("decode model request: %v", err)
+			}
+			info, ok := request["model_info"].(map[string]interface{})
+			if !ok || info["batch_enqueued_token_limit"] != float64(1000) {
+				t.Errorf("request model_info = %#v", request["model_info"])
+			}
+		}
+		w.Write([]byte(`{"data":[{"model_name":"example","litellm_params":{"model":"openai/example"},"model_info":{"batch_enqueued_token_limit":2000}}]}`))
+	}))
+	defer srv.Close()
+	res := resourceLiteLLMModel()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"model_name": "example", "custom_llm_provider": "openai", "base_model": "example",
+		"batch_enqueued_token_limit": 1000,
+	})
+	if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Get("batch_enqueued_token_limit"); got != 2000 {
+		t.Fatalf("batch_enqueued_token_limit in state = %v", got)
+	}
+}
+
 func TestResourceLiteLLMModel_ModeValidation(t *testing.T) {
 	validateMode := resourceLiteLLMModel().Schema["mode"].ValidateFunc
 

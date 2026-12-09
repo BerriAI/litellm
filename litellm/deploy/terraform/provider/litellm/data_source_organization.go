@@ -12,12 +12,13 @@ import (
 const endpointOrganizationList = "/organization/list"
 
 type organizationBudget struct {
-	MaxBudget           *float64 `json:"max_budget"`
-	SoftBudget          *float64 `json:"soft_budget"`
-	TPMLimit            *int     `json:"tpm_limit"`
-	RPMLimit            *int     `json:"rpm_limit"`
-	MaxParallelRequests *int     `json:"max_parallel_requests"`
-	BudgetDuration      string   `json:"budget_duration"`
+	ModelMaxBudget      map[string]interface{} `json:"model_max_budget"`
+	MaxBudget           *float64               `json:"max_budget"`
+	SoftBudget          *float64               `json:"soft_budget"`
+	TPMLimit            *int                   `json:"tpm_limit"`
+	RPMLimit            *int                   `json:"rpm_limit"`
+	MaxParallelRequests *int                   `json:"max_parallel_requests"`
+	BudgetDuration      string                 `json:"budget_duration"`
 }
 
 type organizationDetail struct {
