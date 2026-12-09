@@ -997,11 +997,14 @@ class LiteLLM_Proxy_MCP_Handler:
             if budget_reservation is not None
             else 0.0
         )
-        if budget_reservation is not None and reserved_batch_cost > 0:
+        batch_reserved_at: Final = (
             await reserve_additional_budget(
                 budget_reservation=budget_reservation,
                 additional_cost=reserved_batch_cost,
             )
+            if budget_reservation is not None and reserved_batch_cost > 0
+            else None
+        )
         executed_any_tool = False  # rebind-ok: tracks whether any tool call started before finally
         try:
             for tool_call in tool_calls:
@@ -1289,20 +1292,27 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
 
         finally:
-            if reserved_batch_cost > 0:
+            if batch_reserved_at is not None:
                 from litellm.proxy import proxy_server as _proxy_server
 
                 # With collector billing enabled on shared Redis, tool spend events are queued
-                # asynchronously and have not yet incremented shared counters. Keep the hold
+                # asynchronously and have not yet incremented shared counters; keep the hold
                 # attached to the parent reservation so collector settlement reconciles it.
-                if (
-                    not executed_any_tool
-                    or _proxy_server.spend_event_producer is None
-                    or not _proxy_server.spend_counter_store.has_redis
-                ):
+                # Without Redis, keep the local counter increment so later batches cannot reuse
+                # the budget before collector writes land, while dropping the hold from the
+                # parent reservation so parent settlement does not double-refund it.
+                if not executed_any_tool or _proxy_server.spend_event_producer is None:
                     await release_additional_budget(
                         budget_reservation=budget_reservation,
                         additional_cost=reserved_batch_cost,
+                        reserved_at=batch_reserved_at,
+                    )
+                elif not _proxy_server.spend_counter_store.has_redis:
+                    await release_additional_budget(
+                        budget_reservation=budget_reservation,
+                        additional_cost=reserved_batch_cost,
+                        reserved_at=batch_reserved_at,
+                        decrement_counters=False,
                     )
 
         return tool_results

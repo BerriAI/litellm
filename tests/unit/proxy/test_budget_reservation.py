@@ -654,3 +654,78 @@ async def test_release_additional_budget_cancellation_updates_local_hold_before_
     entries = reservation["entries"]
     assert isinstance(entries, list)
     assert entries[0]["reserved_cost"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_reserve_additional_budget_returns_none_when_no_counters():
+    from litellm.proxy.spend_tracking.budget_reservation import reserve_additional_budget
+
+    reservation: dict[str, object] = {
+        "reserved_cost": 0.0,
+        "finalized": False,
+        "entries": [{"counter_key": "spend:key:no-budget", "reserved_cost": 0.0}],
+    }
+    assert await reserve_additional_budget(budget_reservation=reservation, additional_cost=0.2) is None
+    assert reservation["reserved_cost"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_release_additional_budget_decrements_when_reserved_after_window_reset(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from litellm.proxy.spend_tracking.budget_reservation import release_additional_budget
+
+    calls: list[tuple[str, float]] = []
+
+    async def _increment(counter_key: str, increment: float) -> float:
+        calls.append((counter_key, increment))
+        return 0.0
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counter_cache", _increment)
+
+    now = datetime.now(timezone.utc)
+    past_reset = (now - timedelta(seconds=10)).isoformat()
+    reservation: dict[str, object] = {
+        "reserved_cost": 0.4,
+        "finalized": False,
+        "entries": [
+            {"counter_key": "spend:key:after-reset", "reserved_cost": 0.4, "window_reset_at": past_reset},
+        ],
+    }
+
+    await release_additional_budget(
+        budget_reservation=reservation,
+        additional_cost=0.4,
+        reserved_at=now - timedelta(seconds=2),
+    )
+
+    assert calls == [("spend:key:after-reset", -0.4)]
+    assert reservation["reserved_cost"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_release_additional_budget_can_drop_hold_without_decrementing_local_counters(monkeypatch):
+    from litellm.proxy.spend_tracking.budget_reservation import release_additional_budget
+
+    calls: list[tuple[str, float]] = []
+
+    async def _increment(counter_key: str, increment: float) -> float:
+        calls.append((counter_key, increment))
+        return 0.0
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counter_cache", _increment)
+
+    reservation: dict[str, object] = {
+        "reserved_cost": 0.3,
+        "finalized": False,
+        "entries": [{"counter_key": "spend:key:local-collector", "reserved_cost": 0.3}],
+    }
+
+    await release_additional_budget(
+        budget_reservation=reservation,
+        additional_cost=0.3,
+        decrement_counters=False,
+    )
+
+    assert calls == []
+    assert reservation["reserved_cost"] == pytest.approx(0.0)

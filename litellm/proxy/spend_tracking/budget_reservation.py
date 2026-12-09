@@ -290,6 +290,9 @@ async def _apply_additional_reservation_increments(
 async def release_additional_budget(
     budget_reservation: dict[str, object] | None,  # mutable-ok: releases a follow-on batch hold in place
     additional_cost: float,
+    *,
+    reserved_at: datetime | None = None,
+    decrement_counters: bool = True,
 ) -> None:
     """Release a previously reserved follow-on batch hold after the batch completes."""
     if budget_reservation is None or budget_reservation.get("finalized") is True:
@@ -314,8 +317,10 @@ async def release_additional_budget(
         if not isinstance(counter_key, str):
             continue
         reset_at = _coerce_datetime(entry.get("window_reset_at"))
-        if reset_at is not None and reset_at <= now:
-            # The budget period already reset while tools ran; drop the local hold without subtracting from the new period.
+        rolled_over_during_batch = (
+            reset_at is not None and reset_at <= now and (reserved_at is None or reserved_at < reset_at)
+        )
+        if not decrement_counters or rolled_over_during_batch:
             entry["reserved_cost"] = max(
                 _get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost) - additional_cost,
                 0.0,
@@ -366,16 +371,16 @@ async def release_additional_budget(
 async def reserve_additional_budget(
     budget_reservation: dict[str, object] | None,  # mutable-ok: extends the live reservation in place
     additional_cost: float,
-) -> None:
+) -> datetime | None:
     """Extend one live reservation before executing known follow-on work."""
     if budget_reservation is None or budget_reservation.get("finalized") is True:
-        return
+        return None
     if additional_cost <= 0 or not math.isfinite(additional_cost):
-        return
+        return None
 
     raw_entries: Final = budget_reservation.get("entries")
     if not isinstance(raw_entries, list):
-        return
+        return None
     entries: Final[list[dict[str, object]]] = [  # mutable-ok: updates entry reserved_cost in place
         cast(dict[str, object], entry)  # cast-ok: runtime isinstance(entry, dict) narrows list elements
         for entry in cast(list[object], raw_entries)  # cast-ok: runtime isinstance(raw_entries, list)
@@ -388,10 +393,11 @@ async def reserve_additional_budget(
         else tuple(counter for entry in entries if (counter := _counter_from_reservation_entry(entry)) is not None)
     )
     if not counters:
-        return
+        return None
 
     from litellm.proxy.proxy_server import get_current_spend
 
+    reserved_at: Final = datetime.now(timezone.utc)
     reserved_cost: Final = float_of(budget_reservation.get("reserved_cost") or 0.0)
     counter_keys: Final = frozenset(counter.counter_key for counter in counters)
     with _counters_batch_scope(counter_keys):
@@ -431,6 +437,7 @@ async def reserve_additional_budget(
             budget_reservation=budget_reservation,
             counter_keys=counter_keys,
         )
+    return reserved_at
 
 
 _lease_renewals: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio only weak-refs pending tasks
