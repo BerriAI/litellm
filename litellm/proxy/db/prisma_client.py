@@ -15,6 +15,7 @@ import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter
@@ -1304,11 +1305,11 @@ class PrismaManager:
             )
             return
         # Fallback for pinned litellm-proxy-extras releases that do not yet ship the migration file.
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8", delete=True) as tmp_sql:
-            tmp_sql.write(_MEMORY_KEY_SCOPE_SQL)
-            tmp_sql.flush()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sql_path: Final = Path(tmp_dir) / "memory_key_scope.sql"
+            sql_path.write_text(_MEMORY_KEY_SCOPE_SQL, encoding="utf-8")
             run_prisma(
-                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", tmp_sql.name],
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(sql_path)],
                 timeout=prisma_command_timeout(),
                 env=os.environ.copy(),
             )

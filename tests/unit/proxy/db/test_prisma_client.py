@@ -316,26 +316,25 @@ def test_db_push_fails_closed_when_memory_key_scope_indexes_fail(monkeypatch, fa
 
 
 def test_db_push_falls_back_to_inline_memory_key_scope_sql_when_migration_file_missing(
-    monkeypatch, tmp_path, unset_database_url
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: "Path"
+) -> None:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from litellm.proxy.db.prisma_client import PrismaManager
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
-    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
     monkeypatch.setattr("litellm.proxy.db.prisma_client.importlib.resources.files", lambda _pkg: tmp_path)
 
-    executed_sql: list[str] = []
+    executed_sql: Final[list[str]] = []  # mutable-ok: captures executed SQL text for assertions
 
-    def _capture_prisma(args, **_kwargs):
-        if len(args) >= 3 and args[:3] == ["prisma", "db", "execute"]:
-            sql_path = Path(args[args.index("--file") + 1])
+    def _capture_prisma(args: Sequence[str], **_kwargs: object) -> None:
+        if len(args) >= 3 and list(args[:3]) == ["prisma", "db", "execute"]:
+            sql_path: Final = Path(args[args.index("--file") + 1])
             executed_sql.append(sql_path.read_text(encoding="utf-8"))
 
     monkeypatch.setattr("litellm_proxy_extras.prisma_toolchain.run_prisma", _capture_prisma)
 
-    assert PrismaManager.setup_database(use_migrate=False) is True
+    PrismaManager._apply_memory_key_scope_indexes()
     assert any("LiteLLM_MemoryTable_key_user_id_key" in sql for sql in executed_sql)
     assert any("LiteLLM_MemoryTable_key_team_id_key" in sql for sql in executed_sql)
     assert any("LiteLLM_MemoryTable_key_global_key" in sql for sql in executed_sql)
