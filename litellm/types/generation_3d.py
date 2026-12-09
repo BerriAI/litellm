@@ -4,7 +4,7 @@ from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-OutputFormat3D: TypeAlias = Literal["glb", "obj", "usd", "usdz"]
+OutputFormat3D: TypeAlias = Literal["glb", "obj", "usd", "usdz", "stl", "fbx"]
 Detail3D: TypeAlias = Literal["low", "medium", "high"]
 Provider3D: TypeAlias = Literal["volcengine", "byteplus"]
 Status3D: TypeAlias = Literal["queued", "in_progress", "completed", "failed", "cancelled"]

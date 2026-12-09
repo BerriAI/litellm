@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import islice
+from json import dumps
 from tempfile import TemporaryFile
 from threading import BoundedSemaphore, Event
 from time import time
@@ -11,8 +12,9 @@ from typing import BinaryIO, Final, Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.exceptions import APIError, BadRequestError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
@@ -29,6 +31,24 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
+_FLAGS: Final = TypeAdapter(Mapping[str, object])
+_IMAGE_PREFIXES: Final = ("https://", "data:image/")
+_IMAGE_PROBLEM: Final = "Pass the image as an https URL or an image data URL"
+_SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
+_HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
+_HYPER3D_COMMANDS: Final = frozenset(
+    {
+        "material",
+        "mesh_mode",
+        "quality_override",
+        "addons",
+        "use_original_alpha",
+        "bbox_condition",
+        "TAPose",
+        "hd_texture",
+    }
+)
 _MAX_CONCURRENT_DOWNLOADS: Final = 4
 _downloads: Final = BoundedSemaphore(_MAX_CONCURRENT_DOWNLOADS)
 _extractors: Final = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="3d-extract")
@@ -73,6 +93,83 @@ def _status(task: _Task) -> Status3D:
             return "completed"
         case "expired":
             return "failed"
+
+
+def _takes_text_commands(provider: str, model: str) -> bool:
+    row: Final = raw_cost_map_entry(f"{provider}/{model}")
+    if row is None:
+        return model.startswith("hyper3d-")
+    try:
+        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(_TEXT_COMMANDS_FLAG) == 1
+    except ValidationError:
+        return False
+
+
+def _image_content(image: str | None) -> tuple[Mapping[str, object], ...]:
+    if image is None:
+        return ()
+    return ({"type": "image_url", "image_url": {"url": image}},)
+
+
+def _seed3d_payload(
+    model: str,
+    image: str | None,
+    prompt: str | None,
+    output_format: OutputFormat3D,
+    detail: Detail3D,
+    options: Mapping[str, object],
+) -> Mapping[str, object] | str:
+    if not image:
+        return "Seed3D requires an image URL or an image data URL"
+    if not image.startswith(_IMAGE_PREFIXES):
+        return _IMAGE_PROBLEM
+    if prompt is not None:
+        return "Seed3D does not accept a text prompt"
+    if output_format not in _SEED3D_FORMATS:
+        return "Seed3D supports output_format glb, obj, usd, or usdz"
+    if options.keys() & {"model", "content", "file_format", "subdivision_level"}:
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
+    return {
+        **options,
+        "model": model,
+        "content": _image_content(image),
+        "file_format": output_format,
+        "subdivision_level": detail,
+    }
+
+
+def _hyper3d_payload(
+    model: str,
+    image: str | None,
+    prompt: str | None,
+    output_format: OutputFormat3D,
+    detail: Detail3D,
+    options: Mapping[str, object],
+) -> Mapping[str, object] | str:
+    if not image and not prompt:
+        return "Hyper3D requires an image, a text prompt, or both"
+    if image and not image.startswith(_IMAGE_PREFIXES):
+        return _IMAGE_PROBLEM
+    if prompt and "--" in prompt:
+        return "Pass Hyper3D parameters as provider options instead of -- commands in the prompt"
+    if output_format not in _HYPER3D_FORMATS:
+        return "Hyper3D supports output_format glb, obj, stl, fbx, or usdz"
+    if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
+        return "Use the unified 3D fields instead of overriding Ark's generation fields"
+    rendered: Final = {
+        name: value if isinstance(value, str) else dumps(value, separators=(",", ":"))
+        for name, value in options.items()
+        if name in _HYPER3D_COMMANDS
+    }
+    if any("--" in value for value in rendered.values()):
+        return "Hyper3D provider options cannot contain -- commands"
+    commands: Final = {"fileformat": output_format, "subdivisionlevel": detail, **rendered}
+    text: Final = " ".join((*((prompt,) if prompt else ()), *(f"--{name} {value}" for name, value in commands.items())))
+    return {
+        **{name: value for name, value in options.items() if name not in _HYPER3D_COMMANDS},
+        "model": model,
+        "content": ({"type": "text", "text": text}, *_image_content(image or None)),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,19 +231,11 @@ class Ark3DConfig:
         detail: Detail3D,
         provider_options: Mapping[str, object],
     ) -> Mapping[str, object]:
-        if not image or not image.startswith(("https://", "data:image/")):
-            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
-        if prompt is not None:
-            raise self.bad_request(model, "Seed3D does not accept a text prompt")
-        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
-            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
-        return {
-            **provider_options,
-            "model": model,
-            "content": [{"type": "image_url", "image_url": {"url": image}}],
-            "file_format": output_format,
-            "subdivision_level": detail,
-        }
+        build: Final = _hyper3d_payload if _takes_text_commands(self.provider, model) else _seed3d_payload
+        built: Final = build(model, image, prompt, output_format, detail, provider_options)
+        if isinstance(built, str):
+            raise self.bad_request(model, built)
+        return built
 
     async def create(
         self,

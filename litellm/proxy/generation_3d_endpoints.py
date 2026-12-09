@@ -83,6 +83,8 @@ _MEDIA_TYPES: Final = MappingProxyType(
         "obj": "model/obj",
         "usd": "application/octet-stream",
         "usdz": "model/vnd.usdz+zip",
+        "stl": "model/stl",
+        "fbx": "application/octet-stream",
     }
 )
 _downloading_owners: Final[set[str]] = set()  # mutable-ok: keys with a download in flight, shared by requests
@@ -112,7 +114,7 @@ class Create3DRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str = Field(min_length=1)
-    image: str
+    image: str | None = None
     prompt: str | None = None
     output_format: OutputFormat3D = "glb"
     detail: Detail3D = "medium"
@@ -421,7 +423,7 @@ async def _process(
 
 @router.post("", response_model=Generation3D)
 async def create_generation(body: Create3DRequest, request: Request, response: Response, auth: ProxyKey) -> object:
-    """Submit an image-to-3D generation."""
+    """Submit an image-to-3D or text-to-3D generation."""
     return await _process(request, response, auth, "acreate_3d_generation", body.model_dump())
 
 
