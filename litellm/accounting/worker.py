@@ -13,7 +13,7 @@ from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
-from litellm.proxy.db.deferred_contracts import deferred_contracts, is_conflict_key_mismatch
+from litellm.proxy.db.deferred_contracts import deferred_contracts
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -59,8 +59,7 @@ async def flush_accounting_deliveries(
                 transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
             )
         except Exception as apply_error:
-            if is_conflict_key_mismatch(apply_error):
-                _ = await deferred_contracts.refresh(prisma_client)
+            await deferred_contracts.refresh_after_key_mismatch(apply_error, prisma_client)
             raise
 
     database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction

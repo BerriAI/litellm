@@ -126,6 +126,10 @@ class DeferredContracts:
             verbose_proxy_logger.warning("Could not read pending contract steps: %s", refresh_err)
         return self._pending
 
+    async def refresh_after_key_mismatch(self, error: Exception, prisma_client: PrismaClient) -> None:
+        if is_conflict_key_mismatch(error):
+            _ = await self.refresh(prisma_client)
+
     async def tick(self, prisma_client: PrismaClient) -> None:
         """Refresh, apply whatever is now safe, and refresh again if anything was applied.
 
