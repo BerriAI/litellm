@@ -598,15 +598,19 @@ async def _serve_behind_end_of_stream_guardrail(
         if rejection is not None:
             raise rejection
 
-    served_types: Final[list[str]] = []
-    try:
-        async for event in proxy_logging.async_post_call_streaming_iterator_hook(guarded_stream(), user, data):
-            served_types.append(event.type)
-    except Exception as error:
-        if error is rejection:
-            await proxy_logging.post_call_failure_hook(data, error, user, route="aresponses")
-        return tuple(served_types), error
-    return tuple(served_types), None
+    async def event_types_then_error():
+        try:
+            async for event in proxy_logging.async_post_call_streaming_iterator_hook(guarded_stream(), user, data):
+                yield event.type
+        except Exception as error:
+            yield error
+
+    outcomes: Final = tuple([outcome async for outcome in event_types_then_error()])
+    served_types: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, str))
+    error: Final = next((outcome for outcome in outcomes if isinstance(outcome, Exception)), None)
+    if error is not None and error is rejection:
+        await proxy_logging.post_call_failure_hook(data, error, user, route="aresponses")
+    return served_types, error
 
 
 @pytest.mark.asyncio
