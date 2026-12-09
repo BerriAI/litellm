@@ -49,7 +49,14 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
+from litellm.litellm_core_utils.batch_utils import (
+    ChargeOnceJob,
+    charged_poll_cost,
+    job_charged_once_marker_key,
+    job_to_charge_once,
+)
 from litellm.litellm_core_utils.core_helpers import (
+    finite_cost,
     float_of,
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
@@ -473,6 +480,33 @@ async def _committed_spend_now(counter_keys: EntitySpendCounterKeys, timeout: fl
     except Exception as e:  # noqa: BLE001  # a gauge read never fails the request; the gauges keep the stored spend
         verbose_logger.debug("[Non-Blocking] Prometheus: committed spend read failed: %s", e)
         return CommittedBudgetSpend()
+
+
+_JOB_SPEND_COUNTED_ONCE_KEY: Final = "prometheus_spend"
+_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS: Final = 7 * 24 * 60 * 60
+
+
+async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
+    """Whether no earlier poll of this job, on any worker sharing the proxy's cache, counted its cost."""
+    try:
+        from litellm.proxy.proxy_server import proxy_logging_obj
+    except ImportError:
+        return True
+    polls: Final = await proxy_logging_obj.internal_usage_cache.dual_cache.async_increment_cache(
+        key=job_charged_once_marker_key(spend_key=_JOB_SPEND_COUNTED_ONCE_KEY, job=job),
+        value=1,
+        ttl=_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS,
+        refresh_ttl=True,
+    )
+    return polls == 1
+
+
+async def _cost_counted_once_per_job(kwargs: Mapping[str, object], response_obj: object, response_cost: float) -> float:
+    """A finished batch or video reports its whole cost on every poll, so the spend metrics count it on one poll."""
+    job: Final = job_to_charge_once(kwargs, response_obj, finite_cost(charged_poll_cost(kwargs)) or 0.0)
+    if job is None or await _is_first_poll_counted(job):
+        return response_cost
+    return job.repeat_poll_cost
 
 
 OwnCharge: TypeAlias = Literal["unknown", "pending", "counted"]
@@ -1955,7 +1989,9 @@ class PrometheusLogger(CustomLogger):
         user_api_key_org_alias: Final = standard_logging_payload["metadata"].get("user_api_key_org_alias")
         output_tokens: Final = standard_logging_payload["completion_tokens"]
         tokens_used: Final = standard_logging_payload["total_tokens"]
-        response_cost: Final = standard_logging_payload["response_cost"]
+        response_cost: Final = await _cost_counted_once_per_job(
+            kwargs, response_obj, standard_logging_payload["response_cost"]
+        )
         combined_metadata: Final = _get_combined_custom_metadata_from_standard_logging_payload(
             standard_logging_payload=standard_logging_payload
         )
