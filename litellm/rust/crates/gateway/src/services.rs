@@ -6,7 +6,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_callbacks_prometheus::services::{Service, ServiceCall, ServiceOutcome, Services};
+use litellm_call_scope::spawn_detached_on;
+
+use litellm_callbacks_prometheus::StoreError;
+use litellm_callbacks_prometheus::services::{
+    BreakerFailure, Service, ServiceCall, ServiceOutcome, Services,
+};
 use litellm_circuit_breaker::{State, Transition};
 use litellm_config::{Config, Value};
 use litellm_db::{Observer, Outcome, QueryEvent};
@@ -15,6 +20,8 @@ use litellm_inference::outbound::ExchangeObserver;
 use litellm_redis_client::{
     CallEvent, FailureKind, Operation, Outcome as RedisOutcome, RedisEvents,
 };
+use litellm_redis_connect::RedisBreakers;
+use tokio::runtime::Handle;
 
 use crate::host::RustRows;
 
@@ -62,8 +69,13 @@ fn pre_call(services: &Services, took: Duration) {
 }
 
 fn record(services: &Services, call: &ServiceCall) {
-    if let Err(error) = services.record(call) {
-        tracing::warn!(service = ?call.service, %error, "recording a service call failed");
+    let service: &'static str = call.service.into();
+    recorded(services.record(call), service);
+}
+
+fn recorded(result: Result<(), StoreError>, what: &str) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "recording {what} failed");
     }
 }
 
@@ -141,10 +153,42 @@ impl Observer for DatabaseEvents {
     }
 }
 
-/// The Redis clients' calls, handed to `logged` and recorded when `services` is set.
+/// The Redis clients' calls and their breakers' transitions, handed to `logged` and recorded when
+/// `services` is set, with the breaker state gauge read from `breakers`. A
+/// transition is recorded on `runtime`, since its observer runs under the breaker's lock and a
+/// metrics write can grow the multiprocess file.
 pub(crate) struct RedisCalls {
     pub(crate) logged: Arc<dyn RedisEvents>,
     pub(crate) services: Option<Arc<Services>>,
+    pub(crate) breakers: Arc<RedisBreakers>,
+    pub(crate) runtime: Handle,
+}
+
+impl RedisCalls {
+    /// Sets the breaker state gauge from every breaker in `breakers`, as Python's logger does when
+    /// it starts and on every breaker hook.
+    pub(crate) fn record_breaker_phases(&self) {
+        if let Some(services) = &self.services {
+            record_breaker_phases(services, &self.breakers);
+        }
+    }
+}
+
+fn record_breaker_phases(services: &Services, breakers: &RedisBreakers) {
+    recorded(
+        services.record_breaker_phases(&breakers.phases()),
+        "the redis circuit breaker states",
+    );
+}
+
+/// The failure Python's breaker hook counts for a failed call. Only a Redis that did not answer
+/// counts.
+fn breaker_failure(kind: FailureKind) -> Option<BreakerFailure> {
+    match kind {
+        FailureKind::Timeout => Some(BreakerFailure::Timeout),
+        FailureKind::Transport => Some(BreakerFailure::Connectivity),
+        FailureKind::Server | FailureKind::Decode | FailureKind::BreakerOpen => None,
+    }
 }
 
 /// The redis-py exception class `RedisCache` would have caught, so `error_class` keeps its
@@ -191,10 +235,30 @@ impl RedisEvents for RedisCalls {
                 outcome,
             },
         );
+        if let RedisOutcome::Failed(kind) = event.outcome
+            && let Some(failure) = breaker_failure(kind)
+        {
+            recorded(
+                services.record_breaker_failure(failure),
+                "a redis circuit breaker failure",
+            );
+        }
     }
 
     fn breaker(&self, transition: &Transition<State>) {
         self.logged.breaker(transition);
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let breakers = self.breakers.clone();
+        let to = transition.to.phase();
+        spawn_detached_on(&self.runtime, async move {
+            record_breaker_phases(&services, &breakers);
+            recorded(
+                services.record_breaker_transition(to),
+                "a redis circuit breaker transition",
+            );
+        });
     }
 }
 
@@ -208,6 +272,8 @@ mod tests {
         families::default_store,
     };
     use litellm_db::Call;
+    use litellm_redis_client::commands;
+    use litellm_redis_testing::{RedisServer, eventually};
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -255,6 +321,148 @@ mod tests {
         }
     }
 
+    fn breaker_series(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.starts_with("litellm_redis_circuit_breaker_"))
+            .collect()
+    }
+
+    fn redis_calls(store: &Arc<litellm_callbacks_prometheus::Store>) -> RedisCalls {
+        RedisCalls {
+            logged: Arc::new(Silent),
+            services: Some(services(store)),
+            breakers: Arc::default(),
+            runtime: Handle::current(),
+        }
+    }
+
+    #[rstest]
+    #[case::timeout(FailureKind::Timeout, "timeout")]
+    #[case::transport(FailureKind::Transport, "connectivity")]
+    #[tokio::test]
+    async fn a_redis_that_did_not_answer_counts_a_breaker_failure(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] kind: FailureKind,
+        #[case] failure_class: &str,
+    ) {
+        redis_calls(&store).call(&redis_call(
+            Operation::Command("GET"),
+            RedisOutcome::Failed(kind),
+        ));
+        assert_eq!(
+            breaker_series(&scrape(&store)),
+            vec![format!(
+                "litellm_redis_circuit_breaker_failures_total{{failure_class=\"{failure_class}\"}} 1.0"
+            )]
+        );
+    }
+
+    #[rstest]
+    #[case::server(FailureKind::Server)]
+    #[case::decode(FailureKind::Decode)]
+    #[case::breaker_open(FailureKind::BreakerOpen)]
+    #[tokio::test]
+    async fn a_redis_that_answered_or_was_never_called_counts_no_breaker_failure(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] kind: FailureKind,
+    ) {
+        redis_calls(&store).call(&redis_call(
+            Operation::Command("GET"),
+            RedisOutcome::Failed(kind),
+        ));
+        assert_eq!(breaker_series(&scrape(&store)), Vec::<&str>::new());
+    }
+
+    async fn connected(
+        store: &Arc<litellm_callbacks_prometheus::Store>,
+        yaml: &str,
+    ) -> crate::redis::RedisClients {
+        let config = Config::from_yaml(yaml).unwrap_or_else(|error| panic!("{error}"));
+        let environment = Arc::new(|name: &str| match name {
+            "REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD" => Some("1".to_owned()),
+            "REDIS_CIRCUIT_BREAKER_TIMEOUT_MIN_DURATION" => Some("0".to_owned()),
+            _ => None,
+        });
+        let resources =
+            crate::Resources::over(&config, environment).unwrap_or_else(|error| panic!("{error}"));
+        crate::redis::connect(&config, &resources, Some(services(store)))
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn gauge(closed: u8, open: u8, half_open: u8) -> [String; 3] {
+        [
+            format!("litellm_redis_circuit_breaker_state{{state=\"closed\"}} {closed}.0"),
+            format!("litellm_redis_circuit_breaker_state{{state=\"open\"}} {open}.0"),
+            format!("litellm_redis_circuit_breaker_state{{state=\"half_open\"}} {half_open}.0"),
+        ]
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn every_breaker_state_is_reported_at_boot_without_a_redis(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+    ) {
+        connected(&store, "litellm_settings: {}\n").await;
+        assert_eq!(breaker_series(&scrape(&store)), gauge(0, 0, 0));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outage {
+        Frozen,
+        Stopped,
+    }
+
+    #[rstest]
+    #[case::timeout(Outage::Frozen, "timeout")]
+    #[case::transport(Outage::Stopped, "connectivity")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redis_outage_opens_the_breaker_and_is_recorded(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] outage: Outage,
+        #[case] failure_class: &str,
+    ) {
+        let server = RedisServer::start()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let clients = connected(
+            &store,
+            &format!(
+                "general_settings:\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n    socket_timeout: 0.5\n",
+                server.port()
+            ),
+        )
+        .await;
+        assert_eq!(breaker_series(&scrape(&store)), gauge(1, 0, 0));
+        let client = clients
+            .coordination
+            .unwrap_or_else(|| panic!("no coordination client"));
+
+        match outage {
+            Outage::Frozen => server.freeze().await,
+            Outage::Stopped => server.stop().await,
+        }
+        .unwrap_or_else(|error| panic!("{error}"));
+        let failed = client.send(commands::get::<String>("key")).await;
+
+        assert!(failed.is_err());
+        let [closed, open, half_open] = gauge(0, 1, 0);
+        let expected = vec![
+            closed,
+            open,
+            half_open,
+            "litellm_redis_circuit_breaker_transitions_total{state=\"open\"} 1.0".to_owned(),
+            format!(
+                "litellm_redis_circuit_breaker_failures_total{{failure_class=\"{failure_class}\"}} 1.0"
+            ),
+        ];
+        eventually(async || {
+            let text = scrape(&store);
+            (breaker_series(&text) == expected).then_some(())
+        })
+        .await;
+    }
+
     #[rstest]
     #[case::alone("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
     #[case::one_string("litellm_settings:\n  service_callback: prometheus_system\n", true)]
@@ -275,15 +483,13 @@ mod tests {
     #[case::transport(FailureKind::Transport, "ConnectionError")]
     #[case::server(FailureKind::Server, "ResponseError")]
     #[case::decode(FailureKind::Decode, "InvalidResponse")]
-    fn a_failed_redis_call_is_counted_under_the_redis_py_class(
+    #[tokio::test]
+    async fn a_failed_redis_call_is_counted_under_the_redis_py_class(
         store: Arc<litellm_callbacks_prometheus::Store>,
         #[case] kind: FailureKind,
         #[case] class: &str,
     ) {
-        let calls = RedisCalls {
-            logged: Arc::new(Silent),
-            services: Some(services(&store)),
-        };
+        let calls = redis_calls(&store);
         calls.call(&redis_call(
             Operation::Command("GET"),
             RedisOutcome::Failed(kind),
@@ -296,13 +502,11 @@ mod tests {
     }
 
     #[rstest]
-    fn a_call_the_open_breaker_refused_is_not_recorded(
+    #[tokio::test]
+    async fn a_call_the_open_breaker_refused_is_not_recorded(
         store: Arc<litellm_callbacks_prometheus::Store>,
     ) {
-        let calls = RedisCalls {
-            logged: Arc::new(Silent),
-            services: Some(services(&store)),
-        };
+        let calls = redis_calls(&store);
         calls.call(&redis_call(
             Operation::Command("GET"),
             RedisOutcome::Failed(FailureKind::BreakerOpen),
@@ -313,15 +517,13 @@ mod tests {
     #[rstest]
     #[case::script(Operation::Script, "eval")]
     #[case::pipeline(Operation::Pipeline { ops: 2 }, "pipeline")]
-    fn a_failed_script_or_pipeline_is_named_as_python_names_it(
+    #[tokio::test]
+    async fn a_failed_script_or_pipeline_is_named_as_python_names_it(
         store: Arc<litellm_callbacks_prometheus::Store>,
         #[case] operation: Operation,
         #[case] function_name: &str,
     ) {
-        let calls = RedisCalls {
-            logged: Arc::new(Silent),
-            services: Some(services(&store)),
-        };
+        let calls = redis_calls(&store);
         calls.call(&redis_call(
             operation,
             RedisOutcome::Failed(FailureKind::Server),
@@ -332,13 +534,11 @@ mod tests {
     }
 
     #[rstest]
-    fn a_successful_redis_call_observes_its_latency(
+    #[tokio::test]
+    async fn a_successful_redis_call_observes_its_latency(
         store: Arc<litellm_callbacks_prometheus::Store>,
     ) {
-        let calls = RedisCalls {
-            logged: Arc::new(Silent),
-            services: Some(services(&store)),
-        };
+        let calls = redis_calls(&store);
         calls.call(&redis_call(
             Operation::Command("SET"),
             RedisOutcome::Succeeded,
