@@ -131377,5 +131377,29 @@
         "supports_vision": true,
         "supports_web_search": true,
         "web_search_billing_unit": "per_query"
+    },
+    "thalient/wes-max": {
+        "input_cost_per_token": 4.39453125e-09,
+        "litellm_provider": "thalient",
+        "max_input_tokens": 384000,
+        "max_output_tokens": 256,
+        "max_tokens": 256,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://wes.thalientlabs.ai/docs",
+        "supports_response_schema": true,
+        "supports_system_messages": true
+    },
+    "thalient/wes-nano": {
+        "input_cost_per_token": 2.44140625e-10,
+        "litellm_provider": "thalient",
+        "max_input_tokens": 4096,
+        "max_output_tokens": 256,
+        "max_tokens": 256,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://wes.thalientlabs.ai/docs",
+        "supports_response_schema": true,
+        "supports_system_messages": true
     }
 }

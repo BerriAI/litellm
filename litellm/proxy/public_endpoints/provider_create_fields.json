@@ -2623,7 +2623,10 @@
         "tooltip": "jwt_bearer_obo: on-behalf-of with the JWT bearer grant (Microsoft Entra). rfc8693: standard OAuth 2.0 token exchange.",
         "required": false,
         "field_type": "select",
-        "options": ["jwt_bearer_obo", "rfc8693"],
+        "options": [
+          "jwt_bearer_obo",
+          "rfc8693"
+        ],
         "default_value": "jwt_bearer_obo"
       },
       {
@@ -4834,5 +4837,33 @@
       }
     ],
     "default_model_placeholder": "vispark/vision-medium"
+  },
+  {
+    "provider": "Thalient",
+    "provider_display_name": "Thalient Labs",
+    "litellm_provider": "thalient",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.thalientlabs.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": "wes_live_...",
+        "tooltip": "Get an API key with $2.00 free starter credits at https://wes.thalientlabs.ai",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "thalient/wes-max"
   }
 ]

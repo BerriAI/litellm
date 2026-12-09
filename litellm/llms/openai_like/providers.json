@@ -416,5 +416,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "thalient": {
+    "base_url": "https://api.thalientlabs.ai/v1",
+    "api_key_env": "THALIENT_API_KEY",
+    "api_base_env": "THALIENT_API_BASE",
+    "base_class": "openai_gpt",
+    "special_handling": {
+      "restrict_env_key_to_trusted_base": true
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }

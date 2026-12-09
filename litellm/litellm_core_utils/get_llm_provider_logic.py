@@ -461,8 +461,15 @@ def _get_llm_provider(
                         custom_llm_provider = "gigachat"
                         dynamic_api_key = get_secret_str("GIGACHAT_API_KEY")
                     elif (json_provider := JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
+                        from litellm.llms.openai_like.dynamic_config import _allows_env_api_key
+
                         custom_llm_provider = json_provider.slug
-                        dynamic_api_key = api_key if api_key is not None else json_provider.api_key_from(get_secret_str)
+                        env_key: Final = (
+                            json_provider.api_key_from(get_secret_str)
+                            if _allows_env_api_key(api_base, json_provider, model)
+                            else None
+                        )
+                        dynamic_api_key = api_key if api_key is not None else env_key
 
                     if api_base is not None and not isinstance(api_base, str):
                         raise Exception(f"api base needs to be a string. api_base={api_base}")

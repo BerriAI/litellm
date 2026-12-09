@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
+from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -35,6 +36,41 @@ _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+
+
+def _https_origin(url: str) -> tuple[str, int] | None:
+    """Return normalized (hostname, port) for a clean HTTPS URL without userinfo."""
+    parsed: Final = urlparse(url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port: Final = parsed.port or 443
+    except ValueError:
+        return None
+    return (parsed.hostname.lower(), port)
+
+
+def _allows_env_api_key(
+    resolved_base: str | None,
+    provider: SimpleProviderConfig,
+    model: str | None,
+) -> bool:
+    """Only fall back to the server env API key for trusted HTTPS origins when opted in."""
+    if not provider.special_handling.get("restrict_env_key_to_trusted_base"):
+        return True
+    if not resolved_base:
+        return False
+    candidate_origin: Final = _https_origin(resolved_base)
+    if candidate_origin is None:
+        return False
+    trusted_urls: list[str] = [provider.default_base_url(model)]
+    if provider.api_base_env:
+        admin_base: Final = get_secret_str(provider.api_base_env)
+        if admin_base:
+            trusted_urls.append(admin_base)
+    return any(_https_origin(url) == candidate_origin for url in trusted_urls)
 
 
 def web_search_requests_from_tool_usage(payload: object) -> int | None:
@@ -294,7 +330,12 @@ def create_config_class(provider: SimpleProviderConfig):
                 or (get_secret_str(provider.api_base_env) if provider.api_base_env else None)
                 or provider.default_base_url(model)
             )
-            resolved_key: Final = api_key or provider.api_key_from(get_secret_str)
+            env_key: Final = (
+                provider.api_key_from(get_secret_str)
+                if _allows_env_api_key(resolved_base, provider, model)
+                else None
+            )
+            resolved_key: Final = api_key or env_key
             return resolved_base, resolved_key
 
         def get_complete_url(
@@ -477,7 +518,17 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             litellm_params: GenericLiteLLMParams | None,
         ) -> dict[str, object]:
             litellm_params = litellm_params or GenericLiteLLMParams()
-            api_key: Final = litellm_params.api_key or provider.api_key_from(get_secret_str)
+            resolved_base: Final = (
+                litellm_params.api_base
+                or (get_secret_str(provider.api_base_env) if provider.api_base_env else None)
+                or provider.default_base_url(model)
+            )
+            env_key: Final = (
+                provider.api_key_from(get_secret_str)
+                if _allows_env_api_key(resolved_base, provider, model)
+                else None
+            )
+            api_key: Final = litellm_params.api_key or env_key
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             return headers
