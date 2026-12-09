@@ -190,6 +190,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 
 
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
     {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
@@ -3038,9 +3039,8 @@ class LiteLLMProxyRequestSetup:
     ) -> None:
         from litellm.proxy.auth.auth_checks import get_tag_objects_batch
 
-        user_agent: Final = safe_get_request_headers(request=request).get("user-agent")
         candidates: Final = ai_tool_budget_tags(
-            user_agent if isinstance(user_agent, str) else None, user_api_key_dict.team_id, user_api_key_dict.user_id
+            request.headers.get("user-agent"), user_api_key_dict.team_id, user_api_key_dict.user_id
         )
         if not candidates or prisma_client is None:
             return
@@ -3680,10 +3680,9 @@ async def add_litellm_data_to_request(
     )
     _strip_system_tags(trusted_metadata)
     ai_tool_tags: Final[object] = getattr(request.state, "litellm_ai_tool_budget_tags", ())
-    if isinstance(ai_tool_tags, tuple) and ai_tool_tags:
+    if ai_tool_tags:
         LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
-            trusted_metadata,
-            tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(list(ai_tool_tags)) if isinstance(tag, str)),
+            trusted_metadata, _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags)
         )
 
     data.update(
