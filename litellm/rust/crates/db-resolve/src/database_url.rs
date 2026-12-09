@@ -92,8 +92,22 @@ impl DatabaseUrl {
                 (resource, Some(fragment))
             });
         let (head, raw_query) = resource.split_once('?').unwrap_or((resource, ""));
+        Self::from_parts(source, head, raw_query, fragment, &normalized)
+    }
+
+    pub fn from_split(head: &str, query: &str, fragment: &str) -> Self {
+        Self::from_parts(crate::WRITER_URL, head, query, Some(fragment), head)
+    }
+
+    fn from_parts(
+        source: &'static str,
+        head: &str,
+        raw_query: &str,
+        fragment: Option<&str>,
+        authority_text: &str,
+    ) -> Self {
         let query = Query::parse(raw_query);
-        let (with_host, hostless) = with_a_host(&normalized);
+        let (with_host, hostless) = with_a_host(authority_text);
         let parsed = Url::parse(&with_host).map_err(|_| Error::Url { setting: source });
         let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
         Self {
