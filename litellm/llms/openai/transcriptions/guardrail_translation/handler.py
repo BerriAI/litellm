@@ -170,7 +170,34 @@ def _channel_texts(channel: Mapping[str, object]) -> tuple[str, ...]:
     return (*((text,) if isinstance(text, str) else ()), *((" ".join(word_texts),) if word_texts else ()))
 
 
+# A channel the guardrail changed keeps only what was screened and timing metadata: per-character
+# text (timestamps_granularity=character), entities and additional formats would still spell out
+# what was masked.
+_SCREENED_CHANNEL_KEYS: Final = frozenset(
+    {"channel_index", "language_code", "language_probability", "text", "words", "transcription_id"}
+)
+_SCREENED_WORD_KEYS: Final = frozenset({"text", "start", "end", "type", "speaker_id", "logprob"})
+
+
+def _screened_fields(entry: Mapping[str, object], keys: frozenset[str]) -> Mapping[str, object]:
+    return {key: value for key, value in entry.items() if key in keys}
+
+
 def _guardrailed_channel(channel: Mapping[str, object], guardrailed: Iterator[str]) -> Mapping[str, object]:
+    screened: Final = _screened_channel(channel, guardrailed)
+    if screened == channel:
+        return channel
+    return {
+        **_screened_fields(screened, _SCREENED_CHANNEL_KEYS),
+        **(
+            {"words": [_screened_fields(word, _SCREENED_WORD_KEYS) for word in _entries(screened.get("words"))]}
+            if "words" in screened
+            else {}
+        ),
+    }
+
+
+def _screened_channel(channel: Mapping[str, object], guardrailed: Iterator[str]) -> Mapping[str, object]:
     text: Final = channel.get("text")
     screened: Final = {**channel, "text": next(guardrailed, text)} if isinstance(text, str) else {**channel}
     word_texts: Final = _channel_word_texts(channel)

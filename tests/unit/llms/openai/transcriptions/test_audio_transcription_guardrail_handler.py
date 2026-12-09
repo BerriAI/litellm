@@ -645,3 +645,46 @@ class TestMultichannelTranscripts:
         assert callee["words"][-1]["start"] == 0.6
         assert caller == _multichannel_response()["transcripts"][0]
         assert result.text == ""
+
+    @pytest.mark.asyncio
+    async def test_a_masked_channel_drops_the_text_fields_the_guardrail_did_not_screen(self):
+        """timestamps_granularity=character, entity detection and additional formats all repeat the
+        channel text: on a channel the guardrail changed they would spell out what was masked."""
+        response = TranscriptionResponse(text="")
+        email_word = {
+            "text": "john@example.com",
+            "type": "word",
+            "start": 0.6,
+            "end": 1.4,
+            "characters": [{"text": "j", "start": 0.6, "end": 0.65}],
+        }
+        unscreened = {
+            "entities": [{"text": "john@example.com", "entity_type": "email"}],
+            "additional_formats": [{"requested_format": "txt", "content": "Reach me at john@example.com"}],
+        }
+        response["transcripts"] = [
+            {
+                "channel_index": 0,
+                "text": "Hello,",
+                "words": [{"text": "Hello,", "type": "word", "start": 0.1}],
+                **unscreened,
+            },
+            {
+                "channel_index": 1,
+                "language_code": "eng",
+                "text": "john@example.com",
+                "words": [email_word],
+                **unscreened,
+            },
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(response, _EmailGuardrail(block=False))
+
+        caller, callee = result["transcripts"]
+        assert callee == {
+            "channel_index": 1,
+            "language_code": "eng",
+            "text": "[EMAIL_REDACTED]",
+            "words": [{"text": "[EMAIL_REDACTED]", "type": "word", "start": 0.6, "end": 1.4}],
+        }
+        assert caller["entities"] == unscreened["entities"], "a channel the guardrail left as is keeps its fields"
