@@ -4955,11 +4955,13 @@ def _is_unregistered_row(row: Mapping[str, object]) -> bool:
     return isinstance(row, dict) and not isinstance(row, AliasedCostEntry)
 
 
-def unmapped_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
+def runtime_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
     row: Final = rows.get(key)
-    if row is None or _is_unregistered_row(row) or GetModelCostMap.loaded_model_cost_map_key(key) is not None:
-        return None
-    return row
+    return None if row is None or _is_unregistered_row(row) else row
+
+
+def lists_any(keys: Iterable[str]) -> bool:
+    return any(GetModelCostMap.loaded_model_cost_map_key(key) is not None for key in keys)
 
 
 def live_model_cost_rows() -> Mapping[str, Mapping[str, object]]:

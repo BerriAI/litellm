@@ -1732,6 +1732,7 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
     _register_prices("ollama_chat/partly-registered-probe", "ollama_chat", {"max_input_tokens": 1000})
     _register_prices("ollama/both-routes-router-probe", "ollama")
     _register_prices("ollama_chat/both-routes-router-probe", "ollama_chat")
+    _register_prices("ollama/other-route-probe", "ollama_chat")
     declared_sibling: Final = {
         "model_name": "declared-sibling",
         "litellm_params": {"model": "ollama/sibling-probe", "api_base": _CALL_API_BASE},
@@ -1745,6 +1746,7 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
             _ollama_deployment("ollama/sibling-probe"),
             _ollama_deployment("ollama/both-routes-router-probe"),
             _ollama_deployment("ollama_chat/both-routes-router-probe"),
+            _ollama_deployment("ollama/other-route-probe"),
         ]
     )
 
@@ -1770,7 +1772,9 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
         "ollama/both-routes-router-probe": (40960, 40960, True),
         "ollama_chat/both-routes-router-probe": (40960, 40960, True),
     }
-    assert b'{"name":"fully-registered-probe"}' not in [request.content for request, _ in show.calls]
+    shown: Final = [request.content for request, _ in show.calls]
+    assert b'{"name":"fully-registered-probe"}' not in shown
+    assert b'{"name":"other-route-probe"}' not in shown
 
 @pytest.mark.respx(assert_all_called=False)
 def test_a_registered_model_is_billed_at_its_registered_price_while_a_cost_map_reload_is_in_progress(
