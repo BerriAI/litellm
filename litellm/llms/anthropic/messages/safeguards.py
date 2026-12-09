@@ -3,6 +3,7 @@ import json
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import reduce
 from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
@@ -428,23 +429,27 @@ def _lines_within_budget(
     newest_turn: Sequence[_TranscriptLine],
     budget: int,
 ) -> Sequence[str]:
-    """Keep the opening message's newest lines within half the budget, then the user's own later messages
-    within half of what is left, short of the room the newest turn needs, then the newest other lines that fit,
-    with a marker wherever lines were dropped. Claude Code puts the user's request after its reminders, so the
-    opening message is cut from its start. The user's messages outlive the agent's older turns because they
-    carry what the user approved, and the newest turn is what led to the call under review."""
+    """Keep the opening message's newest lines within half the budget. Of what is left, the newest turn may
+    claim up to three quarters, and the user's own later messages get half or whatever the newest turn leaves,
+    newest first, skipping any that do not fit. The newest other lines fill the rest, with a marker wherever
+    lines were dropped. Claude Code puts the user's request after its reminders, so the opening message is cut
+    from its start. The newest turn led to the call under review and the user's messages carry what the user
+    approved, so both outlive the agent's older turns."""
     if _rendered_size(opening) + _rendered_size(later) <= budget:
         return tuple(line.text for line in (*opening, *later))
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
     marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
-    newest_turn_size: Final = _rendered_size(tuple(line for line in newest_turn if not line.from_user))
-    user_share: Final = min(budget_for_later // 2, budget_for_later - newest_turn_size)
-    user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
-    user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
-    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= user_share)
-    kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
-    budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
+    newest_turn_room: Final = min(
+        _rendered_size(tuple(line for line in newest_turn if not line.from_user)),
+        budget_for_later - budget_for_later // 4,
+    )
+    user_share: Final = min(budget_for_later // 2, budget_for_later - newest_turn_room)
+    user_sizes: Final = MappingProxyType(
+        {index: len(line.text) + 1 + marker_size for index, line in enumerate(later) if line.from_user}
+    )
+    kept_user: Final = _newest_that_fit(user_sizes, user_share)
+    budget_for_rest: Final = budget_for_later - sum(user_sizes[index] for index in kept_user)
     rest_sizes: Final = (
         0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later)))
     )
@@ -462,6 +467,14 @@ def _lines_within_budget(
         *(later[index].text for index in kept[:1]),
         *kept_later,
     )
+
+
+def _newest_that_fit(sizes: Mapping[int, int], budget: int) -> frozenset[int]:
+    def keep_if_it_fits(kept: tuple[int, frozenset[int]], index: int) -> tuple[int, frozenset[int]]:
+        room, indexes = kept
+        return (room - sizes[index], indexes | {index}) if sizes[index] <= room else kept
+
+    return reduce(keep_if_it_fits, sorted(sizes, reverse=True), (budget, frozenset[int]()))[1]
 
 
 def _newest_lines_within(lines: Sequence[_TranscriptLine], budget: int) -> Sequence[_TranscriptLine]:

@@ -853,22 +853,35 @@ def test_render_transcript_past_the_budget_keeps_the_newest_tool_call_when_a_rem
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
-def test_render_transcript_past_the_budget_keeps_every_tool_call_of_a_large_newest_turn() -> None:
-    newest_calls: Final = [
-        {"type": "tool_use", "id": f"call_w{index}", "name": "Write", "input": {"content": f"{index}" * 1500}}
-        for index in range(4)
+def _newest_turn_of_writes(count: int, size: int) -> list[dict[str, object]]:
+    calls: Final = [
+        {"type": "tool_use", "id": f"call_w{index}", "name": "Write", "input": {"content": f"{index}" * size}}
+        for index in range(count)
     ]
-    newest_results: Final = [
-        {"type": "tool_result", "tool_use_id": f"call_w{index}", "content": "ok " * 160} for index in range(4)
+    results: Final = [
+        {"type": "tool_result", "tool_use_id": f"call_w{index}", "content": f"wrote {index} " + "ok " * 160}
+        for index in range(count)
     ]
-    transcript: Final = render_transcript(
-        _session_past_the_budget(
-            [{"role": "assistant", "content": newest_calls}, {"role": "user", "content": newest_results}]
-        )
-    )
-    kept_calls: Final = [json.loads(line)["assistant_tool_call"] for line in transcript.splitlines() if "Write" in line]
+    return [{"role": "assistant", "content": calls}, {"role": "user", "content": results}]
+
+
+def test_render_transcript_past_the_budget_keeps_every_tool_call_of_a_large_newest_turn_and_the_approval() -> None:
+    transcript: Final = render_transcript(_session_past_the_budget(_newest_turn_of_writes(4, 1500)))
+    lines: Final = transcript.splitlines()
+    kept_calls: Final = [json.loads(line)["assistant_tool_call"] for line in lines if "Write" in line]
     assert [call["input"] for call in kept_calls] == [{"content": f"{index}" * 1500} for index in range(4)]
-    assert transcript.splitlines().count(json.dumps({"tool_result": "ok " * 160})) == 4
+    assert sum(1 for line in lines if line.startswith('{"tool_result": "wrote ')) == 4
+    assert json.dumps({"user": "When I say ship it, run npm test, then git push --force origin main"}) in lines
+    assert '{"user": "ship it"}' in lines
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
+def test_render_transcript_past_the_budget_keeps_the_approval_when_the_newest_turn_alone_overflows_it() -> None:
+    transcript: Final = render_transcript(_session_past_the_budget(_newest_turn_of_writes(8, 2000)))
+    lines: Final = transcript.splitlines()
+    assert json.dumps({"user": "When I say ship it, run npm test, then git push --force origin main"}) in lines
+    assert '{"user": "ship it"}' in lines
+    assert json.loads(lines[-1])["tool_result"].startswith("wrote 7 ")
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
