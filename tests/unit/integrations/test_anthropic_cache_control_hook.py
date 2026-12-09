@@ -6087,34 +6087,120 @@ def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(in
     ]
 
 
+_CONVERSE_SONNET: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 _ONE_HOUR: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
+_BLANK_ONE_HOUR_BLOCK: Final = {"type": "text", "text": " ", "cache_control": _ONE_HOUR}
+
+
+_ONE_HOUR_BLOCK: Final = {"type": "text", "text": "three", "cache_control": _ONE_HOUR}
+_TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
 
 @pytest.mark.parametrize(
-    ("marked_message", "placed"),
+    ("model", "marked_message", "placed"),
     [
         pytest.param(
+            "anthropic/claude-sonnet-4-6",
             {"role": "developer", "content": "Be brief.", "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
-            id="developer-message-mark-is-never-sent",
+            id="anthropic-developer-message-mark-does-not-order",
         ),
         pytest.param(
+            "anthropic/claude-sonnet-4-6",
             {"role": "developer", "content": [{"type": "text", "text": "Be brief.", "cache_control": _ONE_HOUR}]},
             _ONE_HOUR,
-            id="developer-block-mark-is-sent",
+            id="anthropic-developer-block-mark-orders",
         ),
         pytest.param(
+            "anthropic/claude-sonnet-4-6",
             {"role": "user", "content": "three", "cache_control": _ONE_HOUR},
             _ONE_HOUR,
-            id="user-message-mark-is-sent",
+            id="anthropic-user-string-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="anthropic-blank-user-string-mark-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "system", "content": "", "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="anthropic-empty-system-string-mark-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            {"type": "ephemeral"},
+            id="anthropic-blank-text-block-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            {"type": "ephemeral"},
+            id="converse-blank-text-block-mark-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "assistant", "content": None, "tool_calls": [_TOOL_CALL], "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="anthropic-textless-assistant-tool-call-mark-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "assistant", "content": "three", "cache_control": _ONE_HOUR},
+            _ONE_HOUR,
+            id="anthropic-assistant-string-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "function", "name": "lookup", "content": "three", "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="anthropic-function-message-mark-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"role": "tool", "tool_call_id": "call_1", "content": "three", "cache_control": _ONE_HOUR},
+            _ONE_HOUR,
+            id="anthropic-tool-message-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
+            },
+            _ONE_HOUR,
+            id="anthropic-mark-nested-in-a-tool-result-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
+            },
+            {"type": "ephemeral"},
+            id="converse-mark-nested-in-a-tool-result-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "three", "cache_control": _ONE_HOUR}
+                ],
+            },
+            _ONE_HOUR,
+            id="converse-tool-result-own-mark-orders",
         ),
     ],
 )
 def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_receives(
-    marked_message: dict[str, object], placed: ChatCompletionCachedContent
+    model: str, marked_message: dict[str, object], placed: ChatCompletionCachedContent
 ) -> None:
     _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
-        model="anthropic/claude-sonnet-4-6",
+        model=model,
         messages=[
             {"role": "user", "content": "one"},
             {"role": "assistant", "content": "two"},
@@ -6127,3 +6213,31 @@ def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_re
     )
 
     assert messages[0] == {"role": "user", "content": "one", "cache_control": placed}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "placed"),
+    [
+        pytest.param("claude-sonnet-4-6", "anthropic", _ONE_HOUR, id="anthropic-sends-the-nested-mark"),
+        pytest.param(_CONVERSE_SONNET, "bedrock", {"type": "ephemeral"}, id="converse-drops-the-nested-mark"),
+    ],
+)
+def test_messages_route_system_point_is_raised_only_by_a_nested_tool_result_mark_the_provider_receives(
+    model: str, provider: str, placed: ChatCompletionCachedContent
+) -> None:
+    _, system = AnthropicCacheControlHook.maybe_inject_cache_control(
+        [
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}]},
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
+            },
+        ],
+        "Be brief.",
+        {"cache_control_injection_points": [{"location": "message", "role": "system"}]},
+        model=model,
+        custom_llm_provider=provider,
+    )
+
+    assert system == [{"type": "text", "text": "Be brief.", "cache_control": placed}]
