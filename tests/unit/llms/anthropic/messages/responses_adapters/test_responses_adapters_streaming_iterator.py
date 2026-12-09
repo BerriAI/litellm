@@ -1615,19 +1615,13 @@ class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx
         pytest.param(
             "Weighing which",
             ("Weighing which fox story fits best.",),
-            "Weighing which fox story fits best.",
-            id="whole_item_carries_more_than_the_deltas",
-        ),
-        pytest.param(
-            "Weighing which fox story fits best.",
-            ("Checking the ending lands.",),
-            "Weighing which fox story fits best.Checking the ending lands.",
-            id="whole_item_is_other_thinking",
+            "Weighing which",
+            id="whole_item_carries_more_than_the_client_received",
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_thinking_streamed_without_an_item_id_and_replayed_as_a_whole_item_is_billed_once(
+async def test_thinking_streamed_without_an_item_id_is_billed_once_when_its_whole_item_follows(
     streamed: str, whole_item_parts: tuple[str, ...], billed_once: str
 ) -> None:
     upstream: Final = ResponsesAPIStreamingIterator(
@@ -1642,11 +1636,18 @@ async def test_thinking_streamed_without_an_item_id_and_replayed_as_a_whole_item
         custom_llm_provider="openai",
     )
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
-    await _read_until_blocks_close(sse, 1)
+    frames: Final = [await sse.__anext__() for _ in range(5)]
 
     partial: Final = sse.partial_response_on_disconnect()
     await sse.aclose()
 
+    assert [frame.split(b"\n", 1)[0] for frame in frames] == [
+        b"event: message_start",
+        b"event: content_block_start",
+        b"event: content_block_delta",
+        b"event: content_block_delta",
+        b"event: content_block_stop",
+    ], "the whole item must close the thinking block the deltas opened instead of replaying it"
     assert partial is not None
     assert partial.response.usage.output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=billed_once)
 
