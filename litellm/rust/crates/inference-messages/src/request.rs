@@ -178,11 +178,13 @@ pub(super) async fn provider_call(
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
 
-    let effective = effective_request(
-        provider,
+    let effective = apply_request_transforms(
         MessagesRequest { model, ..body },
-        &shaping,
-        &transform_context,
+        &TransformInputs {
+            provider,
+            shaping: &shaping,
+            context: &transform_context,
+        },
     )?;
     let logged_params = logged_params(config, &effective, &transform_context)?;
     let requested_pricing = RequestedPricing {
@@ -332,31 +334,54 @@ pub(super) async fn provider_call(
     })
 }
 
-/// The request as it takes effect, before auth or any provider rewrite, and what the call logs:
-/// - Shape: the config cleans up the messages, validates `metadata` and sets the thinking
-///   auto-summary
-/// - Trim: the top-level `additional_drop_params` are dropped; nested paths go after logging
-/// - Gate: effort is clamped, and params the model or provider does not support are dropped or
-///   rejected
-fn effective_request(
+struct TransformInputs<'a> {
     provider: MessagesProvider,
+    shaping: &'a MessagesShaping,
+    context: &'a MessagesTransformContext,
+}
+
+type RequestTransform = fn(MessagesRequest, &TransformInputs<'_>) -> Result<MessagesRequest, Error>;
+
+/// The edits a request takes before it is logged, in Python's handler order.
+const REQUEST_TRANSFORMS: [RequestTransform; 3] =
+    [normalize, drop_top_level_params, gate_optional_params];
+
+fn apply_request_transforms(
     request: MessagesRequest,
-    shaping: &MessagesShaping,
-    context: &MessagesTransformContext,
+    inputs: &TransformInputs<'_>,
 ) -> Result<MessagesRequest, Error> {
-    let shaped = provider
+    REQUEST_TRANSFORMS
+        .into_iter()
+        .try_fold(request, |request, transform| transform(request, inputs))
+}
+
+fn normalize(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    Ok(inputs
+        .provider
         .config()
-        .shape_request(request, shaping.settings.shape_options())?;
-    requested_optional_params(
-        without_dropped_keys(
-            shaped,
-            &top_level_paths(&shaping.settings.additional_drop_params),
-            provider,
-            context,
-        )?,
-        provider,
-        context,
+        .shape_request(request, inputs.shaping.settings.shape_options())?)
+}
+
+fn drop_top_level_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    without_dropped_keys(
+        request,
+        &top_level_paths(&inputs.shaping.settings.additional_drop_params),
+        inputs.provider,
+        inputs.context,
     )
+}
+
+fn gate_optional_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    requested_optional_params(request, inputs.provider, inputs.context)
 }
 
 struct CallAuthInput<'a> {
