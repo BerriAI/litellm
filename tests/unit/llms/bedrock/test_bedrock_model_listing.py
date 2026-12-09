@@ -293,7 +293,9 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
     )
 
 
-@pytest.mark.parametrize("api_key", [None, BEARER_TOKEN], ids=["sigv4", "bedrock-api-key"])
+@pytest.mark.parametrize(
+    ("api_key", "warns"), [(None, True), (BEARER_TOKEN, False)], ids=["sigv4", "bedrock-api-key"]
+)
 @pytest.mark.parametrize(
     "control_plane_endpoint",
     [
@@ -303,11 +305,20 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
         "https://",
         f"https://xn--zz.{REGION}.amazonaws.com",
         f"https://{VPC_ENDPOINT_HOST}/\ud800",
+        f"ftp://{VPC_ENDPOINT_HOST}",
     ],
-    ids=["no-scheme", "no-scheme-with-port", "invalid-port", "no-host", "invalid-punycode", "unencodable-path"],
+    ids=[
+        "no-scheme",
+        "no-scheme-with-port",
+        "invalid-port",
+        "no-host",
+        "invalid-punycode",
+        "unencodable-path",
+        "non-http-scheme",
+    ],
 )
 def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_host(
-    control_plane_endpoint: str, api_key: str | None, caplog: pytest.LogCaptureFixture
+    control_plane_endpoint: str, api_key: str | None, warns: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     regional: Final = Mock(wraps=_control_plane(bearer_token=api_key))
 
@@ -319,9 +330,12 @@ def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_ho
             == EXPECTED_MODELS
         )
     assert set(_hosts(regional)) == {REGIONAL_HOST}
-    assert any(
-        "aws_bedrock_control_plane_endpoint" in record.getMessage() and REGIONAL_HOST in record.getMessage()
-        for record in caplog.records
+    assert (
+        any(
+            "aws_bedrock_control_plane_endpoint" in record.getMessage() and REGIONAL_HOST in record.getMessage()
+            for record in caplog.records
+        )
+        is warns
     )
 
 

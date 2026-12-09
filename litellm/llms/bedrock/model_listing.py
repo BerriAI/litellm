@@ -101,6 +101,8 @@ class BedrockModelLister(BaseAWSLLM):
             return None
         if _is_absolute_http_url(configured_base_url):
             return configured_base_url
+        if self._bearer_token is not None:
+            return None
         verbose_logger.warning(
             "aws_bedrock_control_plane_endpoint is not an absolute http(s) URL, so Bedrock models in %s are listed "
             "through %s instead",
