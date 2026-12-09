@@ -24,12 +24,18 @@ pub async fn health_check(pools: &Pools) -> Result<Reachability, Error> {
 /// abandoned check through an outage would leave the lookups no slots once the database is back.
 async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Error> {
     let Some(connecting) = pools.start_health_check_connecting() else {
-        return pools.writer_only().await;
+        return pools
+            .writer_only()
+            .await
+            .map(|checkout| checkout.connection);
     };
     let pools = pools.clone();
     let opened = litellm_call_scope::spawn_detached(async move {
         let _connecting = connecting;
-        pools.writer_only().await
+        pools
+            .writer_only()
+            .await
+            .map(|checkout| checkout.connection)
     });
     match opened.await {
         Ok(acquired) => acquired,

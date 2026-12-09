@@ -2067,6 +2067,31 @@ async def test_the_logger_registry_and_the_borrowing_check_find_the_native(
     assert found == (True, True, True), found
 
 
+async def test_a_lookup_without_a_cache_returns_the_limiter_registered_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import (
+        _init_custom_logger_compatible_class,  # pyright: ignore[reportPrivateUsage]  # the registry's own builder
+    )
+    from litellm.proxy.hooks import model_capacity_native
+
+    monkeypatch.setattr(model_capacity_native, "_REGISTERED", type(model_capacity_native._REGISTERED)())  # pyright: ignore[reportPrivateUsage]  # a fresh registration for this test
+    before_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=None, llm_router=None
+    )
+    at_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=DualCache(), llm_router=None
+    )
+    after_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=None, llm_router=None
+    )
+    assert (before_startup, isinstance(at_startup, NativeDynamicRateLimiter), after_startup is at_startup) == (
+        None,
+        True,
+        True,
+    ), (before_startup, at_startup, after_startup)
+
+
 async def test_the_router_fallback_check_holds_a_fallback_through_the_native_like_python(
     monkeypatch: pytest.MonkeyPatch, isolated: Clock
 ) -> None:

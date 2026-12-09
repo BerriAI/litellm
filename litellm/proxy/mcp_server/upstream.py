@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth, strip_auth_scheme
-from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy._types import MCPTransport, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.mcp_server.auth_profile_selection import strip_auth_headers
@@ -195,7 +195,12 @@ async def _verified_claims(
     scheme, _, token = (credential or "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return proxy_jwt.AssertionRejection(reason="no bearer token")
-    return await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
+    try:
+        return await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
+    except ProxyException as exc:
+        if str(exc.code) == "503":
+            raise HTTPException(status_code=503, detail=exc.message) from exc
+        raise
 
 
 def checks_forwarded_token(server: MCPServer) -> bool:
