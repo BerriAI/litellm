@@ -35,10 +35,7 @@ class TestNscaleConfig:
     def test_get_api_base(self):
         """Test that get_api_base returns the correct API base URL"""
         # Test with provided API base
-        assert (
-            self.config.get_api_base("https://custom-base.com")
-            == "https://custom-base.com"
-        )
+        assert self.config.get_api_base("https://custom-base.com") == "https://custom-base.com"
 
         # Test with environment variable
         with patch(
@@ -48,9 +45,7 @@ class TestNscaleConfig:
             assert self.config.get_api_base() == "https://env-base.com"
 
         # Test with default API base
-        with patch(
-            "litellm.llms.nscale.chat.transformation.get_secret_str", return_value=None
-        ):
+        with patch("litellm.llms.nscale.chat.transformation.get_secret_str", return_value=None):
             assert self.config.get_api_base() == NscaleConfig.API_BASE_URL
 
 
@@ -86,3 +81,44 @@ def test_nscale_still_rejects_params_missing_from_its_request_schema():
         litellm.get_optional_params(
             model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", web_search_options={"search_context_size": "low"}
         )
+
+
+_FUNCTION_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected_tools"),
+    [
+        ([], None),
+        ([{"type": "custom", "custom": {"name": "shell"}}], None),
+        ([{"type": "web_search_preview"}, _FUNCTION_TOOL], [_FUNCTION_TOOL]),
+    ],
+)
+def test_nscale_drop_params_keeps_only_function_tools(tools, expected_tools):
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=tools,
+        tool_choice="auto",
+        parallel_tool_calls=False,
+        seed=7,
+    )
+
+    assert optional_params.get("tools") == expected_tools
+    assert ("tool_choice" in optional_params) == (expected_tools is not None)
+    assert ("parallel_tool_calls" in optional_params) == (expected_tools is not None)
+    assert optional_params["seed"] == 7
+
+
+def test_nscale_forwards_non_function_tools_without_drop_params():
+    tools: Final = [{"type": "custom", "custom": {"name": "shell"}}]
+
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", tools=tools
+    )
+
+    assert optional_params["tools"] == tools

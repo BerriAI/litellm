@@ -1,7 +1,14 @@
 from typing import Final
 
+from pydantic import TypeAdapter, ValidationError
+
+import litellm
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
+
+_TOOL_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
+_TOOLS_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
+_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 class NscaleConfig(OpenAIGPTConfig):
@@ -61,3 +68,26 @@ class NscaleConfig(OpenAIGPTConfig):
             "tool_choice",
             "parallel_tool_calls",
         ]
+
+    def map_openai_params(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: must match the base class signature
+        optional_params: dict[str, object],  # mutable-ok: must match the base class signature
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: must match the base class signature
+        mapped: Final = _PARAMS_ADAPTER.validate_python(
+            super().map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # base class returns a bare dict
+                non_default_params, optional_params, model, drop_params
+            )
+        )
+        if "tools" not in mapped or not (litellm.drop_params is True or drop_params):
+            return mapped
+        try:
+            tools: Final = _TOOLS_ADAPTER.validate_python(mapped["tools"])
+        except ValidationError:
+            return mapped
+        function_tools: Final = [tool for tool in tools if tool.get("type") == "function"]
+        dropped: Final = frozenset[str]() if function_tools else _TOOL_PARAMS
+        kept: Final = {name: value for name, value in mapped.items() if name not in dropped}
+        return {**kept, "tools": function_tools} if function_tools else kept
