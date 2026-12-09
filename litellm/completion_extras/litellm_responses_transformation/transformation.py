@@ -420,8 +420,9 @@ def _is_replayed_as_reasoning(part: object, role: str) -> bool:
     return role == "assistant" and _is_thinking_part(part)
 
 
-def _thinking_parts_in_content(content: object) -> tuple[object, ...]:
-    return tuple(part for part in content if _is_thinking_part(part)) if isinstance(content, list) else ()
+def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
+    content: Final = (as_str_mapping(msg) or {}).get("content")
+    return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
 
 
 def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]:  # mutable-ok: API message payload
@@ -434,7 +435,7 @@ def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]: 
     stored: Final = [_reasoning_item_to_response_input(item) for item in items]
     if stored:
         return stored
-    raw_blocks: Final = msg.get("thinking_blocks") or _thinking_parts_in_content(msg.get("content"))
+    raw_blocks: Final = msg.get("thinking_blocks") or _thinking_parts_in_content(msg)
     blocks: Final = cast("Iterable[ChatCompletionThinkingBlock]", raw_blocks)  # cast-ok: untyped client json
     replayed: Final = responses_reasoning_items_from_thinking_blocks(blocks)
     return [dict(item) for item in replayed]

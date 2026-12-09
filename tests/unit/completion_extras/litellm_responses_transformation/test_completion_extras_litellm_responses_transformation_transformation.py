@@ -6405,10 +6405,15 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
 
 
 @pytest.mark.parametrize("signature", ["", "sig1"])
-@pytest.mark.parametrize("tool_calls", [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]])
-def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(signature, tool_calls):
-    handler = LiteLLMResponsesTransformationHandler()
-    messages = [
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]],
+)
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(
+    signature: str, tool_calls: list[dict[str, object]] | None
+) -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
         {"role": "user", "content": "What is the weather in Denver?"},
         {
             "role": "assistant",
@@ -6429,14 +6434,16 @@ def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(signa
     ]
 
 
-def test_thinking_blocks_win_over_thinking_parts_in_assistant_content():
-    handler = LiteLLMResponsesTransformationHandler()
-    block = {"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig1"}
-    messages = [
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
         {
             "role": "assistant",
-            "content": [block, {"type": "text", "text": "Denver is sunny."}],
-            "thinking_blocks": [block],
+            "content": [
+                {"type": "thinking", "thinking": "Denver gets snow in August.", "signature": "sig1"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig2"}],
         },
     ]
 
