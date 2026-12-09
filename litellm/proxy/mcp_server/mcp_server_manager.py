@@ -4982,7 +4982,11 @@ class MCPServerManager:
             # client triggers the upstream OAuth flow. The multi-server
             # aggregator catches this explicitly to keep absorbing.
             await _note_scope_refusal(server, user_api_key_auth, upstream_auth_error)
-            if server.is_dcr_bridge and upstream_auth_error.www_authenticate is not None:
+            if (
+                server.is_dcr_bridge
+                and not upstream_auth_error.local_challenge
+                and upstream_auth_error.www_authenticate is not None
+            ):
                 raise MCPUpstreamAuthError(
                     status_code=upstream_auth_error.status_code,
                     www_authenticate=None,
