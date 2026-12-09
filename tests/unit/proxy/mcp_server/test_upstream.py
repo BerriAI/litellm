@@ -1768,7 +1768,7 @@ def test_update_request_accepts_null_to_clear_claim_lists() -> None:
 
 
 def test_locked_db_write_rejects_scopes_without_audiences() -> None:
-    from litellm.proxy.mcp_server.db import _validate_mcp_token_claims_write
+    from litellm.proxy.mcp_server.db import McpInvalidTokenClaims, _mcp_token_claims_write_failure
 
     stored: Final = LiteLLM_MCPServerTable(
         server_id="s1",
@@ -1779,9 +1779,11 @@ def test_locked_db_write_rejects_scopes_without_audiences() -> None:
         accepted_audiences=[],
         accepted_scopes=[],
     )
-    with pytest.raises(HTTPException) as exc:
-        _validate_mcp_token_claims_write(stored, {"required_scopes": ["Billing.Read"]})
-    assert exc.value.status_code == 400
+    failure: Final = _mcp_token_claims_write_failure(stored, {"required_scopes": ["Billing.Read"]})
+    assert failure == McpInvalidTokenClaims(
+        detail="accepted_scopes and required_scopes require at least one accepted_audiences entry.",
+        status_code=400,
+    )
 
 
 @pytest.mark.parametrize(

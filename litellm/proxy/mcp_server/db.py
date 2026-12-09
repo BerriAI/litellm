@@ -110,7 +110,13 @@ class McpInvalidIdentityBinding:
     detail: str
 
 
-McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding
+@dataclass(frozen=True, slots=True)
+class McpInvalidTokenClaims:
+    detail: str
+    status_code: int = 400
+
+
+McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding | McpInvalidTokenClaims
 
 
 class _RollbackInvalidBinding(Exception):
@@ -758,7 +764,7 @@ async def _mcp_server_write_if_identifier_free(
     server_name: str | None,
     alias: str | None,
     exclude_server_id: str | None,
-    write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
+    write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None]]",
     lock_server_id: str | None = None,
     validate_binding: bool = False,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
@@ -786,7 +792,12 @@ async def _mcp_server_write_if_identifier_free(
                     'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
                 )
             row: Final = await write(tx.litellm_mcpservertable)
-            if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
+            if (
+                validate_binding
+                and row is not None
+                and not isinstance(row, McpServerWriteFailure)
+                and (failure := _stored_binding_failure(row))
+            ):
                 raise _RollbackInvalidBinding(failure)
             return row
     except _RollbackInvalidBinding as exc:
@@ -1362,17 +1373,17 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _validate_mcp_token_claims_write(
+def _mcp_token_claims_write_failure(
     stored: "prisma_db_models.LiteLLM_MCPServerTable", data_dict: Mapping[str, object]
-) -> None:
+) -> McpInvalidTokenClaims | None:
     effective_audiences: Final = data_dict.get("accepted_audiences", stored.accepted_audiences)
     effective_accepted_scopes: Final = data_dict.get("accepted_scopes", stored.accepted_scopes)
     effective_required_scopes: Final = data_dict.get("required_scopes", stored.required_scopes)
     if (effective_accepted_scopes or effective_required_scopes) and not effective_audiences:
-        raise HTTPException(
-            status_code=400,
+        return McpInvalidTokenClaims(
             detail="accepted_scopes and required_scopes require at least one accepted_audiences entry.",
         )
+    return None
 
 
 async def _update_mcp_server_row(
@@ -1390,7 +1401,7 @@ async def _update_mcp_server_row(
 
     async def _update(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
-    ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
         if protocol_write or token_claims_write:
             stored: Final = await table.find_unique(where={"server_id": server_id})
             if stored is None:
@@ -1398,7 +1409,9 @@ async def _update_mcp_server_row(
             if protocol_write:
                 _validate_mcp_protocol_write(stored, data_dict)
             if token_claims_write:
-                _validate_mcp_token_claims_write(stored, data_dict)
+                token_claims_failure: Final = _mcp_token_claims_write_failure(stored, data_dict)
+                if token_claims_failure is not None:
+                    return token_claims_failure
         if expected_updated_at is not None:
             changed: Final = await table.update_many(
                 where={"server_id": server_id, "updated_at": expected_updated_at}, data=data_dict
