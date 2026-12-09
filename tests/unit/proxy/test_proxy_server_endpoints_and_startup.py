@@ -1958,7 +1958,16 @@ async def test_proxy_startup_loads_models_from_config_bucket(
                     {
                         "model_list": [
                             {"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}
-                        ]
+                        ],
+                        "guardrails": [
+                            {
+                                "guardrail_name": "bucket-only-guardrail",
+                                "litellm_params": {
+                                    "guardrail": "litellm.proxy.example_config_yaml.custom_guardrail.myCustomGuardrail",
+                                    "mode": "pre_call",
+                                },
+                            }
+                        ],
                     }
                 ).encode()
             )
