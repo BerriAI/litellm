@@ -3005,13 +3005,7 @@ class LiteLLMProxyRequestSetup:
         if not raw_header_tags:
             return
 
-        if isinstance(raw_header_tags, str):
-            header_tags: list[str] = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
-        elif isinstance(raw_header_tags, list):
-            header_tags = [t for t in raw_header_tags if isinstance(t, str) and t]
-        else:
-            return
-
+        header_tags: Final = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
         client_tags: Final = [tag for tag in header_tags if not is_system_tag(tag)]
         if not client_tags:
             return
