@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from itertools import accumulate, chain, count, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1550,13 +1551,19 @@ def _configures_mcp(*configured: Mapping[str, object]) -> bool:
     return any(_has_mcp_config(params) or _has_mcp_config(as_dict(params.get("extra_body"))) for params in configured)
 
 
+def _nested_json_values(
+    level: Sequence[JsonValue | Mapping[str, JsonValue]], _depth: int
+) -> tuple[JsonValue | Mapping[str, JsonValue], ...]:
+    return (
+        *chain.from_iterable(node.values() for node in level if isinstance(node, Mapping)),
+        *chain.from_iterable(node for node in level if isinstance(node, list)),
+    )
+
+
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
-    if isinstance(value, Mapping):
-        return any(
-            key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES or _has_shadow_body_override(nested)
-            for key, nested in value.items()
-        )
-    return isinstance(value, list) and any(_has_shadow_body_override(nested) for nested in value)
+    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
+    mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
+    return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in chain.from_iterable(mappings))
 
 
 def _generic_shadow_extras(
