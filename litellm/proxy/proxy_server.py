@@ -114,6 +114,7 @@ from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     should_report_bug,
 )
+from litellm.litellm_core_utils.callback_timing import register_callback_name
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
@@ -7095,15 +7096,15 @@ class ProxyConfig:
                     # initialize success callbacks
                     for callback in value if isinstance(value, list) else [value]:
                         # user passed custom_callbacks.async_on_succes_logger. They need us to import a function
-                        if "." in callback:
-                            litellm.logging_callback_manager.add_litellm_success_callback(
-                                _UNTYPED_VALUE.validate_python(
-                                    get_instance_fn(
-                                        value=callback,
-                                        config_file_path=config_file_path,
-                                    )
+                        if isinstance(callback, str) and "." in callback:
+                            success_callback_fn = _UNTYPED_VALUE.validate_python(
+                                get_instance_fn(
+                                    value=callback,
+                                    config_file_path=config_file_path,
                                 )
                             )
+                            register_callback_name(callback, success_callback_fn)
+                            litellm.logging_callback_manager.add_litellm_success_callback(success_callback_fn)
                         # these are litellm callbacks - "langfuse", "sentry", "wandb"
                         else:
                             litellm.logging_callback_manager.add_litellm_success_callback(callback)

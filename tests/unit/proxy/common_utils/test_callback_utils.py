@@ -4,15 +4,19 @@ import logging
 import sys
 from collections import UserString
 from types import ModuleType, SimpleNamespace
+from collections.abc import Iterator
 from typing import Final
 from unittest.mock import patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.constants import MAX_GUARDRAIL_SCAN_METADATA_HEADER_LENGTH
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils import callback_timing
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_config_validation import logging_metadata_config_error
 from litellm.proxy.common_utils.callback_utils import (
@@ -674,6 +678,7 @@ def log_event_fn(kwargs, response_obj, start_time, end_time):
 NOT_A_CALLBACK = "some-plain-string"
 
 proxy_handler_instance = FloorMaxTokens()
+second_proxy_handler_instance = FloorMaxTokens()
 '''
 
 
@@ -780,6 +785,112 @@ async def test_initialize_callbacks_on_proxy_instance_entry_runs_pre_call_hook(p
     )
 
     assert data["max_tokens"] == 16
+
+
+@pytest.fixture
+def callback_execution_metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[PrometheusLogger]:
+    """A real PrometheusLogger with the opt-in histogram, on a registry emptied before and after."""
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public list
+        REGISTRY.unregister(collector)
+    monkeypatch.setattr(litellm, "prometheus_callback_execution_metrics", True)
+    logger: Final = PrometheusLogger()
+    yield logger
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public list
+        REGISTRY.unregister(collector)
+
+
+def test_registration_names_leave_callback_deduplication_unchanged(
+    probe_config_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names: Final = [
+        f"{_PROBE_MODULE_NAME}.{name}" for name in ("proxy_handler_instance", "second_proxy_handler_instance")
+    ]
+    _load_callbacks(names, probe_config_path)
+    loaded: Final = [callback for callback in litellm.callbacks if isinstance(callback, CustomLogger)]
+    unnamed: Final = [type(callback)() for callback in loaded]
+
+    def deduplicated(callbacks: list[CustomLogger]) -> int:  # mutable-ok: mirrors the manager's list input
+        monkeypatch.setattr(litellm, "_async_success_callback", [])
+        for callback in (*callbacks, *callbacks):
+            litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
+        return len(litellm._async_success_callback)
+
+    assert [callback_timing.registered_callback_name(callback) for callback in loaded] == names
+    assert deduplicated(loaded) == deduplicated(unnamed)
+    assert deduplicated([loaded[0], unnamed[0]]) == 1
+
+
+def test_callback_execution_metric_honors_prometheus_metrics_config_label_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public list
+        REGISTRY.unregister(collector)
+    try:
+        monkeypatch.setattr(litellm, "prometheus_callback_execution_metrics", True)
+        monkeypatch.setattr(
+            litellm,
+            "prometheus_metrics_config",
+            [
+                {
+                    "group": "callback_timing",
+                    "metrics": ["litellm_callback_execution_seconds"],
+                    "include_labels": ["callback_name", "hook"],
+                }
+            ],
+        )
+        logger: Final = PrometheusLogger()
+        logger.observe_callback_execution("callbacks.mark", "async_pre_call_hook", "request_path", 0.02)
+
+        assert (
+            REGISTRY.get_sample_value(
+                "litellm_callback_execution_seconds_count",
+                {"callback_name": "callbacks.mark", "hook": "async_pre_call_hook"},
+            )
+            == 1.0
+        )
+    finally:
+        for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public list
+            REGISTRY.unregister(collector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "guardrails_only", "expected"), ((False, False, 1), (True, False, 1), (False, True, None))
+)
+async def test_pre_call_hook_records_live_chat_requests_once(
+    callback_execution_metrics: PrometheusLogger,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    guardrails_only: bool,
+    expected: int | None,
+) -> None:
+    class MarkRequest(CustomLogger):
+        enforces_request_content = True
+
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            return {**data, "ran_hook": True}
+
+    hook: Final = MarkRequest()
+    callback_timing.register_callback_name("callbacks.mark", hook)
+    monkeypatch.setattr(litellm, "callbacks", [callback_execution_metrics, hook])
+    monkeypatch.setattr(ProxyLogging, "_callback_capabilities_cache", {})
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-probe"),
+        data={"model": "chat", "stream": stream},
+        call_type="acompletion",
+        guardrails_only=guardrails_only,
+    )
+
+    assert result["ran_hook"] is True
+    assert (
+        REGISTRY.get_sample_value(
+            "litellm_callback_execution_seconds_count",
+            {"callback_name": "callbacks.mark", "hook": "async_pre_call_hook", "execution_path": "request_path"},
+        )
+        == expected
+    )
 
 
 def test_initialize_callbacks_on_proxy_keeps_known_string_callback(probe_config_path):

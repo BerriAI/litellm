@@ -241,6 +241,10 @@ class UserAPIKeyLabelNames(Enum):
     INPUT_SEQUENCE_LENGTH = "input_sequence_length"
 
 
+CALLBACK_EXECUTION_METRIC: Final = "litellm_callback_execution_seconds"
+CALLBACK_EXECUTION_LABELS: Final = ("callback_name", "hook", "execution_path")
+
+
 DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_llm_api_latency_metric",
     "litellm_llm_api_time_to_first_token_metric",
@@ -320,6 +324,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_project_model_rate_limit_used_metric",
     "litellm_llm_api_failed_requests_metric",
     "litellm_callback_logging_failures_metric",
+    "litellm_callback_execution_seconds",
     "litellm_in_flight_requests",
     # Managed batch metrics
     "litellm_managed_batch_created_total",
@@ -1013,6 +1018,9 @@ class PrometheusMetricLabels:
     @staticmethod
     def get_labels(label_name: DEFINED_PROMETHEUS_METRICS) -> list[str]:
         import litellm
+
+        if label_name == CALLBACK_EXECUTION_METRIC:
+            return list(CALLBACK_EXECUTION_LABELS)
 
         default_labels: Final = _resolve_deployment_and_latency_caller_identity_labels(
             metric_name=label_name,
