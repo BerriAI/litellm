@@ -14,10 +14,12 @@ from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _FIRST: Final = "order-proof-first-upstream-error"
 _LATER: Final = "order-proof-later-upstream-error"
+_UNAVAILABLE: Final = "No deployments available for the first upstream"
+_FIRST_BY_LEG: Final = {"first": _FIRST, "unavailable": _UNAVAILABLE}
 
 
 def _upstream(request: Request) -> Reply:
-    marker: Final = _FIRST if request.target.startswith("/first/") else _LATER
+    marker: Final = _FIRST_BY_LEG.get(request.target.split("/", 2)[1], _LATER)
     return Reply(status=400, body=json.dumps({"error": {"message": marker, "type": "invalid_request_error"}}).encode())
 
 
@@ -45,6 +47,8 @@ def order_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
                     "model_list": [
                         _deployment(wire.url, "ordered", "first", 1),
                         _deployment(wire.url, "ordered", "later", 2),
+                        _deployment(wire.url, "report-status", "unavailable", 1),
+                        _deployment(wire.url, "report-status", "later", 2),
                         _deployment(wire.url, "cross-group", "first"),
                         _deployment(wire.url, "backup", "later"),
                     ],
@@ -67,7 +71,7 @@ def order_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
 
 
 @pytest.mark.parametrize(
-    ("group", "endpoint", "payload", "upstream_route", "model_id"),
+    ("group", "endpoint", "payload", "upstream_route", "model_id", "first_leg", "first_marker"),
     [
         (
             "ordered",
@@ -75,17 +79,45 @@ def order_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
             {"messages": [{"role": "user", "content": "hi"}]},
             "chat/completions",
             "ordered-later",
+            "first",
+            _FIRST,
         ),
-        ("ordered", "/v1/responses", {"input": "hi", "stream": True}, "responses", "ordered-later"),
+        ("ordered", "/v1/responses", {"input": "hi", "stream": True}, "responses", "ordered-later", "first", _FIRST),
         (
             "cross-group",
             "/v1/chat/completions",
             {"messages": [{"role": "user", "content": "hi"}]},
             "chat/completions",
             "backup-later",
+            "first",
+            _FIRST,
+        ),
+        (
+            "report-status",
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            "chat/completions",
+            "report-status-later",
+            "unavailable",
+            _UNAVAILABLE,
+        ),
+        (
+            "report-status",
+            "/v1/responses",
+            {"input": "hi", "stream": True},
+            "responses",
+            "report-status-later",
+            "unavailable",
+            _UNAVAILABLE,
         ),
     ],
-    ids=["ordered-chat", "ordered-streamed-responses", "cross-group-chat"],
+    ids=[
+        "ordered-chat",
+        "ordered-streamed-responses",
+        "cross-group-chat",
+        "ordered-chat-with-unavailable-diagnostic",
+        "ordered-streamed-responses-with-unavailable-diagnostic",
+    ],
 )
 def test_failed_failover_reports_both_upstream_errors_on_wire_and_in_spend_logs(
     order_proxy: tuple[Gateway, Wire],
@@ -94,6 +126,8 @@ def test_failed_failover_reports_both_upstream_errors_on_wire_and_in_spend_logs(
     payload: dict[str, JsonValue],
     upstream_route: str,
     model_id: str,
+    first_leg: str,
+    first_marker: str,
 ) -> None:
     proxy, wire = order_proxy
     response: Final = proxy.request("POST", endpoint, {"model": group, **payload})
@@ -103,13 +137,15 @@ def test_failed_failover_reports_both_upstream_errors_on_wire_and_in_spend_logs(
         for request in wire.drain()
         if request.method == "POST" and request.target.endswith(f"/{upstream_route}")
     ) == (
-        f"/first/{upstream_route}",
+        f"/{first_leg}/{upstream_route}",
         f"/later/{upstream_route}",
     )
     assert response.status_code == 400, response.text
     assert response.headers["x-litellm-model-id"] == model_id
     message: Final = str(object_value(object_value(response.json())["error"])["message"])
-    assert _FIRST in message and _LATER in message and message.index(_FIRST) < message.index(_LATER), message
+    assert first_marker in message and _LATER in message and message.index(first_marker) < message.index(_LATER), (
+        message
+    )
 
     assert proxy.database_url is not None
     rows: Final = eventually(
@@ -123,4 +159,4 @@ def test_failed_failover_reports_both_upstream_errors_on_wire_and_in_spend_logs(
         seconds=70,
     )
     stored: Final = str(rows[0]["message"])
-    assert _FIRST in stored and _LATER in stored and stored.index(_FIRST) < stored.index(_LATER), stored
+    assert first_marker in stored and _LATER in stored and stored.index(first_marker) < stored.index(_LATER), stored
