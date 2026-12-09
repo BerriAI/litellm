@@ -3873,7 +3873,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "openlux/gpt-5.4"
+    "default_model_placeholder": "openlux/claude-sonnet-5-5"
   },
   {
     "provider": "LYCEUM",

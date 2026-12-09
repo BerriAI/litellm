@@ -21,7 +21,7 @@ _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_openlux",
     "object": "chat.completion",
     "created": 1_790_000_000,
-    "model": "deepseek-v4-pro",
+    "model": "deepseek-v4.1-flash",
     "choices": [
         {
             "index": 0,
@@ -90,13 +90,13 @@ def test_openlux_provider_resolution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("OPENLUX_API_BASE", raising=False)
 
     model, provider, api_key, api_base = get_llm_provider(
-        model="openlux/deepseek-v4-pro",
+        model="openlux/deepseek-v4.1-flash",
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
     )
 
-    assert model == "deepseek-v4-pro"
+    assert model == "deepseek-v4.1-flash"
     assert provider == "openlux"
     assert api_key == "openlux-test-key"
     assert api_base == _DEFAULT_API_BASE
@@ -107,7 +107,7 @@ def test_openlux_provider_keeps_explicit_credentials(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("OPENLUX_API_BASE", "https://openlux.env.example/v1")
 
     _, provider, api_key, api_base = get_llm_provider(
-        model="openlux/deepseek-v4-pro",
+        model="openlux/deepseek-v4.1-flash",
         custom_llm_provider=None,
         api_base="https://openlux.internal.example/v1",
         api_key="openlux-explicit-key",
@@ -123,7 +123,7 @@ def test_openlux_api_base_env_overrides_default(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("OPENLUX_API_BASE", "https://openlux.env.example/v1")
 
     _, provider, _, api_base = get_llm_provider(
-        model="openlux/deepseek-v4-pro",
+        model="openlux/deepseek-v4.1-flash",
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
@@ -137,13 +137,13 @@ def test_openlux_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("OPENLUX_API_KEY", "openlux-env-key")
 
     model, provider, api_key, api_base = get_llm_provider(
-        model="deepseek-v4-pro",
+        model="deepseek-v4.1-flash",
         custom_llm_provider=None,
         api_base=_DEFAULT_API_BASE,
         api_key=None,
     )
 
-    assert model == "deepseek-v4-pro"
+    assert model == "deepseek-v4.1-flash"
     assert provider == "openlux"
     assert api_key == "openlux-env-key"
     assert api_base == _DEFAULT_API_BASE
@@ -213,7 +213,7 @@ def test_openlux_chat_completion_request(monkeypatch: pytest.MonkeyPatch):
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.completion(
-            model="openlux/deepseek-v4-pro",
+            model="openlux/deepseek-v4.1-flash",
             messages=[{"role": "user", "content": "Say hello"}],
             max_completion_tokens=64,
             reasoning_effort="high",
@@ -226,7 +226,7 @@ def test_openlux_chat_completion_request(monkeypatch: pytest.MonkeyPatch):
     assert str(request.url) == _CHAT_COMPLETIONS_URL
     assert request.headers["authorization"] == "Bearer openlux-test-key"
     assert request.headers["User-Agent"] == _USER_AGENT
-    assert body["model"] == "deepseek-v4-pro"
+    assert body["model"] == "deepseek-v4.1-flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_completion_tokens"] == 64
     assert body["reasoning_effort"] == "high"
@@ -242,7 +242,7 @@ def test_openlux_caller_user_agent_wins():
             return_value=httpx.Response(200, json=_CHAT_COMPLETION)
         )
         litellm.completion(
-            model="openlux/deepseek-v4-pro",
+            model="openlux/deepseek-v4.1-flash",
             messages=[{"role": "user", "content": "Say hello"}],
             api_key="openlux-test-key",
             headers={"User-Agent": "caller-app/1.0"},
@@ -255,7 +255,7 @@ def test_openlux_responses_request_is_bridged_to_chat_completions():
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.responses(
-            model="openlux/deepseek-v4-pro",
+            model="openlux/deepseek-v4.1-flash",
             input="Say hello",
             api_key="openlux-test-key",
         )
@@ -264,7 +264,7 @@ def test_openlux_responses_request_is_bridged_to_chat_completions():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer openlux-test-key"
-    assert body["model"] == "deepseek-v4-pro"
+    assert body["model"] == "deepseek-v4.1-flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "Hello from OpenLux"
@@ -277,7 +277,7 @@ async def test_openlux_anthropic_messages_request_is_bridged_to_chat_completions
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = await litellm.anthropic.messages.acreate(
-            model="openlux/deepseek-v4-pro",
+            model="openlux/deepseek-v4.1-flash",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
             api_key="openlux-test-key",
@@ -287,7 +287,7 @@ async def test_openlux_anthropic_messages_request_is_bridged_to_chat_completions
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer openlux-test-key"
-    assert body["model"] == "deepseek-v4-pro"
+    assert body["model"] == "deepseek-v4.1-flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32
     assert any(block.get("text") == "Hello from OpenLux" for block in response["content"])
