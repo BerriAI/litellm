@@ -1293,6 +1293,40 @@ async def test_bedrock_credentials_apply_only_from_a_deployment_set_to_the_asked
     assert data.get("aws_region_name") == (deployment_region if gets_deployment_credentials else None)
 
 
+def _bedrock_deployment(region: str, team_id: str | None) -> dict[str, object]:
+    return {
+        "model_name": f"bedrock-batch-{region}",
+        "litellm_params": {
+            "model": "bedrock/us.amazon.nova-lite-v1:0",
+            "aws_access_key_id": f"{region}-access-key-id",
+            "aws_region_name": region,
+        },
+        "model_info": {"id": f"bedrock-batch-{region}"} | ({} if team_id is None else {"team_id": team_id}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", [None, "team-a"], ids=["accessible_deployments", "team_deployments"])
+@pytest.mark.parametrize("job_region", ["us-east-1", "us-west-2"])
+async def test_bedrock_credentials_come_from_the_deployment_set_to_the_asked_region_when_another_is_listed_first(
+    team_id: str | None, job_region: str
+):
+    data: Final[dict[str, object]] = {}
+
+    await apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[_bedrock_deployment("us-east-1", team_id), _bedrock_deployment("us-west-2", team_id)]
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key", user_id="test-user", team_id=team_id),
+        custom_llm_provider="bedrock",
+        only_for_aws_region=job_region,
+    )
+
+    assert data.get("aws_access_key_id") == f"{job_region}-access-key-id"
+    assert data.get("aws_region_name") == job_region
+
+
 def _team_a_caller(key_models: list[str], team_models: list[str]) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(
         api_key="test-key", user_id="test-user", team_id="team-a", team_models=team_models, models=key_models

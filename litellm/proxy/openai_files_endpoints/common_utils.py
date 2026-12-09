@@ -674,6 +674,8 @@ async def model_less_provider_credentials(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    *,
+    aws_region: str | None = None,
 ) -> Mapping[str, object] | None:
     """
     Upstream credentials for a provider-scoped call that names no model
@@ -683,15 +685,21 @@ async def model_less_provider_credentials(
     ``model_less_team_deployment`` picks them, so a restricted key none of them
     passes gets None rather than another deployment's key. Without a team
     deployment for the provider, any deployment the caller is granted for it
-    answers. None means the caller falls back to environment credentials.
+    answers. ``aws_region`` limits both to deployments set to that region or
+    to none. None means the caller falls back to environment credentials.
     """
     if llm_router is None:
         return None
     team_deployments: Final = _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
     if not team_deployments:
-        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider, aws_region)
     team_deployment: Final = await _model_less_pick(
-        team_deployments, custom_llm_provider, llm_router, user_api_key_dict
+        tuple(
+            deployment for deployment in team_deployments if _usable_in_aws_region(deployment.credentials, aws_region)
+        ),
+        custom_llm_provider,
+        llm_router,
+        user_api_key_dict,
     )
     return None if team_deployment is None else team_deployment.credentials
 
@@ -1085,6 +1093,7 @@ def _accessible_provider_credentials(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    aws_region: str | None,
 ) -> Mapping[str, object] | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
@@ -1130,6 +1139,7 @@ def _accessible_provider_credentials(
             credentials
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
+            and _usable_in_aws_region(credentials, aws_region)
         ),
         None,
     )
@@ -1187,16 +1197,18 @@ async def apply_team_provider_credentials(
     """
     Resolve credentials for a provider-only request (no model pinned) via
     ``model_less_provider_credentials`` and merge them into ``data`` in-place.
-    Leaves ``data`` untouched when no authorized deployment matches, or when
-    ``only_for_aws_region`` is set and the deployment is set to another AWS
-    region, so the caller falls back to environment-variable credentials
-    exactly as before.
+    Leaves ``data`` untouched when no authorized deployment matches, counting
+    only deployments set to ``only_for_aws_region`` or to no region when it is
+    set, so the caller falls back to environment-variable credentials exactly
+    as before.
     An ``api_key`` the request carries itself (a provider key forwarded with
     ``forward_llm_provider_auth_headers``) replaces the deployment's, and the
     request's ``api_base`` replaces the deployment's only alongside that key.
     """
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-    if credentials is None or _set_to_another_aws_region(credentials, only_for_aws_region):
+    credentials: Final = await model_less_provider_credentials(
+        llm_router, user_api_key_dict, custom_llm_provider, aws_region=only_for_aws_region
+    )
+    if credentials is None:
         return
     prepare_data_with_credentials(
         data=data,
@@ -1205,9 +1217,9 @@ async def apply_team_provider_credentials(
     )
 
 
-def _set_to_another_aws_region(credentials: Mapping[str, object], aws_region: str | None) -> bool:
+def _usable_in_aws_region(credentials: Mapping[str, object], aws_region: str | None) -> bool:
     configured_region: Final = credentials.get("aws_region_name")
-    return aws_region is not None and isinstance(configured_region, str) and configured_region != aws_region
+    return aws_region is None or not isinstance(configured_region, str) or configured_region == aws_region
 
 
 def add_deployment_model_info(
