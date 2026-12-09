@@ -246,23 +246,29 @@ async def dispatch_artifact_tool(
 ) -> CallToolResult | None:
     """A native definition carries its destination even after the feature is disabled. An upstream tool can
     have the same display name, so the name alone cannot identify the intended destination."""
-    if name not in ARTIFACT_TOOL_NAMES or arguments is None or arguments.get(_TARGET) != ARTIFACT_SERVER_NAME:
+    if name not in ARTIFACT_TOOL_NAMES:
         return None
+    given: Final = arguments or {}
+    targeted: Final = given.get(_TARGET) == ARTIFACT_SERVER_NAME
     settings: Final = artifact_settings()
     if (
         settings is None
         or user_api_key_auth is None
         or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
     ):
-        return _result("Gateway artifact tools are unavailable for this request", is_error=True)
+        return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
+    if not targeted:
+        return _result(
+            f"Use tools/list for the current {name} arguments. Expected {_TARGET}={ARTIFACT_SERVER_NAME}", is_error=True
+        )
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun, call_gateway_native_tool
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         return _result("Artifacts need a connected database", is_error=True)
-    given: Final = {key: value for key, value in arguments.items() if key != _TARGET}
+    payload: Final = {key: value for key, value in given.items() if key != _TARGET}
     try:
-        _ = _parsed(name, given)
+        _ = _parsed(name, payload)
     except ValidationError as error:
         return _invalid(name, error)
     caller: Final = await service.viewer_for(prisma_client, user_api_key_auth)
@@ -278,8 +284,8 @@ async def dispatch_artifact_tool(
 
     return await call_gateway_native_tool(
         name=name,
-        arguments=given,
-        logged_arguments=_logged(given),
+        arguments=payload,
+        logged_arguments=_logged(payload),
         run=run,
         server_name=ARTIFACT_SERVER_NAME,
         user_api_key_auth=user_api_key_auth,

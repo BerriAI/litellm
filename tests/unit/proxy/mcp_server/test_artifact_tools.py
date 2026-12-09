@@ -433,6 +433,16 @@ async def test_dispatch_leaves_the_call_to_normal_routing_when_artifacts_are_off
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [None, {}, {"litellm_tool_target": "elsewhere"}])
+async def test_an_advertised_native_name_rejects_missing_or_incorrect_destinations(prisma, arguments):
+    result = await dispatch_artifact_tool("litellm_publish_artifact", arguments, OWNER_KEY)
+
+    assert result.is_error
+    assert "Use tools/list" in _text(result)
+    assert stored_pages(prisma) == []
+
+
+@pytest.mark.asyncio
 async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma):
     published = await _publish(share_with=["guest"])
 
