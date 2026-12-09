@@ -1544,15 +1544,15 @@ async def test_pass_through_batch_create_forwards_an_input_file_the_caller_may_u
 
 
 class _RecordingAzureRouter:
-    def __init__(self, deployment_model: str) -> None:
+    def __init__(self, deployment_models: Sequence[str]) -> None:
         self.relayed: tuple[Mapping[str, object], ...] = ()
-        self._deployment_model: Final = deployment_model
+        self._deployment_models: Final = tuple(deployment_models)
 
     def registry(self) -> "_RecordingAzureRouter":
         return self
 
     def deployments(self, model_group: str) -> tuple[Mapping[str, object], ...]:
-        return ({"litellm_params": {"model": self._deployment_model}},)
+        return tuple({"litellm_params": {"model": model}} for model in self._deployment_models)
 
     async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
         self.relayed = (*self.relayed, kwargs)
@@ -1565,7 +1565,7 @@ async def _create_batch_through_azure_model_group(
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
     model_group: str = "azgroup",
-    deployment_model: str = "azure/my-azure-deploy",
+    deployment_models: Sequence[str] = ("azure/my-azure-deploy",),
 ) -> tuple[object, _RecordingAzureRouter]:
     """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
     from fastapi import Request, Response
@@ -1584,7 +1584,7 @@ async def _create_batch_through_azure_model_group(
         team_id="team-a",
     )
     hook: Final = _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_ManagedFilesPrismaClient([team_a_file]))
-    router: Final = _RecordingAzureRouter(deployment_model)
+    router: Final = _RecordingAzureRouter(deployment_models)
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
@@ -1661,17 +1661,18 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("endpoint", "deployment_model"),
+    ("endpoint", "deployment_models"),
     [
-        ("openai/azgroup", "azure/batches"),
-        ("openai/azgroup", "azure/Batches"),
-        ("openai/v1/azgroup", "azure/batches"),
-        ("azgroup/openai/azgroup", "azure/batches"),
-        ("openai/azgroup", "azure/v1/batches"),
+        ("openai/azgroup", ("azure/batches",)),
+        ("openai/azgroup", ("azure/Batches",)),
+        ("openai/v1/azgroup", ("azure/batches",)),
+        ("azgroup/openai/azgroup", ("azure/batches",)),
+        ("openai/azgroup", ("azure/v1/batches",)),
+        pytest.param("openai/azgroup", ("azure/my-azure-deploy", "azure/batches"), id="only one deployment of many"),
     ],
 )
 async def test_azure_model_group_refuses_another_teams_input_file_when_the_deployment_name_makes_it_a_batch_create(
-    endpoint: str, deployment_model: str, monkeypatch: pytest.MonkeyPatch
+    endpoint: str, deployment_models: Sequence[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fastapi import HTTPException
 
@@ -1682,11 +1683,36 @@ async def test_azure_model_group_refuses_another_teams_input_file_when_the_deplo
             endpoint,
             UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
             monkeypatch,
-            deployment_model=deployment_model,
+            deployment_models=deployment_models,
         )
 
     assert refused.value.status_code == 403
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_fields", "input_file_id"),
+    [
+        pytest.param({"user_id": "team-a-uploader", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="uploader"),
+        pytest.param({"user_id": "team-a-teammate", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="teammate"),
+        pytest.param({"user_id": "admin", "user_role": "proxy_admin"}, _TEAM_A_BATCH_INPUT_FILE, id="proxy admin"),
+        pytest.param({"user_id": "team-b-caller", "team_id": "team-b"}, "file-notTracked", id="no ownership row"),
+    ],
+)
+async def test_azure_model_group_relays_a_file_the_caller_may_use_when_the_deployment_name_makes_it_a_batch_create(
+    caller_fields: Mapping[str, str], input_file_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        "openai/azgroup",
+        UserAPIKeyAuth(**caller_fields),
+        monkeypatch,
+        input_file_id=input_file_id,
+        deployment_models=("azure/batches",),
+    )
+
+    assert response.status_code == 200
+    assert [relayed["json"]["input_file_id"] for relayed in router.relayed] == [input_file_id]
 
 
 @pytest.mark.asyncio
