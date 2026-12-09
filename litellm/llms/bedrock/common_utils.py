@@ -1896,6 +1896,11 @@ def _converse_messages_without_reasoning(messages: object) -> tuple[tuple[object
     return (kept, changed) if kept else None
 
 
+def _is_thinking_opt_out(thinking: object) -> bool:
+    mapped: Final = validated_object_mapping(thinking)
+    return mapped is not None and mapped.get("type") in ("disabled", "between_tools")
+
+
 def converse_retry_without_thinking(
     error: BedrockError,
     request_data: Mapping[str, object],
@@ -1918,6 +1923,7 @@ def converse_retry_without_thinking(
     drops_thinking: Final = (
         additional_fields is not None
         and "thinking" in additional_fields
+        and not _is_thinking_opt_out(additional_fields.get("thinking"))
         and not has_clear_thinking_edit(additional_fields)
     )
     if not messages_changed and not drops_thinking:

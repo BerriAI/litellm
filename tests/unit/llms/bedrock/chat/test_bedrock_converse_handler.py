@@ -1483,3 +1483,30 @@ async def test_anthropic_messages_to_bedrock_converse_retries_without_thinking(
     assert any("reasoningContent" in block for block in seen[0]["messages"][1]["content"])
     assert seen[1]["messages"][1]["content"] == [{"text": "391"}]
     assert response["content"][0]["text"] == "400"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("opt_out_type", ("disabled", "between_tools"))
+async def test_converse_retry_preserves_thinking_opt_outs(opt_out_type: str) -> None:
+    seen: list[tuple[dict[str, object], str]] = []
+    client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=False))
+    )
+
+    response: Final = await litellm.acompletion(
+        model="bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=_signed_thinking_history(),
+        thinking={"type": opt_out_type},
+        num_retries=0,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assert response.choices[0].message.content == "400"
+    assert len(seen) == 2
+    retry_body: Final = seen[1][0]
+    assert retry_body["messages"][1]["content"] == [{"text": "391"}]
+    assert retry_body["additionalModelRequestFields"]["thinking"] == {"type": opt_out_type}
