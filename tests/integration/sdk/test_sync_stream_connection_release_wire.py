@@ -180,7 +180,6 @@ def _router_stream(shape: _Shape, wire: Wire) -> CustomStreamWrapper:
 
 
 def test_sync_router_stream_closed_before_its_first_read_releases_the_connection() -> None:
-    pytest.skip("BUG: #57309 close() on a sync Router stream that was never read leaves the provider connection open")
     shape: Final = _SHAPES[0]
     gate: Final = threading.Event()
     with wire_server(_peer(shape, gate_after_first=gate), keep_alive=True) as wire:

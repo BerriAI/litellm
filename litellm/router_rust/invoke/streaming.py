@@ -1183,6 +1183,10 @@ class _SyncChatStream(FallbackAwareStreamWrapper):
             self._hidden_params = dict(hidden_params)
         self._sync_generator: Final = generator
 
+    def close(self) -> None:
+        super().close()
+        self._source_stream.close()
+
     def __iter__(self) -> "_SyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator
         return self
 
