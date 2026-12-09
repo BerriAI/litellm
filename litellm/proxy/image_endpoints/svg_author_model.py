@@ -113,7 +113,7 @@ def _author_values_in(container: Mapping[str, object]) -> Iterator[object]:
 def _invalid_svg_model(message: str) -> ProxyException:
     return ProxyException(
         message=message,
-        type=ProxyErrorTypes.bad_request_error,
+        type="invalid_request_error",
         param=_SVG_MODEL_PARAM,
         code=status.HTTP_400_BAD_REQUEST,
     )
@@ -249,6 +249,24 @@ def _image_deployments_billed_like(
     )
 
 
+def _runnable_by_the_image_provider(
+    authors: tuple[_Deployment, ...], body: Mapping[str, object], team_id: str | None, llm_router: "Router | None"
+) -> tuple[_Deployment, ...]:
+    """The author deployments on a provider that serves the image model, since that provider writes the SVG."""
+    image_group: Final = body.get("model")
+    image_providers: Final = (
+        frozenset(
+            _provider_and_model(deployment.litellm_params)[0]
+            for deployment in _deployments(image_group, team_id, llm_router)
+        )
+        if isinstance(image_group, str)
+        else frozenset()
+    )
+    if not image_providers:
+        return authors
+    return tuple(author for author in authors if _provider_and_model(author.litellm_params)[0] in image_providers)
+
+
 def _author_price_stamps(
     authors: tuple[_Deployment, ...],
     provider_model: str,
@@ -321,8 +339,41 @@ async def _check_author_access(model: str, valid_token: UserAPIKeyAuth, llm_rout
         ) from denied
 
 
+async def _scopes_within_model_budget(model: str, caller: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    try:
+        for organization_id, organization_budget in (caller.organization_model_max_budgets or {}).items():
+            await model_max_budget_limiter.is_organization_within_model_budget(
+                organization_id=organization_id,
+                organization_model_max_budget=organization_budget,
+                model=model,
+                team_id=caller.team_id,
+            )
+        for project_id, project_budget in (caller.project_model_max_budgets or {}).items():
+            await model_max_budget_limiter.is_project_within_model_budget(
+                project_id=project_id, project_model_max_budget=project_budget, model=model, team_id=caller.team_id
+            )
+        for tag, tag_budget in (caller.tag_model_max_budgets or {}).items():
+            await model_max_budget_limiter.is_tag_within_model_budget(
+                tag=tag, tag_model_max_budget=tag_budget, model=model, team_id=caller.team_id
+            )
+    except litellm.BudgetExceededError:
+        return False
+    return True
+
+
+async def _author_scope_over_budget(budget_models: tuple[str, ...], caller: UserAPIKeyAuth) -> str | None:
+    for model in budget_models:
+        if not await _scopes_within_model_budget(model, caller):
+            return model
+    return None
+
+
 async def _refuse_an_author_over_its_budget(budget_models: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
-    budgeted: Final = await model_over_budget(budget_models, caller)
+    budgeted: Final = await model_over_budget(budget_models, caller) or await _author_scope_over_budget(
+        budget_models, caller
+    )
     if budgeted is not None:
         raise ProxyException(
             message=f"Budget exceeded for model={budgeted}, so svg.model cannot use it",
@@ -397,7 +448,9 @@ async def _authorized_author_updates(
     )
     auth: Final[UserAPIKeyAuth] = customer_request_auth(body) or user_api_key_dict
     without_key_aliases: Final = auth.model_copy(update={"aliases": {}})
-    author_deployments: Final = _deployments(served_author, user_api_key_dict.team_id, llm_router)
+    author_deployments: Final = _runnable_by_the_image_provider(
+        _deployments(served_author, user_api_key_dict.team_id, llm_router), body, user_api_key_dict.team_id, llm_router
+    )
     deployment: Final = next(iter(author_deployments), None)
     key_aliased_author: Final = (
         ((served_author, without_key_aliases),) if served_author != served_without_key_aliases else ()

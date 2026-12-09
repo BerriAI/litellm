@@ -179,7 +179,11 @@ async def test_conflicting_svg_authors_are_rejected(
     request: Final = {**_request(_svg_top_level, "my-nano"), **second_shape("restricted-chat")}
     with pytest.raises(ProxyException) as rejected:
         await _authorize(request, UserAPIKeyAuth(), router)
-    assert (rejected.value.code, rejected.value.param) == ("400", "svg.model")
+    assert (rejected.value.code, rejected.value.type, rejected.value.param) == (
+        "400",
+        "invalid_request_error",
+        "svg.model",
+    )
 
 
 @pytest.mark.asyncio
@@ -280,15 +284,19 @@ async def test_team_alias_for_the_author_is_sent_as_its_team_deployment_model() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "author_params",
+    ("author_params", "sent"),
     [
-        {"model": "azure/gpt-5-nano", "api_key": "sk-test", "api_base": "https://example.openai.azure.com"},
-        {"model": "hosted_vllm/gpt-5-nano", "api_base": "http://localhost:8000"},
-        {"model": "openai/gpt-5-nano", "api_key": "sk-other-account"},
+        (
+            {"model": "azure/gpt-5-nano", "api_key": "sk-test", "api_base": "https://example.openai.azure.com"},
+            "cheap-nano",
+        ),
+        ({"model": "hosted_vllm/gpt-5-nano", "api_base": "http://localhost:8000"}, "cheap-nano"),
+        ({"model": "openai/gpt-5-nano", "api_key": "sk-other-account"}, "gpt-5-nano"),
     ],
+    ids=["azure", "hosted-vllm", "other-openai-account"],
 )
 async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_deployment(
-    author_params: Mapping[str, object],
+    author_params: Mapping[str, object], sent: str
 ) -> None:
     mixed: Final = Router(
         model_list=[
@@ -301,7 +309,7 @@ async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_
         ]
     )
     authorized: Final = await _authorize(_request(_svg_top_level, "cheap-nano"), UserAPIKeyAuth(), mixed)
-    assert _author_sent(authorized) == "gpt-5-nano"
+    assert _author_sent(authorized) == sent
     assert _price_stamp(authorized) is None
 
 
@@ -512,6 +520,77 @@ async def test_svg_author_over_its_model_budget_is_refused(spend: float, denied:
             assert _author_sent(await _authorize(_request(_svg_top_level, "my-nano"), key, router)) == "gpt-5-nano"
     finally:
         await proxy_server.model_max_budget_limiter.dual_cache.async_delete_cache(spend_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope_field", "entity_type", "entity_id"),
+    [
+        ("organization_model_max_budgets", "organization", "svg-org"),
+        ("project_model_max_budgets", "project", "svg-project"),
+        ("tag_model_max_budgets", "tag", "svg-tag"),
+    ],
+)
+@pytest.mark.parametrize(("spend", "denied"), [(0.5, False), (1.0, True)], ids=["under-budget", "at-budget"])
+async def test_svg_author_over_an_organization_project_or_tag_model_budget_is_refused(
+    scope_field: str, entity_type: str, entity_id: str, spend: float, denied: bool, router: Router
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import Litellm_EntityType
+    from litellm.proxy.hooks.model_max_budget_limiter import model_budget_spend_cache_key
+
+    key: Final = UserAPIKeyAuth(
+        token="svg-scope-budget-key",
+        models=["gpt-image-2.6", "my-nano"],
+        **{scope_field: {entity_id: {"my-nano": {"budget_limit": 1.0, "time_period": "1d"}}}},
+    )
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=Litellm_EntityType(entity_type), entity_id=entity_id, budget_model="my-nano", budget_duration="1d"
+    )
+    await proxy_server.model_max_budget_limiter.dual_cache.async_set_cache(spend_key, spend)
+    try:
+        if denied:
+            with pytest.raises(ProxyException) as refused:
+                await _authorize(_request(_svg_top_level, "my-nano"), key, router)
+            assert (refused.value.type, refused.value.param) == ("budget_exceeded", "svg.model")
+        else:
+            assert _author_sent(await _authorize(_request(_svg_top_level, "my-nano"), key, router)) == "gpt-5-nano"
+    finally:
+        await proxy_server.model_max_budget_limiter.dual_cache.async_delete_cache(spend_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("author_group", "sent"),
+    [("gpt-6.2-sol", "gpt-6.2-sol"), ("azure-only-nano", "azure-only-nano")],
+    ids=["azure-listed-first", "azure-only"],
+)
+async def test_svg_author_group_sends_the_model_of_a_deployment_on_the_image_models_provider(
+    author_group: str, sent: str
+) -> None:
+    azure_params: Final = {
+        "model": "azure/sol-prod-eastus",
+        "api_key": "sk-test",
+        "api_base": "https://example.openai.azure.com",
+    }
+    mixed: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-2.6",
+                "litellm_params": {"model": "openai/gpt-image-2.6-flare", "api_key": "sk-test"},
+                "model_info": {"id": "image-deployment"},
+            },
+            {"model_name": "gpt-6.2-sol", "litellm_params": azure_params, "model_info": {"id": "sol-azure"}},
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-test"},
+                "model_info": {"id": "sol-openai"},
+            },
+            {"model_name": "azure-only-nano", "litellm_params": azure_params, "model_info": {"id": "nano-azure"}},
+        ]
+    )
+    authorized: Final = await _authorize(_request(_svg_top_level, author_group), UserAPIKeyAuth(), mixed)
+    assert _author_sent(authorized) == sent
 
 
 @pytest.mark.asyncio
