@@ -2561,10 +2561,9 @@ def _parallel_input(
     return independent_snapshot(raw_request_snapshot)
 
 
-def _discard_pre_call_request_body(data: Mapping[str, object] | None) -> None:
-    request: Final = None if data is None else data.get("proxy_server_request")
-    if isinstance(request, dict) and "body" in request:
-        request["body"] = {}
+def _discard_pre_call_request_body(snapshot: object) -> None:
+    if isinstance(snapshot, dict) and "body" in snapshot:
+        snapshot["body"] = {}  # rebind-ok: failure loggers share the snapshot and must see it redacted
 
 
 @dataclass(slots=True, eq=False)
@@ -2584,9 +2583,9 @@ class _PreCallRun:
     )
 
     def discard_request_body(self) -> None:
-        _discard_pre_call_request_body(self.initial)
-        if self.latest is not self.initial:
-            _discard_pre_call_request_body(self.latest)
+        _discard_pre_call_request_body(self.initial.get("proxy_server_request"))
+        if self.latest is not None and self.latest is not self.initial:
+            _discard_pre_call_request_body(self.latest.get("proxy_server_request"))
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3907,7 +3906,7 @@ class ProxyLogging:
                 )
 
             if event_hook == "pre_call" and result.terminal_action != "allow":
-                _discard_pre_call_request_body(request)
+                _discard_pre_call_request_body(request.get("proxy_server_request"))
             data = self._handle_pipeline_result(
                 result=result,
                 data=data,
