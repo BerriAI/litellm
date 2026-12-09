@@ -577,16 +577,21 @@ async def test_messages_tool_use_keeps_thought_signature_kept_out_of_its_id(
 
 
 RESPONSES_WEATHER_TOOL: Final = {"type": "function", **WEATHER_FUNCTION}
+CUSTOM_WEATHER_TOOL: Final = {"type": "custom", "name": "get_weather"}
 SHORT_IDS: Final = MappingProxyType({"thought_signature_in_tool_call_id": False})
 
 
-def _responses_function_call_items(stream: bool, request_params: Mapping[str, object] = SHORT_IDS) -> list[object]:
+def _responses_function_call_items(
+    stream: bool,
+    request_params: Mapping[str, object] = SHORT_IDS,
+    tool: Mapping[str, object] = RESPONSES_WEATHER_TOOL,
+) -> list[object]:
     with respx.mock:
         respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_response(None, stream))
         response: Final = litellm.responses(
             model="gemini/gemini-3.5-flash",
             input=USER_TURN["content"],
-            tools=[RESPONSES_WEATHER_TOOL],
+            tools=[tool],
             stream=stream,
             api_key="test-gemini-key",
             **request_params,
@@ -597,7 +602,7 @@ def _responses_function_call_items(stream: bool, request_params: Mapping[str, ob
             if isinstance(response, Iterator) and not isinstance(response, ResponsesAPIResponse)
             else response.output
         )
-    return [item for item in items if getattr(item, "type", None) == "function_call"]
+    return [item for item in items if getattr(item, "type", None) in ("function_call", "custom_tool_call")]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -610,12 +615,18 @@ def test_responses_function_call_keeps_thought_signature_kept_out_of_its_id(stre
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_responses_function_call_keeps_its_thought_signature_in_its_item_id_by_default(stream: bool):
-    function_calls: Final = _responses_function_call_items(stream, {})
+@pytest.mark.parametrize(
+    ("tool", "item_type"),
+    [(RESPONSES_WEATHER_TOOL, "function_call"), (CUSTOM_WEATHER_TOOL, "custom_tool_call")],
+)
+def test_responses_tool_call_keeps_its_thought_signature_in_its_item_id_by_default(
+    stream: bool, tool: Mapping[str, object], item_type: str
+):
+    tool_calls: Final = _responses_function_call_items(stream, {}, tool)
 
-    assert len(function_calls) == 1
-    assert _is_bounded(function_calls[0].call_id)
-    assert get_thought_signature_from_tool({"id": function_calls[0].id}) == LONG_SIGNATURE
+    assert [call.type for call in tool_calls] == [item_type]
+    assert _is_bounded(tool_calls[0].call_id)
+    assert get_thought_signature_from_tool({"id": tool_calls[0].id}) == LONG_SIGNATURE
 
 
 def _deepseek_answer() -> httpx.Response:
