@@ -11,6 +11,7 @@ from litellm.integrations.lens.collection import (
     Subject,
     collection_state,
     decide,
+    message_capture,
     saved_collection,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -112,7 +113,7 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     return LensLoggingPolicy(
         enabled=lens_logging_enabled(auth),
         owner_id=owner,
-        message_content=saved.message_content is True if saved is not None else None,
+        message_content=message_capture(saved) if saved is not None else None,
     )
 
 

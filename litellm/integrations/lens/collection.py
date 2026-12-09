@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -7,6 +8,7 @@ from typing import Final, Literal, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter
 
+import litellm
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 
 CONFIG_NAME: Final = "lens_gateway_collection"
@@ -172,3 +174,21 @@ def saved_collection() -> CollectionSettings | None:
     state: Final = collection_state()
     settings: Final = state.settings if state is not None else None
     return settings if settings is not None and settings.mode is not None else None
+
+
+def lens_callback_settings() -> Mapping[str, object]:
+    return (litellm.callback_settings or {}).get("lens") or {}
+
+
+def capture_locked() -> bool:
+    """Whether the deployment's own configuration decides message capture, so the saved switch does not."""
+    return bool(
+        litellm.turn_off_message_logging
+        or lens_callback_settings().get("turn_off_message_logging") is True
+        or os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
+    )
+
+
+def message_capture(saved: CollectionSettings) -> bool | None:
+    """Whether traces and cost records carry message content, or None when the deployment's configuration decides."""
+    return None if capture_locked() else saved.message_content is True
