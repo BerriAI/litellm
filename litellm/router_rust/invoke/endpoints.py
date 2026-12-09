@@ -1698,10 +1698,6 @@ def _start_generic_silent_experiments(
     # Caller credentials and destination overrides belong to the primary deployment.
     if any(kwargs.get(key) is not None for key in _GENERIC_MIRROR_UPSTREAM_OVERRIDES):
         return
-    if as_dict(kwargs.get("metadata")).get("is_silent_experiment") or as_dict(kwargs.get("litellm_metadata")).get(
-        "is_silent_experiment"
-    ):
-        return
     ran_guardrails: Final = (
         *_guardrail_names(deployment_params.get("guardrails")),
         *_guardrail_names(kwargs.get("guardrails")),
