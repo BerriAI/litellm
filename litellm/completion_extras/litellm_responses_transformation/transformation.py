@@ -2775,9 +2775,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 if isinstance(item, dict)
             )
 
+            incomplete_reason: Final = _incomplete_reason_from_response_payload(response_data)
             finish_reason: Final = (
-                _map_incomplete_reason_to_finish_reason(_incomplete_reason_from_response_payload(response_data))
-                if event_type == "response.incomplete"
+                _map_incomplete_reason_to_finish_reason(incomplete_reason)
+                if event_type == "response.incomplete" or incomplete_reason == "content_filter"
                 else ("tool_calls" if has_function_calls else "stop")
             )
 

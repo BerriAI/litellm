@@ -10,11 +10,14 @@ an HTTP 500 error frame and truncates the stream.
 """
 
 import json
-from typing import Any, AsyncGenerator, Dict, Literal, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Dict, Final, Literal, Optional, Tuple, Union
 
 import pytest
 
 import litellm
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
@@ -321,6 +324,16 @@ async def test_responses_buffered_block_emits_full_event_sequence():
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
     assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}
     assert "original answer" not in json.dumps(payloads)
+
+
+@pytest.mark.asyncio
+async def test_responses_buffered_block_adapts_to_a_chat_content_filter_finish() -> None:
+    collected: Final = await _run_hook("/v1/responses", _responses_stream(end=True), buffer_until_moderated=True)
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+
+    terminal: Final = iterator.chunk_parser(_sse_payloads(collected)[-1])
+
+    assert terminal.choices[0].finish_reason == "content_filter"
 
 
 @pytest.mark.asyncio
