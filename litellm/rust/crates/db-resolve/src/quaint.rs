@@ -9,7 +9,7 @@ use crate::{
     Error,
     endpoint::{Rule, fold, setting},
     render,
-    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, Setting, SslModeText},
+    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, SslModeText},
     tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
@@ -151,15 +151,6 @@ impl ConnectOptions {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(self.tls.iter().flat_map(|tls| tls.pairs()))
-    }
-
-    /// The url quaint connects with, read back as a `DatabaseUrl` for a reader that knows only Prisma's keys.
-    pub(crate) fn read_as(&self, setting: Setting) -> DatabaseUrl {
-        let query = self
-            .query_pairs()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
-        DatabaseUrl::from_fields(setting, self.authority.clone(), query)
     }
 }
 

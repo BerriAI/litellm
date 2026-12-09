@@ -63,6 +63,10 @@ pub enum PgBouncerRefusal {
         "client certificates (sslidentity, or a libpq sslcert) are not supported with the in-container PgBouncer"
     )]
     ClientIdentity,
+    #[error(
+        "DATABASE_URL asks for channel_binding=require, which the in-container PgBouncer cannot pass through to Postgres"
+    )]
+    ChannelBinding,
     #[error("cannot translate the DATABASE_URL options {0} into PgBouncer settings")]
     Options(String),
 }

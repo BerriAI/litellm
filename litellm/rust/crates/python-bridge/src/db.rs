@@ -187,10 +187,13 @@ pub(crate) struct PgBouncerConfig {
 }
 
 /// `pooled_url` logs in as the pool user with `pool_password`, and `upstream_pooled_url` as the database user.
-/// Text the pool cannot read is refused.
+/// PgBouncer checks the server the way the pool does, through the same probe. Text the pool cannot read is
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (url, *, port, max_db_connections, max_client_conn, runtime_dir, run_as_user, pool_password))]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn pgbouncer_config(
+    py: Python<'_>,
     url: &str,
     port: u16,
     max_db_connections: u64,
@@ -211,7 +214,9 @@ pub(crate) fn pgbouncer_config(
         runtime_dir: std::path::Path::new(runtime_dir),
         run_as_user,
     };
-    let plan = Plan::new(&parsed, &settings).map_err(|error| refused(&error))?;
+    let runtime = litellm_host_python::runtime_handle()?;
+    let settled = py.detach(|| runtime.block_on(litellm_db_resolve::settle(&parsed)));
+    let plan = Plan::new(&parsed, settled, &settings).map_err(|error| refused(&error))?;
     Ok(PgBouncerConfig {
         ini: plan.ini().to_owned(),
         pooled_url: plan.pooled_url(&Login::Pool {

@@ -46,6 +46,26 @@ pub struct Overlay {
     pub client_identity: Option<ClientIdentity>,
 }
 
+/// Prisma's own default, which the pool takes when the url pins no `pool_timeout`.
+const PRISMA_POOL_TIMEOUT_SECONDS: f64 = 10.0;
+
+impl Overlay {
+    pub fn python(max_connections: u32, client_identity: Option<ClientIdentity>) -> Self {
+        Self {
+            limits: Limits {
+                max_connections: Rule::OverUrl(max_connections),
+                acquire_timeout: Rule::UnderUrl(Some(PRISMA_POOL_TIMEOUT_SECONDS)),
+                connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
+                idle_timeout: Rule::UnderUrl(None),
+                socket_timeout: Rule::UnderUrl(None),
+            },
+            unnamed_statements: false,
+            session_timeouts: Vec::new(),
+            client_identity,
+        }
+    }
+}
+
 pub(crate) fn endpoint(
     location: &DatabaseUrl,
     overlay: &Overlay,

@@ -7,13 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use litellm_db::SslMode;
 use litellm_python_compat::{pystr, repr::str_repr};
 use litellm_secret_value::SecretValue;
 
 use crate::{
-    DatabaseUrl, PgBouncerRefusal, quaint, render,
-    source::{Authority, DEFAULT_PORT, Key},
-    tls::{CaFile, SslAccept},
+    DatabaseUrl, PgBouncerRefusal, render,
+    source::{Authority, ChannelBinding, DEFAULT_PORT, Key},
+    tls::{CaFile, Settled},
 };
 
 const LISTEN_ADDR: &str = "127.0.0.1";
@@ -59,32 +60,24 @@ impl ConnectOptions {
     }
 }
 
-/// PgBouncer's own reading of a url's TLS, which is not the shared one: it reads the last `sslmode`, `sslcert`
-/// and `sslaccept` as written, takes only `sslcert` as the CA, writes the CA line even without verification,
-/// passes `allow` through, and refuses a mode it does not know.
-impl TryFrom<&DatabaseUrl> for ConnectOptions {
-    type Error = PgBouncerRefusal;
-
-    fn try_from(url: &DatabaseUrl) -> Result<Self, PgBouncerRefusal> {
-        let text = url.query.last(Key::Sslmode).unwrap_or("prefer");
-        let mode = text
-            .parse()
-            .map_err(|_| PgBouncerRefusal::Mode(str_repr(text)))?;
-        let strict = url
-            .query
-            .last(Key::Sslaccept)
-            .is_some_and(|accept| accept.parse() == Ok(SslAccept::Strict));
+impl ConnectOptions {
+    /// The TLS the url settled on, which the pool and psycopg connect with too. PgBouncer cannot verify against
+    /// the system roots, and a mode no client knows is refused rather than read as `prefer`.
+    fn upstream(url: &DatabaseUrl, tls: Settled) -> Result<Self, PgBouncerRefusal> {
+        if let Some(text) = url.query.get(Key::Sslmode)
+            && text.parse::<Mode>().is_err()
+        {
+            return Err(PgBouncerRefusal::Mode(str_repr(text)));
+        }
+        let (mode, root) = tls.ssl();
         let mode = match mode {
-            Mode::VerifyCa | Mode::VerifyFull => Mode::VerifyFull,
-            Mode::Require if strict => Mode::VerifyFull,
-            other => other,
+            SslMode::Disable => Mode::Disable,
+            SslMode::Prefer => Mode::Prefer,
+            SslMode::Require => Mode::Require,
+            SslMode::VerifyCa => Mode::VerifyCa,
+            SslMode::VerifyFull => Mode::VerifyFull,
         };
-        let ca_file = url
-            .query
-            .last(Key::Sslcert)
-            .filter(|cert| !cert.is_empty())
-            .map(|cert| CaFile(cert.into()));
-        Self::new(mode, ca_file)
+        Self::new(mode, root.map(CaFile))
     }
 }
 
@@ -96,14 +89,6 @@ impl fmt::Display for ConnectOptions {
         }
         Ok(())
     }
-}
-
-/// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the url names it, since
-/// the TLS lines are read from Prisma's keys.
-fn prisma_spelling(url: &DatabaseUrl) -> DatabaseUrl {
-    let unpinned = quaint::rewrite(url);
-    let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
-    unpinned.pin(sslcert).read_as(url.setting)
 }
 
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.
@@ -136,7 +121,11 @@ pub struct Plan {
 impl Plan {
     /// The plan for `url`. The upstream password stays out of the ini, so PgBouncer reads it from the auth
     /// file, which the supervisor can rewrite while PgBouncer runs.
-    pub fn new(url: &DatabaseUrl, settings: &Settings<'_>) -> Result<Self, PgBouncerRefusal> {
+    pub fn new(
+        url: &DatabaseUrl,
+        tls: Settled,
+        settings: &Settings<'_>,
+    ) -> Result<Self, PgBouncerRefusal> {
         let authority = &url.authority;
         let Some(dbname) = authority.database.as_deref() else {
             return Err(PgBouncerRefusal::Incomplete);
@@ -147,7 +136,10 @@ impl Plan {
         if url.query.last(Key::Sslidentity).is_some() || url.query.libpq_identity() {
             return Err(PgBouncerRefusal::ClientIdentity);
         }
-        let tls = ConnectOptions::try_from(&prisma_spelling(url))?;
+        if url.query.channel_binding() == Some(ChannelBinding::Require) {
+            return Err(PgBouncerRefusal::ChannelBinding);
+        }
+        let tls = ConnectOptions::upstream(url, tls)?;
         let ca_source = tls.ca_source().map(Path::to_path_buf);
         let tls = tls.with_runtime_ca(&settings.runtime_dir.join(CA_NAME));
         let connect_query = match url.query.last(Key::Options).unwrap_or_default() {
@@ -347,8 +339,11 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{ConnectOptions, Login, Plan, Settings, Userlist};
-    use crate::{DatabaseUrl, Setting};
+    use super::{ConnectOptions, Login, Plan, PgBouncerRefusal, Settings, Userlist};
+    use crate::{
+        DatabaseUrl, Setting,
+        tls::{Reply, Settled, Settling},
+    };
 
     fn defaults() -> Settings<'static> {
         Settings {
@@ -364,45 +359,59 @@ mod tests {
         DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap()
     }
 
+    /// What `url` settles on when its server offers TLS.
+    fn offered(url: &DatabaseUrl) -> Settled {
+        match url.tls.clone().settling(url.server()) {
+            Settling::Settled(settled) => settled,
+            Settling::Ask { pending, .. } => pending.answer(Reply::Offers),
+        }
+    }
+
+    fn planned(url: &str, settings: &Settings<'_>) -> Result<Plan, PgBouncerRefusal> {
+        let url = parsed(url);
+        Plan::new(&url, offered(&url), settings)
+    }
+
     fn plan(query: &str) -> Plan {
-        Plan::new(
-            &parsed(&format!("postgresql://u@db:6543/x{query}")),
-            &defaults(),
-        )
-        .unwrap()
+        planned(&format!("postgresql://u@db:6543/x{query}"), &defaults()).unwrap()
     }
 
     fn tls_ini(query: &str) -> String {
-        ConnectOptions::try_from(&parsed(&format!("postgresql://u@db/x{query}")))
+        let url = parsed(&format!("postgresql://u@db/x{query}"));
+        ConnectOptions::upstream(&url, offered(&url))
             .map_or_else(|error| error.to_string(), |options| options.to_string())
     }
 
     #[rstest]
     #[case::no_tls_keys("", "server_tls_sslmode = prefer")]
-    #[case::allow_is_passed_through("?sslmode=allow", "server_tls_sslmode = allow")]
-    #[case::a_ca_without_verification_is_still_written(
+    #[case::allow_reads_as_prefer("?sslmode=allow", "server_tls_sslmode = prefer")]
+    #[case::a_ca_without_verification_checks_nothing(
         "?sslmode=require&sslcert=/ca.pem",
-        "server_tls_sslmode = require\nserver_tls_ca_file = /ca.pem"
+        "server_tls_sslmode = require"
     )]
     #[case::strict_require_verifies(
         "?sslmode=require&sslcert=/ca.pem&sslaccept=strict",
         "server_tls_sslmode = verify-full\nserver_tls_ca_file = /ca.pem"
     )]
-    #[case::verify_ca_verifies_the_host_too(
+    #[case::verify_ca_checks_only_the_chain(
         "?sslmode=verify-ca&sslcert=/ca.pem",
+        "server_tls_sslmode = verify-ca\nserver_tls_ca_file = /ca.pem"
+    )]
+    #[case::a_libpq_root_names_the_ca(
+        "?sslmode=verify-full&sslrootcert=/ca.pem",
         "server_tls_sslmode = verify-full\nserver_tls_ca_file = /ca.pem"
     )]
-    #[case::only_sslcert_names_the_ca(
-        "?sslmode=verify-full&sslrootcert=/ca.pem",
+    #[case::the_system_roots_are_refused(
+        "?sslmode=verify-full",
         "DATABASE_URL asks for a verified TLS connection but names no CA bundle; add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
     )]
     #[case::the_last_mode_wins("?sslmode=require&sslmode=disable", "server_tls_sslmode = disable")]
-    #[case::an_empty_mode_is_refused("?sslmode=", "unsupported sslmode '' on DATABASE_URL")]
+    #[case::an_empty_mode_reads_as_prefer("?sslmode=", "server_tls_sslmode = prefer")]
     #[case::an_unknown_mode_is_refused(
         "?sslmode=VERIFY-FULL",
         "unsupported sslmode 'VERIFY-FULL' on DATABASE_URL"
     )]
-    fn pgbouncer_reads_a_urls_tls_its_own_way(#[case] query: &str, #[case] expected: &str) {
+    fn pgbouncer_checks_what_the_pool_checks(#[case] query: &str, #[case] expected: &str) {
         assert_eq!(tls_ini(query), expected);
     }
 
@@ -415,8 +424,8 @@ mod tests {
             runtime_dir: Path::new("/"),
             run_as_user: Some("nobody"),
         };
-        let plan = Plan::new(
-            &parsed("postgresql://u@DB:6543/x?sslmode=require&sslaccept=strict&sslcert=/ca.pem"),
+        let plan = planned(
+            "postgresql://u@DB:6543/x?sslmode=require&sslaccept=strict&sslcert=/ca.pem",
             &settings,
         )
         .unwrap();
@@ -446,7 +455,7 @@ mod tests {
         "host='db' port=5432 dbname='my db' user='o''neil'"
     )]
     fn the_upstream_connects_where_the_url_points(#[case] url: &str, #[case] upstream: &str) {
-        let plan = Plan::new(&parsed(url), &defaults()).unwrap();
+        let plan = planned(url, &defaults()).unwrap();
         let line = plan.ini().lines().nth(1).unwrap().to_owned();
 
         assert_eq!(line.split_once(" = ").unwrap().1, upstream);
@@ -501,11 +510,7 @@ mod tests {
     fn the_upstream_login_is_decoded_and_reencoded() {
         let password = "p%2Fw+d";
         let written = ["us%40er+x", password].join(":");
-        let plan = Plan::new(
-            &parsed(&format!("postgresql://{written}@db/x")),
-            &defaults(),
-        )
-        .unwrap();
+        let plan = planned(&format!("postgresql://{written}@db/x"), &defaults()).unwrap();
         let requoted = ["us%40er%2Bx", "p%2Fw%2Bd"].join(":");
 
         assert_eq!(plan.upstream_user(), "us@er+x");
@@ -539,6 +544,10 @@ mod tests {
         "client certificates"
     )]
     #[case::an_unknown_mode("postgresql://u@db/x?sslmode=bogus", "unsupported sslmode")]
+    #[case::required_channel_binding(
+        "postgresql://u@db/x?channel_binding=require",
+        "channel_binding=require"
+    )]
     #[case::verification_without_a_ca(
         "postgresql://u@db/x?sslmode=verify-full",
         "names no CA bundle"
@@ -546,7 +555,7 @@ mod tests {
     #[case::an_option_that_is_not_a_setting("postgresql://u@db/x?options=foo", "cannot translate")]
     #[case::an_unclosed_quote("postgresql://u@db/x?options=-c%20a%3D%27x", "cannot translate")]
     fn a_url_pgbouncer_cannot_serve_is_refused(#[case] url: &str, #[case] reason: &str) {
-        let refusal = Plan::new(&parsed(url), &defaults())
+        let refusal = planned(url, &defaults())
             .err()
             .map(|error| error.to_string());
 
@@ -557,14 +566,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::verify_full("?sslmode=verify-full&sslrootcert=/certs/ca.pem")]
-    #[case::verify_ca("?sslmode=verify-ca&sslrootcert=/certs/ca.pem")]
-    fn a_libpq_spelled_url_is_planned_like_its_prisma_spelling(#[case] query: &str) {
-        let plan = plan(query);
+    #[case::verify_full("verify-full")]
+    #[case::verify_ca("verify-ca")]
+    fn a_libpq_spelled_url_checks_what_the_native_pool_checks(#[case] mode: &str) {
+        let plan = plan(&format!("?sslmode={mode}&sslrootcert=/certs/ca.pem"));
 
-        assert!(plan.ini.contains(
-            "server_tls_sslmode = verify-full\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
-        ));
+        assert!(plan.ini.contains(&format!(
+            "server_tls_sslmode = {mode}\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
+        )));
         assert_eq!(plan.ca_source(), Some(Path::new("/certs/ca.pem")));
         assert!(
             plan.pooled_url(&Login::Upstream)
