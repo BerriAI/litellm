@@ -14,13 +14,14 @@ from fastapi import HTTPException
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerName, SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints import team_endpoints
 from litellm.proxy.mcp_server import access_request_service
 from litellm.proxy.mcp_server.access_request_models import CreateMCPAccessRequestBody, ReviewMCPAccessRequestBody
 from litellm.proxy.mcp_server.access_request_service import MCPAccessRequestService
 from litellm.proxy.mcp_server.exceptions import MCPServerListError
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.mcp_server.tool_registry import MCPTool
 
@@ -56,6 +57,7 @@ class RequestTable:
     def __init__(self) -> None:
         self.rows: dict[str, LiteLLM_MCPAccessRequest] = {}
         self.enforce_pending_uniqueness = True
+        self.history_queries: list[tuple[Mapping[str, str] | None, int | None]] = []
 
     async def create(self, data: Mapping[str, object]) -> LiteLLM_MCPAccessRequest:
         from prisma.errors import UniqueViolationError
@@ -78,7 +80,7 @@ class RequestTable:
         return next(iter(await self.find_many(where)), None)
 
     async def find_many(
-        self, where: Mapping[str, object], order: Mapping[str, str] | None = None
+        self, where: Mapping[str, object], order: Mapping[str, str] | None = None, take: int | None = None
     ) -> list[LiteLLM_MCPAccessRequest]:
         def matches(row: LiteLLM_MCPAccessRequest, query: Mapping[str, object]) -> bool:
             return all(
@@ -92,7 +94,10 @@ class RequestTable:
                 for field, expected in query.items()
             )
 
-        return [row for row in self.rows.values() if matches(row, where)]
+        self.history_queries.append((order, take))
+        rows: Final = [row for row in self.rows.values() if matches(row, where)]
+        ordered: Final = sorted(rows, key=lambda row: row.created_at, reverse=True) if order else rows
+        return ordered[:take]
 
     async def update_many(self, where: Mapping[str, str], data: Mapping[str, object]) -> int:
         row: Final = self.rows[where["request_id"]]
@@ -116,8 +121,9 @@ class Database:
             find_unique=AsyncMock(side_effect=self.find_user),
             update=AsyncMock(side_effect=self.link_user_permission),
         )
-        self.query_raw = AsyncMock(return_value=[{}])
         self.permission: LiteLLM_ObjectPermissionTable | None = None
+        self.permission_copies: dict[str, LiteLLM_ObjectPermissionTable] = {}
+        self.key_permission_id: str | None = None
         self.user_permission_id: str | None = None
         self.team_permission_id: str | None = None
         self.team_roster: tuple[Member, ...] = (
@@ -131,12 +137,14 @@ class Database:
         self.committed = False
         rows: Final = self.litellm_mcpaccessrequest.rows.copy()
         permission: Final = self.permission
+        permission_copies: Final = self.permission_copies.copy()
         user_permission_id: Final = self.user_permission_id
         team_permission_id: Final = self.team_permission_id
         try:
             yield self
         except Exception:
             self.litellm_mcpaccessrequest.rows, self.permission = rows, permission
+            self.permission_copies = permission_copies
             self.user_permission_id, self.team_permission_id = user_permission_id, team_permission_id
             raise
         else:
@@ -145,16 +153,14 @@ class Database:
     async def find_team(self, where: Mapping[str, str], include: Mapping[str, bool]) -> SimpleNamespace | None:
         if where["team_id"] != "team":
             return None
-        permission: Final = (
-            self.permission.model_dump() if self.team_permission_id and self.permission is not None else None
-        )
+        permission: Final = self.find_permission(self.team_permission_id)
         return SimpleNamespace(
             team_id="team",
             object_permission_id=self.team_permission_id,
             model_dump=lambda: {
                 "team_id": "team",
                 "team_alias": "Platform",
-                "object_permission": permission,
+                "object_permission": permission.model_dump() if permission is not None else None,
                 "members_with_roles": self.team_roster,
                 "admins": ["team-admin"],
                 "members": ["member"],
@@ -177,7 +183,7 @@ class Database:
             teams=["team"],
             user_email=MEMBER.user_email,
             object_permission_id=self.user_permission_id,
-            object_permission=self.permission if self.user_permission_id else None,
+            object_permission=self.find_permission(self.user_permission_id),
         )
 
     async def link_permission(
@@ -194,15 +200,40 @@ class Database:
         self.permission = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "permission", **data})
         return self.permission
 
-    async def execute_raw(self, statement: str, permission_id: str, server_id: str) -> int:
-        assert self.permission is not None
-        assert self.permission.object_permission_id == permission_id
-        current: Final = self.permission.mcp_servers or []
+    def find_permission(self, permission_id: str | None) -> LiteLLM_ObjectPermissionTable | None:
+        if self.permission is not None and self.permission.object_permission_id == permission_id:
+            return self.permission
+        return self.permission_copies.get(permission_id) if permission_id is not None else None
+
+    async def query_raw(self, statement: str, permission_id: str) -> list[dict[str, object]]:
+        if "AS shared" in statement:
+            shared: Final = (
+                self.key_permission_id == permission_id
+                or self.user_permission_id == self.team_permission_id == permission_id
+            )
+            return [{"shared": shared}]
+        return [{}]
+
+    async def execute_raw(self, statement: str, permission_id: str, value: str) -> int:
+        permission: Final = self.find_permission(permission_id)
+        assert permission is not None
+        if statement.lstrip().startswith("INSERT INTO"):
+            self.permission_copies[value] = permission.model_copy(update={"object_permission_id": value})
+            return 1
+        current: Final = permission.mcp_servers or []
         replaces_denied_scope: Final = """WHEN 'no-mcp-servers' = ANY("mcp_servers") THEN ARRAY[$2]""" in statement
-        if replaces_denied_scope and SpecialMCPServerNames.no_mcp_servers.value in current:
-            self.permission = self.permission.model_copy(update={"mcp_servers": [server_id]})
-        elif server_id not in current:
-            self.permission = self.permission.model_copy(update={"mcp_servers": [*current, server_id]})
+        servers: Final = (
+            [value]
+            if replaces_denied_scope and SpecialMCPServerNames.no_mcp_servers.value in current
+            else current
+            if value in current
+            else [*current, value]
+        )
+        updated: Final = permission.model_copy(update={"mcp_servers": servers})
+        if permission_id in self.permission_copies:
+            self.permission_copies[permission_id] = updated
+        else:
+            self.permission = updated
         return 1
 
 
@@ -506,6 +537,47 @@ async def test_list_only_exposes_own_team_or_reviewable_requests(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("is_admin", "query_count"), [(True, 1), (False, 3)])
+async def test_request_history_returns_only_the_most_recent_visible_rows(
+    workflow: Workflow, is_admin: bool, query_count: int
+) -> None:
+    table: Final = workflow.db.litellm_mcpaccessrequest
+    limit: Final = access_request_service._MAX_REQUEST_LIST_LIMIT
+    registry: Final = workflow.manager.registry
+    workflow.manager.registry = {
+        **registry,
+        "search": registry["search"].model_copy(update={"created_by": "member"}),
+    }
+    caller: Final = ADMIN if is_admin else MEMBER
+    total: Final = limit * 3
+    table.rows = {
+        str(index): _row(
+            request_id=str(index),
+            team_id="other" if index % 3 == 0 else "team",
+            server_id="search" if index % 3 == 0 else "open",
+            requested_by="member" if index % 3 == 1 else "teammate",
+            status="pending" if index < limit else "approved",
+            created_at=STAMP + timedelta(seconds=index),
+        )
+        for index in range(total)
+    }
+
+    history: Final = await workflow.service.list_requests(caller, workflow.client)
+
+    assert tuple(row.request_id for row in history.requests) == tuple(
+        str(index) for index in range(total - 1, total - limit - 1, -1)
+    )
+    assert history.total == history.approved_count == limit
+    assert table.history_queries == [({"created_at": "desc"}, limit)] * query_count
+
+    pending: Final = await workflow.service.list_requests(caller, workflow.client, status="pending")
+
+    assert tuple(row.request_id for row in pending.requests) == tuple(str(index) for index in range(limit - 1, -1, -1))
+    assert pending.total == pending.approved_count == limit
+    assert table.history_queries == [({"created_at": "desc"}, limit)] * (query_count * 3)
+
+
+@pytest.mark.asyncio
 async def test_demoted_admin_cannot_request_team_access_with_stale_legacy_role(workflow: Workflow) -> None:
     workflow.db.team_roster = (Member(user_id="team-admin", role="user"),)
     body: Final = CreateMCPAccessRequestBody(server_id="search", team_id="team")
@@ -587,6 +659,42 @@ async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(
     with pytest.raises(HTTPException, match="already been decided") as repeated:
         await service.approve_request(OWNER, client, "request", body, object(), object())
     assert repeated.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_user_approval_does_not_change_permission_shared_with_key(workflow: Workflow) -> None:
+    db: Final = workflow.db
+    registry: Final = workflow.manager.registry
+    workflow.manager.registry = {
+        **registry,
+        "new-server": registry["search"].model_copy(update={"server_id": "new-server"}),
+    }
+    original: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="shared-permission",
+        mcp_servers=["existing-server"],
+        mcp_access_groups=["group"],
+        mcp_tool_permissions={"existing-server": ["lookup"]},
+        mcp_toolsets=["toolset"],
+        vector_stores=["store"],
+        agents=["agent"],
+    )
+    db.permission = original
+    db.user_permission_id = db.key_permission_id = original.object_permission_id
+    request: Final = await workflow.service.create_request(
+        MEMBER, workflow.client, CreateMCPAccessRequestBody(server_id="new-server")
+    )
+    cache: Final = UserApiKeyCache()
+    reviewed: Final = await workflow.service.approve_request(
+        OWNER, workflow.client, request.request_id, ReviewMCPAccessRequestBody(), cache, ProxyLogging(cache)
+    )
+
+    assert reviewed.status == "approved"
+    assert db.key_permission_id == original.object_permission_id
+    assert db.find_permission(db.key_permission_id) == original
+    assert db.user_permission_id != original.object_permission_id
+    assert db.find_permission(db.user_permission_id) == original.model_copy(
+        update={"object_permission_id": db.user_permission_id, "mcp_servers": ["existing-server", "new-server"]}
+    )
 
 
 @pytest.mark.asyncio

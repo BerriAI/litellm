@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import groupby
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
     from litellm.proxy.utils import PrismaClient, ProxyLogging
+    from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.mcp_server.tool_registry import MCPTool
 
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 _MAX_CONCURRENT_TOOL_PROBES: Final = 8
 _TOOL_PROBE_CACHE_TTL_SECONDS: Final = 5
 _TOOL_PROBE_CACHE_MAX_SERVERS: Final = 1024
+_MAX_REQUEST_LIST_LIMIT: Final = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,10 +215,55 @@ async def _claim(
     return row
 
 
+async def _copy_shared_permission(db: "PrismaTransaction", permission_id: str) -> str:
+    await db.query_raw(
+        'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE "object_permission_id" = $1 FOR UPDATE',
+        permission_id,
+    )
+    references: Final = await db.query_raw(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM "LiteLLM_VerificationToken" WHERE "object_permission_id" = $1
+        ) OR EXISTS (
+            SELECT 1 FROM "LiteLLM_UserTable" WHERE "object_permission_id" = $1
+            UNION ALL
+            SELECT 1 FROM "LiteLLM_TeamTable" WHERE "object_permission_id" = $1
+            UNION ALL
+            SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE "object_permission_id" = $1
+            UNION ALL
+            SELECT 1 FROM "LiteLLM_AgentsTable" WHERE "object_permission_id" = $1
+            UNION ALL
+            SELECT 1 FROM "LiteLLM_ProjectTable" WHERE "object_permission_id" = $1
+            UNION ALL
+            SELECT 1 FROM "LiteLLM_EndUserTable" WHERE "object_permission_id" = $1
+            OFFSET 1
+        ) AS shared
+        """,
+        permission_id,
+    )
+    if references[0]["shared"] is not True:
+        return permission_id
+    new_permission_id: Final = str(uuid4())
+    copied: Final = await db.execute_raw(
+        """
+        INSERT INTO "LiteLLM_ObjectPermissionTable"
+        SELECT (jsonb_populate_record(source, jsonb_build_object('object_permission_id', $2::text))).*
+        FROM "LiteLLM_ObjectPermissionTable" AS source
+        WHERE source."object_permission_id" = $1
+        """,
+        permission_id,
+        new_permission_id,
+    )
+    if copied != 1:
+        raise HTTPException(status_code=409, detail="The target's permissions changed. Retry the approval.")
+    return new_permission_id
+
+
 async def _merge_permission(db: "PrismaTransaction", permission_id: str | None, server_id: str) -> str:
     if permission_id is None:
         created: Final = await db.litellm_objectpermissiontable.create(data={"mcp_servers": [server_id]})
         return created.object_permission_id
+    target_permission_id: Final = await _copy_shared_permission(db, permission_id)
     changed: Final = await db.execute_raw(
         """
         UPDATE "LiteLLM_ObjectPermissionTable"
@@ -227,12 +274,12 @@ async def _merge_permission(db: "PrismaTransaction", permission_id: str | None, 
         END
         WHERE "object_permission_id" = $1
         """,
-        permission_id,
+        target_permission_id,
         server_id,
     )
     if changed != 1:
         raise HTTPException(status_code=409, detail="The target's permissions changed. Retry the approval.")
-    return permission_id
+    return target_permission_id
 
 
 async def _grant_team(db: "PrismaTransaction", team_id: str, server_id: str) -> _Grant:
@@ -524,11 +571,12 @@ class MCPAccessRequestService:
         caller: Final = user_api_key_dict
         async with self.manager.catalog.operation() as snapshot, prisma_client.db.tx() as db:
             rows: Final = await _visible_requests(caller, db, snapshot.servers, team_id, server_id)
-        records: Final = tuple(
-            _record(row, caller, snapshot.servers.get(row.server_id))
-            for row in rows
-            if status is None or row.status == status
-        )
+            selected_rows: Final = (
+                await _visible_requests(caller, db, snapshot.servers, team_id, server_id, status)
+                if status is not None and len(rows) == _MAX_REQUEST_LIST_LIMIT
+                else tuple(row for row in rows if status is None or row.status == status)
+            )
+        records: Final = tuple(_record(row, caller, snapshot.servers.get(row.server_id)) for row in selected_rows)
         return MCPAccessRequestListResponse(
             requests=records,
             total=len(records),
@@ -575,22 +623,33 @@ def _record(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RecentRequests:
+    table: "TableActions[prisma_models.LiteLLM_MCPAccessRequest]"
+
+    async def find_many(self, *, where: Mapping[str, object]) -> Sequence["prisma_models.LiteLLM_MCPAccessRequest"]:
+        return await self.table.find_many(where=where, order={"created_at": "desc"}, take=_MAX_REQUEST_LIST_LIMIT)
+
+
 async def _visible_requests(
     caller: UserAPIKeyAuth,
     db: "PrismaTransaction",
     servers: Mapping[str, "MCPServer"],
     team_id: str | None,
     server_id: str | None,
+    status: MCPAccessRequestStatus | None = None,
 ) -> tuple["prisma_models.LiteLLM_MCPAccessRequest", ...]:
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj
 
-    table: Final = db.litellm_mcpaccessrequest
+    table: Final = _RecentRequests(db.litellm_mcpaccessrequest)
+    status_where: Final = {"status": status} if status is not None else {}
     where: Final = {
+        **status_where,
         **({"team_id": team_id} if team_id is not None else {}),
         **({"server_id": server_id} if server_id is not None else {}),
     }
     if _is_admin(caller):
-        return tuple(await table.find_many(where=where, order={"created_at": "desc"}))
+        return tuple(await table.find_many(where=where))
     if caller.user_id is None:
         return ()
     user: Final = await db.litellm_usertable.find_unique(where={"user_id": caller.user_id})
@@ -612,7 +671,7 @@ async def _visible_requests(
             for team in candidate_teams
             if is_team_member(caller, LiteLLM_TeamTableCachedObj.model_validate(team.model_dump()))
         ),
-        where={"server_id": server_id} if server_id is not None else None,
+        where={**status_where, **({"server_id": server_id} if server_id is not None else {})} or None,
     )
     review_rows: Final = await find_many_in(
         table,
@@ -622,7 +681,7 @@ async def _visible_requests(
             for server in servers.values()
             if _can_review(caller, server) and (server_id is None or server.server_id == server_id)
         ),
-        where={"team_id": team_id} if team_id is not None else None,
+        where={**status_where, **({"team_id": team_id} if team_id is not None else {})} or None,
     )
     unique: Final = {row.request_id: row for row in (*own_rows, *team_rows, *review_rows)}
-    return tuple(sorted(unique.values(), key=lambda row: row.created_at, reverse=True))
+    return tuple(sorted(unique.values(), key=lambda row: row.created_at, reverse=True)[:_MAX_REQUEST_LIST_LIMIT])
