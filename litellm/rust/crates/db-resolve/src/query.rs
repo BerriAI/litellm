@@ -1,6 +1,8 @@
 //! A database url's query: the keys this crate reads, and the pairs a url wrote.
 
+#[cfg(test)]
 use url::Url;
+use url::form_urlencoded;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 #[strum(serialize_all = "kebab-case")]
@@ -15,7 +17,9 @@ pub(crate) enum SslModeText {
 
 /// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
 /// or an ignored setting names it the way the url does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Key {
     Host,
@@ -42,8 +46,18 @@ pub(crate) enum Key {
 pub(crate) struct Query(#[redact(with = "[REDACTED]")] Vec<(String, String)>);
 
 impl Query {
+    #[cfg(test)]
     pub(crate) fn from_url(url: &Url) -> Self {
         Self(url.query_pairs().into_owned().collect())
+    }
+
+    /// The query between a url's `?` and `#`.
+    pub(crate) fn parse(query: &str) -> Self {
+        Self(
+            form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect(),
+        )
     }
 
     /// The last value the url gives `key` that is not empty.

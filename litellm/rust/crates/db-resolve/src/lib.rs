@@ -1,3 +1,4 @@
+mod database_url;
 mod endpoint;
 mod error;
 mod location;
@@ -15,7 +16,7 @@ pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
 
-use location::Location;
+pub use database_url::DatabaseUrl;
 use settings::PoolSettings;
 
 const TOKEN_AUTH_FLAGS: [&str; 2] = ["IAM_TOKEN_DB_AUTH", "AZURE_POSTGRESQL_AUTH"];
@@ -48,8 +49,8 @@ pub async fn resolve(
 }
 
 struct ConfiguredDatabase {
-    writer: Location,
-    reader: Option<Location>,
+    writer: DatabaseUrl,
+    reader: Option<DatabaseUrl>,
     pool: PoolSettings,
 }
 
@@ -94,13 +95,19 @@ pub async fn interpret(
     url: &str,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
+    resolve_endpoint(&DatabaseUrl::from_url(source, url)?, overlay).await
 }
 
 async fn resolve_endpoint(
-    location: &Location,
+    location: &DatabaseUrl,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let tls = probe::settle(location.tls.clone().settling(location.server())).await;
+    let tls = probe::settle(
+        location
+            .tls
+            .clone()
+            .settling(location.server(location.authority()?)),
+    )
+    .await;
     endpoint::endpoint(location, overlay, tls)
 }

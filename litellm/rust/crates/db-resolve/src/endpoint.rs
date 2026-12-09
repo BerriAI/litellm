@@ -5,7 +5,7 @@ use litellm_python_compat::number;
 
 use crate::{
     Error, Expected, Ignored,
-    location::Location,
+    database_url::DatabaseUrl,
     query::{Key, Query},
     tls::{Server, Tls},
 };
@@ -47,10 +47,11 @@ pub struct Overlay {
 }
 
 pub(crate) fn endpoint(
-    location: &Location,
+    location: &DatabaseUrl,
     overlay: &Overlay,
     tls: Tls,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    let authority = location.authority()?;
     let query = &location.query;
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = tls.ssl();
@@ -91,15 +92,15 @@ pub(crate) fn endpoint(
         .chain(unsent_identity)
         .collect();
     let endpoint = ConnectOptions {
-        host: location.host.clone(),
-        port: location.port,
-        socket: match location.server() {
+        host: authority.host.clone(),
+        port: authority.port,
+        socket: match location.server(authority) {
             Server::Socket(path) => Some(path),
             Server::Tcp { .. } => None,
         },
-        username: location.username.clone(),
-        password: location.password.clone(),
-        database: location.database.clone(),
+        username: authority.username.clone(),
+        password: authority.password.clone(),
+        database: authority.database.clone(),
         ssl_mode,
         ssl_root_cert,
         ssl_client,
@@ -129,14 +130,18 @@ pub(crate) fn endpoint(
     Ok((endpoint, ignored))
 }
 
-fn invalid(location: &Location, key: Key, expected: Expected) -> Error {
+fn invalid(location: &DatabaseUrl, key: Key, expected: Expected) -> Error {
     Error::Invalid {
         setting: format!("{} ?{key}", location.source),
         expected,
     }
 }
 
-fn seconds(location: &Location, key: Key, rule: Rule<Option<f64>>) -> Result<Option<f64>, Error> {
+fn seconds(
+    location: &DatabaseUrl,
+    key: Key,
+    rule: Rule<Option<f64>>,
+) -> Result<Option<f64>, Error> {
     let read = || {
         location
             .query
