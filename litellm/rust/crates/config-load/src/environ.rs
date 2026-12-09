@@ -144,7 +144,8 @@ mod tests {
                     "PROBE_NUM" => "42",
                     "PROBE_SPACE" => " true ",
                     "PROBE_YES" => "yes",
-                    "AWS_ACCESS_KEY_ID" | "AWS_REGION_NAME" => "",
+                    "AWS_ACCESS_KEY_ID" | "AWS_REGION_NAME" | "AWS_REGION"
+                    | "AWS_SESSION_TOKEN" => "",
                     "AWS_SECRET_ACCESS_KEY" => "set-secret",
                     _ => return None,
                 };
@@ -200,6 +201,10 @@ mod tests {
     #[case::blank_ambient_aws_reference(
         "{aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID, aws_region_name: os.environ/AWS_REGION_NAME}",
         "{aws_access_key_id: null, aws_region_name: null}"
+    )]
+    #[case::blank_region_alias_unset_and_blank_session_token_kept(
+        "{aws_region_name: os.environ/AWS_REGION, aws_session_token: os.environ/AWS_SESSION_TOKEN}",
+        "{aws_region_name: null, aws_session_token: ''}"
     )]
     #[case::blank_reference_to_another_variable(
         "{aws_access_key_id: os.environ/PROBE_EMPTY, a: os.environ/AWS_ACCESS_KEY_ID}",

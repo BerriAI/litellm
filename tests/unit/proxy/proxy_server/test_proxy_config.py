@@ -1716,6 +1716,11 @@ _POINTERS: Final = {
             id="blank_ambient_aws_reference",
         ),
         pytest.param(
+            {"aws_region_name": "os.environ/AWS_REGION", "aws_session_token": "os.environ/AWS_SESSION_TOKEN"},
+            {"aws_region_name": None, "aws_session_token": ""},
+            id="blank_region_alias_unset_and_blank_session_token_kept",
+        ),
+        pytest.param(
             {"aws_access_key_id": "os.environ/PROBE_EMPTY", "a": "os.environ/AWS_ACCESS_KEY_ID"},
             {"aws_access_key_id": "", "a": ""},
             id="blank_reference_to_another_variable",
@@ -1745,6 +1750,8 @@ def test_ProxyConfig__check_for_os_environ_vars_matches_rust_config_load(
         "PROBE_YES": "yes",
         "AWS_ACCESS_KEY_ID": "",
         "AWS_REGION_NAME": "",
+        "AWS_REGION": "",
+        "AWS_SESSION_TOKEN": "",
         "AWS_SECRET_ACCESS_KEY": "set-secret",
     }.items():
         monkeypatch.setenv(name, value)
@@ -3967,10 +3974,14 @@ def test_ProxyConfig__resolve_db_litellm_param_skips_non_string_values(monkeypat
         ("aws_access_key_id", "os.environ/AWS_ACCESS_KEY_ID", None),
         ("aws_access_key_id", "os.environ/TEAM_AWS_ACCESS_KEY_ID", ""),
         ("api_key", "os.environ/AWS_ACCESS_KEY_ID", ""),
+        ("aws_region_name", "os.environ/AWS_REGION", None),
+        ("aws_session_token", "os.environ/AWS_SESSION_TOKEN", ""),
     ],
 )
 def test_ProxyConfig__resolve_db_litellm_param_blank_aws_reference(monkeypatch, key, reference, expected):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("AWS_REGION", "")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "")
     monkeypatch.setenv("TEAM_AWS_ACCESS_KEY_ID", "")
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.decrypt_value_helper",

@@ -272,6 +272,28 @@ def test_a_blank_reference_to_the_aws_variable_litellm_reads_counts_as_unset(mon
     assert params.get("api_key") == ""
 
 
+def test_a_blank_session_token_reference_keeps_the_id_a_blank_session_token_gets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "")
+
+    def deployment_id(aws_session_token: str) -> str:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude",
+                    "litellm_params": {
+                        "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                        "aws_access_key_id": "key-id",
+                        "aws_session_token": aws_session_token,
+                    },
+                }
+            ]
+        )
+        (deployment,) = router.registry().deployments("claude")
+        return deployment["model_info"]["id"]
+
+    assert deployment_id("os.environ/AWS_SESSION_TOKEN") == deployment_id("")
+
+
 def test_adding_an_application_profile_arn_without_base_model_warns_once_per_deployment(
     caplog: pytest.LogCaptureFixture,
 ):

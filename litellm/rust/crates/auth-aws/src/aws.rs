@@ -1189,7 +1189,9 @@ pub fn aws_auth_config(
     AwsAuthConfig {
         access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
         secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),
-        session_token: secret(&AwsParams::SESSION_TOKEN),
+        session_token: lookup_setting(params, &AwsParams::SESSION_TOKEN, env_lookup)
+            .filter(|token| !token.trim().is_empty())
+            .map(SecretValue::new),
         region_name: setting(&AwsParams::REGION),
         session_name: setting(&AwsParams::SESSION_NAME),
         profile_name: setting(&AwsParams::PROFILE_NAME),
@@ -1706,6 +1708,27 @@ mod tests {
             classify_auth(aws_auth_config(&AwsParams::default(), &env), &env),
             AwsAuthFlow::WebIdentity { .. }
         ));
+    }
+
+    #[test]
+    fn blank_session_token_param_keeps_the_static_keys_flow() {
+        let params = AwsParams {
+            aws_access_key_id: Some("access".into()),
+            aws_secret_access_key: Some("secret".into()),
+            aws_session_token: Some(String::new()),
+            aws_region_name: Some("eu-west-1".into()),
+            ..AwsParams::default()
+        };
+        let env = |key: &str| (key == AWS_SESSION_TOKEN).then(String::new);
+
+        assert_eq!(
+            classify_auth(aws_auth_config(&params, &env), &env),
+            AwsAuthFlow::StaticKeys {
+                access_key_id: "access".into(),
+                secret_access_key: "secret".into(),
+                region_name: "eu-west-1".into(),
+            }
+        );
     }
 
     #[test]
