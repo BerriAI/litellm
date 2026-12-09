@@ -26,6 +26,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.context_caching.transformation import transform_openai_messages_to_gemini_context_caching
 from litellm.llms.vertex_ai.context_caching.vertex_ai_context_caching import (
+    _CACHE_DOWNLOAD_BUDGET_BYTES,
     _VERTEX_CACHED_CONTENT_MAX_BYTES,
     MAX_FAILED_CACHE_DOWNLOADS,
     ContextCachingEndpoints,
@@ -3586,7 +3587,7 @@ async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_ev
     unfilled_cache_bytes: Final = content_bytes([system, *turns_with(0)[:-2]]) + content_bytes(tools)
     video_bytes: Final = len("image/png") + len(_SERVED_IMAGE)
     turns: Final = turns_with(
-        _VERTEX_CACHED_CONTENT_MAX_BYTES - unfilled_cache_bytes - copies * video_bytes - spare_bytes
+        _CACHE_DOWNLOAD_BUDGET_BYTES - unfilled_cache_bytes - copies * video_bytes - spare_bytes
     )
 
     (uncached, _, cache_name), calls = await _vertex_cache_check(
@@ -3615,6 +3616,44 @@ async def test_inline_media_before_the_mark_reaches_the_vertex_cache_only_while_
     )
 
     (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = [call.content for call in calls if call.method == "POST"]
+    assert cache_name == "cachedContents/created"
+    assert uncached == (turns[-2:] if turns_cached else turns)
+    assert [b"inline_data" in cache for cache in created] == [turns_cached]
+
+
+async def test_inline_media_vertex_accepts_reaches_the_cache_past_10_000_000_bytes(local_model_cost_map: None) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(*_inline_image_turn(10_350_000))
+
+    (uncached, _, cache_name), _ = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", False)
+
+    assert cache_name == "cachedContents/created"
+    # Vertex cachedContents accepted a 10,442,603-byte cache in a live probe on 2026-12-09
+    assert uncached == turns[-2:]
+
+
+def _raw_base64_audio_turn(decoded_bytes: int) -> tuple[AllMessageValues, ...]:
+    audio: Final = base64.b64encode(bytes(decoded_bytes)).decode()
+    return (
+        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}}]},
+        {"role": "assistant", "content": "Silence."},
+    )
+
+
+@pytest.mark.parametrize(
+    ("decoded_bytes", "turns_cached"),
+    [(8_000_000, True), (_VERTEX_CACHED_CONTENT_MAX_BYTES + 1, False)],
+    ids=["8-mb", "over-10-mb"],
+)
+async def test_inline_audio_before_the_mark_reaches_the_vertex_cache_while_its_decoded_size_fits_in_10_mb(
+    local_model_cost_map: None, decoded_bytes: int, turns_cached: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(*_raw_base64_audio_turn(decoded_bytes))
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", False)
 
     created: Final = [call.content for call in calls if call.method == "POST"]
     assert cache_name == "cachedContents/created"

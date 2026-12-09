@@ -736,6 +736,14 @@ def test_content_bytes_counts_text_shaped_like_a_data_url_by_its_utf8_length(tex
     )
 
 
+def test_content_bytes_counts_raw_base64_audio_by_its_decoded_size():
+    def measured(decoded: bytes) -> int:
+        audio: Final = {"data": base64.b64encode(decoded).decode(), "format": "wav"}
+        return content_bytes([{"role": "user", "content": [{"type": "input_audio", "input_audio": audio}]}])
+
+    assert measured(bytes(3000)) - measured(b"") == 3000
+
+
 def test_content_bytes_measures_a_value_nested_past_the_recursion_limit_without_failing():
     nested: Final = reduce(lambda inner, _: [inner], range(sys.getrecursionlimit() + 1), "deep")
 
@@ -901,6 +909,42 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
     try:
         with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
             convert_url_to_base64(url, max_bytes=limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 5 * limit
+
+
+@pytest.mark.parametrize(
+    ("encoding", "compression", "refusal"),
+    (
+        ("gzip", "gzip", "remaining request budget"),
+        ("deflate", "zlib", "remaining request budget"),
+        ("br", "brotli", "after 3 attempts"),
+    ),
+)
+async def test_an_async_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
+    monkeypatch, encoding, compression, refusal
+):
+    limit: Final = 200_000
+    body: Final = pytest.importorskip(compression).compress(bytes(20 * limit))
+
+    async def streamed():
+        yield body
+
+    transport: Final = MockTransport(
+        lambda request: Response(
+            200, headers={"content-type": "image/png", "content-encoding": encoding}, content=streamed()
+        )
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ImageFetchError, match=refusal):
+            await async_convert_url_to_base64(f"http://img.example/{uuid.uuid4()}.png", max_bytes=limit)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
