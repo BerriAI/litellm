@@ -2590,6 +2590,7 @@ class BaseLLMHTTPHandler:
                 files=files,
                 json=json_data,
                 timeout=timeout,
+                max_retries=max_retries,
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=provider_config)
@@ -8320,12 +8321,14 @@ class BaseLLMHTTPHandler:
                     data=data,
                     files={"none": ""},  # Forces multipart/form-data
                     timeout=timeout,
+                    max_retries=max_retries,
                 )
             return await async_httpx_client.post(
                 url=api_base,
                 headers=headers,
                 json=data,
                 timeout=timeout,
+                max_retries=max_retries,
             )
 
         request_count: Final = image_generation_provider_config.get_request_count(

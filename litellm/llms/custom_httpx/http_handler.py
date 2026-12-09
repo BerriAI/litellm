@@ -428,7 +428,9 @@ def _prepare_request_data_and_content(
     return request_data, _repair_surrogates(request_content) if isinstance(request_content, str) else request_content
 
 
-def _connection_error_resend_allowed() -> bool:
+def _connection_error_resend_allowed(max_retries: int | None = None) -> bool:
+    if max_retries is not None:
+        return max_retries > 0
     return litellm.num_retries is None or litellm.num_retries > 0
 
 
@@ -1140,6 +1142,7 @@ class AsyncHTTPHandler:
         logging_obj: LiteLLMLoggingObject | None = None,
         files: RequestFiles | None = None,
         content: _RequestContent | None = None,
+        max_retries: int | None = None,
     ):
         start_time: Final = time.time()
         try:
@@ -1167,7 +1170,7 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except httpx.ConnectError:
-            if self._keeps_callers_client or not _connection_error_resend_allowed():
+            if self._keeps_callers_client or not _connection_error_resend_allowed(max_retries):
                 raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
@@ -1205,6 +1208,7 @@ class AsyncHTTPHandler:
         stream: bool = False,
         content: _RequestContent | None = None,
         follow_redirects: bool | None = None,
+        max_retries: int | None = None,
     ):
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         start_time: Final = time.time()
@@ -1230,7 +1234,7 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
-            if not _connection_error_resend_allowed():
+            if not _connection_error_resend_allowed(max_retries):
                 raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
@@ -1273,6 +1277,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        max_retries: int | None = None,
     ):
         start_time: Final = time.time()
         try:
@@ -1297,7 +1302,7 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except httpx.ConnectError:
-            if not _connection_error_resend_allowed():
+            if not _connection_error_resend_allowed(max_retries):
                 raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
@@ -1334,6 +1339,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        max_retries: int | None = None,
     ):
         try:
             if timeout is None:
@@ -1359,7 +1365,7 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
-            if not _connection_error_resend_allowed():
+            if not _connection_error_resend_allowed(max_retries):
                 raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
@@ -1676,12 +1682,14 @@ class AsyncHTTPHandler:
             transport_connector_kwargs["socket_factory"] = socket_factory
 
         def session_factory() -> ClientSession:
-            return ClientSession(
+            session: Final = ClientSession(
                 connector=TCPConnector(**transport_connector_kwargs),
                 cookie_jar=DummyCookieJar(),
                 trust_env=trust_env,
                 trace_configs=[build_pool_wait_trace_config()],
             )
+            session._retry_connection = False  # pyright: ignore[reportPrivateUsage]  # aiohttp has no public knob for its one-time resend of PUT/DELETE on a dropped pooled connection; a write the upstream already read would reach it twice below the handler guard
+            return session
 
         # Use shared session if provided and valid
         if shared_session is not None and not shared_session.closed:

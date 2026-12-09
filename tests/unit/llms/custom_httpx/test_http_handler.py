@@ -1988,6 +1988,115 @@ async def test_connection_error_not_resent_when_retries_disabled(method: str, mo
         await handler.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+async def test_connection_error_not_resent_when_per_request_retries_disabled(method: str, monkeypatch) -> None:
+    first_attempts: Final[list[httpx.Request]] = []  # mutable-ok: async closure capture buffer
+    resent: Final[list[httpx.Request]] = []  # mutable-ok: async closure capture buffer
+
+    async def raise_connection_error(request: httpx.Request) -> httpx.Response:
+        first_attempts.append(request)
+        raise httpx.ConnectError("connection reset after the request was written", request=request)
+
+    async def capture_resend(request: httpx.Request) -> httpx.Response:
+        resent.append(request)
+        return httpx.Response(200, request=request)
+
+    first: Final = httpx.AsyncClient(transport=httpx.MockTransport(raise_connection_error))
+    retry: Final = httpx.AsyncClient(transport=httpx.MockTransport(capture_resend))
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    async with first, retry:
+        handler: Final = _RetryClientHandler(first=first, retry=retry)
+
+        with pytest.raises(httpx.ConnectError):
+            await getattr(handler, method)("https://api.example.com/runs/batch", content=b'{"a":1}', max_retries=0)
+
+        assert len(first_attempts) == 1
+        assert resent == []
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+async def test_connection_error_resent_when_per_request_retries_allow_it(method: str, monkeypatch) -> None:
+    first_attempts: Final[list[httpx.Request]] = []  # mutable-ok: async closure capture buffer
+    resent: Final[list[httpx.Request]] = []  # mutable-ok: async closure capture buffer
+
+    async def raise_connection_error(request: httpx.Request) -> httpx.Response:
+        first_attempts.append(request)
+        raise httpx.ConnectError("connection reset after the request was written", request=request)
+
+    async def capture_resend(request: httpx.Request) -> httpx.Response:
+        resent.append(request)
+        return httpx.Response(200, request=request)
+
+    first: Final = httpx.AsyncClient(transport=httpx.MockTransport(raise_connection_error))
+    retry: Final = httpx.AsyncClient(transport=httpx.MockTransport(capture_resend))
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    async with first, retry:
+        handler: Final = _RetryClientHandler(first=first, retry=retry)
+
+        response: Final = await getattr(handler, method)(
+            "https://api.example.com/runs/batch", content=b'{"a":1}', max_retries=2
+        )
+
+        assert response.status_code == 200
+        assert len(first_attempts) == 1
+        assert len(resent) == 1
+        await handler.close()
+
+
+@pytest.fixture
+def read_then_close_server():
+    """Loopback server that reads each request fully, then closes the connection without responding."""
+    from socketserver import BaseRequestHandler, ThreadingTCPServer
+
+    seen_methods: list[str] = []
+
+    class ClosingHandler(BaseRequestHandler):
+        def handle(self) -> None:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = self.request.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            length = 0
+            for line in data.decode(errors="replace").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            body = data.split(b"\r\n\r\n", 1)[1]
+            while len(body) < length:
+                chunk = self.request.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            seen_methods.append(data.split(b" ", 1)[0].decode())
+
+    server = ThreadingTCPServer(("127.0.0.1", 0), ClosingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", seen_methods
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+async def test_transport_does_not_resend_write_after_disconnect(method: str, read_then_close_server) -> None:
+    url, seen_methods = read_then_close_server
+    handler: Final = AsyncHTTPHandler()
+    try:
+        with pytest.raises(httpx.TransportError):
+            await getattr(handler, method)(f"{url}/runs/batch", content=b'{"a":1}')
+    finally:
+        await handler.close()
+    assert seen_methods == [method.upper()]
+
+
 @pytest.fixture
 def forward_proxy_server():
     """Plain HTTP forward proxy that records the absolute URIs it is asked to fetch."""
