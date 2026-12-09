@@ -142,6 +142,10 @@ def _unclamped_subpath(subpath: str) -> str | None:
     return relative if relative == ".." or relative.startswith("../") else None
 
 
+def _dot_segments_resolved(subpath: str) -> str:
+    return posixpath.normpath(subpath.lstrip("/"))
+
+
 def _url_path(path: str) -> str:
     return re.split("[?#]", path, maxsplit=1)[0]
 
@@ -875,24 +879,30 @@ class RouteChecks:
     def forwarded_subpath_routes(prefix: str, subpath: str) -> tuple[str, ...]:
         """
         ``subpath`` under the pass-through ``prefix`` as it is forwarded, percent-decoded then resolved, plus
-        every further decoding of it and every reading of ``\\`` as ``/``, since the upstream may decode an
-        escape or split on a separator the forwarder left in place.
+        every further decoding of it, with or without ``..`` resolved between decodes, and every reading of
+        ``\\`` as ``/``, since each hop upstream may decode an escape, resolve ``..``, or split on a separator
+        the forwarder left in place.
         """
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             HttpPassThroughEndpointHelpers,
         )
 
-        decodings: Final = tuple(
+        hops: Final = tuple(
             accumulate(
                 range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS - 1),
-                lambda decoded, _: unquote(decoded),
-                initial=unquote(subpath),
+                lambda decoded, _: tuple(
+                    dict.fromkeys(
+                        chain.from_iterable((unquote(path), unquote(_dot_segments_resolved(path))) for path in decoded)
+                    )
+                ),
+                initial=(unquote(_url_path(subpath)),),
             )
         )
-        if unquote(decodings[-1]) != decodings[-1]:
+        if unquote(hops[-1][0]) != hops[-1][0]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
             )
+        decodings: Final = tuple(dict.fromkeys(chain.from_iterable(hops)))
         paths: Final = (*decodings, *(_url_path(decoded) for decoded in decodings))
         readings: Final = tuple(dict.fromkeys((*paths, *(path.replace("\\", "/") for path in paths))))
         resolved: Final = tuple(

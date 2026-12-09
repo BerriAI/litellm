@@ -5178,6 +5178,21 @@ def test_dot_dot_out_of_a_denied_route_is_checked_as_the_route_it_forwards_to() 
 
 
 @pytest.mark.parametrize(
+    "route", ["/svc/public/items?q=1", "/svc/public/items#frag"], ids=["query-mark", "fragment-mark"]
+)
+def test_a_decoded_query_or_fragment_mark_ends_the_path_checked_against_an_exact_allowed_route(  # test-quality-ok: allowed path returns None, not raising is the observable
+    route: str,
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc/public/items"]},
+    )
+
+    _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
     "route",
     [
         "/svc/public/%2e%2e/admin/users",
@@ -5188,6 +5203,7 @@ def test_dot_dot_out_of_a_denied_route_is_checked_as_the_route_it_forwards_to() 
         "/svc/a%00/%252e%252e/admin/users",
         "/svc/a%3F/%252e%252e/admin/users",
         "/svc/a%23/%252e%252e/admin/users",
+        "/svc/public/x%252Fy/%2e%2e/%252e%252e/admin/users",
     ],
     ids=[
         "double-encoded-dot-dot",
@@ -5198,6 +5214,7 @@ def test_dot_dot_out_of_a_denied_route_is_checked_as_the_route_it_forwards_to() 
         "triple-encoded-dot-dot-after-an-encoded-null",
         "triple-encoded-dot-dot-after-an-encoded-query-mark",
         "triple-encoded-dot-dot-after-an-encoded-fragment-mark",
+        "dot-dot-two-hops-each-decode-and-resolve",
     ],
 )
 def test_a_path_the_upstream_may_decode_or_split_further_cannot_reach_a_denied_route(route: str) -> None:
