@@ -14,6 +14,12 @@ use crate::{
 pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 
+/// The text retained for dialect writers. The head can contain credentials.
+pub(crate) struct UrlText {
+    pub(crate) head: SecretValue,
+    pub(crate) fragment: Option<SecretValue>,
+}
+
 /// Parsed fields required by a database pool.
 pub(crate) struct Authority {
     pub host: String,
@@ -23,23 +29,40 @@ pub(crate) struct Authority {
     pub database: String,
 }
 
-/// The TLS request and ordered settings, parsed once for every consumer.
+/// The TLS request and ordered settings, with the original text for edge writers.
 pub struct DatabaseUrl {
     pub(crate) source: &'static str,
     pub(crate) query: Query,
     pub(crate) tls: Requested,
     authority: Result<Authority, Error>,
+    pub(crate) text: Option<UrlText>,
 }
 
 impl DatabaseUrl {
-    pub(crate) fn parse(source: &'static str, text: &str) -> Self {
+    pub fn parse(source: &'static str, text: &str) -> Self {
         let normalized = url_text(text);
-        let resource = normalized
+        let (resource, fragment) = normalized
             .split_once('#')
-            .map_or(normalized.as_str(), |(resource, _)| resource);
-        let raw_query = resource.split_once('?').map_or("", |(_, query)| query);
+            .map_or((normalized.as_str(), None), |(resource, fragment)| {
+                (resource, Some(fragment))
+            });
+        let (head, raw_query) = resource.split_once('?').unwrap_or((resource, ""));
+        Self::from_parts(source, head, raw_query, fragment, &normalized)
+    }
+
+    pub fn from_split(head: &str, query: &str, fragment: &str) -> Self {
+        Self::from_parts(crate::WRITER_URL, head, query, Some(fragment), head)
+    }
+
+    fn from_parts(
+        source: &'static str,
+        head: &str,
+        raw_query: &str,
+        fragment: Option<&str>,
+        authority_text: &str,
+    ) -> Self {
         let query = Query::parse(raw_query);
-        let (with_host, hostless) = with_a_host(&normalized);
+        let (with_host, hostless) = with_a_host(authority_text);
         let parsed = Url::parse(&with_host).map_err(|_| Error::Url { setting: source });
         let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
         Self {
@@ -47,6 +70,12 @@ impl DatabaseUrl {
             tls: Requested::read(&query),
             query,
             authority,
+            text: Some(UrlText {
+                head: SecretValue::new(head),
+                fragment: fragment
+                    .filter(|value| !value.is_empty())
+                    .map(SecretValue::new),
+            }),
         }
     }
 
@@ -64,6 +93,7 @@ impl DatabaseUrl {
             authority: Ok(authority),
             tls: Requested::read(&query),
             query,
+            text: None,
         }
     }
 

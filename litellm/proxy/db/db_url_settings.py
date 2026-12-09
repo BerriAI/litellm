@@ -63,6 +63,7 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     token_auth_flag_enabled,
 )
+from litellm.rust_bridge._rust import quaint_url
 
 IamTokenAuthFlag = Annotated[bool, BeforeValidator(partial(token_auth_flag_enabled, env_var=IAM_TOKEN_DB_AUTH_ENV_VAR))]
 AzureTokenAuthFlag = Annotated[
@@ -136,7 +137,6 @@ def add_missing_query_params(url: str, params: Mapping[str, str | int | float]) 
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
-LIBPQ_VERIFY_SSLMODES: Final[frozenset[str]] = frozenset({"verify-ca", "verify-full"})
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslcert", "sslaccept"})
 PEM_CERT_HEADER: Final = b"-----BEGIN CERTIFICATE-----"
 PG_SSL_REQUEST: Final = struct.pack("!ii", 8, 80877103)
@@ -221,40 +221,19 @@ def _replace_file(target: Path, content: str) -> bool:
 def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = pin_bundle_root) -> str:
     """Rewrite libpq's certificate-verification params into Prisma's dialect.
 
-    Prisma's engine only knows ``sslmode=disable|prefer|require``, ``sslcert``
-    (a single CA certificate) and ``sslaccept=strict``. It silently discards
-    ``sslrootcert`` and downgrades ``sslmode=verify-ca`` / ``verify-full`` to
-    ``prefer``, so a URL copied from libpq / RDS docs connects over TLS with no
-    certificate check at all. ``verify-ca`` and ``verify-full`` both become
-    ``require`` (Prisma has no CA-only mode), ``sslrootcert`` becomes
-    ``sslcert`` (run through ``resolve_root_cert``, which pins a multi-root
-    bundle down to the server's root), and either one turns on
-    ``sslaccept=strict`` (chain and hostname), matching libpq where a root
-    cert makes ``require`` verify. Prisma params the operator pinned
-    themselves win; anything else is left untouched. A ``verify-ca`` is also kept as
-    ``libpq_sslmode=verify-ca``, which Prisma discards and the Rust pool reads
-    to check the chain without the hostname, as libpq does.
+    The rewrite itself lives in Rust (``litellm-db-resolve``), which reads the same URL for the native
+    pool. ``sslrootcert`` becomes ``sslcert`` after ``resolve_root_cert`` narrows a multi-root bundle to
+    the server's root.
     """
     parsed: Final = urllib.parse.urlsplit(url)
-    pairs: Final = tuple(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-    keys: Final = frozenset(key for key, _ in pairs)
-    wants_verify: Final = any(key == "sslmode" and value in LIBPQ_VERIFY_SSLMODES for key, value in pairs)
-    if not wants_verify and "sslrootcert" not in keys:
-        return url
-    translated: Final = tuple(
-        ("sslmode", "require") if key == "sslmode" and value in LIBPQ_VERIFY_SSLMODES else (key, value)
-        for key, value in pairs
-        if key != "sslrootcert"
+    head: Final = urllib.parse.urlunsplit(parsed._replace(query="", fragment=""))
+    rewritten: Final = quaint_url(
+        head,
+        parsed.query,
+        parsed.fragment,
+        lambda path: resolve_root_cert(path, parsed.hostname or "", parsed.port or int(DEFAULT_POSTGRES_PORT)),
     )
-    root_cert: Final = tuple(
-        ("sslcert", resolve_root_cert(value, parsed.hostname or "", parsed.port or int(DEFAULT_POSTGRES_PORT)))
-        for key, value in pairs
-        if key == "sslrootcert" and "sslcert" not in keys
-    )
-    strict: Final = () if "sslaccept" in keys else (("sslaccept", "strict"),)
-    ca_only: Final = tuple(("libpq_sslmode", value) for key, value in pairs if (key, value) == ("sslmode", "verify-ca"))
-    query: Final = urllib.parse.urlencode(translated + root_cert + strict + ca_only)
-    return urllib.parse.urlunsplit(parsed._replace(query=query))
+    return url if rewritten is None else rewritten
 
 
 PRISMA_APPLICATION_NAME: Final = "litellm-prisma"
