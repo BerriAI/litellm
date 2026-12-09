@@ -660,6 +660,15 @@ def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[Re
     return any(matches(_remote_media(remote)) for remote in remotes)
 
 
+def _links_remote_media(part: object) -> bool:
+    file: Final = _file_of_file_part(part)
+    return _parse_remote_part(part) is not None or (file is not None and _remote_url(file.get("file_data")) is not None)
+
+
+def links_remote_media(messages: Iterable[AllMessageValues]) -> bool:
+    return any(map(_links_remote_media, _message_parts(messages)))
+
+
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,

@@ -48,7 +48,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import with_remote_media_placeholders
+from litellm.litellm_core_utils.prompt_templates.image_handling import links_remote_media
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
@@ -1444,8 +1444,7 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     `batch_model` is the deployment model the batch runs against and wins over the entry's own `body.model`,
     which picks the row shape: Anthropic Messages for Claude, `GenerateContentRequest` otherwise.
 
-    With `fetch_media` off, a Claude line is converted with placeholders for its remote media, and any other line
-    whose conversion would download media or read GCS metadata is not converted.
+    With `fetch_media` off, a line whose conversion would download media or read GCS metadata is not converted.
 
     jsonl body for vertex is {"request": <request_body>}
     Example Vertex jsonl
@@ -1477,13 +1476,18 @@ def _openai_batch_jsonl_entry_to_vertex_line(
         else entry_body
     )
     chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
+    if not fetch_media and (
+        links_remote_media(chat_messages)
+        if is_anthropic_model
+        else openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model)
+    ):
+        return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
-        claude_messages: Final = chat_messages if fetch_media else list(with_remote_media_placeholders(chat_messages))
         return _VertexBatchLine(
             rows=(
                 _openai_batch_jsonl_entry_to_vertex_anthropic_row(
                     custom_id=openai_entry.get("custom_id"),
-                    messages=claude_messages,
+                    messages=chat_messages,
                     request_params={
                         key: value for key, value in chat_request_body.items() if key not in ("model", "messages")
                     },
@@ -1492,8 +1496,6 @@ def _openai_batch_jsonl_entry_to_vertex_line(
                 ),
             )
         )
-    if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
-        return _UnconvertedMediaBatchLine()
     drop_params: Final = row_or_deployment_drop_params(entry_body, deployment_params.get("drop_params"))
     vertex_request_body: Final = transform_request_body(
         messages=chat_messages,

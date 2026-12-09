@@ -3699,22 +3699,56 @@ def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
     assert "keys ['a.b']" in problems[1]
 
 
+_CLAUDE_MEDIA_URL: Final = "https://claude-media.example/cat.png"
+
+
+def _claude_tool_result_image_entry() -> dict[str, object]:
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_image", "arguments": "{}"}}
+    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": "user", "content": "Fetch the image"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [image]},
+        ],
+    )
+
+
+def _claude_responses_image_entry() -> dict[str, object]:
+    image: Final = {"type": "input_image", "image_url": _CLAUDE_MEDIA_URL}
+    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [image]}]}
+    return _responses_entry(body, custom_id="r2")
+
+
+def _claude_content_entry(part: Mapping[str, object]) -> dict[str, object]:
+    return _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": "user", "content": [dict(part)]}])
+
+
+def _refused_then(line_2: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return [_schema_entry(_string_properties_schema("@type")), line_2, _claude_chat_entry(None, "hi", max_tokens=5)]
+
+
 @pytest.mark.parametrize(
-    "media_part",
+    "line_2",
     [
+        pytest.param(_claude_content_entry({"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}), id="image"),
         pytest.param(
-            {"type": "image_url", "image_url": {"url": "https://claude-media.example/cat.png"}}, id="image_url"
+            _claude_content_entry({"type": "file", "file": {"file_data": "https://claude-media.example/doc.pdf"}}),
+            id="file_data",
         ),
-        pytest.param({"type": "file", "file": {"file_data": "https://claude-media.example/doc.pdf"}}, id="file_data"),
-        pytest.param({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}}, id="gcs_file_id"),
+        pytest.param(_claude_tool_result_image_entry(), id="tool_result_image"),
+        pytest.param(_claude_responses_image_entry(), id="responses_image"),
     ],
 )
 @pytest.mark.respx(assert_all_called=False)
-def test_claude_lines_after_a_refused_line_are_checked_without_fetching_their_media(
+def test_a_claude_line_after_a_refused_line_stops_the_check_without_fetching_its_media(
     config: VertexAIFilesConfig,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    media_part: Mapping[str, object],
+    line_2: Mapping[str, object],
 ) -> None:
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
@@ -3722,16 +3756,27 @@ def test_claude_lines_after_a_refused_line_are_checked_without_fetching_their_me
     media: Final = respx_mock.route(host="claude-media.example").mock(
         return_value=httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
     )
-    entries: Final = [
-        _schema_entry(_string_properties_schema("@type")),
-        _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": "user", "content": [dict(media_part)]}]),
-        _claude_chat_entry(None, "hi", max_tokens=5),
-    ]
 
     with pytest.raises(VertexAIError) as exc_info:
-        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, entries)
-    problems: Final = exc_info.value.message.splitlines()
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
     assert not media.called
+    assert [problem.split(":")[0] for problem in exc_info.value.message.splitlines()] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 2 and the lines after it were not checked, "
+        "because checking line 2 would fetch its media",
+    ]
+
+
+def test_a_claude_gcs_file_line_after_a_refused_line_is_checked_since_it_downloads_nothing(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    gcs_file: Final = _claude_content_entry({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}})
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(gcs_file))
+    problems: Final = exc_info.value.message.splitlines()
     assert [problem.split(":")[0] for problem in problems] == [
         "Batch input file line 1 could not be converted to a Vertex AI request",
         "Batch input file line 3 could not be converted to a Vertex AI request",
