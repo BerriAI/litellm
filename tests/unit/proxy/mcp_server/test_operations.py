@@ -50,7 +50,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
     MissingProfile,
     unusable_profile_detail,
 )
-from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
+from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerListFault
 from litellm.proxy.mcp_server.mcp_server_manager import (
     HTTPException as MCPServerManagerHTTPException,
 )
@@ -3598,3 +3598,249 @@ async def test_a_rate_limited_tool_listing_does_not_mint_an_oauth_profile_token(
 
     assert token_requests == []
     assert upstream.request_count() == 0
+
+
+class _UnavailableJwksClient:
+    async def get(self, url: str, params: object = None, headers: object = None) -> object:
+        import httpx
+
+        raise httpx.ConnectError("JWKS unavailable", request=httpx.Request("GET", url))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "requested_server_id"),
+    [
+        ("charge", "billing"),
+        ("billing-charge", None),
+    ],
+)
+async def test_cold_worker_first_call_returns_503_during_jwks_outage(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    requested_server_id: str | None,
+) -> None:
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from litellm.proxy.auth.host import python as jwt_host
+    from litellm.types.mcp import MCPAuth
+
+    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    runtime_token: Final = jwt.encode(
+        {"iss": "https://unavailable-idp.example", "aud": "https://billing.example.com/mcp", "exp": 4_102_444_800},
+        signing_key,
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+    server: Final = MCPServer(
+        server_id="billing",
+        name="billing",
+        server_name="billing",
+        url="https://billing.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        accepted_audiences=("https://billing.example.com/mcp",),
+    )
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {server.server_id: server}
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-cold-jwks-caller"))
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _UnavailableJwksClient())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(jwt_host, "JWKS_FETCH_RETRY_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://unavailable-idp.example/keys")
+    monkeypatch.setenv("JWT_ISSUER", "https://unavailable-idp.example")
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[server.server_id]))
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as exc:
+            await operations.execute_mcp_tool(
+                name=tool_name,
+                arguments={},
+                allowed_mcp_servers=[server],
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=caller,
+                mcp_auth_header=f"Bearer {runtime_token}",
+                requested_server_id=requested_server_id,
+            )
+
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listing_mock",
+    [
+        AsyncMock(
+            return_value=AggregateToolListing(
+                tools=[],
+                outcomes={"billing": ServerListFault(tag="internal", status_code=503)},
+            )
+        ),
+        AsyncMock(side_effect=HTTPException(status_code=503, detail="JWKS unavailable")),
+    ],
+)
+async def test_first_call_warmup_propagates_503_fault(
+    monkeypatch: pytest.MonkeyPatch,
+    listing_mock: AsyncMock,
+) -> None:
+    server: Final = MCPServer(
+        server_id="billing",
+        name="billing",
+        server_name="billing",
+        url="https://billing.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-warmup-503-caller"))
+
+    def _not_exposed(*_args: object) -> bool:
+        return False
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "server_exposes_tool", _not_exposed)
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing_mock)
+
+    with pytest.raises(HTTPException) as exc:
+        await operations._list_tools_before_first_call(
+            server=server,
+            tool_name="charge",
+            allowed_mcp_servers=[server],
+            user_api_key_auth=caller,
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers=None,
+        )
+
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listing_mock", "expected_outcome"),
+    [
+        (
+            AsyncMock(
+                return_value=AggregateToolListing(
+                    tools=[],
+                    outcomes={"billing": ServerListFault(tag="internal", status_code=500)},
+                )
+            ),
+            ServerListFault(tag="internal", status_code=500),
+        ),
+        (
+            AsyncMock(
+                return_value=AggregateToolListing(
+                    tools=[],
+                    outcomes={"billing": ServerListFault(tag="upstream_error", status_code=503)},
+                )
+            ),
+            ServerListFault(tag="upstream_error", status_code=503),
+        ),
+        (
+            AsyncMock(
+                return_value=AggregateToolListing(
+                    tools=[],
+                    outcomes={"billing": ServerListFault(tag="timeout")},
+                )
+            ),
+            ServerListFault(tag="timeout"),
+        ),
+        (AsyncMock(side_effect=HTTPException(status_code=502, detail="bad gateway")), None),
+    ],
+)
+async def test_first_call_warmup_swallows_non_503_internal_faults(
+    monkeypatch: pytest.MonkeyPatch,
+    listing_mock: AsyncMock,
+    expected_outcome: ServerListFault | None,
+) -> None:
+    server: Final = MCPServer(
+        server_id="billing",
+        name="billing",
+        server_name="billing",
+        url="https://billing.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-warmup-non503-caller"))
+
+    def _not_exposed(*_args: object) -> bool:
+        return False
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "server_exposes_tool", _not_exposed)
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing_mock)
+
+    result: Final = await operations._list_tools_before_first_call(
+        server=server,
+        tool_name="charge",
+        allowed_mcp_servers=[server],
+        user_api_key_auth=caller,
+        mcp_auth_header=None,
+        mcp_server_auth_headers=None,
+        oauth2_headers=None,
+        raw_headers=None,
+    )
+
+    assert result == expected_outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_server_id", "tool_mapping"),
+    [
+        ("audio", {"audio-text-to-speech": "audio"}),
+        (None, {"text-to-speech": "audio"}),
+    ],
+)
+async def test_call_ignores_503_from_other_prefix_matching_server(
+    monkeypatch: pytest.MonkeyPatch,
+    requested_server_id: str | None,
+    tool_mapping: dict[str, str],
+) -> None:
+    text_server: Final = MCPServer(
+        server_id="text",
+        name="text",
+        server_name="text",
+        url="https://text.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    audio_server: Final = MCPServer(
+        server_id="audio",
+        name="audio",
+        server_name="audio",
+        url="https://audio.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {text_server.server_id: text_server, audio_server.server_id: audio_server}
+    manager.tool_name_to_mcp_server_name_mapping = tool_mapping
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-scoped-prefix-caller"))
+    expected: Final = CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
+    handled: Final = AsyncMock(return_value=expected)
+
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(
+        operations,
+        "_get_tools_from_mcp_servers",
+        AsyncMock(
+            return_value=AggregateToolListing(
+                tools=[],
+                outcomes={"text": ServerListFault(tag="internal", status_code=503)},
+            )
+        ),
+    )
+    monkeypatch.setattr(operations, "_handle_managed_mcp_tool", handled)
+
+    async with manager.catalog.operation():
+        result: Final = await operations.execute_mcp_tool(
+            name="text-to-speech",
+            arguments={},
+            allowed_mcp_servers=[text_server, audio_server],
+            start_time=datetime(2026, 1, 1, tzinfo=UTC),
+            user_api_key_auth=caller,
+            requested_server_id=requested_server_id,
+        )
+
+    assert result == expected
+    handled.assert_awaited_once()
