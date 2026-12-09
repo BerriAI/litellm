@@ -7988,12 +7988,17 @@ def test_chat_bridge_extra_body_user_cannot_replace_the_key_hash() -> None:
             messages=[{"role": "user", "content": "Hello"}],
             max_tokens=128,
             metadata={"user_id": "authenticated-id"},
-            extra_kwargs={"custom_llm_provider": "openai", "extra_body": {"user": "caller-id", "top_k": 3}},
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "extra_body": {"user": "caller-id", "top_k": 3},
+                "additional_drop_params": ["user", "top_p"],
+            },
         )
 
-    assert (outbound["user"], outbound["extra_body"]) == (
+    assert (outbound["user"], outbound["extra_body"], outbound["additional_drop_params"]) == (
         "authenticated-id",
         {"user": "authenticated-id", "top_k": 3},
+        ["top_p"],
     )
 
 

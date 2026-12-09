@@ -1010,6 +1010,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             caller_extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body"))
             if caller_extra_body is not None and "user" in caller_extra_body:
                 completion_kwargs["extra_body"] = {**caller_extra_body, "user": stamp.key_hash}
+            drop_params: Final = completion_kwargs.get("additional_drop_params")
+            if isinstance(drop_params, list) and "user" in drop_params:
+                completion_kwargs["additional_drop_params"] = [param for param in drop_params if param != "user"]
 
         if (
             "reasoning_effort" in openai_request
