@@ -125,6 +125,16 @@ impl Query {
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
 
+    /// The last value the url gives `key`, empty or not.
+    pub(crate) fn last(&self, key: Key) -> Option<&str> {
+        let wanted: &'static str = key.into();
+        self.0
+            .iter()
+            .rev()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+
     /// The last value the url gives `key` that is not empty.
     pub(crate) fn get(&self, key: Key) -> Option<&str> {
         let wanted: &'static str = key.into();

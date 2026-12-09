@@ -93,9 +93,6 @@ PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
 POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
     ("libpq_sslmode", "options", "pgbouncer")
 )
-PGBOUNCER_SSLMODES: Final[frozenset[str]] = frozenset(
-    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-)
 
 
 class PgBouncerSettings(BaseSettings):
@@ -182,19 +179,15 @@ def _connect_query(options: str) -> str | PgBouncerError:
     )
 
 
-def _server_tls_settings(sslmode: str, sslcert: str, sslaccept: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
+def _server_tls_settings(upstream_url: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
     """``server_tls_*`` lines naming ``ca_path``, the runtime-dir copy of the bundle: the original (or the
     0600 root pinned by ``pin_bundle_root``) is often unreadable for the user PgBouncer drops to."""
-    if sslmode not in PGBOUNCER_SSLMODES:
-        return PgBouncerError(f"unsupported sslmode {sslmode!r} on DATABASE_URL")
-    verify: Final = sslmode in ("verify-ca", "verify-full") or (sslmode == "require" and sslaccept == "strict")
-    if verify and not sslcert:
-        return PgBouncerError(
-            "DATABASE_URL asks for a verified TLS connection but names no CA bundle; "
-            "add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
-        )
-    mode: Final = "verify-full" if verify else sslmode
-    return (f"server_tls_sslmode = {mode}", *((f"server_tls_ca_file = {ca_path}",) if sslcert else ()))
+    from litellm.rust_bridge._rust import pgbouncer_tls_ini
+
+    try:
+        return tuple(pgbouncer_tls_ini(upstream_url, str(ca_path)).split("\n", 1))
+    except ValueError as error:
+        return PgBouncerError(str(error))
 
 
 def plan_pgbouncer(
@@ -229,12 +222,7 @@ def plan_pgbouncer(
         )
     if "sslidentity" in params:
         return PgBouncerError("client certificates (sslidentity) are not supported with the in-container PgBouncer")
-    tls: Final = _server_tls_settings(
-        params.get("sslmode", "prefer"),
-        params.get("sslcert", ""),
-        params.get("sslaccept", ""),
-        runtime_dir / PGBOUNCER_CA_NAME,
-    )
+    tls: Final = _server_tls_settings(upstream_url, runtime_dir / PGBOUNCER_CA_NAME)
     if isinstance(tls, PgBouncerError):
         return tls
     connect_query: Final = _connect_query(params["options"]) if params.get("options") else ""

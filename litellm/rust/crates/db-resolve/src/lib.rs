@@ -2,6 +2,7 @@ mod endpoint;
 mod error;
 pub mod libpq;
 mod location;
+pub mod pgbouncer;
 mod probe;
 pub mod quaint;
 mod render;
