@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequen
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain, filterfalse, groupby, repeat
+from itertools import chain, filterfalse, groupby, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
@@ -1326,6 +1326,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     responses=guardrailed_texts,
                     scanned=scanned,
                 )
+                if guardrail_result.returned.get("structured_messages") is not None:
+                    self._hoist_unchanged_leading_system_rows(data)
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
@@ -1392,6 +1394,16 @@ class AnthropicMessagesHandler(BaseTranslation):
                 anthropic_block["cache_control"] = deepcopy(cache_control)
             blocks.append(anthropic_block)
         return {"role": "system", "content": blocks} if blocks else None
+
+    @staticmethod
+    def _hoist_unchanged_leading_system_rows(data: dict[str, object]) -> None:  # mutable-ok: API message payload
+        messages: Final = list_field(data, "messages")
+        leading_systems: Final = tuple(takewhile(AnthropicMessagesHandler._is_system, messages))
+        if leading_systems:
+            AnthropicMessagesHandler._fold_leading_systems_into_top_level(
+                data, leading_systems, include_existing_system=True
+            )
+            data["messages"] = list(messages[len(leading_systems) :])  # rebind-ok: remove only the hoisted rows
 
     @staticmethod
     def _fold_leading_systems_into_top_level(

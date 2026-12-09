@@ -34,6 +34,10 @@ from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailA
 class MockPassThroughGuardrail(CustomGuardrail):
     """Mock guardrail that passes through without blocking - for testing streaming fallback behavior"""
 
+    def __init__(self, guardrail_name: str | None = None, *, text_only: bool = False):
+        super().__init__(guardrail_name=guardrail_name)
+        self.text_only = text_only
+
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -42,7 +46,7 @@ class MockPassThroughGuardrail(CustomGuardrail):
         logging_obj: Optional[Any] = None,
     ) -> GenericGuardrailAPIInputs:
         """Simply return inputs unchanged"""
-        return inputs
+        return {"texts": inputs.get("texts", [])} if self.text_only else inputs
 
 
 class MockDynamicGuardrail(CustomGuardrail):
@@ -84,10 +88,11 @@ class MockRecordingGuardrail(CustomGuardrail):
 class MockMaskingGuardrail(CustomGuardrail):
     """Capture request inputs and mask one known prohibited value."""
 
-    def __init__(self, skip_system_message_in_guardrail: Optional[bool] = True):
+    def __init__(self, skip_system_message_in_guardrail: Optional[bool] = True, *, text_only: bool = False):
         super().__init__(guardrail_name="masking-test")
         self.skip_system_message_in_guardrail = skip_system_message_in_guardrail
         self.inputs: Optional[GenericGuardrailAPIInputs] = None
+        self.text_only = text_only
 
     async def apply_guardrail(
         self,
@@ -101,7 +106,7 @@ class MockMaskingGuardrail(CustomGuardrail):
         masked_inputs["texts"] = [
             "[MASKED]" if text == "prohibited correction" else text for text in inputs.get("texts", [])
         ]
-        return masked_inputs
+        return {"texts": masked_inputs["texts"]} if self.text_only else masked_inputs
 
 
 class MockCompactingGuardrail(CustomGuardrail):
@@ -1292,14 +1297,17 @@ class TestAnthropicMessagesHandlerInputProcessing:
         guardrail = MockMaskingGuardrail()
         data = {
             "model": "claude-3-5-sonnet-20241022",
-            "messages": [{"role": "system", "content": "prohibited correction"}],
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": "prohibited correction"},
+            ],
         }
 
         await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
 
         assert guardrail.inputs is not None
-        assert guardrail.inputs["texts"] == ["prohibited correction"]
-        assert data["messages"][0]["content"] == "[MASKED]"
+        assert guardrail.inputs["texts"] == ["Hello", "prohibited correction"]
+        assert data["messages"][1]["content"] == "[MASKED]"
 
     @pytest.mark.asyncio
     async def test_unsupported_midturn_system_content_is_not_guardrailed(self):
@@ -1742,7 +1750,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         data: Final = {"model": "claude-3-5-sonnet-20241022", "messages": messages}
         handler: Final = AnthropicMessagesHandler()
 
-        await handler.process_input_messages(data=data, guardrail_to_apply=MockPassThroughGuardrail())
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockPassThroughGuardrail(text_only=True))
 
         assert data["messages"] is messages
         assert "system" not in data
@@ -1750,6 +1758,33 @@ class TestAnthropicMessagesHandlerInputProcessing:
         await handler.process_input_messages(data=data, guardrail_to_apply=masking)
         assert masking.inputs is not None
         assert "prohibited correction" in masking.inputs["texts"]
+
+    @pytest.mark.asyncio
+    async def test_equal_structured_rows_hoist_only_the_leading_system_rows(self):
+        class CopyingGuardrail(MockPassThroughGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return deepcopy(inputs)
+
+        first: Final = {"role": "system", "content": "Use short answers."}
+        second: Final = {"role": "system", "content": [{"type": "text", "text": "Use plain words."}]}
+        user: Final = {"role": "user", "content": "Hello", "provider_specific_fields": {"tag": "keep"}}
+        correction: Final = {"role": "system", "content": "Use examples."}
+        messages: Final = [first, second, user, correction]
+        data: Final = {"model": "claude-3-5-sonnet-20241022", "system": "Be helpful.", "messages": messages}
+
+        result: Final = await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=CopyingGuardrail()
+        )
+
+        assert result["system"] == [
+            {"type": "text", "text": "Be helpful."},
+            {"type": "text", "text": "Use short answers."},
+            {"type": "text", "text": "Use plain words."},
+        ]
+        assert result["messages"] == [user, correction]
+        assert data["messages"][0] is user
+        assert data["messages"][1] is correction
+        assert messages == [first, second, user, correction]
 
     @pytest.mark.asyncio
     async def test_text_only_masking_preserves_leading_system_row(self):
@@ -1760,7 +1795,9 @@ class TestAnthropicMessagesHandlerInputProcessing:
             "messages": [system, user],
         }
 
-        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=MockMaskingGuardrail())
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockMaskingGuardrail(text_only=True)
+        )
 
         assert "system" not in data
         assert data["messages"] == [system, {"role": "user", "content": [{"type": "text", "text": "[MASKED]"}]}]
