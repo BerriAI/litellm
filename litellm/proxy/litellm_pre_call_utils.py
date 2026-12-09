@@ -101,7 +101,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
-from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
+from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars, object_sequence
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     get_metadata_variable_name_from_kwargs,
@@ -1534,20 +1534,68 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         return None
 
 
+_TEAM_CALLBACK_LIST_FIELDS: Final = ("success_callback", "failure_callback", "callbacks")
+_TEAM_CALLBACK_VAR_NAMES: Final = frozenset(StandardCallbackDynamicParams.__annotations__)
+
+
+def _team_callback_names(value: object) -> tuple[str, ...] | None:
+    items: Final = object_sequence(value)
+    return None if items is None else tuple(name for name in items if isinstance(name, str))
+
+
+def _drops_team_callback_names(value: object) -> bool:
+    items: Final = object_sequence(value)
+    if items is None:
+        return value is not None
+    return not all(isinstance(name, str) for name in items)
+
+
+def _team_callback_var(value: object) -> str | None:
+    return str(value) if isinstance(value, (str, bool, int, float)) else None
+
+
+def _team_callback_vars(value: object) -> Mapping[str, str]:
+    variables: Final = as_str_mapping(value) or {}
+    return MappingProxyType(
+        {
+            name: kept
+            for name, raw in variables.items()
+            if name in _TEAM_CALLBACK_VAR_NAMES and (kept := _team_callback_var(raw)) is not None
+        }
+    )
+
+
+def _dropped_team_callback_parts(fields: Mapping[str, object]) -> tuple[str, ...]:
+    variables: Final = fields.get("callback_vars")
+    variable_fields: Final = as_str_mapping(variables)
+    kept_variables: Final = _team_callback_vars(variables)
+    return (
+        *(name for name in _TEAM_CALLBACK_LIST_FIELDS if _drops_team_callback_names(fields.get(name))),
+        *(("callback_vars",) if variables is not None and variable_fields is None else ()),
+        *(f"callback_vars.{name}" for name in variable_fields or {} if name not in kept_variables),
+    )
+
+
 def _validated_team_callback_settings(callback_settings: object) -> TeamCallbackMetadata | None:
     fields: Final = as_str_mapping(callback_settings)
     if fields is None:
         verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected an object")
         return None
-    callback_vars: Final = fields.get("callback_vars")
-    if callback_vars is not None and not isinstance(callback_vars, Mapping):
-        verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected callback_vars to be an object")
-        return None
-    try:
-        return TeamCallbackMetadata.model_validate(dict(fields))
-    except PydanticValidationError as e:
-        verbose_proxy_logger.warning("Ignoring invalid team callback_settings: %s", _validation_error_summary(e))
-        return None
+    dropped: Final = _dropped_team_callback_parts(fields)
+    if dropped:
+        verbose_proxy_logger.warning(
+            "Ignoring invalid team callback_settings fields: %s", _sanitize_for_log(", ".join(dropped))
+        )
+    return TeamCallbackMetadata.model_validate(
+        {
+            **{
+                name: names
+                for name in _TEAM_CALLBACK_LIST_FIELDS
+                if (names := _team_callback_names(fields.get(name))) is not None
+            },
+            "callback_vars": dict(_team_callback_vars(fields.get("callback_vars"))),
+        }
+    )
 
 
 _get_validated_callback_metadata: Final = get_validated_callback_metadata

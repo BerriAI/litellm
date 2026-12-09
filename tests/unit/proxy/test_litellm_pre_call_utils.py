@@ -3149,25 +3149,8 @@ def test_invalid_stored_logging_entry_is_skipped_without_logging_its_secrets(
     assert "sk-canary" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "callback_settings",
-    [
-        pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"}},
-            id="unknown-callback-var-beside-a-valid-one",
-        ),
-        pytest.param("langfuse", id="string"),
-        pytest.param(
-            {"success_callback": "langfuse", "callback_vars": {"langfuse_secret_key": "sk-canary"}},
-            id="callback-list-is-a-string",
-        ),
-        pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": ["sk-canary"]}, id="callback-vars-not-an-object"
-        ),
-    ],
-)
-def test_malformed_team_callback_settings_are_skipped_without_logging_their_secrets(
-    callback_settings: object, caplog: pytest.LogCaptureFixture
+def test_non_object_team_callback_settings_are_skipped_without_the_config_team_callbacks(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
@@ -3176,7 +3159,7 @@ def test_malformed_team_callback_settings_are_skipped_without_logging_their_secr
         "litellm_settings": {"default_team_settings": [{"team_id": "team-legacy", "success_callback": ["langsmith"]}]}
     }
     auth: Final = UserAPIKeyAuth(
-        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": callback_settings}
+        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": "langfuse"}
     )
 
     with caplog.at_level(logging.WARNING):
@@ -3184,7 +3167,108 @@ def test_malformed_team_callback_settings_are_skipped_without_logging_their_secr
 
     assert result is None
     assert "Ignoring invalid team callback_settings" in caplog.text
-    assert "sk-canary" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "callback_settings, success_callback, callback_vars, dropped",
+    [
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"}},
+            ["langfuse"],
+            {"langfuse_secret_key": "sk-canary"},
+            "callback_vars.bogus_var",
+            id="unknown-callback-var-beside-the-team-langfuse-key",
+        ),
+        pytest.param(
+            {"success_callback": "langfuse", "callback_vars": {"langfuse_secret_key": "sk-canary"}},
+            [],
+            {"langfuse_secret_key": "sk-canary"},
+            "success_callback",
+            id="callback-list-is-a-string",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse", 7], "callback_vars": {"langfuse_secret_key": "sk-canary"}},
+            ["langfuse"],
+            {"langfuse_secret_key": "sk-canary"},
+            "success_callback",
+            id="callback-list-with-a-non-string",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": ["sk-canary"]},
+            ["langfuse"],
+            {},
+            "callback_vars",
+            id="callback-vars-not-an-object",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": {"nested": "sk-canary"}}},
+            ["langfuse"],
+            {},
+            "callback_vars.langfuse_public_key",
+            id="callback-var-not-a-scalar",
+        ),
+    ],
+)
+def test_team_callback_settings_keep_their_valid_parts_and_log_only_the_dropped_names(
+    callback_settings: dict[str, object],
+    success_callback: list[str],
+    callback_vars: dict[str, str],
+    dropped: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    auth: Final = UserAPIKeyAuth(api_key="test-key", team_metadata={"callback_settings": callback_settings})
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert (result.success_callback, result.callback_vars) == (success_callback, callback_vars)
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
+        f"Ignoring invalid team callback_settings fields: {dropped}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "callback_vars",
+    [
+        pytest.param({"turn_off_message_logging": True}, id="json-bool"),
+        pytest.param({"turn_off_message_logging": "true", "bogus_var": "x"}, id="beside-an-unknown-var"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_callback_settings_turn_off_message_logging_redacts_despite_malformed_parts(
+    callback_vars: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key",
+            team_metadata={"callback_settings": {"success_callback": ["langfuse"], "callback_vars": callback_vars}},
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    dynamic_params: Final = initialize_standard_callback_dynamic_params(updated)
+    assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
 
 
 @pytest.mark.parametrize(
