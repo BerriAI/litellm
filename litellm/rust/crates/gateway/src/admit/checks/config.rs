@@ -301,6 +301,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         maximum_daily_tag_spend_retention_period: _,
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
+        ocr_body_fields_as_request: _,
         cancel_on_disconnect,
         return_raw_model_name,
         infer_model_from_keys,

@@ -83,6 +83,10 @@ pub struct Gateway<H> {
     /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
     /// headers [`client_headers::forwarded`] keeps on to the provider.
     forward_client_headers_to_llm_api: bool,
+    /// `general_settings.ocr_body_fields_as_request` (default `true`), which tags OCR request
+    /// body fields as `InputSource::Request` so caller auth/endpoint fields cannot mix with
+    /// gateway host credentials.
+    pub ocr_body_fields_as_request: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -100,6 +104,13 @@ impl<H: Host> Gateway<H> {
     pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
         Self {
             forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    pub fn with_ocr_body_fields_as_request(self, ocr_body_fields_as_request: bool) -> Self {
+        Self {
+            ocr_body_fields_as_request,
             ..self
         }
     }
@@ -232,6 +243,7 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
+            ocr_body_fields_as_request: true,
         })
     }
 }

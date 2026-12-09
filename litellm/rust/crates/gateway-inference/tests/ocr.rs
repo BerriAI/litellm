@@ -180,3 +180,84 @@ async fn upload_validation_errors_come_from_core(
     );
     assert!(upstream.received_requests().await.unwrap().is_empty());
 }
+
+const GATEWAY_IDENTITY: [(&str, &str); 4] = [
+    ("AZURE_TENANT_ID", "gateway-tenant"),
+    ("AZURE_CLIENT_ID", "gateway-client"),
+    ("AZURE_CLIENT_SECRET", "gateway-secret"),
+    ("AZURE_AUTHORITY_HOST", "https://127.0.0.1:9"),
+];
+
+const GATEWAY_PROJECT: [(&str, &str); 1] = [("VERTEXAI_PROJECT", "gateway-project")];
+
+const OTHER_TOKEN_ENDPOINT: &str = r#"{"client_email": "c@example.invalid", "private_key": "k", "token_uri": "https://127.0.0.1:7/token"}"#;
+const MIXED: &str = "cannot be combined with host credentials";
+const TOKEN_URI: &str = "token_uri must be the canonical Google OAuth token endpoint";
+const KEY_PARSE: &str = "failed to parse PKCS#8 RSA key pair";
+
+#[rstest]
+#[case::caller_authority_with_gateway_identity(
+    "azure_ai/test-ocr", json!({"azure_authority_host": "https://127.0.0.1:7"}), &GATEWAY_IDENTITY, true, 400, MIXED, 0
+)]
+#[case::caller_tenant_with_gateway_secret(
+    "azure_ai/test-ocr", json!({"tenant_id": "t", "client_id": "c"}), &GATEWAY_IDENTITY, true, 400, MIXED, 0
+)]
+#[case::caller_vertex_credentials_with_other_token_endpoint(
+    "vertex_ai/test-ocr", json!({"vertex_credentials": OTHER_TOKEN_ENDPOINT}), &GATEWAY_PROJECT, true, 400, TOKEN_URI, 0
+)]
+#[case::caller_vertex_credentials_with_opt_out(
+    "vertex_ai/test-ocr", json!({"vertex_credentials": OTHER_TOKEN_ENDPOINT}), &GATEWAY_PROJECT, false, 500, KEY_PARSE, 0
+)]
+#[case::caller_vertex_credentials_with_google_token_endpoint(
+    "vertex_ai/test-ocr",
+    json!({"vertex_credentials": r#"{"client_email": "c@example.invalid", "private_key": "k", "token_uri": "https://oauth2.googleapis.com/token"}"#}),
+    &GATEWAY_PROJECT, true, 500, KEY_PARSE, 0
+)]
+#[case::api_base_body_field_is_ignored(
+    "azure_ai/test-ocr", json!({"api_base": "https://ignored.example"}), &[("AZURE_AI_API_KEY", "test-key")], true, 200, "", 1
+)]
+#[case::mistral_extra_field_unchanged("mistral/test-ocr", json!({"pages": [0]}), &[], true, 200, "", 1)]
+#[tokio::test]
+async fn request_sourced_fields_on_ocr(
+    #[case] model: &str,
+    #[case] fields: Value,
+    #[case] secrets: &[(&str, &str)],
+    #[case] body_fields_as_request: bool,
+    #[case] status: u16,
+    #[case] message: &str,
+    #[case] upstream_hits: usize,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"pages": [{"index": 0, "markdown": "text"}]})),
+        )
+        .mount(&upstream)
+        .await;
+    let app = if secrets.is_empty() {
+        support::app(model, &upstream.uri())
+    } else {
+        support::app_with_secrets(model, &upstream.uri(), secrets, body_fields_as_request)
+    };
+    let base = json!({"model": "public/model", "document": {"type": "document_url", "document_url": DOCUMENT}});
+    let body = Value::Object(
+        base.as_object()
+            .unwrap()
+            .iter()
+            .chain(fields.as_object().unwrap())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    );
+
+    let response = support::post(app, "/ocr", body).await;
+
+    let got_status = response.status();
+    let got_body = support::json(response).await;
+    assert_eq!(got_status, status, "body: {got_body}");
+    assert!(got_body.to_string().contains(message), "body: {got_body}");
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        upstream_hits
+    );
+}

@@ -42,8 +42,68 @@ impl SecretSource for NoSecrets {
     }
 }
 
+struct MapSecrets(std::collections::HashMap<String, String>);
+
+impl SecretSource for MapSecrets {
+    fn get_secret_str<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SecretValue>, litellm_secrets::Error>> {
+        let value = self.0.get(name).cloned().map(SecretValue::new);
+        Box::pin(async move { Ok(value) })
+    }
+}
+
 pub fn app(model: &str, api_base: &str) -> Router {
     configured_app(model, api_base, None)
+}
+
+pub fn app_with_secrets(
+    model: &str,
+    api_base: &str,
+    secrets: &[(&str, &str)],
+    ocr_body_fields_as_request: bool,
+) -> Router {
+    let pool = Arc::new(HttpClientPool::new(Arc::new(PublicDnsResolver)));
+    let http = Resolution::from(&HttpSettings::default()).config;
+    let secrets: Arc<dyn SecretSource> = Arc::new(MapSecrets(
+        secrets
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    ));
+    let resources = CoreResources::new(pool);
+    let (config, dynamic) = RouterConfig::from_settings(&RouterSettings::default()).unwrap();
+    let models = litellm_router_core::Router::new(
+        RouterConfig {
+            model_list: public_model(
+                json!({"model": model, "api_base": api_base, "timeout": 5})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+            ..config
+        },
+        dynamic,
+    )
+    .unwrap();
+    let general_settings = litellm_config::GeneralSettings {
+        allow_client_side_credentials: true,
+        ..Default::default()
+    };
+    let gateway = Gateway::new(
+        resources,
+        http,
+        secrets,
+        models,
+        MessagesSettings::default(),
+        RoutingCache::new(None, RouterTiers::default()),
+        RustHost::default(),
+    )
+    .unwrap()
+    .with_body_check(litellm_gateway_inference::BodyCheck::new(&general_settings))
+    .with_ocr_body_fields_as_request(ocr_body_fields_as_request);
+    mounted(Arc::new(gateway))
 }
 
 pub fn app_with_cache(
