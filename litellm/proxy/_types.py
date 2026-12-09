@@ -4438,6 +4438,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Organization does not have access to the vector store
     """
 
+    project_vector_store_access_denied = "project_vector_store_access_denied"
+    """
+    Project does not have access to the vector store
+    """
+
     user_vector_store_access_denied = "user_vector_store_access_denied"
     """
     User does not have access to the vector store
@@ -4492,7 +4497,7 @@ class ProxyErrorTypes(str, enum.Enum):
 
     @classmethod
     def get_vector_store_access_error_type_for_object(
-        cls, object_type: Literal["key", "team", "org", "user"]
+        cls, object_type: Literal["key", "team", "org", "project", "user"]
     ) -> "ProxyErrorTypes":
         """
         Get the vector store access error type for object_type
@@ -4503,6 +4508,8 @@ class ProxyErrorTypes(str, enum.Enum):
             return cls.team_vector_store_access_denied
         elif object_type == "org":
             return cls.org_vector_store_access_denied
+        elif object_type == "project":
+            return cls.project_vector_store_access_denied
         elif object_type == "user":
             return cls.user_vector_store_access_denied
 
