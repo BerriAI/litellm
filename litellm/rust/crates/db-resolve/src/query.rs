@@ -26,7 +26,6 @@ pub(crate) enum Key {
     Schema,
     Sslmode,
     Sslaccept,
-    LibpqSslmode,
     Sslcert,
     Sslrootcert,
     Sslkey,
@@ -76,7 +75,6 @@ impl Key {
             | Self::TargetSessionAttrs => true,
             Self::Schema
             | Self::Sslaccept
-            | Self::LibpqSslmode
             | Self::Sslidentity
             | Self::ConnectionLimit
             | Self::PoolTimeout
@@ -134,7 +132,7 @@ impl Query {
     }
 
     pub(crate) fn ssl_mode(&self) -> SslModeText {
-        let text = self.get(Key::LibpqSslmode).or(self.get(Key::Sslmode));
+        let text = self.get(Key::Sslmode);
         text.map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
         })
@@ -181,10 +179,6 @@ mod tests {
     #[case::a_libpq_mode("?sslmode=verify-ca", SslModeText::VerifyCa)]
     #[case::a_mode_no_dialect_knows("?sslmode=allow", SslModeText::Unknown)]
     #[case::a_mode_in_another_case("?sslmode=REQUIRE", SslModeText::Unknown)]
-    #[case::the_marker_wins_over_the_mode(
-        "?sslmode=require&libpq_sslmode=verify-ca",
-        SslModeText::VerifyCa
-    )]
     fn the_ssl_mode_is_read_from_its_text(#[case] text: &str, #[case] mode: SslModeText) {
         assert_eq!(query(text).ssl_mode(), mode);
     }

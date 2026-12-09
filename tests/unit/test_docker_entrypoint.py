@@ -625,7 +625,7 @@ def test_proxy_keeps_a_reader_url_pinned_idle_lifetime(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("pinned_writer", (False, True))
-def test_proxy_reader_uses_prisma_tls_and_writer_pool_settings(tmp_path: Path, pinned_writer: bool) -> None:
+def test_proxy_reader_keeps_libpq_tls_and_takes_writer_pool_settings(tmp_path: Path, pinned_writer: bool) -> None:
     root_cert: Final = str(tmp_path / "absent-ca.pem")
     writer_query: Final = urlencode(
         {
@@ -651,9 +651,8 @@ def test_proxy_reader_uses_prisma_tls_and_writer_pool_settings(tmp_path: Path, p
     reader: Final = urlsplit(lines[2].removeprefix("DATABASE_URL_READ_REPLICA="))
     assert (reader.hostname, reader.username, reader.path) == ("reader.db", "reader", "/replica")
     assert parse_qs(reader.query) == {
-        "sslmode": ["require"],
-        "sslcert": [root_cert],
-        "sslaccept": ["strict"],
+        "sslmode": ["verify-full"],
+        "sslrootcert": [root_cert],
         **(
             {"connection_limit": ["7"], "socket_timeout": ["9"], "max_idle_connection_lifetime": ["300"]}
             if pinned_writer

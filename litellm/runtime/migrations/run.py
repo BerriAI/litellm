@@ -27,6 +27,7 @@ Env vars:
 
 import os
 import sys
+from collections.abc import Callable
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.utils import ProxyExtrasDBManager, str_to_bool
@@ -35,7 +36,7 @@ from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 from litellm.proxy.db.prisma_url import prisma_spelled_environment
 
 
-def main() -> int:
+def main(run_migration_job: Callable[[bool, bool], bool] = ProxyExtrasDBManager.run_migration_job) -> int:
     # Assemble DATABASE_URL from the discrete DATABASE_* env vars, matching
     # the gateway/backend startup path (IAM mint or password auth). Leaves an
     # operator-pinned DATABASE_URL untouched.
@@ -60,10 +61,7 @@ def main() -> int:
         use_v2,
     )
     with prisma_spelled_environment():
-        ok = ProxyExtrasDBManager.run_migration_job(
-            use_migrate=not use_db_push,
-            use_v2_resolver=use_v2,
-        )
+        ok = run_migration_job(not use_db_push, use_v2)
     if not ok:
         logger.error("Migration job failed after retries.")
         return 1
