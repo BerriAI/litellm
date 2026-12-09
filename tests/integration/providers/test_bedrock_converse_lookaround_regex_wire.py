@@ -93,7 +93,7 @@ def _converse_root(schema: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     return {
         "type": schema["type"],
         "properties": schema.get("properties", {}),
-        "required": schema.get("required", []),
+        **({"required": schema["required"]} if "required" in schema else {}),
     }
 
 
@@ -508,12 +508,14 @@ def test_a_tool_without_lookarounds_beside_a_cleaned_one_is_forwarded_untouched(
         }, plain
 
 
-@pytest.mark.parametrize("model_id", (_NOVA, _CLAUDE))
-def test_models_without_the_flag_keep_their_schema_as_sent(gateway: Gateway, model_id: str) -> None:
+@pytest.mark.parametrize(("model_id", "expected"), ((_NOVA, _WIRE_AS_SENT), (_CLAUDE, _SCHEMA_AS_SENT)))
+def test_models_without_the_flag_keep_their_schema_as_sent(
+    gateway: Gateway, model_id: str, expected: Mapping[str, JsonValue]
+) -> None:
     with wire_server(_bedrock_peer) as wire, gateway.scenario() as scenario:
         model: Final = _deployment(scenario, wire, f"bedrock/converse/{model_id}")
         tool: Final = _openai_tool(_TOOL, _SCHEMA_AS_SENT)
-        assert _schema_sent_through(gateway, wire, "chat", model, tool) == _WIRE_AS_SENT
+        assert _schema_sent_through(gateway, wire, "chat", model, tool) == expected
 
 
 @pytest.mark.parametrize(
@@ -754,7 +756,7 @@ def test_a_bedrock_rejection_of_an_unflagged_model_reaches_the_caller(gateway: G
         )
         assert response.status_code == 400, response.text
         assert _BEDROCK_REJECTION in response.text, response.text
-        assert _only_schema(wire) == _WIRE_AS_SENT
+        assert _only_schema(wire) == _SCHEMA_AS_SENT
 
 
 @pytest.mark.timeout(120)
@@ -792,9 +794,7 @@ def test_the_worst_case_lookaround_input_scans_in_linear_time(gateway: Gateway) 
         _assert_tool_call_relayed("chat", worst.value)
         assert_within_factor_of_control(worst.seconds, control=control.seconds, factor=10)
         assert liveliness, liveliness
-        assert_within_factor_of_control(
-            max(latency for latency, _ in liveliness), control=control.seconds, factor=10
-        )
+        assert_within_factor_of_control(max(latency for latency, _ in liveliness), control=control.seconds, factor=10)
         assert {status for _, status in liveliness} == {200}, liveliness
         assert len(wire.drain()) == 1
 
