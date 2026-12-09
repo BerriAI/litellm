@@ -1602,7 +1602,7 @@ def _generic_shadow_extras(
         ),
         **(
             {"extra_body": without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))}
-            if body
+            if caller_body or configured["extra_body"]
             else {}
         ),
     }
@@ -1651,11 +1651,14 @@ async def _shadow_admitted(core: EndpointCore, plan: Plan, target: str, kwargs: 
     ) and await ctx.fallback_budget_allowed(model=target, request_kwargs=request)
 
 
+_GUARDRAIL_NAMES: Final = TypeAdapter(tuple[object, ...])
+
+
 def _guardrail_names(configured: object) -> tuple[object, ...]:
     if isinstance(configured, str):
         return (configured,)
     try:
-        return TypeAdapter(tuple[object, ...]).validate_python(configured or ())
+        return _GUARDRAIL_NAMES.validate_python(configured or ())
     except ValidationError:
         return (configured,)
 
@@ -1684,7 +1687,7 @@ def _start_generic_silent_experiments(
     kwargs: Mapping[str, object],
     state: object,
 ) -> None:
-    if not isinstance(state, _GenericMirrorState) or state.scheduled:
+    if not isinstance(state, _GenericMirrorState) or state.scheduled or not deployment_params.get("silent_model"):
         return
     if plan.host_op not in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES:
         return

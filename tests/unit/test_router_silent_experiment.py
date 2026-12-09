@@ -1091,13 +1091,20 @@ async def test_generic_silent_model_does_not_run_mcp(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "store_opt_out", [{"store": False}, {"extra_body": {"store": False}}], ids=["top-level", "extra-body"]
+    ("store_opt_out", "shadow_body"),
+    [
+        ({"store": False}, {"store": True, "top_p": 0.5}),
+        ({"extra_body": {"store": False}}, {"store": True, "top_p": 0.5}),
+        ({"store": False}, {"store": True}),
+    ],
+    ids=["top-level", "extra-body", "shadow-body-only-sets-store"],
 )
 async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_and_guardrail_charge(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     recording_logger: _RecordingLogger,
     store_opt_out: dict[str, object],
+    shadow_body: dict[str, object],
 ) -> None:
     from litellm.caching.caching import Cache
 
@@ -1122,7 +1129,7 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
             }
             for name, extra in (
                 ("primary", {"silent_model": "shadow"}),
-                ("shadow", {"extra_body": {"store": True, "top_p": 0.5}}),
+                ("shadow", {"extra_body": shadow_body}),
             )
         ],
         num_retries=0,
@@ -1151,9 +1158,9 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
     assert json.loads(routes["shadow"].calls.last.request.content) == {
         "model": "gpt-4o-mini",
         "input": "hello",
+        **shadow_body,
         "store": False,
         "stream": False,
-        "top_p": 0.5,
     }
     assert {
         call["standard_logging_object"]["model_group"]: call["litellm_params"]["metadata"].get(
