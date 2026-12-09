@@ -28361,6 +28361,11 @@ export interface components {
             delegate_auth_to_upstream: boolean;
             /** Description */
             description?: string | null;
+            /**
+             * Discoverable
+             * @default false
+             */
+            discoverable: boolean;
             /** Env */
             env?: {
                 [key: string]: string;
