@@ -179,6 +179,10 @@ def is_annual_budget_duration(duration: str) -> bool:
     return _parse_duration(normalize_duration(duration)) == (12, "mo")
 
 
+def is_monthly_budget_duration(duration: str) -> bool:
+    return _parse_duration(normalize_duration(duration))[1] == "mo"
+
+
 def normalize_budget_window_start(moment: datetime) -> datetime:
     return moment.replace(microsecond=moment.microsecond // 1000 * 1000)
 
@@ -298,8 +302,6 @@ def _parse_duration(duration: str) -> tuple[int | None, str | None]:
     value: Final = int(match.group(1))
     spelled_unit: Final = match.group(2)
     unit: Final = _extract_from_regex(duration)[1] or spelled_unit
-    if unit == "mo" and spelled_unit != "mo" and value not in (1, 12):
-        return value, spelled_unit
     return value, unit
 
 
@@ -327,13 +329,6 @@ def _next_occurrence(
     if candidate.astimezone(timezone.utc) <= current_time.astimezone(timezone.utc):
         return _apply_time_of_day(boundary_midnight + period, reset_time_of_day)
     return candidate
-
-
-def _first_of_next_month(first_of_month: datetime) -> datetime:
-    """Given the 1st of some month, return the 1st of the following month."""
-    if first_of_month.month == 12:
-        return first_of_month.replace(year=first_of_month.year + 1, month=1)
-    return first_of_month.replace(month=first_of_month.month + 1)
 
 
 def _handle_day_reset(
@@ -380,17 +375,23 @@ def _handle_month_reset(
 ) -> datetime:
     """
     Handle monthly reset times. Resets land on the 1st at `reset_time_of_day`; if the
-    1st of the current month at that time has already passed, roll to the 1st of next month.
+    1st of the current month at that time has already passed, roll forward by `value`
+    calendar months (12 months resets annually on January 1st).
 
     Args:
         current_time: Current datetime
         base_midnight: Midnight of current day
-        value: Number of months, 1 for monthly or 12 for annual resets
+        value: Number of months (0 for immediate expiration, 12 for annual resets,
+            or any positive month count)
         reset_time_of_day: Wall-clock time the reset lands on
 
     Returns:
         datetime: First day of the next reset month at `reset_time_of_day`
     """
+    if value == 0:
+        return current_time
+    if value < 0:
+        raise ValueError("Month reset interval must be non-negative")
     if value == 12:
         first_of_year: Final = base_midnight.replace(month=1, day=1)
         annual_candidate: Final = _apply_time_of_day(first_of_year, reset_time_of_day)
@@ -399,11 +400,9 @@ def _handle_month_reset(
             if annual_candidate.astimezone(timezone.utc) <= current_time.astimezone(timezone.utc)
             else annual_candidate
         )
-    if value != 1:
-        raise ValueError("Calendar resets support 1 month or 12 month intervals")
 
     first_of_this_month: Final = base_midnight.replace(day=1)
     candidate: Final = _apply_time_of_day(first_of_this_month, reset_time_of_day)
     if candidate.astimezone(timezone.utc) <= current_time.astimezone(timezone.utc):
-        return _apply_time_of_day(_first_of_next_month(first_of_this_month), reset_time_of_day)
+        return _apply_time_of_day(_shift_months(first_of_this_month, value), reset_time_of_day)
     return candidate

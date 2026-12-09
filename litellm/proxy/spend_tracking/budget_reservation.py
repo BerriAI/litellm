@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_fo
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
-    is_annual_budget_duration,
+    is_monthly_budget_duration,
     normalize_budget_window_start,
     rolled_budget_window_start,
 )
@@ -1269,12 +1269,12 @@ def get_budget_window_start(window: object, reset_settings: BudgetResetSettings 
         start: Final = saved_start if saved_start.tzinfo is not None else saved_start.replace(tzinfo=timezone.utc)
         return normalize_budget_window_start(start.astimezone(timezone.utc))
     try:
-        if is_annual_budget_duration(str(budget_duration)):
-            annual_reset_at: Final = _coerce_datetime(window_dict.get("reset_at"))
-            if annual_reset_at is not None:
+        if is_monthly_budget_duration(str(budget_duration)):
+            monthly_reset_at: Final = _coerce_datetime(window_dict.get("reset_at"))
+            if monthly_reset_at is not None:
                 settings: Final = reset_settings or get_budget_reset_settings()
                 return calendar_budget_window_start(
-                    str(budget_duration), annual_reset_at, settings.timezone, settings.reset_time_of_day
+                    str(budget_duration), monthly_reset_at, settings.timezone, settings.reset_time_of_day
                 ).astimezone(timezone.utc)
         duration_seconds: Final = duration_in_seconds(str(budget_duration))
     except Exception:

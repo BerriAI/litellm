@@ -249,6 +249,8 @@ def test_annual_reset_and_window_start(now: datetime, zone: str, reset_time: tim
     [
         ("12months", "12mo"),
         ("12mos", "12mo"),
+        ("6months", "6mo"),
+        ("3months", "3mo"),
         ("1month", "1mo"),
         ("7days", "7d"),
         ("2weeks", "2w"),
@@ -266,13 +268,104 @@ def test_long_unit_spelling_resets_on_the_schedule_it_is_charged_for(long_spelli
     assert is_annual_budget_duration(long_spelling) == is_annual_budget_duration(short_form)
 
 
-def test_long_month_spelling_without_a_calendar_schedule_keeps_its_nightly_reset() -> None:
-    now: Final = datetime(2026, 11, 13, 18, 0, tzinfo=timezone.utc)
-    with pytest.raises(ValueError, match="1 month or 12 month"):
-        get_next_standardized_reset_time("3mo", now, "UTC")
-    reset: Final = get_next_standardized_reset_time("3months", now, "UTC")
-    assert reset == datetime(2026, 11, 14, tzinfo=timezone.utc)
-    assert get_budget_window_start("3months", reset) == datetime(2026, 11, 13, tzinfo=timezone.utc)
+@pytest.mark.parametrize(
+    "duration,now,zone,reset_time,expected",
+    [
+        (
+            "6mo",
+            datetime(2026, 5, 15, 10, 30, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "6mo",
+            datetime(2026, 9, 15, 10, 30, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2027, 3, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "6mo",
+            datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "6mo",
+            datetime(2026, 5, 1, 8, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(12, 0),
+            datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "6mo",
+            datetime(2026, 5, 1, 14, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(12, 0),
+            datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "2mo",
+            datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2027, 2, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "3mo",
+            datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(6, 30),
+            datetime(2026, 8, 1, 6, 30, tzinfo=timezone.utc),
+        ),
+        (
+            "18mo",
+            datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2027, 11, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "24mo",
+            datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
+            "UTC",
+            time(0),
+            datetime(2028, 5, 1, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            "6mo",
+            datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/New_York"), fold=0),
+            "America/New_York",
+            time(1, 30),
+            datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0),
+        ),
+        (
+            "6mo",
+            datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/New_York"), fold=1),
+            "America/New_York",
+            time(1, 30),
+            datetime(2027, 5, 1, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+        ),
+    ],
+)
+def test_multi_month_reset_advances_calendar_months(
+    duration: str, now: datetime, zone: str, reset_time: time, expected: datetime
+) -> None:
+    reset: Final = get_next_standardized_reset_time(duration, now, zone, reset_time)
+    assert reset.astimezone(timezone.utc) == expected.astimezone(timezone.utc)
+    start: Final = get_budget_window_start(duration, reset, zone, reset_time)
+    assert start.astimezone(timezone.utc) <= now.astimezone(timezone.utc) < reset.astimezone(timezone.utc)
+    assert get_next_standardized_reset_time(duration, start, zone, reset_time).astimezone(
+        timezone.utc
+    ) == reset.astimezone(timezone.utc)
+    assert get_budget_window_end(duration, start, zone, reset_time_of_day=reset_time) == reset.astimezone(timezone.utc)
+
+
+def test_zero_month_duration_expires_immediately() -> None:
+    now: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
+    assert get_next_standardized_reset_time("0mo", now, "UTC") == now
 
 
 @pytest.mark.parametrize(
@@ -461,7 +554,7 @@ class TestWordFormBudgetDurations(unittest.TestCase):
 class TestGetBudgetWindowStart(unittest.TestCase):
     def test_window_start_is_the_previous_reset_on_the_same_schedule(self):
         created_at: Final = datetime(2024, 10, 1, 0, 30, tzinfo=timezone.utc)
-        durations: Final = "1d 24h daily 7d weekly 2w 10d 30d monthly 1mo 4h 5h 30m 45s 1hr fortnightly".split()
+        durations: Final = "1d 24h daily 7d weekly 2w 10d 30d monthly 1mo 3mo 6mo 4h 5h 30m 45s 1hr fortnightly".split()
         for duration in durations:
             with self.subTest(duration=duration):
                 reset_at = get_next_standardized_reset_time(duration, created_at, "UTC")
@@ -504,7 +597,7 @@ def test_reset_rollover_keeps_all_elapsed_days(duration: str, zone: str, current
     assert reset_at.astimezone(timezone.utc) == datetime.fromisoformat(expected)
 
 
-@pytest.mark.parametrize("duration", ("1d", "24h", "7d", "2w", "30d", "monthly", "1mo", "12mo", "5h", "45s"))
+@pytest.mark.parametrize("duration", ("1d", "24h", "7d", "2w", "30d", "monthly", "1mo", "3mo", "6mo", "12mo", "5h", "45s"))
 @pytest.mark.parametrize("zone", ("UTC", "America/Los_Angeles", "Asia/Kolkata"))
 def test_committed_window_end_preserves_its_calendar_and_reset_time(duration: str, zone: str) -> None:
     for month in (3, 4, 11, 12):

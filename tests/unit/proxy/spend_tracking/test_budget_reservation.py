@@ -620,12 +620,16 @@ def test_customer_and_inline_monthly_windows_count_the_same_calendar_period(
     assert counters[0].reset_at == datetime.fromisoformat(reset_at)
 
 
-@pytest.mark.parametrize("today", ["2028-03-01", "2029-03-01"])
+@pytest.mark.parametrize("today", ["2026-09-01", "2028-03-01", "2029-03-01"])
 @pytest.mark.parametrize(
     ("duration", "reset_at", "expected"),
     [
         ("12mo", "2029-01-01T00:00:00Z", datetime(2028, 1, 1, tzinfo=timezone.utc)),
         ("12mo", "2028-01-01T00:00:00", datetime(2027, 1, 1, tzinfo=timezone.utc)),
+        ("6mo", "2026-11-01T00:00:00Z", datetime(2026, 5, 1, tzinfo=timezone.utc)),
+        ("3mo", "2026-08-01T00:00:00Z", datetime(2026, 5, 1, tzinfo=timezone.utc)),
+        ("2mo", "2026-09-01T00:00:00Z", datetime(2026, 7, 1, tzinfo=timezone.utc)),
+        ("1mo", "2026-08-01T00:00:00Z", datetime(2026, 7, 1, tzinfo=timezone.utc)),
     ],
 )
 def test_annual_window_keeps_all_spend_from_its_reset_boundary(
