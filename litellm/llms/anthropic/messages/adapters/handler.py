@@ -985,10 +985,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 completion_kwargs[key] = value
 
         stamp: Final = provider_kwargs.get(MESSAGES_KEY_HASH_STAMP)
+        is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(
+            BEDROCK_CONVERSE_ROUTE_PREFIX
+        )
         if (
             isinstance(stamp, MessagesKeyHashStamp)
-            and target_provider == "bedrock"
-            and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
+            and is_bedrock_converse
             and get_bedrock_base_model(
                 bedrock_capability_model(
                     model, None if deployment_model_info is None else deployment_model_info.get("base_model")
