@@ -75,25 +75,23 @@ impl Observer for PythonEvents {
 /// The url quaint, and so Prisma, connects with for `url`: libpq's TLS settings moved into the keys quaint
 /// reads, with each CA `sslrootcert` names handed to `resolve_root_cert(path, host, port)` first.
 #[pyfunction]
-pub(crate) fn quaint_url(
-    head: &str,
-    query: &str,
-    fragment: &str,
-    resolve_root_cert: &Bound<'_, PyAny>,
-) -> PyResult<Option<String>> {
-    let url = litellm_db_resolve::DatabaseUrl::from_split(head, query, fragment);
-    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&url) else {
-        return Ok(None);
+pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyResult<String> {
+    let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&parsed) else {
+        return Ok(url.to_owned());
     };
-    let sslcerts = unpinned
-        .root_certs
-        .iter()
-        .map(|root| resolve_root_cert.call1((root,))?.extract::<String>())
-        .collect::<PyResult<Vec<String>>>()?;
-    Ok(Some(unpinned.pin(sslcerts).to_string()))
+    let sslcert = unpinned
+        .root_cert
+        .as_ref()
+        .map(|root| {
+            resolve_root_cert
+                .call1((&root.path, &root.host, root.port))?
+                .extract::<String>()
+        })
+        .transpose()?;
+    Ok(unpinned.pin(sslcert).to_string())
 }
 
-/// Render a URL already split by the psycopg caller's URL reader.
 #[pyfunction]
 pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
     let runtime = litellm_host_python::runtime_handle()?;

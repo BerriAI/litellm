@@ -221,19 +221,11 @@ def _replace_file(target: Path, content: str) -> bool:
 def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = pin_bundle_root) -> str:
     """Rewrite libpq's certificate-verification params into Prisma's dialect.
 
-    The rewrite itself lives in Rust (``litellm-db-resolve``), which reads the same URL for the native
-    pool. ``sslrootcert`` becomes ``sslcert`` after ``resolve_root_cert`` narrows a multi-root bundle to
-    the server's root.
+    The rewrite itself lives in Rust (``litellm-db-resolve``), which writes Prisma's TLS params from the
+    same reading of the URL the native pool connects with. The CA file becomes ``sslcert`` after
+    ``resolve_root_cert`` narrows a multi-root bundle to the server's root.
     """
-    parsed: Final = urllib.parse.urlsplit(url)
-    head: Final = urllib.parse.urlunsplit(parsed._replace(query="", fragment=""))
-    rewritten: Final = quaint_url(
-        head,
-        parsed.query,
-        parsed.fragment,
-        lambda path: resolve_root_cert(path, parsed.hostname or "", parsed.port or int(DEFAULT_POSTGRES_PORT)),
-    )
-    return url if rewritten is None else rewritten
+    return quaint_url(url, resolve_root_cert)
 
 
 PRISMA_APPLICATION_NAME: Final = "litellm-prisma"
