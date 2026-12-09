@@ -249,7 +249,7 @@ from litellm.utils import (
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
     pre_process_non_default_params,
-    prompt_template_request_settings,
+    prompt_template_settings,
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
@@ -5608,12 +5608,10 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
     api_base: Final = ctx.api_base
     headers: Final = ctx.headers
     kwargs: Final = ctx.kwargs
-    max_tokens: Final = ctx.max_tokens
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    temperature: Final = ctx.temperature
-    top_p: Final = ctx.top_p
+    request_params: Final = ctx.request_params
 
     url: Final = litellm.api_base or api_base or ""
     if url is None or url == "":
@@ -5644,9 +5642,9 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
             "model": model,
             "params": {
                 "prompt": [prompt],
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
+                "max_tokens": request_params.get("max_tokens"),
+                "temperature": request_params.get("temperature"),
+                "top_p": request_params.get("top_p"),
                 "top_k": kwargs.get("top_k"),
             },
             **kwargs.get("extra_body", {}),
@@ -6358,10 +6356,8 @@ def completion(
         )
         else None
     )
-    template_settings: Final = (
-        prompt_template_request_settings(non_default_params, prompt_hook_result[2])
-        if prompt_hook_result is not None
-        else MappingProxyType({})
+    template_settings: Final = prompt_template_settings(
+        non_default_params, prompt_hook_result[2] if prompt_hook_result is not None else non_default_params
     )
     if prompt_hook_result is not None:
         model, messages, _ = prompt_hook_result
@@ -6449,7 +6445,10 @@ def completion(
             routing_kwargs.get("metadata"), routing_kwargs.get("litellm_metadata")
         )
         chat_params: Final = drop_refused_extra_body_reasoning(
-            non_default_params,
+            {
+                **non_default_params,
+                **(template_settings.responses_only if responses_api_model_info.get("mode") == "responses" else {}),
+            },
             model=model,
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
@@ -6642,7 +6641,7 @@ def completion(
             "prompt_cache_retention": prompt_cache_retention,
             "allowed_openai_params": allowed_openai_params,
             "base_model": base_model,
-            **template_settings,
+            **template_settings.chat,
         }
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
@@ -7012,7 +7011,6 @@ def completion(
             logger_fn=logger_fn,
             logging=logging,
             max_retries=max_retries,
-            max_tokens=max_tokens,
             messages=messages,
             metadata=metadata,
             model=model,
@@ -7026,11 +7024,9 @@ def completion(
             ),
             shared_session=shared_session,
             stream=dispatch_stream,
-            temperature=temperature,
             text_completion=text_completion,
             timeout=timeout,
             timeout_for_optional_params=timeout_for_optional_params,
-            top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
         if custom_llm_provider == "azure":

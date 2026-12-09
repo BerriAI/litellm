@@ -10778,18 +10778,43 @@ _PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
         "prompt_cache_retention",
     }
 )
+_PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(
+    {"max_output_tokens", "truncation", "max_tool_calls", "text", "include", "prompt_cache_options"}
+)
 _STOP_SEQUENCES_ADAPTER: Final = TypeAdapter[str | list[str] | None](str | list[str] | None)
 
 
-def prompt_template_request_settings(
-    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object]
-) -> Mapping[str, object]:
-    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
-    settings: Final = {key: value for key, value in changed.items() if key in _PROMPT_TEMPLATE_REQUEST_SETTINGS}
+@dataclass(frozen=True, slots=True)
+class PromptTemplateSettings:
+    chat: Mapping[str, object]
+    responses_only: Mapping[str, object]
+
+
+def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in changed.items() if key in names and value is not None})
+
+
+def _template_stop_sequences(stop: object) -> object:
+    try:
+        return validate_openai_optional_params(stop=_STOP_SEQUENCES_ADAPTER.validate_python(stop))
+    except ValidationError:
+        return stop
+
+
+def _with_template_stop_sequences(settings: Mapping[str, object]) -> Mapping[str, object]:
     if "stop" not in settings:
-        return MappingProxyType(settings)
-    stop: Final = validate_openai_optional_params(stop=_STOP_SEQUENCES_ADAPTER.validate_python(settings["stop"]))
-    return MappingProxyType({**settings, "stop": stop})
+        return settings
+    return MappingProxyType({**settings, "stop": _template_stop_sequences(settings["stop"])})
+
+
+def prompt_template_settings(
+    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object]
+) -> PromptTemplateSettings:
+    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
+    return PromptTemplateSettings(
+        chat=_with_template_stop_sequences(_prompt_template_settings_among(_PROMPT_TEMPLATE_REQUEST_SETTINGS, changed)),
+        responses_only=_prompt_template_settings_among(_PROMPT_TEMPLATE_RESPONSES_SETTINGS, changed),
+    )
 
 
 def validate_openai_optional_params(stop: str | list[str] | None = None, **kwargs: object) -> str | list[str] | None:

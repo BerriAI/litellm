@@ -9089,6 +9089,19 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"stop": ["one", "two", "three", "four", "five"]}),
         ),
+        "one-sentence-stopping-at-a-number": (ONE_SENTENCE_INSTRUCTION, MappingProxyType({"stop": 5})),
+        "one-short-sentence-at-low-temperature": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": 0.25, "top_p": 0.5, "max_tokens": 64}),
+        ),
+        "one-sentence-leaving-settings-unset": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": None, "max_tokens": None}),
+        ),
+        "one-sentence-in-few-output-tokens": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"max_output_tokens": 64, "truncation": "auto", "max_tool_calls": 3}),
+        ),
     }
 )
 SETTINGS_ONLY_TEMPLATES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
@@ -9498,7 +9511,7 @@ async def _chat_call_with_a_template(
             "messages": [SKY_QUESTION],
             "prompt_id": prompt_id,
             "callbacks": [prompt_manager],
-            "api_key": "sk-test",
+            "api_key": "<API_KEY>",
             "api_base": "https://api.openai.com/v1",
         }
     )
@@ -9550,6 +9563,154 @@ async def test_a_chat_call_sends_at_most_four_of_its_templates_stop_sequences(
     )
 
     assert json.loads(route.calls.last.request.content)["stop"] == ["one", "two", "three", "four"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_hands_a_template_stop_the_provider_rejects_to_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-stopping-at-a-number", _SyncOnlyPromptManager()
+    )
+
+    assert json.loads(route.calls.last.request.content)["stop"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path", "sent_settings"),
+    [
+        ("openai/responses/backup", "/responses", {"temperature": 0.25, "top_p": 0.5, "max_output_tokens": 64}),
+        ("openai/backup", "/chat/completions", {"temperature": 0.25, "top_p": 0.5, "max_tokens": 64}),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_sends_every_setting_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    asynchronous: bool,
+    model: str,
+    path: str,
+    sent_settings: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, model, "one-short-sentence-at-low-temperature", _SyncOnlyPromptManager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in sent_settings} == sent_settings
+
+
+@pytest.mark.parametrize(
+    ("model", "path", "sent_settings"),
+    [
+        ("openai/responses/backup", "/responses", {"temperature": 0.7, "max_output_tokens": 32}),
+        ("openai/backup", "/chat/completions", {"temperature": 0.7, "max_tokens": 32}),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+def test_a_completion_call_keeps_the_callers_settings_its_template_leaves_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    model: str,
+    path: str,
+    sent_settings: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    _ = litellm.completion(
+        model=model,
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-leaving-settings-unset",
+        callbacks=[_SyncOnlyPromptManager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+        temperature=0.7,
+        max_tokens=32,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in sent_settings} == sent_settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_bridged_to_the_responses_api_sends_the_responses_settings_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/backup", "one-sentence-in-few-output-tokens", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("max_output_tokens"), sent.get("truncation"), sent.get("max_tool_calls")) == (64, "auto", 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_chat_model_leaves_out_the_responses_settings_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-in-few-output-tokens", _SyncOnlyPromptManager()
+    )
+
+    assert {"max_output_tokens", "truncation", "max_tool_calls"}.isdisjoint(json.loads(route.calls.last.request.content))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_custom_api_call_sends_the_temperature_its_template_sets(
+    respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement], asynchronous: bool
+) -> None:
+    route: Final = respx_mock.post("https://custom-llm.example/generate").respond(
+        json={"data": [{"prompt": "", "output": ["Blue"]}], "message": "ok"}
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "custom/backup",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-at-low-temperature",
+            "callbacks": [prompt_manager()],
+            "api_base": "https://custom-llm.example/generate",
+        }
+    )
+
+    response: Final = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Blue"
+    assert json.loads(route.calls.last.request.content)["params"]["temperature"] == 0.25
 
 
 def _anthropic_answering_blue(respx_mock: respx.MockRouter) -> respx.Route:
