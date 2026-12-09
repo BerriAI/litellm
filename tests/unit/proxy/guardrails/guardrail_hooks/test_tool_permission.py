@@ -4687,6 +4687,23 @@ _HOSTS: Final = {"file_path": "/etc/hosts"}
 _HOSTNAME: Final = {"file_path": "/etc/hostname"}
 _READ_HOSTS_AT_BLOCK_0: Final = _call_frames(0, "Read", _HOSTS, "tu_hosts")
 _RM_RF_AT_BLOCK_0: Final = _call_frames(0, "Bash", _RM_RF, "tu_rm")
+
+
+def _calls_each_started_at_block_0_before_the_last_one_stops(
+    *calls: tuple[str, str, dict[str, str]],
+) -> tuple[bytes, ...]:
+    starts_and_inputs: Final = chain.from_iterable(
+        (_tool_start(0, name, tool_id=tool_id), _input_delta(0, json.dumps(tool_input)))
+        for name, tool_id, tool_input in calls
+    )
+    return (
+        _OPENING[0],
+        *map(_sse_frame, starts_and_inputs),
+        *(_sse_frame(_block_stop(0)) for _ in calls),
+        *_CLOSING,
+    )
+
+
 _DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0: Final = {
     "denied-call-restarts-the-index": (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_RM_RF_AT_BLOCK_0, *_CLOSING),
     "allowed-call-restarts-the-index": (_OPENING[0], *_RM_RF_AT_BLOCK_0, *_READ_HOSTS_AT_BLOCK_0, *_CLOSING),
@@ -4704,6 +4721,9 @@ _DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0: Final = {
             )
         ),
         *_CLOSING,
+    ),
+    "denied-call-starts-before-the-allowed-one-stops": _calls_each_started_at_block_0_before_the_last_one_stops(
+        ("Read", "tu_hosts", _HOSTS), ("Bash", "tu_rm", _RM_RF)
     ),
 }
 _ALLOWED_CALLS_AT_A_RESTARTED_INDEX: Final = {
@@ -4739,7 +4759,29 @@ _ALLOWED_CALLS_AT_A_RESTARTED_INDEX: Final = {
         ),
         [("tu_ls", _LS), ("tu_hosts", _HOSTS)],
     ),
+    "second-starts-before-the-first-stops": (
+        _calls_each_started_at_block_0_before_the_last_one_stops(
+            ("Read", "tu_hosts", _HOSTS), ("Read", "tu_hostname", _HOSTNAME)
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
 }
+_CODE_RUN_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"}
+_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2: Final = (
+    *_block_frames(
+        1,
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {}},
+        {"type": "input_json_delta", "partial_json": json.dumps({"code": "print(glob('/etc/*.conf'), glob('/etc/*.d'))"})},
+    ),
+    *chain.from_iterable(
+        _block_frames(
+            2,
+            {"type": "tool_use", "id": call_id, "name": "Glob", "input": {}, "caller": _CODE_RUN_CALLER},
+            {"type": "input_json_delta", "partial_json": json.dumps({"pattern": pattern})},
+        )
+        for call_id, pattern in (("tu_2", "/etc/*.conf"), ("tu_3", "/etc/*.d"))
+    ),
+)
 _UNSTOPPED_WEB_SEARCH_BEFORE_A_TEXT_BLOCK: Final = (
     _OPENING[0],
     *(
@@ -5288,6 +5330,44 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert [block.type for block in message.content] == ["text", "text"]
         assert message.stop_reason == "end_turn"
         assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("denied_tool", ["code_execution", "Glob"])
+    async def test_denying_a_code_run_or_a_call_it_made_at_a_restarted_block_index_takes_the_run_and_its_calls_out(
+        self, denied_tool: str
+    ):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name=f"anthropic-deny-{denied_tool}",
+            rules=[{"id": "deny", "tool_name": f"^{denied_tool}$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2))
+
+        message: Final = _sdk_message(out)
+        assert [block.type for block in message.content] == ["text", "text"]
+        assert message.stop_reason == "end_turn"
+        assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
+    async def test_calls_a_code_run_made_at_a_restarted_block_index_reach_the_client_tied_to_the_run(self):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="anthropic-deny-bash",
+            rules=[{"id": "deny", "tool_name": "^Bash$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2))
+
+        started_calls: Final = [
+            event["content_block"] for event in _client_events(out) if _is_tool_use_start(event)
+        ]
+        assert [(call["id"], call.get("caller")) for call in started_calls if isinstance(call, dict)] == [
+            ("tu_2", _CODE_RUN_CALLER),
+            ("tu_3", _CODE_RUN_CALLER),
+        ]
 
     @pytest.mark.asyncio
     async def test_denied_stream_does_not_pass_on_a_call_hidden_in_its_message_start(self):

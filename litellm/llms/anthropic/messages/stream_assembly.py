@@ -1,6 +1,6 @@
 import codecs
 import json
-from bisect import bisect_right
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
@@ -919,11 +919,6 @@ def _event_type(item: _StreamItem) -> object:
     return item.get("type") if isinstance(item, Mapping) else None
 
 
-def _is_open_at(start: int, index_stops: Sequence[int], position: int) -> bool:
-    stop_count: Final = bisect_right(index_stops, start)
-    return start < position and (stop_count == len(index_stops) or index_stops[stop_count] >= position)
-
-
 def _block_order_key(block_start: Callable[[int, int], int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
     index: Final = (
         item.get("index") if isinstance(item, Mapping) and _event_type(item) in _BLOCK_CONTENT_EVENT_TYPES else None
@@ -932,18 +927,37 @@ def _block_order_key(block_start: Callable[[int, int], int], position: int, item
     return min(start, position), _event_type(item) == "content_block_stop", position
 
 
+def _last_start_before(index_starts: Sequence[int], position: int) -> int | None:
+    started: Final = bisect_left(index_starts, position)
+    return index_starts[started - 1] if started else None
+
+
+def _numbered(item: _StreamItem, number: int | None) -> _StreamItem:
+    if number is None or not isinstance(item, Mapping) or item.get("type") not in _BLOCK_EVENT_TYPES:
+        return item
+    return {**item, "index": number}
+
+
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
     """The items with each delta and stop right after the start of its block, each beside the position of its block.
 
     A delta or stop sorts after the block at the list position its ``index`` names, as both Anthropic SDKs apply it,
-    while the input it streams is of the block started at that ``index``. A stream that starts an index twice never
-    reads alike, so it is always rebuilt, and there an event is of the one block open at its index, from that block's
-    start through the first stop at its index after it. With none or several open, it falls back to the list position.
+    while the input it streams is of the block started at that ``index``. A stream that starts an index twice gets
+    its blocks numbered in the order they start, and there an event is of the block that last started at its
+    ``index`` before it, unless the stream sends an event at an index no block started at, which shows it numbers
+    blocks by list position.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
-    stops_by_index: Final = _positions_by_block(items, "content_block_stop")
     restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
+    names_blocks_by_start: Final = (
+        restarts_an_index
+        and (
+            _positions_by_block(items, "content_block_delta").keys()
+            | _positions_by_block(items, "content_block_stop").keys()
+        )
+        <= starts_by_index.keys()
+    )
 
     def started_at_its_index(position: int, item: _StreamItem) -> int:
         index: Final = (
@@ -956,22 +970,19 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
 
     def block_start(index: int, position: int) -> int:
         listed_start: Final = starts[index] if 0 <= index < len(starts) else position
-        if not restarts_an_index:
-            return listed_start
-        index_stops: Final = stops_by_index.get(index, ())
-        open_starts: Final = tuple(
-            start for start in starts_by_index.get(index, ()) if _is_open_at(start, index_stops, position)
+        last_start: Final = (
+            _last_start_before(starts_by_index.get(index, ()), position) if names_blocks_by_start else None
         )
-        return open_starts[0] if len(open_starts) == 1 else listed_start
+        return listed_start if last_start is None else last_start
 
     ordered: Final = sorted(
         ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),
         key=lambda keyed: keyed[0],
     )
-    return tuple(
-        (block if restarts_an_index else started_at_its_index(position, item), item)
-        for (block, _, position), item in ordered
-    )
+    if not restarts_an_index:
+        return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
+    block_numbers: Final = MappingProxyType({start: number for number, start in enumerate(starts)})
+    return tuple((block, _numbered(item, block_numbers.get(block))) for (block, _, _), item in ordered)
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
@@ -1008,9 +1019,10 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     """The stream as assembly reads it, one ``event:`` and one ``data:`` line a frame, each block's events together.
 
     Every field the upstream sent stays except a ``__json_buf`` the TypeScript SDK would read as tool input, and a
-    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream an upstream ``error`` event
-    ended keeps what assembly reads through the failure and then ends with that error, as
-    ``anthropic_sse_error_events`` gives it.
+    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream that starts an index twice
+    gets its blocks numbered 0, 1, 2 and so on in the order they start. A stream an upstream ``error`` event ended
+    keeps what assembly reads through the failure and then ends with that error, as ``anthropic_sse_error_events``
+    gives it.
     """
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
