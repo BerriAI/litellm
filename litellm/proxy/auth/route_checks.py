@@ -930,12 +930,13 @@ class RouteChecks:
             HttpPassThroughEndpointHelpers,
         )
 
-        hops: Final = _readings_per_hop(_url_path(subpath))
+        forwarded: Final = _url_path(subpath)
+        hops: Final = _readings_per_hop(forwarded)
         if unquote(hops[-1][0]) != hops[-1][0]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
             )
-        decodings: Final = tuple(dict.fromkeys(chain.from_iterable(hops)))
+        decodings: Final = tuple(dict.fromkeys((forwarded, *chain.from_iterable(hops))))
         paths: Final = (*decodings, *(_url_path(decoded) for decoded in decodings))
         readings: Final = tuple(dict.fromkeys((*paths, *(path.replace("\\", "/") for path in paths))))
         resolved: Final = tuple(
