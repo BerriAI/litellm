@@ -5114,7 +5114,7 @@ class TestNativeWebSocketGuardrails:
                 return text
 
             async def check_pii(
-                self, text, output_parse_pii, presidio_config, request_data
+                self, text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False
             ):
                 self.check_pii_calls.append(text)
                 return text
@@ -5189,7 +5189,7 @@ class TestNativeWebSocketGuardrails:
                 return text
 
             async def check_pii(
-                self, text, output_parse_pii, presidio_config, request_data
+                self, text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False
             ):
                 self.check_pii_calls.append(text)
                 return text.replace("alice@example.com", "<EMAIL_ADDRESS>")
@@ -5287,7 +5287,7 @@ class _FakeWSGuardrail:
     def get_presidio_settings_from_request_data(self, request_data):
         return None
 
-    async def check_pii(self, text, output_parse_pii, presidio_config, request_data):
+    async def check_pii(self, text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         masked = text
         tokens = {}
         for original, token in self.mask_map.items():

@@ -1364,11 +1364,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],
+        exclude_restored_values: bool = False,
     ) -> str:
         """
         Calls Presidio Analyze + Anonymize endpoints for PII Analysis + Masking
         """
-        (checked,) = await self._check_pii_parts((_TextPart(text),), output_parse_pii, presidio_config, request_data)
+        (checked,) = await self._check_pii_parts(
+            (_TextPart(text),), output_parse_pii, presidio_config, request_data, exclude_restored_values
+        )
         return checked
 
     async def _check_pii_parts(
@@ -1377,6 +1380,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
+        exclude_restored_values: bool = False,
     ) -> tuple[str, ...]:
         async def anonymized(text: str, results: _Detections) -> str:
             return await self.anonymize_text(
@@ -1407,11 +1411,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             else:
                 # First get analysis results
                 joined_text: Final = "".join(part.before + part.text for part in parts)
-                analyze_results = await _with_cut_keys_detected(
-                    parts, await detections(joined_text), detections
-                )
+                analyze_results = await _with_cut_keys_detected(parts, await detections(joined_text), detections)
 
-                if output_parse_pii is False and isinstance(analyze_results, list):
+                if exclude_restored_values and isinstance(analyze_results, list):
                     analyze_results = self._exclude_restored_request_values(
                         text=joined_text,
                         analyze_results=analyze_results,
@@ -1636,7 +1638,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if self.apply_to_output is True:
             if self._is_anthropic_message_response(response):
                 return await self._process_anthropic_response_for_pii(
-                    response=cast(dict, response), request_data=data, mode="mask"
+                    response=cast(dict, response),
+                    request_data=data,
+                    mode="mask",
+                    exclude_restored_values=True,
                 )
             return await self._mask_output_response(response=response, request_data=data)
 
@@ -1699,12 +1704,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         response: dict,
         request_data: dict[str, object],
         mode: Literal["mask", "unmask"],
+        exclude_restored_values: bool = False,
     ) -> dict:
         """
         Process an Anthropic native message dict for PII masking/unmasking.
         Handles content blocks with type == "text".
         """
-        pii_processed_text: Final = self._pii_processor(request_data, mode).text
+        pii_processed_text: Final = self._pii_processor(request_data, mode, exclude_restored_values).text
         content: Final = response.get("content")
         if not isinstance(content, list):
             return response
@@ -1724,6 +1730,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: check_pii records its guardrail trace on the request dict
+        exclude_restored_values: bool = False,
     ) -> _PiiProcessor:
         async def masked_text(text: str) -> str:
             return await self.check_pii(
@@ -1731,10 +1738,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 output_parse_pii=output_parse_pii,
                 presidio_config=presidio_config,
                 request_data=request_data,
+                exclude_restored_values=exclude_restored_values,
             )
 
         async def masked_parts(parts: Sequence[_TextPart]) -> tuple[str, ...]:
-            return await self._check_pii_parts(parts, output_parse_pii, presidio_config, request_data)
+            return await self._check_pii_parts(
+                parts, output_parse_pii, presidio_config, request_data, exclude_restored_values
+            )
 
         return _PiiProcessor(masked_text, masked_parts)
 
@@ -1742,10 +1752,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         request_data: dict,  # mutable-ok: check_pii records its guardrail trace on the request dict
         mode: Literal["mask", "unmask"],
+        exclude_restored_values: bool = False,
     ) -> _PiiProcessor:
         if mode == "mask":
             return self._pii_masker(
-                False, self.get_presidio_settings_from_request_data(request_data or {}), request_data
+                False,
+                self.get_presidio_settings_from_request_data(request_data or {}),
+                request_data,
+                exclude_restored_values,
             )
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
         pii_tokens: Final = metadata.get("pii_tokens", {})
@@ -1765,12 +1779,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         response: ModelResponse,
         request_data: dict[str, object],
         mode: Literal["mask", "unmask"],
+        exclude_restored_values: bool = False,
     ) -> ModelResponse:
         """
         Helper to recursively process a ModelResponse for PII.
         Handles all choices and tool calls.
         """
-        processor: Final = self._pii_processor(request_data, mode)
+        processor: Final = self._pii_processor(request_data, mode, exclude_restored_values)
         pii_processed_text: Final = processor.text
         pii_processed_arguments: Final = processor.json
         for choice in response.choices:
@@ -1849,6 +1864,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             response=response,
             request_data=request_data,
             mode="mask",
+            exclude_restored_values=True,
         )
         return response
 
@@ -1864,7 +1880,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         assembled: Final = stream_chunk_builder(chunks=list(all_chunks), messages=request_data.get("messages"))
         if not isinstance(assembled, ModelResponse):
             return tuple(all_chunks)
-        await self._process_response_for_pii(response=assembled, request_data=request_data, mode="mask")
+        await self._process_response_for_pii(
+            response=assembled, request_data=request_data, mode="mask", exclude_restored_values=True
+        )
         return (convert_model_response_to_streaming(assembled),)
 
     async def _stream_apply_output_masking(
@@ -1980,7 +1998,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         rest_chunks: Final = [chunk async for chunk in rest]
         chunks: Final = (first_chunk, *rest_chunks)
-        masker: Final = self._pii_processor(request_data, "mask")
+        masker: Final = self._pii_processor(request_data, "mask", exclude_restored_values=True)
         error_data: Final = tuple(
             frame.error_data for frame in anthropic_sse_frames(chunks) if frame.error_data is not None
         )
@@ -2208,7 +2226,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens) for text in texts]}
 
-        masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
+        masker: Final = self._pii_masker(
+            self.output_parse_pii, None, request_data, exclude_restored_values=(input_type == "response")
+        )
         scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
         masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
