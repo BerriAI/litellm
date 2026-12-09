@@ -3,9 +3,10 @@ import threading
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
 import pytest
 import yaml
@@ -153,6 +154,10 @@ def _bodies(wire: Wire) -> list[dict[str, JsonValue]]:
     return [_JSON.validate_json(request.body) for request in wire.drain()]
 
 
+class _StreamReply(Protocol):
+    def __call__(self, identity: str, model: str, text: str, *, stream: bool) -> Reply: ...
+
+
 @pytest.mark.parametrize(
     ("path", "prompt", "reply"),
     (
@@ -160,7 +165,9 @@ def _bodies(wire: Wire) -> list[dict[str, JsonValue]]:
         ("/v1/responses", {"input": "Summarize"}, responses_reply),
     ),
 )
-def test_buffered_stream_relays_the_moderated_text(rig: GuardrailRig, path, prompt, reply) -> None:
+def test_buffered_stream_relays_the_moderated_text(
+    rig: GuardrailRig, path: str, prompt: Mapping[str, JsonValue], reply: _StreamReply
+) -> None:
     with wire_server(lambda _: reply("guardrail-rewrite", "gpt-5.6", ORIGINAL_TEXT, stream=True)) as upstream:
         with rig.owned.gateway.scenario() as scenario:
             model: Final = scenario.model(model=OPENAI_MODEL, api_base=f"{upstream.url}/v1")
@@ -175,10 +182,11 @@ def test_buffered_stream_relays_the_moderated_text(rig: GuardrailRig, path, prom
     events: Final = tuple(
         json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"
     )
+    choice_groups: Final = (event.get("choices", ()) for event in events)
     deltas: Final = (
         (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
         if path == "/v1/responses"
-        else (choice.get("delta", {}).get("content") or "" for event in events for choice in event.get("choices", ()))
+        else (choice.get("delta", {}).get("content") or "" for choice in chain.from_iterable(choice_groups))
     )
     assert "".join(deltas) == REDACTED_TEXT, response.text
 

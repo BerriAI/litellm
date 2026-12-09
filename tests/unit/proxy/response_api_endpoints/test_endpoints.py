@@ -7745,30 +7745,30 @@ class TestGuardrailBlockedResponsesShape:
         _assert_blocked_output_item(body["output"][0], BLOCK_MESSAGE)
         assert body["usage"]["total_tokens"] == 0
 
-    def test_stream_block_answers_sse_with_incomplete_event(self):
-        response = _post_blocked_responses(None, payload={"stream": True})
+    def test_stream_block_answers_sse_with_incomplete_event(self) -> None:
+        response: Final = _post_blocked_responses(None, payload={"stream": True})
 
         assert response.status_code == 200, response.text
         assert response.headers["content-type"].startswith("text/event-stream")
-        frames = _sse_data_frames(response.text)
+        frames: Final = _sse_data_frames(response.text)
         assert "[DONE]" not in frames
-        events = [json.loads(frame) for frame in frames]
-        types = [event["type"] for event in events]
+        events: Final = [json.loads(frame) for frame in frames]
+        types: Final = [event["type"] for event in events]
         assert types[-1] == "response.incomplete"
         assert [line[7:] for line in response.text.splitlines() if line.startswith("event: ")] == types
         assert "response.created" in types
-        completed = [event for event in events if event["type"] == "response.incomplete"]
+        completed: Final = [event for event in events if event["type"] == "response.incomplete"]
         assert len(completed) == 1
-        completed_response = completed[0]["response"]
+        completed_response: Final = completed[0]["response"]
         _assert_blocked_output_item(completed_response["output"][0], BLOCK_MESSAGE)
         assert completed_response["usage"]["total_tokens"] == 0
-        delta_text = "".join(event["delta"] for event in events if event["type"] == "response.output_text.delta")
+        delta_text: Final = "".join(event["delta"] for event in events if event["type"] == "response.output_text.delta")
         assert delta_text == BLOCK_MESSAGE
 
-    def test_stream_block_keeps_upstream_usage(self):
+    def test_stream_block_keeps_upstream_usage(self) -> None:
         from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 
-        original = ResponsesAPIResponse(
+        original: Final = ResponsesAPIResponse(
             id="resp_upstream",
             created_at=1,
             model="gpt-4o-mini",
@@ -7778,13 +7778,13 @@ class TestGuardrailBlockedResponsesShape:
             usage=ResponseAPIUsage(input_tokens=14, output_tokens=20, total_tokens=34),
         )
 
-        response = _post_blocked_responses(original, payload={"stream": True})
+        response: Final = _post_blocked_responses(original, payload={"stream": True})
 
         assert response.status_code == 200, response.text
-        frames = _sse_data_frames(response.text)
+        frames: Final = _sse_data_frames(response.text)
         assert "[DONE]" not in frames
-        completed = [json.loads(frame) for frame in frames if json.loads(frame)["type"] == "response.incomplete"]
-        usage = completed[0]["response"]["usage"]
+        completed: Final = [json.loads(frame) for frame in frames if json.loads(frame)["type"] == "response.incomplete"]
+        usage: Final = completed[0]["response"]["usage"]
         assert usage["input_tokens"] == 14
         assert usage["output_tokens"] == 20
         assert usage["total_tokens"] == 34

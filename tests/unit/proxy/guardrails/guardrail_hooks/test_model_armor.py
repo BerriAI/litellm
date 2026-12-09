@@ -545,10 +545,10 @@ async def test_model_armor_streaming_response():
 
 
 @pytest.mark.asyncio
-async def test_model_armor_streaming_block_raises_before_releasing_content():
-    mock_user_api_key_dict = UserAPIKeyAuth()
+async def test_model_armor_streaming_block_raises_before_releasing_content() -> None:
+    mock_user_api_key_dict: Final = UserAPIKeyAuth()
 
-    guardrail = ModelArmorGuardrail(
+    guardrail: Final = ModelArmorGuardrail(
         template_id="test-template",
         project_id="test-project",
         location="us-central1",
@@ -556,7 +556,7 @@ async def test_model_armor_streaming_block_raises_before_releasing_content():
     )
 
     # Mock Model Armor API response that triggers a block (SDP MATCH_FOUND)
-    mock_response = AsyncMock()
+    mock_response: Final = AsyncMock()
     mock_response.status_code = 200
     mock_response.json = AsyncMock(
         return_value={
@@ -589,8 +589,8 @@ async def test_model_armor_streaming_block_raises_before_releasing_content():
         guardrail.async_handler, "post", AsyncMock(return_value=mock_response)
     ):
 
-        async def mock_stream():
-            chunks = [
+        async def mock_stream() -> AsyncGenerator[litellm.ModelResponseStream, None]:
+            chunks: Final = [
                 litellm.ModelResponseStream(
                     choices=[
                         litellm.types.utils.StreamingChoices(
@@ -609,15 +609,15 @@ async def test_model_armor_streaming_block_raises_before_releasing_content():
             for chunk in chunks:
                 yield chunk
 
-        request_data = {
+        request_data: Final = {
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "What's your password?"}],
             "metadata": {"guardrails": ["model-armor-test"]},
         }
 
-        result_chunks = []
+        result_chunks: Final[list[litellm.ModelResponseStream]] = []
 
-        async def collect():
+        async def collect() -> None:
             async for chunk in guardrail.async_post_call_streaming_iterator_hook(
                 user_api_key_dict=mock_user_api_key_dict,
                 response=mock_stream(),
@@ -4071,7 +4071,7 @@ async def test_streaming_hook_scans_raw_anthropic_sse_instead_of_crashing():
 
 
 @pytest.mark.asyncio
-async def test_streaming_hook_scans_anthropic_sse_text_split_over_data_lines():
+async def test_streaming_hook_scans_anthropic_sse_text_split_over_data_lines() -> None:
     split_delta: Final = (
         b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,\n'
         b'data: "delta":{"type":"text_delta","text":"my card is 4111-1111-1111-1111"}}\n\n'
@@ -4098,7 +4098,9 @@ async def test_streaming_hook_scans_anthropic_sse_text_split_over_data_lines():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card", ["4111-1111-1111-1111", "none"])
 @pytest.mark.parametrize("is_stopped", [False, True], ids=["open-block", "stopped-block"])
-async def test_streaming_hook_scans_an_anthropic_sse_tool_call_cut_by_the_output_limit(card: str, is_stopped: bool):
+async def test_streaming_hook_scans_an_anthropic_sse_tool_call_cut_by_the_output_limit(
+    card: str, is_stopped: bool
+) -> None:
     partial_json: Final = json.dumps(f'{{"card": "{card}", "amount": "12').encode()
     chunks: Final = (
         _ANTHROPIC_SSE_CHUNKS[0],
@@ -4135,7 +4137,7 @@ async def test_streaming_hook_scans_an_anthropic_sse_tool_call_cut_by_the_output
 @pytest.mark.parametrize("cards", [("none", "none"), ("4111", "none"), ("none", "4111")])
 async def test_streaming_hook_scans_every_tool_call_of_an_anthropic_sse_stream_whose_calls_overlap(
     cards: tuple[str, str],
-):
+) -> None:
     starts: Final = tuple(
         b'event: content_block_start\ndata: {"type":"content_block_start","index":%d,"content_block":'
         b'{"type":"tool_use","id":"toolu_%d","name":"pay","input":{}}}\n\n' % (index, index)
@@ -4196,8 +4198,8 @@ async def test_streaming_hook_scans_responses_api_events_instead_of_crashing():
 
 
 @pytest.mark.asyncio
-async def test_streaming_anthropic_block_reaches_the_proxy_error_boundary():
-    guardrail = _surface_guardrail()
+async def test_streaming_anthropic_block_reaches_the_proxy_error_boundary() -> None:
+    guardrail: Final = _surface_guardrail()
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)
@@ -4206,8 +4208,8 @@ async def test_streaming_anthropic_block_reaches_the_proxy_error_boundary():
 
 
 @pytest.mark.asyncio
-async def test_streaming_responses_block_reaches_the_proxy_error_boundary():
-    guardrail = _surface_guardrail()
+async def test_streaming_responses_block_reaches_the_proxy_error_boundary() -> None:
+    guardrail: Final = _surface_guardrail()
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)
@@ -4231,10 +4233,10 @@ async def test_streaming_masking_re_emits_anthropic_sse_with_sanitized_text():
 
 
 @pytest.mark.asyncio
-async def test_streaming_masking_blocks_a_responses_stream_whose_scan_includes_a_tool_call():
+async def test_streaming_masking_blocks_a_responses_stream_whose_scan_includes_a_tool_call() -> None:
     """Tool-call arguments are scanned on a stream but one sanitized string has no way back into
     them, so releasing the stream would ship the content the guardrail just rewrote."""
-    guardrail = _surface_guardrail(mask_response_content=True)
+    guardrail: Final = _surface_guardrail(mask_response_content=True)
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_SANITIZED)
@@ -4533,7 +4535,7 @@ async def test_streaming_unassemblable_stream_is_forwarded_when_fail_on_error_is
         ),
     ],
 )
-async def test_streaming_hook_failing_open_still_blocks_what_it_can_read(chunks: tuple[bytes, ...]):
+async def test_streaming_hook_failing_open_still_blocks_what_it_can_read(chunks: tuple[bytes, ...]) -> None:
     def sanitize(request: httpx.Request) -> httpx.Response:
         scanned: Final = json.loads(request.content)["modelResponseData"]["text"]
         return httpx.Response(200, json=_MODEL_ARMOR_BLOCK if "4111" in scanned else _clean_armor_response())
@@ -4731,11 +4733,13 @@ async def test_streaming_deidentify_match_masks_when_masking_is_enabled(chunks, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chunks, case", [(None, "chat_completions"), (_ANTHROPIC_SSE_CHUNKS, "anthropic_sse")])
-async def test_streaming_deidentify_match_still_blocks_when_masking_is_disabled(chunks, case):
+async def test_streaming_deidentify_match_still_blocks_when_masking_is_disabled(
+    chunks: tuple[bytes, ...] | None, case: str
+) -> None:
     """Without mask_response_content there is nowhere to put the rewritten text, so the same
     de-identify match must still end the stream rather than release the original."""
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)
+    guardrail: Final = _surface_guardrail()
+    post: Final = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)
 
     with patch.object(guardrail.async_handler, "post", post):
         await _assert_stream_blocked(
@@ -4774,12 +4778,14 @@ _MODEL_ARMOR_DEIDENTIFIED_NO_TEXT = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chunks, case", [(None, "chat_completions"), (_ANTHROPIC_SSE_CHUNKS, "anthropic_sse")])
-async def test_streaming_deidentify_match_without_a_rewrite_fails_closed(chunks, case):
+async def test_streaming_deidentify_match_without_a_rewrite_fails_closed(
+    chunks: tuple[bytes, ...] | None, case: str
+) -> None:
     """Allowing sanitization past the block check is a promise to apply the redaction. When Model
     Armor matches but returns no sanitized text there is nothing to apply, and yielding the
     buffered chunks would hand back exactly what it matched on."""
-    guardrail = _surface_guardrail(mask_response_content=True)
-    post = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED_NO_TEXT)
+    guardrail: Final = _surface_guardrail(mask_response_content=True)
+    post: Final = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED_NO_TEXT)
 
     with patch.object(guardrail.async_handler, "post", post):
         await _assert_stream_blocked(
@@ -4788,12 +4794,12 @@ async def test_streaming_deidentify_match_without_a_rewrite_fails_closed(chunks,
 
 
 @pytest.mark.asyncio
-async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_as_blocked():
+async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_as_blocked() -> None:
     """A Responses stream that scanned a tool call has nowhere to put the rewrite, so a de-identify
     match ends as a refusal. The status stamped on metadata feeds the spend log and has to say so
     rather than reporting the success the block check alone would have implied."""
-    guardrail = _surface_guardrail(mask_response_content=True)
-    request_data = {
+    guardrail: Final = _surface_guardrail(mask_response_content=True)
+    request_data: Final = {
         "model": "gpt-4o-mini",
         "input": "show me a card",
         "metadata": {"guardrails": ["model-armor-test"]},
@@ -4850,14 +4856,14 @@ def _responses_api_events_truncated(terminal: str):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["failed", "incomplete"])
-async def test_streaming_responses_terminal_event_without_a_body_still_scans_the_deltas(terminal):
+async def test_streaming_responses_terminal_event_without_a_body_still_scans_the_deltas(terminal: str) -> None:
     """A /v1/responses turn that broke mid-generation has still delivered its deltas.
 
     Reading only the terminal body would find nothing to scan and hand every buffered delta to the
     client untouched, so the deltas themselves are what gets scanned.
     """
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
+    guardrail: Final = _surface_guardrail()
+    post: Final = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
         with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
@@ -4870,7 +4876,7 @@ async def test_streaming_responses_terminal_event_without_a_body_still_scans_the
 
 
 @pytest.mark.asyncio
-async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body_is_empty():
+async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body_is_empty() -> None:
     """A turn that only streamed MCP tool arguments still handed the client a payload.
 
     The delta fallback is read off the event enum rather than listed by hand, so an argument event
@@ -4883,7 +4889,7 @@ async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body
         ResponsesAPIStreamEvents,
     )
 
-    chunks = (
+    chunks: Final = (
         MCPCallArgumentsDeltaEvent(
             type=ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA,
             output_index=0,
@@ -4905,8 +4911,8 @@ async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body
             ),
         ),
     )
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
+    guardrail: Final = _surface_guardrail()
+    post: Final = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
         with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
@@ -4924,7 +4930,9 @@ async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body
     [True, False],
     ids=["summary-and-text-deltas", "summary-delta-only"],
 )
-async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongside_the_body(with_output_text_delta):
+async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongside_the_body(
+    with_output_text_delta: bool,
+) -> None:
     """A reasoning turn streams its summary in deltas the terminal body never repeats.
 
     Reading only the body scans the visible answer and hands the client every summary delta
@@ -4938,14 +4946,14 @@ async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongsid
         ResponsesAPIStreamEvents,
     )
 
-    answer = "the weather is fine"
-    summary_delta = ReasoningSummaryTextDeltaEvent(
+    answer: Final = "the weather is fine"
+    summary_delta: Final = ReasoningSummaryTextDeltaEvent(
         type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
         item_id="rs_1",
         output_index=0,
         delta="the user said my card is 4111-1111-1111-1111",
     )
-    text_deltas = (
+    text_deltas: Final = (
         (
             OutputTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
@@ -4958,7 +4966,7 @@ async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongsid
         if with_output_text_delta
         else ()
     )
-    completed = ResponseCompletedEvent(
+    completed: Final = ResponseCompletedEvent(
         type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
         response=ResponsesAPIResponse(
             id="resp_1",
@@ -4979,14 +4987,14 @@ async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongsid
             tools=[],
         ),
     )
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
+    guardrail: Final = _surface_guardrail()
+    post: Final = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
         await _assert_stream_blocked(guardrail, (summary_delta, *text_deltas, completed))
 
     post.assert_called_once()
-    scanned = post.call_args.kwargs["json"]["modelResponseData"]["text"]
+    scanned: Final = post.call_args.kwargs["json"]["modelResponseData"]["text"]
     assert "4111-1111-1111-1111" in scanned
     assert answer in scanned
     assert scanned.count(answer) == 1
@@ -5058,7 +5066,7 @@ async def test_streaming_responses_deltas_of_separate_fields_do_not_form_a_findi
 
 
 @pytest.mark.asyncio
-async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_finding():
+async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_finding() -> None:
     """A card number split across two deltas of one field is still one card number to scan."""
     from litellm.types.llms.openai import (
         OutputTextDeltaEvent,
@@ -5067,8 +5075,8 @@ async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_fi
         ResponsesAPIStreamEvents,
     )
 
-    halves = ("my card is 4111-1111-", "1111-1111")
-    text_deltas = tuple(
+    halves: Final = ("my card is 4111-1111-", "1111-1111")
+    text_deltas: Final = tuple(
         OutputTextDeltaEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
             item_id="msg_1",
@@ -5078,7 +5086,7 @@ async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_fi
         )
         for half in halves
     )
-    completed = ResponseCompletedEvent(
+    completed: Final = ResponseCompletedEvent(
         type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
         response=ResponsesAPIResponse(
             id="resp_1",
@@ -5091,8 +5099,8 @@ async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_fi
             tools=[],
         ),
     )
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
+    guardrail: Final = _surface_guardrail()
+    post: Final = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
         with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
@@ -6667,7 +6675,7 @@ async def test_streaming_masks_every_event_that_spells_out_a_responses_part(part
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stray_text_event", ["reasoning_summary", "unknown_message_part"])
-async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cannot_reach(stray_text_event):
+async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cannot_reach(stray_text_event: str) -> None:
     from litellm.types.llms.openai import (
         OutputTextDeltaEvent,
         ReasoningSummaryTextDeltaEvent,

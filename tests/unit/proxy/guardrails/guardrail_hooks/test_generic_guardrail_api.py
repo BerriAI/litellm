@@ -42,14 +42,14 @@ from litellm.types.utils import Choices, GenericGuardrailAPIInputs, Message
 
 
 @pytest.mark.asyncio
-async def test_sampled_responses_function_call_reaches_the_guardrail():
+async def test_sampled_responses_function_call_reaches_the_guardrail() -> None:
     sent: Final[SimpleQueue[bytes]] = SimpleQueue()
 
     def verdict(request: httpx.Request) -> httpx.Response:
         sent.put(request.content)
         return httpx.Response(200, json={"action": "NONE"})
 
-    guardrail = GenericGuardrailAPI(
+    guardrail: Final = GenericGuardrailAPI(
         api_base="https://guardrail.example", guardrail_name="responses-tool-scan", event_hook="post_call"
     )
     endpoint: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))

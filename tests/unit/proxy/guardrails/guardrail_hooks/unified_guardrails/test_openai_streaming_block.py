@@ -10,6 +10,7 @@ an HTTP 500 error frame and truncates the stream.
 """
 
 import json
+from itertools import chain
 from typing import Any, AsyncGenerator, Dict, Final, Literal, Optional, Tuple, Union
 
 import pytest
@@ -22,6 +23,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
@@ -301,7 +303,7 @@ async def test_buffered_masking_releases_only_moderated_chat_text() -> None:
             inputs: GenericGuardrailAPIInputs,
             request_data: dict[str, object],
             input_type: Literal["request", "response"],
-            logging_obj: Any = None,
+            logging_obj: Logging | None = None,
         ) -> GenericGuardrailAPIInputs:
             return {**inputs, "texts": ["Public answer."]}
 
@@ -312,49 +314,45 @@ async def test_buffered_masking_releases_only_moderated_chat_text() -> None:
         "/v1/chat/completions", _chat_stream(end=True), buffer_until_moderated=True, guardrail=guardrail
     )
 
-    assert (
-        "".join(
-            choice.delta.content or ""
-            for chunk in collected
-            if isinstance(chunk, ModelResponseStream)
-            for choice in chunk.choices
-        )
-        == "Public answer."
-    )
+    chat_chunks: Final = tuple(chunk for chunk in collected if isinstance(chunk, ModelResponseStream))
+    choice_groups: Final = (chunk.choices for chunk in chat_chunks)
+    text_deltas: Final = (choice.delta.content or "" for choice in chain.from_iterable(choice_groups))
+    assert "".join(text_deltas) == "Public answer."
 
 
 @pytest.mark.asyncio
-async def test_chat_end_of_stream_pass_releases_withheld_finish_chunk():
+async def test_chat_end_of_stream_pass_releases_withheld_finish_chunk() -> None:
     """When end-of-stream moderation passes, the withheld finish chunk is
     released so a clean stream still terminates normally."""
-    collected = await _run_hook(
+    collected: Final = await _run_hook(
         "/v1/chat/completions", _chat_stream(end=True), end_of_stream_only=True, blocks=False
     )
     assert not [chunk for chunk in collected if isinstance(chunk, bytes)], (
         "a clean stream must carry no synthetic block frames"
     )
-    forwarded = [chunk for chunk in collected if isinstance(chunk, ModelResponseStream)]
-    finish_reasons = [choice.finish_reason for chunk in forwarded for choice in chunk.choices]
+    forwarded: Final = [chunk for chunk in collected if isinstance(chunk, ModelResponseStream)]
+    choice_groups: Final = (chunk.choices for chunk in forwarded)
+    finish_reasons: Final = [choice.finish_reason for choice in chain.from_iterable(choice_groups)]
     assert finish_reasons[-1] == "stop", "the withheld finish chunk must be released after moderation passes"
     assert all(reason is None for reason in finish_reasons[:-1])
 
 
 @pytest.mark.asyncio
-async def test_responses_buffered_block_emits_full_event_sequence():
+async def test_responses_buffered_block_emits_full_event_sequence() -> None:
     """Buffered moderation blocks before anything streams: a complete synthetic
     Responses stream from response.created through response.incomplete carrying
     the block message, with the original content never released."""
-    collected = await _run_hook("/v1/responses", _responses_stream(end=True), buffer_until_moderated=True)
+    collected: Final = await _run_hook("/v1/responses", _responses_stream(end=True), buffer_until_moderated=True)
     _assert_no_error_frame(collected)
     assert not [chunk for chunk in collected if isinstance(chunk, dict)], (
         "buffered original chunks must never be released after a block"
     )
-    payloads = _sse_payloads(collected)
-    event_types = [payload["type"] for payload in payloads]
+    payloads: Final = _sse_payloads(collected)
+    event_types: Final = [payload["type"] for payload in payloads]
     assert event_types[0] == "response.created"
     assert "response.output_text.delta" in event_types
     assert event_types[-1] == "response.incomplete"
-    completed = payloads[-1]["response"]
+    completed: Final = payloads[-1]["response"]
     assert completed["status"] == "incomplete"
     assert completed["incomplete_details"] == {"reason": "content_filter"}
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
@@ -373,29 +371,33 @@ async def test_responses_buffered_block_adapts_to_a_chat_content_filter_finish()
 
 
 @pytest.mark.asyncio
-async def test_responses_mid_stream_block_continues_the_response():
+async def test_responses_mid_stream_block_continues_the_response() -> None:
     """Regression for the LIT-6496 500 error frame and bugbot's unclosed-item
     finding: after events were already forwarded, the block first closes the
     output item still open on the wire, then appends the replacement item under
     the same response id, and closes with response.incomplete without leaving
     an output item open or emitting another response.created."""
-    collected = await _run_hook("/v1/responses", _responses_stream(end=False))
+    collected: Final = await _run_hook("/v1/responses", _responses_stream(end=False))
     _assert_no_error_frame(collected)
-    forwarded = [chunk for chunk in collected if isinstance(chunk, dict)]
-    forwarded_types = [chunk["type"] for chunk in forwarded]
+    forwarded: Final = [chunk for chunk in collected if isinstance(chunk, dict)]
+    forwarded_types: Final = [chunk["type"] for chunk in forwarded]
     assert "response.created" in forwarded_types, "original events should have streamed before the block"
-    payloads = _sse_payloads(collected)
+    payloads: Final = _sse_payloads(collected)
     assert payloads, "no block SSE chunks were emitted"
-    block_types = [payload["type"] for payload in payloads]
+    block_types: Final = [payload["type"] for payload in payloads]
     assert "response.created" not in block_types, "a mid-stream block must not restart the response"
     assert block_types[-1] == "response.incomplete"
 
-    all_events = forwarded + list(payloads)
-    opened = sorted(event["output_index"] for event in all_events if event["type"] == "response.output_item.added")
-    closed = sorted(event["output_index"] for event in all_events if event["type"] == "response.output_item.done")
+    all_events: Final = forwarded + list(payloads)
+    opened: Final = sorted(
+        event["output_index"] for event in all_events if event["type"] == "response.output_item.added"
+    )
+    closed: Final = sorted(
+        event["output_index"] for event in all_events if event["type"] == "response.output_item.done"
+    )
     assert opened == closed, "every output item opened on the stream must be closed before response.incomplete"
-    original_done_position = block_types.index("response.output_item.done")
-    block_item_position = block_types.index("response.output_item.added")
+    original_done_position: Final = block_types.index("response.output_item.done")
+    block_item_position: Final = block_types.index("response.output_item.added")
     assert original_done_position < block_item_position, (
         "the in-progress original item must be closed before the block item is appended"
     )
@@ -403,22 +405,22 @@ async def test_responses_mid_stream_block_continues_the_response():
     assert payloads[block_item_position]["output_index"] == 1, (
         "the block item must continue after the original output item"
     )
-    completed = payloads[-1]["response"]
+    completed: Final = payloads[-1]["response"]
     assert completed["id"] == "resp_live"
     assert completed["incomplete_details"] == {"reason": "content_filter"}
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
 
 
 @pytest.mark.asyncio
-async def test_responses_end_of_stream_block_reports_original_usage():
-    collected = await _run_hook("/v1/responses", _responses_stream(end=True), end_of_stream_only=True)
+async def test_responses_end_of_stream_block_reports_original_usage() -> None:
+    collected: Final = await _run_hook("/v1/responses", _responses_stream(end=True), end_of_stream_only=True)
     _assert_no_error_frame(collected)
-    forwarded_types = [chunk["type"] for chunk in collected if isinstance(chunk, dict)]
+    forwarded_types: Final = [chunk["type"] for chunk in collected if isinstance(chunk, dict)]
     assert "response.completed" not in forwarded_types, (
         "the original terminal event must be withheld and replaced by the block sequence"
     )
-    payloads = _sse_payloads(collected)
-    completed = payloads[-1]["response"]
+    payloads: Final = _sse_payloads(collected)
+    completed: Final = payloads[-1]["response"]
     assert payloads[-1]["type"] == "response.incomplete"
     assert completed["id"] == "resp_live"
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE

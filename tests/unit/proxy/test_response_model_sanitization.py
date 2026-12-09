@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -706,26 +706,26 @@ def test_restamp_streaming_chunk_leaves_generic_event_without_nested_response_un
 
 
 @pytest.mark.parametrize("stream_started", [False, True])
-def test_restamp_streaming_chunk_rewrites_nested_model_in_guardrail_block_frames(stream_started):
+def test_restamp_streaming_chunk_rewrites_nested_model_in_guardrail_block_frames(stream_started: bool) -> None:
     from litellm.exceptions import ModifyResponseException
     from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
     from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
 
-    sent_before_block = (
+    sent_before_block: Final = (
         [{"type": "response.created", "response": {"id": "resp_live", "model": "gpt-backend-2026-01-01"}}]
         if stream_started
         else []
     )
-    block = ModifyResponseException(
+    block: Final = ModifyResponseException(
         message="Blocked by policy.",
         model="gpt-backend-2026-01-01",
         request_data={},
         original_response=sent_before_block,
     )
-    frames = OpenAIResponsesHandler().build_block_sse_chunks(
+    frames: Final = OpenAIResponsesHandler().build_block_sse_chunks(
         block, stream_started=stream_started, responses_so_far=sent_before_block
     )
-    client_frames = [
+    client_frames: Final = [
         _restamp_streaming_chunk_model(
             chunk=frame,
             requested_model_from_client="client-model",
@@ -734,7 +734,7 @@ def test_restamp_streaming_chunk_rewrites_nested_model_in_guardrail_block_frames
         )[0]
         for frame in frames
     ]
-    events = [
+    events: Final = [
         json.loads(next(line[6:] for line in frame.decode().splitlines() if line.startswith("data: ")))
         for frame in client_frames
     ]

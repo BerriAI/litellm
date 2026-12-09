@@ -5054,13 +5054,13 @@ class TestBuildBlockSseChunks:
         ]
         return payloads
 
-    def test_standalone_block_emits_complete_synthetic_stream(self):
-        handler = OpenAIResponsesHandler()
-        payloads = self._payloads(handler.build_block_sse_chunks(self._exc(), stream_started=False))
-        types = [payload["type"] for payload in payloads]
+    def test_standalone_block_emits_complete_synthetic_stream(self) -> None:
+        handler: Final = OpenAIResponsesHandler()
+        payloads: Final = self._payloads(handler.build_block_sse_chunks(self._exc(), stream_started=False))
+        types: Final = [payload["type"] for payload in payloads]
         assert types[0] == "response.created"
         assert types[-1] == "response.incomplete"
-        completed = payloads[-1]["response"]
+        completed: Final = payloads[-1]["response"]
         assert completed["id"].startswith("resp_")
         assert completed["model"] == "gpt-5.4-mini"
         assert completed["output"][0]["content"][0]["text"] == "Blocked by policy."
@@ -5138,7 +5138,7 @@ class TestBuildBlockSseChunks:
         assert completed["output"][0]["content"][0]["text"] == "Blocked by policy."
         assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}
 
-    def test_continuation_numbers_every_event_after_the_last_one_relayed(self):
+    def test_continuation_numbers_every_event_after_the_last_one_relayed(self) -> None:
         yielded: Final = [
             {"type": "response.created", "sequence_number": 0, "response": {"id": "resp_live", "output": []}},
             {
@@ -5255,9 +5255,9 @@ class TestBuildBlockSseChunks:
         assert types[3] == "response.output_item.added"
         assert payloads[3]["output_index"] == 1
 
-    def test_continuation_closes_open_function_call_as_incomplete(self):
-        handler = OpenAIResponsesHandler()
-        yielded = [
+    def test_continuation_closes_open_function_call_as_incomplete(self) -> None:
+        handler: Final = OpenAIResponsesHandler()
+        yielded: Final = [
             {"type": "response.created", "response": {"id": "resp_live", "model": "gpt-5.4-mini"}},
             {
                 "type": "response.output_item.added",
@@ -5278,14 +5278,14 @@ class TestBuildBlockSseChunks:
                 "delta": '{"amount": 100}',
             },
         ]
-        payloads = self._payloads(
+        payloads: Final = self._payloads(
             handler.build_block_sse_chunks(
                 self._exc(original_response=yielded), stream_started=True, responses_so_far=yielded
             )
         )
-        types = [payload["type"] for payload in payloads]
+        types: Final = [payload["type"] for payload in payloads]
         assert types[0] == "response.output_item.done"
-        closed = payloads[0]["item"]
+        closed: Final = payloads[0]["item"]
         assert closed["id"] == "fc_live"
         assert closed["type"] == "function_call"
         assert closed["status"] == "incomplete"
@@ -5295,21 +5295,21 @@ class TestBuildBlockSseChunks:
         assert payloads[1]["output_index"] == 1
         assert types[-1] == "response.incomplete"
 
-    def test_continuation_without_open_item_emits_no_closing_events(self):
-        handler = OpenAIResponsesHandler()
-        yielded = [
+    def test_continuation_without_open_item_emits_no_closing_events(self) -> None:
+        handler: Final = OpenAIResponsesHandler()
+        yielded: Final = [
             {"type": "response.created", "response": {"id": "resp_live", "model": "gpt-5.4-mini"}},
             {"type": "response.in_progress", "response": {"id": "resp_live"}},
         ]
-        payloads = self._payloads(
+        payloads: Final = self._payloads(
             handler.build_block_sse_chunks(
                 self._exc(original_response=yielded), stream_started=True, responses_so_far=yielded
             )
         )
-        types = [payload["type"] for payload in payloads]
+        types: Final = [payload["type"] for payload in payloads]
         assert types[0] == "response.output_item.added"
         assert types[-1] == "response.incomplete"
-        dones = [payload for payload in payloads if payload["type"] == "response.output_item.done"]
+        dones: Final = [payload for payload in payloads if payload["type"] == "response.output_item.done"]
         assert len(dones) == 1
         assert dones[0]["item"]["content"][0]["text"] == "Blocked by policy."
 

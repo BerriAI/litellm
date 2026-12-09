@@ -2928,8 +2928,10 @@ class _FlatBlockGuardrail(CustomGuardrail):
 
 @pytest.mark.asyncio
 async def test_streaming_iterator_hook_delivers_a_flat_guardrail_block_on_a_text_completion_stream_under_a_pipeline(
-    proxy_logging, make_user_api_key_auth, monkeypatch
-):
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen: Final[Dict[str, Any]] = {}
     flat: Final = _FlatBlockGuardrail(
         guardrail_name="flat-block",
