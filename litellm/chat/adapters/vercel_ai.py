@@ -248,7 +248,7 @@ def create_chat_router(
         cursor: str | None = None,
         limit: int = Query(50, ge=1, le=100),
     ) -> Mapping[str, object]:
-        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL
+        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL  # rebind-ok: FastAPI response headers.
         return (await chat.store.list_chats(owner, cursor=cursor, limit=limit)).model_dump()
 
     async def owned_chat(owner: str, chat_id: str) -> ChatRecord:
@@ -259,7 +259,7 @@ def create_chat_router(
 
     async def get(chat_id: str, owner: Annotated[str, owner_dependency], response: Response) -> Mapping[str, object]:
         record: Final = await owned_chat(owner, chat_id)
-        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL
+        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL  # rebind-ok: FastAPI response headers.
         return {**record.model_dump(exclude={"messages"}), "messages": [_ui_message(msg) for msg in record.messages]}
 
     async def patch(chat_id: str, body: ChatPatch, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
