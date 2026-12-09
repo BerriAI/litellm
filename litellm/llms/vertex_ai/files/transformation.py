@@ -48,7 +48,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import links_remote_media
+from litellm.litellm_core_utils.prompt_templates.image_handling import links_remote_image_url_or_file_data
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
@@ -1477,7 +1477,7 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     )
     chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
     if not fetch_media and (
-        links_remote_media(chat_messages)
+        links_remote_image_url_or_file_data(chat_messages)
         if is_anthropic_model
         else openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model)
     ):

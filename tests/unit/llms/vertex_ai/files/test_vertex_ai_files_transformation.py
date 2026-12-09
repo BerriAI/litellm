@@ -3767,16 +3767,41 @@ def test_a_claude_line_after_a_refused_line_stops_the_check_without_fetching_its
     ]
 
 
-def test_a_claude_gcs_file_line_after_a_refused_line_is_checked_since_it_downloads_nothing(
+def _claude_responses_file_url_entry() -> dict[str, object]:
+    file: Final = {"type": "input_file", "file_url": "https://claude-media.example/doc.pdf"}
+    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [file]}]}
+    return _responses_entry(body, custom_id="r2")
+
+
+@pytest.mark.parametrize(
+    "line_2",
+    [
+        pytest.param(_claude_content_entry({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}}), id="gcs_file"),
+        pytest.param(
+            _claude_content_entry({"type": "file", "file": {"file_id": "https://claude-media.example/doc.pdf"}}),
+            id="https_file_id",
+        ),
+        pytest.param(
+            _claude_content_entry({"type": "image", "source": {"type": "url", "url": _CLAUDE_MEDIA_URL}}),
+            id="native_image_url",
+        ),
+        pytest.param(_claude_responses_file_url_entry(), id="responses_file_url"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+def test_a_claude_line_after_a_refused_line_that_keeps_its_links_is_checked_without_a_download(
     config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    line_2: Mapping[str, object],
 ) -> None:
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
-    gcs_file: Final = _claude_content_entry({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}})
+    media: Final = respx_mock.route(host="claude-media.example").mock(return_value=httpx.Response(200))
 
     with pytest.raises(VertexAIError) as exc_info:
-        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(gcs_file))
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
     problems: Final = exc_info.value.message.splitlines()
+    assert not media.called
     assert [problem.split(":")[0] for problem in problems] == [
         "Batch input file line 1 could not be converted to a Vertex AI request",
         "Batch input file line 3 could not be converted to a Vertex AI request",
