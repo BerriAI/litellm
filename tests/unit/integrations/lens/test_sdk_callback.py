@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import litellm
 from litellm.integrations.arize.arize import ArizeLogger
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
@@ -367,3 +368,107 @@ def test_trace_agent_exports_the_named_root_and_requests_to_lens(
     )
     assert {span.trace_id for span in spans} == {agent.trace_id}
     assert preset_exporter.get_finished_spans() == ()
+
+
+def _gateway_request(caller: UserAPIKeyAuth) -> dict[str, object]:
+    return {
+        "litellm_params": {"litellm_session_id": "conversation-1", "metadata": {"user_api_key_auth": caller}},
+        "standard_logging_object": {
+            "call_type": "completion",
+            "metadata": {
+                "user_api_key_hash": "hashed-key",
+                "user_api_key_team_id": "team-1",
+                "user_api_key_user_id": "user-1",
+                "user_api_key_org_id": "org-1",
+            },
+        },
+        "model": "test-model",
+        "optional_params": {},
+        "messages": [{"role": "user", "content": "lens-private-prompt"}],
+        "additional_args": {"complete_input_dict": {"prompt": "lens-private-prompt"}},
+        "original_response": '{"text": "lens-private-response"}',
+    }
+
+
+_START: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_END: Final = datetime(2026, 1, 1, second=1, tzinfo=timezone.utc)
+
+
+def test_the_gateways_own_logger_sends_one_span_filed_under_the_requests_owner_and_conversation(
+    lens_collection: Callable[..., CollectionState], requests_mock: requests_mock.Mocker
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=True))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+
+    logger.log_success_event(_gateway_request(UserAPIKeyAuth(api_key="hashed-key")), None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    assert endpoint.last_request.headers["Authorization"] == "Bearer gateway-service-credential"
+    spans: Final = tuple(_spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body)))
+    assert tuple(span.name for span in spans) == ("litellm_request",)
+    sent: Final = {attribute.key: attribute.value.string_value for attribute in spans[0].attributes}
+    assert {
+        name: sent.get(name)
+        for name in (
+            "litellm.api_key.hash",
+            "litellm.team.id",
+            "litellm.metadata.user_api_key_user_id",
+            "litellm.metadata.user_api_key_org_id",
+            "session.id",
+        )
+    } == {
+        "litellm.api_key.hash": "hashed-key",
+        "litellm.team.id": "team-1",
+        "litellm.metadata.user_api_key_user_id": "user-1",
+        "litellm.metadata.user_api_key_org_id": "org-1",
+        "session.id": "conversation-1",
+    }
+
+
+@pytest.mark.parametrize(
+    ("saved", "configured", "carries_text"),
+    ((True, False, True), (False, True, False)),
+    ids=("switch-on-over-a-config-that-says-off", "switch-off-over-a-config-that-says-on"),
+)
+def test_the_saved_capture_switch_decides_message_text_once_a_default_is_saved(
+    saved: bool,
+    configured: bool,
+    carries_text: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=saved))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger(
+        "https://lens.example", "gateway-service-credential", {"message_logging": configured}, sends_as_gateway=True
+    )
+
+    logger.log_success_event(_gateway_request(UserAPIKeyAuth(api_key="hashed-key")), None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    assert (b"lens-private-prompt" in endpoint.last_request.body) is carries_text
+
+
+def test_a_configured_callback_stops_exporting_once_the_gateway_manages_collection(
+    lens_collection: Callable[..., CollectionState], requests_mock: requests_mock.Mocker
+) -> None:
+    configured_endpoint: Final = requests_mock.post("https://gateway.example/v1/traces", content=b"")
+    gateway_endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    configured: Final = LensLogger("https://gateway.example", "test-tracing-key")
+    gateway: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+
+    lens_collection(CollectionSettings())
+    configured.log_success_event(dict(request), None, _START, _END)
+    assert configured._tracer_provider.force_flush()
+    assert configured_endpoint.call_count == 1
+
+    lens_collection(CollectionSettings(mode="everyone"))
+    configured.log_success_event(dict(request), None, _START, _END)
+    gateway.log_success_event(dict(request), None, _START, _END)
+    assert configured._tracer_provider.force_flush()
+    assert gateway._tracer_provider.force_flush()
+    assert (configured_endpoint.call_count, gateway_endpoint.call_count) == (1, 1)
