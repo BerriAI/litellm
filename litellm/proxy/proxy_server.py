@@ -609,7 +609,11 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
-from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
+from litellm.proxy.common_utils.fips import (
+    enforce_fips_mode,
+    enforce_fips_mode_from_environment,
+    fips_mode_setting,
+)
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
     is_healthy_only_listing_default,
@@ -1814,6 +1818,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     global database_url_configured  # noqa: PLW0603  # read once at startup so auth does not look the secret up per request
     import json
 
+    enforce_fips_mode_from_environment()
     resources.callback(_forget_prisma_client)
     existing_database: Final = await _own_database(resources, prisma_client)
 

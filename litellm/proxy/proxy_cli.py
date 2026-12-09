@@ -1588,6 +1588,9 @@ def run_server(
     utility_command: Final = bool(
         version or validate_config or health or test or check_migrations_against_existing_data
     )
+    from litellm.proxy.common_utils.fips import enforce_fips_mode_from_environment
+
+    enforce_fips_mode_from_environment()
     if control_plane_requested(control_plane, skip_server_startup, utility_command):
         if skip_server_startup:
             _decrypt_kms_env_vars(dependencies.decrypt_env)

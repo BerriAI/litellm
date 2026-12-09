@@ -15,9 +15,11 @@ from jwt.algorithms import HMACAlgorithm
 
 from litellm.proxy.auth.login_utils import encode_ui_session_jwt
 from litellm.proxy.common_utils.fips import (
+    FIPS_MODE_ENV_VAR,
     FipsModeError,
     cryptography_enforces_fips,
     enforce_fips_mode,
+    enforce_fips_mode_from_environment,
     fips_mode_active,
     key_derivation_key,
     openssl_enforces_fips,
@@ -419,3 +421,74 @@ def test_standard_mode_signs_the_ui_session_cookie_with_a_short_master_key() -> 
     token: Final = encode_ui_session_jwt(_UI_TOKEN, _SHORT_HMAC_KEY)
 
     assert jwt.decode(token, _SHORT_HMAC_KEY, algorithms=["HS256"])["user_id"] == "u"
+
+
+@pytest.fixture
+def fips_mode_env_var(fips_openssl: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(32)).hex())
+    monkeypatch.setenv(FIPS_MODE_ENV_VAR, "true")
+    yield
+    monkeypatch.delenv(FIPS_MODE_ENV_VAR)
+    enforce_fips_mode({})
+
+
+def test_the_fips_mode_environment_variable_turns_fips_mode_on_before_a_config_is_read(
+    fips_mode_env_var: None, hmac_digest: MagicMock
+) -> None:
+    enforce_fips_mode_from_environment()
+
+    assert fips_mode_active()
+    jwt.encode({"a": 1}, _HMAC_KEY, algorithm="HS256")
+    hmac_digest.assert_called_once()
+
+
+@pytest.mark.parametrize("general_settings", [{}, {"fips_mode": False}, {"fips_mode": True}])
+def test_the_fips_mode_environment_variable_keeps_fips_mode_on_whatever_the_config_says(
+    fips_mode_env_var: None, general_settings: Mapping[str, object]
+) -> None:
+    enforce_fips_mode(general_settings)
+
+    assert fips_mode_active()
+
+
+@pytest.mark.parametrize("value", ["false", "False"])
+def test_a_false_fips_mode_environment_variable_leaves_the_config_to_decide(
+    fips_mode: None, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(FIPS_MODE_ENV_VAR, value)
+
+    enforce_fips_mode_from_environment()
+    assert fips_mode_active()
+    enforce_fips_mode({})
+    assert not fips_mode_active()
+
+
+def test_an_unset_fips_mode_environment_variable_changes_nothing_before_a_config_is_read(fips_mode: None) -> None:
+    enforce_fips_mode_from_environment()
+
+    assert fips_mode_active()
+
+
+@pytest.mark.parametrize("value", ["yes", "1", ""])
+def test_a_fips_mode_environment_variable_that_is_not_a_boolean_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    with monkeypatch.context() as environment:
+        environment.setenv(FIPS_MODE_ENV_VAR, value)
+
+        with pytest.raises(FipsModeError, match="LITELLM_FIPS_MODE='" + value + "' is not a boolean"):
+            enforce_fips_mode_from_environment()
+        with pytest.raises(FipsModeError, match="LITELLM_FIPS_MODE"):
+            enforce_fips_mode({})
+
+
+def test_the_fips_mode_environment_variable_refuses_to_start_without_a_fips_openssl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as environment:
+        environment.setenv(FIPS_MODE_ENV_VAR, "true")
+        environment.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: False)
+
+        with pytest.raises(FipsModeError, match="LITELLM_FIPS_MODE is on but OpenSSL does not enforce FIPS"):
+            enforce_fips_mode_from_environment()

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gc
 import importlib
 import inspect
@@ -12,7 +13,7 @@ import sys
 import threading
 import types
 import urllib.parse as urlparse
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -5510,3 +5511,64 @@ def test_control_plane_migration_failure_is_nonzero_and_does_not_disclose_dsn(mo
     assert result.exit_code != 0
     assert "Control-plane migration failed" in result.output
     assert "private-password" not in result.output
+
+
+@pytest.fixture
+def fips_mode_from_environment(fips_openssl: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from litellm.proxy.common_utils.fips import FIPS_MODE_ENV_VAR, enforce_fips_mode
+
+    monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(32)).hex())
+    monkeypatch.setenv(FIPS_MODE_ENV_VAR, "true")
+    yield
+    monkeypatch.delenv(FIPS_MODE_ENV_VAR)
+    enforce_fips_mode({})
+
+
+_fips_mode_seen_by_startup_hook: list[bool] = []
+
+
+def _record_fips_mode() -> None:
+    from litellm.proxy.common_utils.fips import fips_mode_active
+
+    _fips_mode_seen_by_startup_hook.append(fips_mode_active())
+
+
+def test_cli_with_the_fips_mode_environment_variable_decrypts_kms_env_vars_in_fips_mode(
+    monkeypatch: pytest.MonkeyPatch, fips_mode_from_environment: None
+) -> None:
+    from litellm.proxy.common_utils.fips import fips_mode_active
+
+    monkeypatch.setenv("USE_AWS_KMS", "True")
+    seen: Final[list[bool]] = []
+
+    def decrypt_env() -> Mapping[str, str | bool]:
+        seen.append(fips_mode_active())
+        return {}
+
+    result: Final = CliRunner().invoke(
+        run_server,
+        ["--control-plane", "--skip_server_startup"],
+        obj=CliDependencies(decrypt_env=decrypt_env, migrate_control_plane=lambda: None),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_worker_with_the_fips_mode_environment_variable_runs_startup_hooks_in_fips_mode(
+    monkeypatch: pytest.MonkeyPatch, fips_mode_from_environment: None
+) -> None:
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _fips_mode_seen_by_startup_hook.clear()
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DIRECT_URL", raising=False)
+    monkeypatch.setenv("LITELLM_WORKER_STARTUP_HOOKS", "tests.unit.proxy.test_proxy_cli:_record_fips_mode")
+
+    with contextlib.suppress(Exception):
+        async with proxy_startup_event(app=None) as _:
+            pass
+
+    assert _fips_mode_seen_by_startup_hook == [True]
