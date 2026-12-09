@@ -2470,7 +2470,7 @@ class LiteLLMProxyRequestSetup:
         key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
         team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
         project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        return tuple(dict.fromkeys((*key_tags, *team_tags, *project_tags)))
+        return tuple(dict.fromkeys(tag for tag in (*key_tags, *team_tags, *project_tags) if not is_system_tag(tag)))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:

@@ -20363,7 +20363,7 @@ def queued_completion_model(
         admitted_model: Final = getattr(request.state, "litellm_queued_completion_model", None)
         if isinstance(admitted_model, str):
             return admitted_model
-    cli_model: Final[object] = user_model
+    cli_model: Final = _UNTYPED_VALUE.validate_python(user_model)
     selected: Final = general_settings_view().get("completion_model") or cli_model or route_model or body.get("model")
     if not isinstance(selected, str) or not selected:
         return None

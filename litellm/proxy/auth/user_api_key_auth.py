@@ -3741,10 +3741,13 @@ async def _authorize_authenticated_request_checks(
                     else None
                 )
                 resolved_tool: Final = tool_arguments.get("tool_name") if tool_arguments is not None else None
+                resolved_arguments: Final = (
+                    as_str_mapping(tool_arguments.get("arguments")) if tool_arguments is not None else None
+                )
                 resolved_body: Final = (
                     {**authorized_data, "model": queued_model}
                     if queued_model is not None and queued_model != authorized_data.get("model")
-                    else {**authorized_data, "name": resolved_tool}
+                    else {**authorized_data, "name": resolved_tool, "arguments": resolved_arguments or {}}
                     if isinstance(resolved_tool, str)
                     else None
                 )

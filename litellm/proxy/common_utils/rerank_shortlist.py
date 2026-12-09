@@ -259,7 +259,7 @@ def router_reranker(
         spend_metadata: Final = (
             await within_deadline(deadline, spend_metadata_for(rerank_model, inference))
             if spend_metadata_for is not None
-            else {}
+            else dict[str, object]()
         )
         request: Final = {
             **logging_fields,

@@ -70,18 +70,19 @@ def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_name,uses_embeddings,over_budget,rest",
+    "tool_name,uses_embeddings,over_budget,rest,reranks",
     [
-        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, False, False),
-        (AGENT_SEARCH_TOOL_NAME, True, True, False),
-        (SKILL_SEARCH_TOOL_NAME, True, True, False),
-        (MCP_TOOL_SEARCH_TOOL_NAME, True, True, True),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, False),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False, False),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, False, False, False),
+        (AGENT_SEARCH_TOOL_NAME, True, True, False, False),
+        (SKILL_SEARCH_TOOL_NAME, True, True, False, False),
+        (MCP_TOOL_SEARCH_TOOL_NAME, True, True, True, False),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, True),
     ],
 )
 async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it_runs_a_model(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool, rest: bool
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool, rest: bool, reranks: bool
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
     from starlette.requests import Request
@@ -110,14 +111,25 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         model_type=LiteLLM_TagTable,
     )
     model: Final = "qa-search-embedding"
-    router: Final = litellm.Router(model_list=[{"model_name": model, "litellm_params": {"model": f"openai/{model}"}}])
+    deployment: Final = (
+        {
+            "model_name": model,
+            "litellm_params": {"model": "cohere/qa-rerank", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+            "model_info": {"mode": "rerank", "input_cost_per_query": 0.5},
+        }
+        if reranks
+        else {"model_name": model, "litellm_params": {"model": f"openai/{model}"}}
+    )
+    router: Final = litellm.Router(model_list=[deployment])
 
     async def embed(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> object:
-        assert metadata["tags"] == [tag]
+        assert metadata["tags"] == ["qa-inherited", tag]
         return SimpleNamespace(model_dump=lambda: {"data": [{"embedding": [1.0]} for _ in input]})
 
     embedding: Final = AsyncMock(side_effect=embed)
+    rerank: Final = AsyncMock(return_value={"results": []})
     monkeypatch.setattr(router, "aembedding", embedding)
+    monkeypatch.setattr(router, "arerank", rerank)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     prisma: Final = prisma_with_empty_config()
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
@@ -131,7 +143,11 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
-    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": model} if uses_embeddings else {})
+    settings: Final = {
+        **({"embedding_model": model} if uses_embeddings else {}),
+        **({"rerank_model": model} if reranks else {}),
+    }
+    monkeypatch.setattr(litellm, "mcp_tool_search", settings)
     monkeypatch.setattr(litellm, "agent_search_embedding_model", model)
     monkeypatch.setattr(litellm, "skill_search_embedding_model", model)
     rule: Final = (
@@ -145,7 +161,8 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         {"request_pattern_tag_mappings": [rule]},
     )
     tool: Final = with_mcp_proxy_identity(Tool(name="budget-echo", description="Echo text", inputSchema={}), "qa")
-    catalog: Final = AggregateToolListing(tools=[tool], outcomes={})
+    second_tool: Final = with_mcp_proxy_identity(Tool(name="budget-echo-alt", inputSchema={}), "qa")
+    catalog: Final = AggregateToolListing(tools=[tool, second_tool], outcomes={})
     monkeypatch.setattr(  # test-quality-ok: inject the upstream catalog while real search and budget checks run
         operations, "_list_mcp_tools", AsyncMock(return_value=catalog)
     )
@@ -154,6 +171,7 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         api_key="qa-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         object_permission=_make_perm(mcp_tool_search_enabled=True),
+        metadata={"tags": ["qa-inherited", "litellm:budget:unmatched"]},
     )
     if rest:
 
@@ -186,6 +204,7 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     if result.is_error:
         assert f"Tag={tag}" in result.content[0].text
     assert embedding.await_count == int(uses_embeddings and not over_budget)
+    rerank.assert_not_awaited()
 
 
 SAMPLE_TOOLS = _make_tools(

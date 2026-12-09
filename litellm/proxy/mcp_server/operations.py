@@ -60,6 +60,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -537,7 +538,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
-    pattern_request_for: Callable[[str], Awaitable[Request]] | None = None,
+    pattern_request_for: Callable[[str, Mapping[str, object] | None], Awaitable[Request]] | None = None,
     search_spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
@@ -619,7 +620,9 @@ async def _dispatch_virtual_mcp_tool(
                 raw_headers=raw_headers,
                 client_ip=client_ip,
                 pattern_request=(
-                    await pattern_request_for(proxy_target_tool.name)
+                    await pattern_request_for(
+                        proxy_target_tool.name, as_str_mapping(proxy_arguments.get("arguments")) or {}
+                    )
                     if pattern_request_for is not None and proxy_target_tool is not None
                     else None
                 ),
@@ -731,7 +734,11 @@ async def _dispatch_virtual_mcp_tool(
         logging_auth=tool_guardrail_auth,
         raw_headers=raw_headers,
         client_ip=client_ip,
-        pattern_request=await pattern_request_for(tool_request.name) if pattern_request_for is not None else None,
+        pattern_request=(
+            await pattern_request_for(tool_request.name, as_str_mapping(tool_request.arguments) or {})
+            if pattern_request_for is not None
+            else None
+        ),
     )
     return await handle_mcp_tool_call(
         tool_name=tool_request.name,
@@ -3698,6 +3705,7 @@ async def _mcp_request_with_pattern_budget(
     params: CallToolRequestParams,
     context: OperationContext,
     tool_name: str,
+    tool_arguments: Mapping[str, object] | None,
 ) -> Request:
     from starlette.datastructures import Headers
 
@@ -3712,8 +3720,8 @@ async def _mcp_request_with_pattern_budget(
         return request
     body: Final = _mcp_pattern_envelope(params, context)
     resolved_body: Final = (
-        {**body, "params": params.model_copy(update={"name": tool_name}).model_dump(mode="json", by_alias=True)}
-        if tool_name != params.name
+        {**body, "params": {"name": tool_name, "arguments": tool_arguments or {}}}
+        if tool_arguments is not None
         else None
     )
     if is_zero_cost_mcp_tool_call("/mcp", resolved_body or body):
@@ -3780,7 +3788,9 @@ async def mcp_search_spend_metadata(
     from litellm.proxy.proxy_server import general_settings_view, llm_router
 
     settings: Final = general_settings_view()
-    if not settings.get("request_pattern_tag_mappings") or is_model_cost_zero(model, llm_router):
+    if not settings.get("request_pattern_tag_mappings") or (
+        "input" in inference and is_model_cost_zero(model, llm_router)
+    ):
         return {}
     sub_call: Final = Request({**request.scope, "state": {}})
     await _check_mcp_pattern_budget(sub_call, outer_body, caller, settings, inference, pattern_headers)
@@ -3858,7 +3868,7 @@ async def _execute_mcp_server_tool_call(
         )
         if virtual_tool_result is not None:
             return virtual_tool_result
-        request: Final = await pattern_request_for(params.name)
+        request: Final = await pattern_request_for(params.name, None)
 
         # Create a body date for logging
         body_data: Final = {"name": params.name, "arguments": params.arguments}

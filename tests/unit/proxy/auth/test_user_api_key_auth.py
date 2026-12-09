@@ -2988,6 +2988,12 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
         ("/v1/chat/completions", b'{"model":"qa-model"}', False, True),
         ("/queue/chat/completions", b'{"model":"qa-free-model"}', False, False),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid"}', False, False),
+        (
+            "/mcp-rest/tools/call",
+            b'{"name":"mcp_tool_call","arguments":{"tool_name":"paid","arguments":{"account":"qa-tenant"}}}',
+            False,
+            False,
+        ),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"free"}', True, False),
     ],
 )
@@ -3008,7 +3014,10 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
             name="qa_tools",
             url="https://example.invalid/mcp",
             transport=MCPTransport.http,
-            mcp_info={"server_name": "qa_tools", "mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 0.5}}},
+            mcp_info={
+                "server_name": "qa_tools",
+                "mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 0.5}},
+            },
         )
     }
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
@@ -3036,6 +3045,8 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
     rule: Final = (
         {"source": "body", "field": "model", "pattern": "qa-paid-model", "tag": tag}
         if queued
+        else {"source": "body", "field": "arguments.account", "pattern": "qa-tenant", "tag": tag}
+        if b'"mcp_tool_call"' in body
         else {"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}
     )
     monkeypatch.setattr(
