@@ -242,6 +242,7 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 )
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
+CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY: Final = "claude_code_gateway_managed_settings"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
 
 

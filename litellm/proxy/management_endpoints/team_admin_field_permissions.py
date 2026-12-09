@@ -25,6 +25,7 @@ from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.verification_token import LiteLLM_VerificationToken
 from litellm.proxy._types import (
+    CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
     LiteLLM_ManagementEndpoint_MetadataFields,
     LiteLLM_ManagementEndpoint_MetadataFields_Premium,
@@ -115,6 +116,7 @@ PROXY_CONTROLLED_TEAM_METADATA_KEYS: Final[frozenset[str]] = frozenset(
         "opik",
         "model_limit_max_borrow_multiple",
         REQUIRED_CUSTOMER_HEADERS_SETTING,
+        CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY,
     )
 )
 _NOT_COLUMNS: Final[frozenset[str]] = frozenset({"team_id", "metadata"})
