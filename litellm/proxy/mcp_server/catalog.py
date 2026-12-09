@@ -873,18 +873,23 @@ async def prepare_tool_listing_headers(
     return server_auth_header, extra_headers, catalog_auth_header
 
 
-def challenge_rejected_credential(server: MCPServer, outcome: ServerOutcome, listed: Sequence[MCPServer]) -> None:
-    """Answer a listing of this one server with the gateway's 401 when the caller can fix the rejection."""
+def challenge_rejected_credential(
+    server: MCPServer,
+    outcome: ServerOutcome,
+    listed: Sequence[MCPServer],
+    error: BaseException | None = None,
+) -> None:
+    """Answer a listing of this one server with the gateway's 401/403 when the caller can fix the rejection."""
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.legacy_callbacks import get_listing_scope_response
 
     scope_response: Final = get_listing_scope_response()
-    if (
-        scope_response is not None
-        and len(listed) == 1
-        and outcome.tag == "auth_required"
-        and server.reauthorizes_in_client
-    ):
+    if scope_response is None or len(listed) != 1:
+        return
+    if outcome.tag == "auth_required" and server.reauthorizes_in_client:
         scope_response.deny_reauth()
+    elif isinstance(error, MCPUpstreamAuthError) and outcome.tag == "forbidden":
+        scope_response.deny(error)
 
 
 async def get_filtered_server_tools(
@@ -1012,7 +1017,7 @@ async def get_filtered_server_tools(
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)
         outcome: Final = classify_list_exception(e)
-        challenge_rejected_credential(server, outcome, allowed_mcp_servers)
+        challenge_rejected_credential(server, outcome, allowed_mcp_servers, e)
         return ListToolsResult(tools=[]), outcome
     except Exception as e:
         verbose_logger.exception("Error getting tools from server %s: %s", server.name, e)
@@ -1293,7 +1298,7 @@ async def list_gateway_catalog(
                 )
             except Exception as error:
                 outcome: Final = classify_list_exception(error)
-                challenge_rejected_credential(server, outcome, allowed)
+                challenge_rejected_credential(server, outcome, allowed, error)
                 if cursor is not None:
                     raise MCPError(
                         code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing"

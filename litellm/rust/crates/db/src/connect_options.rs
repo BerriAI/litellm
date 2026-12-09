@@ -12,7 +12,7 @@ use crate::Error;
 const WAIT_FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Endpoint {
+pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
     pub socket: Option<PathBuf>,
@@ -23,6 +23,7 @@ pub struct Endpoint {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
+    pub schema: Option<String>,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
@@ -65,48 +66,11 @@ impl From<SslMode> for PgSslMode {
     }
 }
 
-impl Endpoint {
+impl ConnectOptions {
     pub fn with_password(&self, password: SecretValue) -> Self {
         Self {
             password: Some(password),
             ..self.clone()
-        }
-    }
-
-    pub fn connect_options(&self) -> PgConnectOptions {
-        let options = PgConnectOptions::new_without_pgpass()
-            .host(&self.host)
-            .port(self.port)
-            .username(&self.username)
-            .database(&self.database)
-            .ssl_mode(self.ssl_mode.into())
-            .extra_float_digits(None)
-            .statement_cache_capacity(self.statement_cache_capacity);
-        let options = match self.options.as_slice() {
-            [] => options,
-            settings => options.options(settings.iter().map(|(name, value)| (name, value))),
-        };
-        let options = match &self.socket {
-            Some(directory) => options.socket(directory),
-            None => options,
-        };
-        let options = match &self.password {
-            Some(password) => options.password(password.expose()),
-            None => options,
-        };
-        let options = match &self.application_name {
-            Some(name) => options.application_name(name),
-            None => options,
-        };
-        let options = match &self.ssl_client {
-            Some(identity) => options
-                .ssl_client_cert_from_pem(&identity.cert_pem)
-                .ssl_client_key_from_pem(identity.key_pem.expose()),
-            None => options,
-        };
-        match &self.ssl_root_cert {
-            Some(cert) => options.ssl_root_cert(cert),
-            None => options,
         }
     }
 
@@ -122,7 +86,7 @@ impl Endpoint {
     pub fn pool(&self) -> Result<PgPool, Error> {
         Ok(self
             .pool_options()?
-            .connect_lazy_with(self.connect_options()))
+            .connect_lazy_with(PgConnectOptions::from(self)))
     }
 
     pub fn names_statements(&self) -> bool {
@@ -135,6 +99,45 @@ impl Endpoint {
 
     pub fn connect_timeout(&self) -> Result<Option<Duration>, Error> {
         seconds(self.pool.connect_timeout_seconds)
+    }
+}
+
+impl From<&ConnectOptions> for PgConnectOptions {
+    fn from(settings: &ConnectOptions) -> Self {
+        let options = Self::new_without_pgpass()
+            .host(&settings.host)
+            .port(settings.port)
+            .username(&settings.username)
+            .database(&settings.database)
+            .ssl_mode(settings.ssl_mode.into())
+            .extra_float_digits(None)
+            .statement_cache_capacity(settings.statement_cache_capacity);
+        let options = match settings.options.as_slice() {
+            [] => options,
+            settings => options.options(settings.iter().map(|(name, value)| (name, value))),
+        };
+        let options = match &settings.socket {
+            Some(directory) => options.socket(directory),
+            None => options,
+        };
+        let options = match &settings.password {
+            Some(password) => options.password(password.expose()),
+            None => options,
+        };
+        let options = match &settings.application_name {
+            Some(name) => options.application_name(name),
+            None => options,
+        };
+        let options = match &settings.ssl_client {
+            Some(identity) => options
+                .ssl_client_cert_from_pem(&identity.cert_pem)
+                .ssl_client_key_from_pem(identity.key_pem.expose()),
+            None => options,
+        };
+        match &settings.ssl_root_cert {
+            Some(cert) => options.ssl_root_cert(cert),
+            None => options,
+        }
     }
 }
 
@@ -151,11 +154,14 @@ mod tests {
 
     use litellm_secret_value::SecretValue;
     use rstest::rstest;
-    use sqlx::{Connection, PgConnection, postgres::PgSslMode};
+    use sqlx::{
+        Connection, PgConnection,
+        postgres::{PgConnectOptions, PgSslMode},
+    };
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
-    use super::{Endpoint, PoolLimits, SslMode, WAIT_FOREVER};
-    use crate::{Error, test_support::database_endpoint};
+    use super::{ConnectOptions, PoolLimits, SslMode, WAIT_FOREVER};
+    use crate::{Error, test_support::database_connect_options};
 
     const LIMITS: PoolLimits = PoolLimits {
         max_connections: 7,
@@ -165,8 +171,8 @@ mod tests {
         socket_timeout_seconds: None,
     };
 
-    fn endpoint() -> Endpoint {
-        Endpoint {
+    fn endpoint() -> ConnectOptions {
+        ConnectOptions {
             host: "db.internal".to_owned(),
             port: 6543,
             socket: None,
@@ -177,6 +183,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
+            schema: None,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -184,8 +191,8 @@ mod tests {
     }
 
     #[test]
-    fn maps_endpoint_to_connect_options() {
-        let options = endpoint().connect_options();
+    fn maps_to_sqlx_connect_options() {
+        let options = PgConnectOptions::from(&endpoint());
 
         assert_eq!(options.get_host(), "db.internal");
         assert_eq!(options.get_port(), 6543);
@@ -210,16 +217,19 @@ mod tests {
         "application_name",
     ];
 
-    async fn startup_parameter_names(endpoint: Endpoint) -> Result<Vec<String>, Box<dyn StdError>> {
+    async fn startup_parameter_names(
+        endpoint: ConnectOptions,
+    ) -> Result<Vec<String>, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let local = Endpoint {
+        let local = ConnectOptions {
             host: "127.0.0.1".to_owned(),
             port: listener.local_addr()?.port(),
             ssl_mode: SslMode::Disable,
             ..endpoint
         };
-        let client =
-            tokio::spawn(async move { PgConnection::connect_with(&local.connect_options()).await });
+        let client = tokio::spawn(async move {
+            PgConnection::connect_with(&PgConnectOptions::from(&local)).await
+        });
         let (mut socket, _) = listener.accept().await?;
         let length = usize::try_from(socket.read_u32().await?)?;
         let mut packet = vec![0; length - 4];
@@ -234,9 +244,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_session_settings(None)]
+    #[case::custom_schema(Some("tenant"))]
     #[tokio::test]
-    async fn sends_only_startup_parameters_pgbouncer_accepts() -> Result<(), Box<dyn StdError>> {
-        let names = startup_parameter_names(Endpoint {
+    async fn sends_only_startup_parameters_pgbouncer_accepts(
+        #[case] search_path: Option<&str>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let names = startup_parameter_names(ConnectOptions {
+            schema: search_path.map(str::to_owned),
             options: Vec::new(),
             ..endpoint()
         })
@@ -253,11 +268,10 @@ mod tests {
 
     #[test]
     fn connects_through_a_unix_socket_directory() {
-        let options = Endpoint {
+        let options = PgConnectOptions::from(&ConnectOptions {
             socket: Some(PathBuf::from("/cloudsql/project:region:instance")),
             ..endpoint()
-        }
-        .connect_options();
+        });
 
         assert_eq!(
             options.get_socket(),
@@ -285,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_acquire_timeout_waits_forever() -> Result<(), Error> {
-        let pool = Endpoint {
+        let pool = ConnectOptions {
             pool: PoolLimits {
                 acquire_timeout_seconds: None,
                 ..LIMITS
@@ -303,7 +317,7 @@ mod tests {
     #[case::not_a_number(f64::NAN)]
     #[tokio::test]
     async fn rejects_invalid_durations(#[case] seconds: f64) {
-        let error = Endpoint {
+        let error = ConnectOptions {
             pool: PoolLimits {
                 acquire_timeout_seconds: Some(seconds),
                 ..LIMITS
@@ -324,8 +338,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn waits_past_an_exhausted_pool_without_a_timeout() -> Result<(), Box<dyn StdError>> {
-        let endpoint = database_endpoint()?;
-        let pool = Endpoint {
+        let endpoint = database_connect_options()?;
+        let pool = ConnectOptions {
             pool: PoolLimits {
                 max_connections: 1,
                 acquire_timeout_seconds: None,
@@ -351,16 +365,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
-        let pool = Endpoint {
+        let pool = ConnectOptions {
+            schema: Some("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
-                (
-                    "search_path".to_owned(),
-                    "\"Other Schema\", public".to_owned(),
-                ),
+                ("search_path".to_owned(), "overridden".to_owned()),
             ],
             application_name: Some("litellm-native".to_owned()),
-            ..database_endpoint()?
+            ..database_connect_options()?
         }
         .pool()?;
 
@@ -377,7 +389,7 @@ mod tests {
             .await?;
 
         assert_eq!(statement_timeout, "1234ms");
-        assert_eq!(search_path, "\"Other Schema\", public");
+        assert_eq!(search_path, "overridden");
         assert_eq!(application_name, "litellm-native");
         Ok(())
     }
@@ -385,7 +397,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn rotated_password_reaches_new_connections() -> Result<(), Box<dyn StdError>> {
-        let endpoint = database_endpoint()?;
+        let endpoint = database_connect_options()?;
         let pool = endpoint
             .with_password(SecretValue::new("not-the-password"))
             .pool()?;
@@ -393,7 +405,7 @@ mod tests {
         let probe = || sqlx::query("SELECT 1");
         let stale = probe().execute(&pool).await;
 
-        pool.set_connect_options(endpoint.connect_options());
+        pool.set_connect_options(PgConnectOptions::from(&endpoint));
         probe().execute(&pool).await?;
 
         assert!(stale.is_err());
