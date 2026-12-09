@@ -3099,6 +3099,26 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             verbose_logger.warning(f"Error checking batch polling configuration: {e}. Assuming disabled.")
             return False
 
+    async def _unfinished_batches_just_created(self, take: int) -> "Sequence[PrismaManagedObjectRow]":
+        """A batch created a moment ago may not have reached a lagging read replica, and it must still block a delete"""
+        database: Final = _managed_database(self.prisma_client)
+        writer: Final = _writer_database(database)
+        where: Final = {
+            "file_purpose": "batch",
+            "batch_processed": False,
+            "status": {"not_in": ["failed", "expired", "cancelled", "stale_expired"]},
+        }
+        order: Final = {"created_at": "desc"}
+        writer_is_down: Final = isinstance(database, _DegradableRoutedDatabase) and database.writer_unavailable
+        if writer is not database and not writer_is_down:
+            try:
+                return await writer.litellm_managedobjecttable.find_many(where=where, take=take, order=order)
+            except Exception as e:
+                verbose_logger.warning(
+                    f"Batch reference lookup on the primary failed, using the replica's answer: {type(e).__name__}"
+                )
+        return await database.litellm_managedobjecttable.find_many(where=where, take=take, order=order)
+
     async def _get_batches_referencing_file(self, file_id: str) -> List[Dict[str, object]]:
         """
         Find batches that reference this file and still need cost tracking.
@@ -3127,17 +3147,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         MAX_MATCHES_TO_RETURN = 10
 
-        # A batch created a moment ago may not have reached a lagging read replica, and it must still block the delete.
-        batch_table: Final = _writer_database(_managed_database(self.prisma_client)).litellm_managedobjecttable
-        batches = await batch_table.find_many(
-            where={
-                "file_purpose": "batch",
-                "batch_processed": False,
-                "status": {"not_in": ["failed", "expired", "cancelled", "stale_expired"]},
-            },
-            take=MAX_MATCHES_TO_RETURN,
-            order={"created_at": "desc"},
-        )
+        batches = await self._unfinished_batches_just_created(MAX_MATCHES_TO_RETURN)
 
         input_file_cutoff: Final = self._clock() - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
         referencing_batches: Final[list[dict[str, object]]] = []

@@ -2867,7 +2867,7 @@ async def test_deleting_a_just_uploaded_file_removes_the_row_the_read_replica_ha
     assert (deleted, writer.rows) == (row.file_object, {})
 
 
-class _BatchesOnThePrimaryOnly:
+class _BatchRows:
     def __init__(self, *batches: object) -> None:
         self._batches: Final = list(batches)
 
@@ -2888,8 +2888,8 @@ async def test_deleting_the_input_of_a_just_created_batch_is_blocked_before_the_
         created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
         file_object=json.dumps({"input_file_id": row.unified_file_id}),
     )
-    prisma_client.db.litellm_managedobjecttable.find_many = _BatchesOnThePrimaryOnly().find_many
-    prisma_client.db.writer.litellm_managedobjecttable.find_many = _BatchesOnThePrimaryOnly(just_created_batch).find_many
+    prisma_client.db.litellm_managedobjecttable.find_many = _BatchRows().find_many
+    prisma_client.db.writer.litellm_managedobjecttable.find_many = _BatchRows(just_created_batch).find_many
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.scheduler", SimpleNamespace(get_job=lambda job_id: job_id), raising=False
     )
@@ -2901,6 +2901,39 @@ async def test_deleting_the_input_of_a_just_created_batch_is_blocked_before_the_
         await proxy_managed_files.afile_delete(row.unified_file_id, None, Router(model_list=[]))
 
     assert (blocked.value.status_code, writer.rows) == (400, {row.unified_file_id: row})
+
+
+class _UnreachablePrimaryBatches:
+    async def find_many(self, **_query: object) -> list[object]:
+        raise ConnectionError("primary is down")
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_input_of_a_running_batch_stays_blocked_by_the_read_replica_when_the_primary_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    row: Final = _just_uploaded_batch_input_row()
+    replica: Final = _InMemoryManagedFileTable(row)
+    prisma_client: Final = _ReplicaRoutedPrismaClient(replica, _InMemoryManagedFileTable(row))
+    running_batch: Final = SimpleNamespace(
+        unified_object_id="batch-running",
+        status="in_progress",
+        created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+        file_object=json.dumps({"input_file_id": row.unified_file_id}),
+    )
+    prisma_client.db.litellm_managedobjecttable.find_many = _BatchRows(running_batch).find_many
+    prisma_client.db.writer.litellm_managedobjecttable.find_many = _UnreachablePrimaryBatches().find_many
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.scheduler", SimpleNamespace(get_job=lambda job_id: job_id), raising=False
+    )
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(), prisma_client=prisma_client, clock=lambda: datetime(2026, 10, 1, tzinfo=timezone.utc)
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await proxy_managed_files.afile_delete(row.unified_file_id, None, Router(model_list=[]))
+
+    assert (blocked.value.status_code, replica.rows) == (400, {row.unified_file_id: row})
 
 
 @pytest.mark.asyncio
