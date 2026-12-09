@@ -571,9 +571,8 @@ class EncryptedContentAffinityCheck(CustomLogger):
             if previous_response_origin is not None and previous_response_binds_origin and target_order is None
             else None
         )
-        if (
-            continuation is not None
-            and (exact_continuation := await self._tag_routable(model, (continuation,), typed_request_kwargs))
+        if continuation is not None and (
+            exact_continuation := await self._tag_routable(model, (continuation,), typed_request_kwargs)
         ):
             request_kwargs["_encrypted_content_affinity_pinned"] = True
             if not typed_request_kwargs.get("_encrypted_reasoning_selection_only"):
@@ -596,15 +595,22 @@ class EncryptedContentAffinityCheck(CustomLogger):
             if previous_response_binds_origin
             else frozenset(as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids")))
         )
+        eligible: Final = (
+            self._priority_candidates(model, candidates, target_order) if isinstance(target_order, int) else candidates
+        )
         not_excluded_candidates: Final = [
-            candidate for candidate in candidates if self._deployment_model_id(candidate) not in excluded_ids
+            candidate for candidate in eligible if self._deployment_model_id(candidate) not in excluded_ids
         ]
         untried_candidates: Final = [
             candidate
             for candidate in not_excluded_candidates
             if self._deployment_model_id(candidate) not in retry_skipped_ids
         ] or not_excluded_candidates
-        ordered_candidates: Final = self._priority_candidates(model, untried_candidates, target_order)
+        ordered_candidates: Final = (
+            untried_candidates
+            if isinstance(target_order, int)
+            else self._priority_candidates(model, untried_candidates, None)
+        )
         for model_id in origins:
             deployment = self._find_deployment_by_model_id(ordered_candidates, model_id)
             if deployment is not None and (

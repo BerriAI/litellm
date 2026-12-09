@@ -2718,6 +2718,30 @@ async def test_stored_response_stays_on_its_origin_with_newer_foreign_reasoning(
         router.discard()
 
 
+@pytest.mark.asyncio
+async def test_ordered_retry_reconsiders_skipped_deployment_when_only_other_orders_are_untried():
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
+
+    deployments = [
+        {
+            **_region_deployment(region),
+            "litellm_params": {"order": order},
+        }
+        for region, order in (("region-a", 1), ("region-b", 2))
+    ]
+    request_input = _reasoning_input_minted_by("region-b")
+    original_reasoning = dict(request_input[0])
+    candidates = await EncryptedContentAffinityCheck().async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=deployments,
+        messages=None,
+        request_kwargs={"input": request_input, "_target_order": 2, "_retry_skipped_deployment_ids": ("region-b",)},
+    )
+
+    assert candidates == [deployments[1]]
+    assert request_input[0] == original_reasoning
+
+
 _ORIGIN_FAILED_THIS_REQUEST: Final = pytest.mark.parametrize(
     "failed_in_request",
     [{"_excluded_deployment_ids": ["region-a"]}, {"_retry_skipped_deployment_ids": ("region-a",)}],
