@@ -40,8 +40,6 @@ class ChatStoreConformance:
 
         clock[0] += timedelta(hours=2)
         turn: Final = StoredTurn(status="complete", assistant=Message(id="answer", role="assistant", parts=()))
-        with pytest.raises(TurnConflict, match="no longer active"):
-            await store.commit_turn("owner", chat.id, reservation=abandoned, turn=turn)
         replacement: Final = await store.begin_turn("owner", chat.id, request=request)
         assert replacement.id != abandoned.id
         with pytest.raises(TurnConflict, match="no longer active"):
@@ -50,6 +48,26 @@ class ChatStoreConformance:
         assert [message.id for message in committed.messages] == ["prompt", "answer"]
         await store.delete_chat("owner", delete_chat.id)
         assert await store.load("owner", delete_chat.id) is None
+
+    async def test_expired_turn_can_commit_if_reservation_is_still_active(
+        self, store: ChatStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.chat import stores
+
+        clock: Final = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+        monkeypatch.setattr(stores, "_now", lambda: clock[0])
+        chat: Final = await store.create_chat("owner", ChatDraft(default_model="default"))
+        request: Final = TurnRequest(message_id="prompt", text="Hello")
+        reservation: Final = await store.begin_turn("owner", chat.id, request=request)
+        turn: Final = StoredTurn(status="complete", assistant=Message(id="answer", role="assistant", parts=()))
+
+        clock[0] += timedelta(hours=2)
+        await store.commit_turn("owner", chat.id, reservation=reservation, turn=turn)
+        restored: Final = await store.load("owner", chat.id)
+        assert restored is not None
+        assert [message.id for message in restored.messages] == ["prompt", "answer"]
+        with pytest.raises(TurnConflict, match="no longer active"):
+            await store.commit_turn("owner", chat.id, reservation=reservation, turn=turn)
 
     async def test_load_and_save_without_reservation(self, store: ChatStore) -> None:
         chat: Final = await store.create_chat("owner", ChatDraft(default_model="default"))

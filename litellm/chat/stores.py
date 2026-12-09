@@ -241,7 +241,7 @@ class _Store:
     ) -> ChatRecord:
         def commit(state: _State | None) -> _State:
             current: Final = _require(state)
-            if current.active != reservation or not _has_active_turn(current):
+            if current.active != reservation:
                 raise TurnConflict("Turn reservation is no longer active")
             return _append_turn(current.chat, _user_message(reservation, turn), turn)
 
