@@ -218,7 +218,7 @@ class LensLogger(OpenTelemetry):
 
     def _transform_messages_to_otel_semantic_conventions(
         self, messages: Iterable[object] | str
-    ) -> list[dict[str, object]]:
+    ) -> list[dict[str, object]]:  # mutable-ok: OTel adds finish_reason to the returned message dicts.
         source: Final = (
             chain.from_iterable(map(_gateway_messages, messages))
             if self.sends_as_gateway and not isinstance(messages, str)
@@ -226,7 +226,9 @@ class LensLogger(OpenTelemetry):
         )
         return super()._transform_messages_to_otel_semantic_conventions(source)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Legacy OTel returns untyped message mappings.
 
-    def _transform_responses_api_output_to_otel(self, output: Iterable[object]) -> list[dict[str, object]]:
+    def _transform_responses_api_output_to_otel(
+        self, output: Iterable[object]
+    ) -> list[dict[str, object]]:  # mutable-ok: the OTel base method declares a list of dicts.
         def as_function_call(item: object) -> object:
             if message_field(item, "type") != "custom_tool_call":
                 return item
