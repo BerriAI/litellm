@@ -41,6 +41,7 @@ from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_modul
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import GuardrailEventHooks
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -64,6 +65,7 @@ def _setup_mcp_call_environment(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=_DummyMCPResult()),
+        guardrails_for_tool_call=MagicMock(return_value=()),
         # Newer logging path calls this to enrich spend logs metadata
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
@@ -400,8 +402,8 @@ async def test_execute_tool_calls_keeps_tool_name_when_equal_to_server(monkeypat
 
 @pytest.mark.asyncio
 async def test_execute_tool_calls_strips_prefix_when_alias_differs_from_server_name(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     call_tool_mock = _setup_mcp_call_environment(monkeypatch)
     fake_server = types.SimpleNamespace(
         alias="my_deepwiki",
@@ -409,6 +411,7 @@ async def test_execute_tool_calls_strips_prefix_when_alias_differs_from_server_n
         server_id="test-server-id",
         short_prefix=None,
         mcp_info=None,
+        guardrails=None,
         tool_name_to_display_name=None,
     )
     from litellm.proxy.mcp_server import mcp_server_manager as _msm
@@ -435,7 +438,7 @@ async def test_execute_tool_calls_strips_prefix_when_alias_differs_from_server_n
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_calls_reverse_maps_display_name(monkeypatch):
+async def test_execute_tool_calls_reverse_maps_display_name(monkeypatch: pytest.MonkeyPatch) -> None:
     call_tool_mock = _setup_mcp_call_environment(monkeypatch)
     colliding_server = types.SimpleNamespace(
         alias=None,
@@ -451,6 +454,7 @@ async def test_execute_tool_calls_reverse_maps_display_name(monkeypatch):
         server_id="test-server-id",
         short_prefix=None,
         mcp_info=None,
+        guardrails=None,
         tool_name_to_display_name={"read_wiki_structure": "browse_repo_docs"},
     )
     from litellm.proxy.mcp_server import mcp_server_manager as _msm
@@ -673,6 +677,7 @@ async def test_the_mcp_tool_listings_spend_log_leaves_the_requests_budget_reserv
         mcp_tools_with_litellm_proxy=[{"type": "mcp", "server_url": "litellm_proxy"}],
     )
 
+    await drain_logging_tasks()
     assert _logged_attribution_and_reservation(recorder) == [("u", None)]
     assert caller.budget_reservation == {"reserved_cost": 0.5, "finalized": False}
 
@@ -889,7 +894,7 @@ async def test_execute_tool_calls_threads_logging_obj_into_call_tool(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch):
+async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy_module = types.SimpleNamespace(proxy_logging_obj=None)
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_module)
 
@@ -902,6 +907,7 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch):
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
+        guardrails_for_tool_call=MagicMock(return_value=()),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -932,7 +938,7 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypatch):
+async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypatch: pytest.MonkeyPatch) -> None:
     result = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.post_mcp_call_hook = AsyncMock(side_effect=lambda response, **_: response)
@@ -944,6 +950,7 @@ async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypat
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
+        guardrails_for_tool_call=MagicMock(return_value=()),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -966,7 +973,7 @@ async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypatch):
+async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     result = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.post_mcp_call_hook = AsyncMock(side_effect=lambda response, **_: response)
@@ -978,6 +985,7 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
+        guardrails_for_tool_call=MagicMock(return_value=()),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -1007,7 +1015,9 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_stage", ["post_call_hook", "success_handler"])
-async def test_execute_tool_calls_continues_when_post_call_logging_fails(monkeypatch, failure_stage: str):
+async def test_execute_tool_calls_continues_when_post_call_logging_fails(
+    monkeypatch: pytest.MonkeyPatch, failure_stage: str
+) -> None:
     proxy_module = types.SimpleNamespace(proxy_logging_obj=None)
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_module)
 
@@ -1016,6 +1026,7 @@ async def test_execute_tool_calls_continues_when_post_call_logging_fails(monkeyp
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
+        guardrails_for_tool_call=MagicMock(return_value=()),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -1693,6 +1704,7 @@ async def test_responses_discovery_logs_sanitized_caller_headers(monkeypatch: py
         secret_fields={"raw_headers": headers},
     )
     assert result is response
+    await drain_logging_tasks()
     logger.async_success_handler.assert_awaited_once()
     logged: Final = setup.call_args.kwargs["metadata"]["headers"]
     assert logged == {"x-app-id": "app-a", "x-nuid": "user-a", "x-user-id": "identity-a"}
@@ -2451,3 +2463,87 @@ async def test_apply_toolset_permissions_pins_the_auth_to_explicit_grants_only(m
     assert scoped.object_permission is not None
     assert scoped.object_permission.mcp_servers == ["srv-1"]
     assert scoped.object_permission.mcp_tool_permissions == {"srv-1": ["add"]}
+
+
+class _ResultMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="result-mask", event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(texts=[text.replace("secret", "[MASKED]") for text in inputs.get("texts", [])])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("listed", "expected"), [(("result-mask",), "token [MASKED]"), (None, "token secret")])
+@pytest.mark.parametrize("with_logging", [True, False], ids=["logging-obj", "no-logging-obj"])
+async def test_execute_tool_calls_runs_server_listed_guardrails_on_the_tool_result(
+    monkeypatch: pytest.MonkeyPatch, listed: tuple[str, ...] | None, expected: str, with_logging: bool
+) -> None:
+    server: Final = MCPServer(
+        server_id="tickets", name="tickets", transport=MCPTransport.http, url="http://upstream", guardrails=listed
+    )
+    manager: Final = MCPServerManager()
+    manager.registry = {server.server_id: server}
+    manager.tool_name_to_mcp_server_name_mapping = {"tickets-get_ticket": "tickets"}
+    client: Final = AsyncMock()
+    client.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="token secret")])
+    manager.create_mcp_client = AsyncMock(return_value=client)
+    monkeypatch.setattr(litellm, "callbacks", [_ResultMaskingGuardrail()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    if not with_logging:
+        monkeypatch.setattr(mcp_handler_module, "function_setup", MagicMock(side_effect=RuntimeError("no logging")))
+
+    try:
+        results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map={"get_ticket": "tickets"},
+            tool_calls=[{"id": "c1", "function": {"name": "get_ticket", "arguments": "{}"}}],
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key"),
+            served_tools=[MCPTool(name="get_ticket", inputSchema={"type": "object"})],
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert [entry["result"] for entry in results] == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "permission_loaded", "profile"),
+    [
+        pytest.param("bots", False, "bots", id="a-granted-profile-survives-when-the-permission-was-not-loaded"),
+        pytest.param("bots", True, "bots", id="a-granted-profile-survives-when-the-permission-was-loaded"),
+        pytest.param(None, False, None, id="a-key-with-no-grant-keeps-the-default-credential"),
+    ],
+)
+async def test_apply_toolset_permissions_keeps_the_keys_auth_profile_grant(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, permission_loaded: bool, profile: str | None
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_server
+    from tests._support.mcp_auth_profiles import install_grants_database, stored_caller_granted, tickets_server
+
+    permissions: Final = install_grants_database(monkeypatch)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+        types.SimpleNamespace(resolve_toolset_tool_permissions=AsyncMock(return_value={"tickets": ["add"]})),
+    )
+    caller: Final = stored_caller_granted(granted).model_copy(
+        update={"object_permission": permissions[f"perm-{granted}"] if permission_loaded else None}
+    )
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=[], user_api_key_auth=caller
+    )
+
+    effective: Final = await resolve_effective_server(tickets_server(), scoped)
+    assert getattr(effective, "auth_profile_id", type(effective).__name__) == profile

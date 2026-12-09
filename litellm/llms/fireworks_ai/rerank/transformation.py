@@ -75,6 +75,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             "documents",
             "top_n",
             "return_documents",
+            "instruction",
         ]
 
     def map_cohere_rerank_params(
@@ -105,6 +106,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
 
         if return_documents is not None:
             params["return_documents"] = return_documents
+
+        if instruction is not None and instruction.strip():
+            params["task"] = instruction
 
         # Fireworks AI doesn't support these params
         if rank_fields is not None:
@@ -162,18 +166,11 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if "documents" not in optional_rerank_params:
             raise ValueError("documents is required for Fireworks AI rerank")
 
-        # Handle model name - Fireworks AI expects model name like "fireworks/qwen3-reranker-8b"
-        # Remove fireworks_ai/ prefix if present
-        if model.startswith("fireworks_ai/"):
-            model = model.replace("fireworks_ai/", "")
-
-        # If model doesn't start with "fireworks/", add it
-        # But don't add if it already has the prefix
-        if not model.startswith("fireworks/"):
-            model = f"fireworks/{model}"
+        model_name: Final = model.replace("fireworks_ai/", "") if model.startswith("fireworks_ai/") else model
+        is_resource_path: Final = model_name.startswith(("fireworks/", "accounts/"))
 
         request_data: Final[dict[str, object]] = {
-            "model": model,
+            "model": model_name if is_resource_path else f"fireworks/{model_name}",
             "query": optional_rerank_params["query"],
             "documents": optional_rerank_params["documents"],
         }
@@ -183,6 +180,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
 
         if "return_documents" in optional_rerank_params and optional_rerank_params["return_documents"] is not None:
             request_data["return_documents"] = optional_rerank_params["return_documents"]
+
+        if optional_rerank_params.get("task") is not None:
+            request_data["task"] = optional_rerank_params["task"]
 
         return request_data
 

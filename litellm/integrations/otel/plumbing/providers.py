@@ -43,9 +43,11 @@ from opentelemetry.util.types import Attributes, AttributeValue
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.integrations._types.open_inference import SpanAttributes as OpenInferenceSpanAttributes
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
+    LANGFUSE_OBSERVATION_TYPE,
     LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
     LANGFUSE_TRACE_NAME,
     LangfuseMapper,
@@ -74,6 +76,7 @@ from litellm.integrations.otel.model.semconv import (
 )
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
+    claimed_server_span,
     ending_span_masked_observations,
     request_destinations,
     request_metadata,
@@ -486,7 +489,7 @@ def without_message_content(span: ReadableSpan) -> ReadableSpan:
     if not any(_is_message_content(key) for key in attributes):
         return span
     kept: Final = MappingProxyType({key: value for key, value in attributes.items() if not _is_message_content(key)})
-    return _SpanView(span, span.resource, kept, span.events, span.status, parent=span.parent)
+    return _CountedSpanView(span, kept)
 
 
 class _CountedSpanView(_SpanView):
@@ -533,8 +536,8 @@ class _CountedSpanView(_SpanView):
 
 
 def in_named_trace(span: ReadableSpan) -> ReadableSpan:
-    """``span`` as a Langfuse exporter receives it: a span whose caller named its trace goes out in that trace, with
-    no mark naming it, and linked to the same span in the trace every other exporter gets."""
+    """``span`` in the trace its caller named, with no mark naming it, and linked to the same span in the trace every
+    other exporter gets."""
     named: Final = named_trace_id_of(span)
     context: Final = span.context
     if named is None or context is None:
@@ -604,8 +607,49 @@ def with_masked_observations(span: ReadableSpan, observations: frozenset[str]) -
     return _CountedSpanView(span, MappingProxyType({**attributes, **dict.fromkeys(shed, REDACTED_BY_LITELLM)}))
 
 
-def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
+_LANGFUSE_TYPED_BY: Final = frozenset(
+    (LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME, OpenInferenceSpanAttributes.OPENINFERENCE_SPAN_KIND)
+)
+
+
+def _litellm_wrote(ended: ReadableSpan) -> bool:
+    scope: Final = ended.instrumentation_scope
+    claimed: Final = claimed_server_span()
+    return (scope is not None and scope.name == LITELLM_TRACER_NAME) or (
+        claimed is not None and ended.context == claimed.get_span_context()
+    )
+
+
+def _langfuse_observation_type(ended: ReadableSpan) -> str | None:
+    """``guardrail`` or ``span`` for a span LiteLLM wrote that nothing else types, since Langfuse calls any span
+    carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans,
+    an application's own FastAPI request spans included, and a span whose count limit dropped attributes that may have
+    typed it, keep whatever type Langfuse gives them."""
+    if ended.dropped_attributes or not _litellm_wrote(ended):
+        return None
+    attributes: Final = ended.attributes or _NO_ATTRIBUTES
+    if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
+        return None
+    return "guardrail" if LiteLLM.GUARDRAIL_NAME in attributes else "span"
+
+
+def _typed_for_langfuse(ended: ReadableSpan, exported: ReadableSpan) -> ReadableSpan:
+    """``exported`` carrying the Langfuse type of ``ended``, added last so it never takes the room of an attribute the
+    destination asked for."""
+    observation_type: Final = _langfuse_observation_type(ended)
+    if observation_type is None:
+        return exported
+    attributes: Final = exported.attributes or _NO_ATTRIBUTES
+    return _CountedSpanView(exported, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: observation_type}))
+
+
+def _in_exported_trace(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
     return in_named_trace(without_masked_content(span)) if langfuse else without_named_trace_marks(span)
+
+
+def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
+    exported: Final = _in_exported_trace(span, langfuse)
+    return _typed_for_langfuse(span, exported) if langfuse else exported
 
 
 class _NamedTraceFilter(SpanProcessor):
@@ -1080,16 +1124,20 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         if processor is None:
             return
         try:
-            exported: Final = _scoped(
-                _for_destination(
-                    as_exported_to(span, destination.callback_name == ExporterOwner.LANGFUSE_OTEL),
-                    destination,
-                    self._default_capture_for(destination),
-                    self._langfuse_mapped,
+            langfuse: Final = destination.callback_name == ExporterOwner.LANGFUSE_OTEL
+            exported: Final = with_pending_metadata(
+                span,
+                _scoped(
+                    _for_destination(
+                        _in_exported_trace(span, langfuse),
+                        destination,
+                        self._default_capture_for(destination),
+                        self._langfuse_mapped,
+                    ),
+                    destination.span_scope,
                 ),
-                destination.span_scope,
             )
-            processor.on_end(with_pending_metadata(span, exported))
+            processor.on_end(_typed_for_langfuse(span, exported) if langfuse else exported)
         except Exception as exc:  # noqa: BLE001  # one destination's failure must not cost the others their span
             verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
         finally:

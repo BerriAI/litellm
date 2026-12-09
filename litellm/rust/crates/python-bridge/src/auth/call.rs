@@ -2,8 +2,8 @@ use http::Method;
 use jiff::Timestamp;
 use litellm_config::RouteList;
 use litellm_gateway_auth_core::{
-    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JwtDenial, KeyHash, Model,
-    Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
+    self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JsonFetch, JwtDenial,
+    KeyHash, Model, Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
     authn::{
         jwt::{self, Expected, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey},
         key::{KeyRecord, Keyed},
@@ -1395,19 +1395,26 @@ impl AuthCall {
     /// `JWTAuthManager.authorize_jwt`: `provisioning` applies the configured user and team upserts
     /// the way `auth_builder` does; the MCP token flows pass none.
     #[staticmethod]
-    #[pyo3(signature = (request, settings, *, provisioning))]
+    #[pyo3(signature = (request, settings, *, provisioning, audience = None))]
     fn authorize_jwt(
         request: RequestFacts,
         settings: &AuthSettings,
         provisioning: bool,
+        audience: Option<Vec<String>>,
     ) -> AuthCall {
         let settings = settings.0.clone();
         let provisioning = provisioning.then(|| Provisioning::from(&settings.jwt));
         call(move |host| async move {
             to_outcome(
-                core::authorize_jwt(&host, &request.request(), &settings, provisioning)
-                    .await
-                    .map(Box::new),
+                core::authorize_jwt(
+                    &host,
+                    &request.request(),
+                    &settings,
+                    provisioning,
+                    audience.as_deref(),
+                )
+                .await
+                .map(Box::new),
                 Ended::Authorized,
             )
         })
@@ -1436,11 +1443,18 @@ impl AuthCall {
     }
 
     #[staticmethod]
-    fn verify_jwt(token: String, now: f64, settings: &AuthSettings) -> AuthCall {
+    #[pyo3(signature = (token, now, settings, *, audience = None))]
+    fn verify_jwt(
+        token: String,
+        now: f64,
+        settings: &AuthSettings,
+        audience: Option<Vec<String>>,
+    ) -> AuthCall {
         let (jwt, token) = (settings.0.jwt.clone(), Token::new(token));
         call(move |host| async move {
             to_outcome(
-                jwt::verify(&host, &token, &jwt, timestamp(now)).await,
+                jwt::verify_with_audience(&host, &token, &jwt, timestamp(now), audience.as_deref())
+                    .await,
                 Ended::Verified,
             )
         })
@@ -1655,11 +1669,25 @@ impl AuthCall {
             .transpose()?;
         self.stepper
             .respond("a JSON document", |host_call| match host_call {
-                AuthHostCall::FetchJson { reply, .. }
-                | AuthHostCall::FetchUserinfo { reply, .. }
+                AuthHostCall::FetchJson { reply, .. } => {
+                    reply.send(value.map_or(JsonFetch::TransportFailed, JsonFetch::Document));
+                    Ok(())
+                }
+                AuthHostCall::FetchUserinfo { reply, .. }
                 | AuthHostCall::CachedDocument { reply, .. }
                 | AuthHostCall::CachedKeyMapping { reply, .. } => {
                     reply.send(value);
+                    Ok(())
+                }
+                other => Err(other),
+            })
+    }
+
+    fn fetch_unavailable(&self, status: u16) -> PyResult<()> {
+        self.stepper
+            .respond("an unavailable fetch", |host_call| match host_call {
+                AuthHostCall::FetchJson { reply, .. } => {
+                    reply.send(JsonFetch::Unavailable(status));
                     Ok(())
                 }
                 other => Err(other),

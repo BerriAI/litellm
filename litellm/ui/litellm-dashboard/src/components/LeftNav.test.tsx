@@ -318,6 +318,24 @@ describe("Sidebar (leftnav)", () => {
     expect(dark).toHaveAttribute("src", "https://cdn.example.com/logo.png");
   });
 
+  it.each([
+    { collapsed: true, lightFile: "litellm_monogram.svg", darkFile: "litellm_monogram_dark.svg" },
+    { collapsed: false, lightFile: "litellm_logo.png", darkFile: "litellm_logo_dark.png" },
+  ])(
+    "keeps the brand visible when the gateway image is unavailable (collapsed=$collapsed)",
+    ({ collapsed, lightFile, darkFile }) => {
+      renderWithProviders(<Sidebar {...defaultProps} collapsed={collapsed} />);
+      const { light, dark } = collapsedLogos();
+      fireEvent.error(light);
+      fireEvent.error(dark);
+      expect(light).toHaveAttribute("src", expect.stringContaining("/assets/logos/" + lightFile));
+      expect(dark).toHaveAttribute("src", expect.stringContaining("/assets/logos/" + darkFile));
+      fireEvent.error(light);
+      fireEvent.error(dark);
+      expect(screen.getByRole("link", { name: /litellm home/i })).toHaveTextContent(collapsed ? "L" : "LiteLLM");
+    },
+  );
+
   it("renders all top-level (non-nested) tabs for admin", () => {
     renderWithProviders(<Sidebar {...defaultProps} />);
 
@@ -379,6 +397,11 @@ describe("Sidebar (leftnav)", () => {
     // page_utils duplicate-key guard cannot see it. Walk menuGroups directly, otherwise a
     // stray duplicate placement ships silently.
     expect(placementsOf("router-settings")).toEqual(["SETTINGS > settings"]);
+  });
+
+  it("keeps Lens Settings under Settings and leaves the Lens entry to open Lens itself", () => {
+    expect(placementsOf("lens-settings")).toEqual(["SETTINGS > settings"]);
+    expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
   });
 
   it("has no duplicate keys among all menu items and their children", () => {
@@ -919,6 +942,11 @@ describe("getBreadcrumb", () => {
 
   it("resolves router-settings under the Settings section", () => {
     expect(getBreadcrumb("/ui/router-settings")).toEqual({ section: "Settings", title: "Router Settings" });
+  });
+
+  it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
+    expect(getBreadcrumb("/ui/lens-settings")).toEqual({ section: "Settings", title: "Lens Settings" });
+    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

@@ -21,6 +21,7 @@ from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.integrations.custom_logger import CustomLogger
@@ -546,22 +547,12 @@ def tracks_failure_spend(
     )
 
 
-def _trusted_actor_chain_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
-    from litellm.types.proxy.agent_identity import ManagedAgentContext
-
-    managed: Final[object] = getattr(user_api_key_dict, "managed_agent_context", None)
-    return (
-        {"agent_actor_chain": ",".join(managed.actor_chain)}
-        if isinstance(managed, ManagedAgentContext) and managed.actor_chain
-        else {}
-    )
-
-
 def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> None:
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    fields.pop("agent_actor_chain", None)
+    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+        fields.pop(key, None)
     fields.update(updates)
 
 
@@ -575,7 +566,7 @@ def _failure_metadata(
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
-        **_trusted_actor_chain_fields(user_api_key_dict),
+        **LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict),
         "status": "failure",
         "error_information": {
             key: value
@@ -590,7 +581,11 @@ def _failure_spend_request(
 ) -> Mapping[str, object]:
     litellm_metadata: Final = _str_keyed_fields(request_data.get("litellm_metadata"))
     stamped: Final = {
-        **{k: v for k, v in _str_keyed_fields(request_data.get("metadata")).items() if k != "agent_actor_chain"},
+        **{
+            k: v
+            for k, v in _str_keyed_fields(request_data.get("metadata")).items()
+            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+        },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),
         **metadata,
@@ -764,7 +759,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
-        _metadata.update(_trusted_actor_chain_fields(user_api_key_dict))
+        _metadata.update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))
         _metadata["status"] = "failure"
         _error_information = StandardLoggingPayloadSetup.get_error_information(
             original_exception=original_exception,

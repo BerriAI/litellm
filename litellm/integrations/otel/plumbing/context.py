@@ -103,6 +103,19 @@ def request_root_http_route() -> str | None:
     return route if isinstance(route, str) and route else None
 
 
+_litellm_server_span: Final["ContextVar[Span | None]"] = ContextVar(
+    "litellm_otel_traceresponse_server_span", default=None
+)
+
+
+def claim_server_span(span: Span) -> None:
+    _litellm_server_span.set(span)
+
+
+def claimed_server_span() -> "Span | None":
+    return _litellm_server_span.get()
+
+
 # The W3C trace-context carrier (``traceparent``/``tracestate``/``baggage``) the
 # MCP client propagated in the current request's ``params._meta``. The MCP gateway
 # sets it per message so the MCP span can record the client's span as a span
