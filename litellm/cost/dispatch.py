@@ -348,13 +348,12 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
 
     A caller that passes no provider gets no prefix joined on. The provider is then inferred from the model.
     """
-    model_cost: Final = litellm.model_cost
     # A test double such as MagicMock answers every `startswith` with a truthy value, so only strings are deduped.
     model_is_str: Final = isinstance(model, str)
 
     if custom_llm_provider is None:
         _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
-        return _resolved_cost_map_key(model, model, inferred_provider)
+        return _resolved_cost_map_key(None, model, model, inferred_provider)
 
     prefix: Final = f"{custom_llm_provider}/"
     deduped: Final = _without_repeated_provider_prefix(model, prefix) if model_is_str else model
@@ -365,15 +364,12 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
         if region_name is not None
         else None
     )
-    return _resolved_cost_map_key(
-        with_region if with_region is not None and with_region in model_cost else with_provider,
-        deduped,
-        custom_llm_provider,
-    )
+    return _resolved_cost_map_key(with_region, with_provider, deduped, custom_llm_provider)
 
 
-def _resolved_cost_map_key(with_provider: str, deduped: str, provider: str) -> _CostMapKey:
+def _resolved_cost_map_key(with_region: str | None, without_region: str, deduped: str, provider: str) -> _CostMapKey:
     model_cost: Final = litellm.model_cost
+    with_provider: Final = with_region if with_region is not None and with_region in model_cost else without_region
     parts: Final = deduped.split("/", 1)
     provider_relative: Final = with_provider == f"{provider}/{deduped}" and with_provider in model_cost
     model_without_prefix: Final = deduped if len(parts) == 1 or provider_relative else parts[1]
