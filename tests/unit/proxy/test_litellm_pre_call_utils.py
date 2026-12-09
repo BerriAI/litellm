@@ -5,10 +5,10 @@ import json
 import logging
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7884,6 +7884,7 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
 ) -> None:
     from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
     from litellm.llms.anthropic.messages.responses_adapters.handler import _build_responses_kwargs
+    from litellm.llms.anthropic.messages.utils import messages_key_hash_stamp
     from litellm.proxy._types import hash_token
 
     monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
@@ -7896,9 +7897,10 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
         "metadata": {"user_id": json.dumps({"user_id": "caller", "session_id": "caller-session"})},
         **({"prompt_cache_key": explicit_cache_key} if explicit_cache_key is not None else {}),
     }
+    request: Final = _make_request_mock("/v1/messages", {"Content-Type": "application/json"})
     updated: Final = await add_litellm_data_to_request(
         data=data,
-        request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
+        request=request,
         user_api_key_dict=auth,
         proxy_config=MagicMock(),
         general_settings={},
@@ -7909,15 +7911,43 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
         **{key: value for key, value in updated.items() if key not in {"model", "metadata"}},
         "custom_llm_provider": "openai",
     }
-    if bridge == "chat":
-        outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
-            model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
-        )
-    else:
-        outbound = _build_responses_kwargs(
-            model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
-        )
+    with messages_key_hash_stamp(request.state.litellm_messages_key_hash_stamp):
+        if bridge == "chat":
+            outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+                model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+            )
+        else:
+            outbound = _build_responses_kwargs(
+                model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+            )
     assert (outbound["user"], outbound.get("prompt_cache_key")) == (key_hash, explicit_cache_key or "caller-session")
+
+
+@pytest.mark.asyncio
+async def test_stamped_messages_keep_private_fields_out_of_proxy_request_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import hash_token
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("proxy-key")).model_copy(update={"via_virtual_key": True})
+    data: Final = await add_litellm_data_to_request(
+        data={
+            "model": "openai/gpt-5.5",
+            "metadata": {"user_id": json.dumps({"session_id": "caller-session"})},
+        },
+        request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        route_type="anthropic_messages",
+    )
+    refresh_proxy_server_request_body_snapshot(data, guardrails_applied=True)
+
+    private_fields: Final = {"_litellm_messages_prompt_cache_key_hint", "_litellm_messages_key_hash_stamp"}
+    assert private_fields.isdisjoint(data)
+    assert private_fields.isdisjoint(data["proxy_server_request"]["body"])
 
 
 @pytest.mark.asyncio
@@ -7933,6 +7963,7 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
 async def test_converse_claude_stamps_only_authenticated_messages(
     monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, expected_user: str
 ) -> None:
+    from litellm.llms.anthropic.messages.utils import messages_key_hash_stamp
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy._types import hash_token
 
@@ -7940,6 +7971,8 @@ async def test_converse_claude_stamps_only_authenticated_messages(
     key_hash: Final = hash_token("proxy-key")
     auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
     chat: Final = path == "/v1/chat/completions"
+    proxy_request: Final = _make_request_mock(path, {"Content-Type": "application/json"})
+    proxy_request.state.litellm_messages_key_hash_stamp = None
     data: Final = await add_litellm_data_to_request(
         data={
             "model": "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
@@ -7952,7 +7985,7 @@ async def test_converse_claude_stamps_only_authenticated_messages(
             "metadata": {"user_id": "messages-caller"},
             "extra_body": {"metadata": {"user_id": "extra-body-caller"}, "top_k": 3},
         },
-        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        request=proxy_request,
         user_api_key_dict=auth,
         proxy_config=MagicMock(),
         general_settings={},
@@ -7969,7 +8002,8 @@ async def test_converse_claude_stamps_only_authenticated_messages(
             },
         )
         request: Final = litellm.acompletion if chat else litellm.anthropic_messages
-        await request(**data, client=AsyncHTTPHandler(client=client))
+        with messages_key_hash_stamp(getattr(proxy_request.state, "litellm_messages_key_hash_stamp", None)):
+            await request(**data, client=AsyncHTTPHandler(client=client))
 
     body: Final = json.loads(converse.calls.last.request.content)
     assert body["additionalModelRequestFields"] == {
@@ -12684,8 +12718,8 @@ def test_request_served_model_ignores_a_malformed_alias_like_request_preparation
     from litellm.proxy.litellm_pre_call_utils import (
         _update_model_if_key_alias_exists,
         _update_model_if_team_alias_exists,
+        request_served_model,
     )
-    from litellm.proxy.litellm_pre_call_utils import request_served_model
 
     valid_token: Final = UserAPIKeyAuth(**token_fields)
     prepared: Final[dict[str, object]] = {"model": "requested"}  # mutable-ok: the rewrite functions edit the body

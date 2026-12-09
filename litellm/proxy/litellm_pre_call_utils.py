@@ -87,8 +87,6 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
 from litellm.llms.anthropic.messages.utils import (
-    MESSAGES_KEY_HASH_STAMP,
-    MESSAGES_PROMPT_CACHE_KEY_HINT,
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
 )
@@ -603,6 +601,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_excluded_deployment_ids",
     "_retry_skipped_deployment_ids",
     "proxy_server_request",
+    "_litellm_messages_prompt_cache_key_hint",
+    "_litellm_messages_key_hash_stamp",
     "standard_logging_object",
     "secret_fields",
     "github_copilot_user_session",
@@ -3723,10 +3723,10 @@ async def add_litellm_data_to_request(
         cache_key_hint: Final = (
             prompt_cache_key_from_user_id(provider_metadata.get("user_id")) if provider_metadata is not None else None
         )
-        if cache_key_hint is not None:
-            data[MESSAGES_PROMPT_CACHE_KEY_HINT] = cache_key_hint  # rebind-ok: data is an out-param
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
-        data[MESSAGES_KEY_HASH_STAMP] = MessagesKeyHashStamp(stampable_hash)  # rebind-ok: data is an out-param
+        request.state.litellm_messages_key_hash_stamp = MessagesKeyHashStamp(
+            stampable_hash, cache_key_hint
+        )  # rebind-ok: per-request proxy state
 
     end_time: Final = time.time()
     asyncio.create_task(

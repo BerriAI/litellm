@@ -58,12 +58,10 @@ from litellm.llms.anthropic.messages.safeguards import (
 )
 from litellm.llms.anthropic.messages.utils import (
     KNOWN_REASONING_EFFORTS,
-    MESSAGES_KEY_HASH_STAMP,
-    MESSAGES_PROMPT_CACHE_KEY_HINT,
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
-    MessagesKeyHashStamp,
     ProxySubCallLoggingKwargs,
+    current_messages_key_hash_stamp,
     drops_off_switch,
     is_reasoning_auto_summary_enabled,
     is_unconfirmed_none,
@@ -962,7 +960,6 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
-            | {MESSAGES_KEY_HASH_STAMP, MESSAGES_PROMPT_CACHE_KEY_HINT}
             | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
             | (
                 {"reasoning_effort"}
@@ -984,12 +981,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             if key not in excluded_keys and key not in completion_kwargs and value is not None:
                 completion_kwargs[key] = value
 
-        stamp: Final = provider_kwargs.get(MESSAGES_KEY_HASH_STAMP)
+        stamp: Final = current_messages_key_hash_stamp()
         is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(
             BEDROCK_CONVERSE_ROUTE_PREFIX
         )
         if (
-            isinstance(stamp, MessagesKeyHashStamp)
+            stamp is not None
             and is_bedrock_converse
             and get_bedrock_base_model(
                 bedrock_capability_model(
@@ -1014,12 +1011,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             del completion_kwargs["reasoning_effort"]
 
         explicit_prompt_cache_key: Final = extra_kwargs.get("prompt_cache_key")
-        cache_key_hint: Final = extra_kwargs.get(MESSAGES_PROMPT_CACHE_KEY_HINT)
+        cache_key_hint: Final = None if stamp is None else stamp.cache_key_hint
         if explicit_prompt_cache_key is not None:
             completion_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
         elif (
             "prompt_cache_key" not in completion_kwargs
-            and isinstance(cache_key_hint, str)
+            and cache_key_hint is not None
             and LiteLLMAnthropicMessagesAdapter.supports_prompt_cache_key(
                 cache_key_hint, model, target_provider, api_base if isinstance(api_base, str) else None
             )

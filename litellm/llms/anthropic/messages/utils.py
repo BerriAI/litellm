@@ -1,7 +1,9 @@
 import copy
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, starmap
@@ -213,13 +215,28 @@ class _ClaudeCodeUserId(LiteLLMBaseModel):
     session_id: str
 
 
-MESSAGES_PROMPT_CACHE_KEY_HINT: Final = "_litellm_messages_prompt_cache_key_hint"
-MESSAGES_KEY_HASH_STAMP: Final = "_litellm_messages_key_hash_stamp"
-
-
 @dataclass(frozen=True, slots=True)
 class MessagesKeyHashStamp:
     key_hash: str
+    cache_key_hint: str | None
+
+
+_messages_key_hash_stamp: Final[ContextVar[MessagesKeyHashStamp | None]] = ContextVar(
+    "messages_key_hash_stamp", default=None
+)
+
+
+@contextmanager
+def messages_key_hash_stamp(stamp: MessagesKeyHashStamp | None) -> Generator[None]:
+    token: Final = _messages_key_hash_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _messages_key_hash_stamp.reset(token)
+
+
+def current_messages_key_hash_stamp() -> MessagesKeyHashStamp | None:
+    return _messages_key_hash_stamp.get()
 
 
 def prompt_cache_key_from_user_id(user_id: object) -> str | None:
