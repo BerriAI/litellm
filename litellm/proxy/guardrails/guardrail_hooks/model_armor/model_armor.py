@@ -37,6 +37,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.openai_error_payload import StreamingGuardrailRefusal
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_assembles_every_tool_input,
     anthropic_sse_chunks_as_scanned,
@@ -1396,7 +1397,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
             if blocked:
-                raise HTTPException(
+                raise StreamingGuardrailRefusal(
                     status_code=400,
                     detail=self._build_block_error_detail(
                         "Streaming response blocked by Model Armor",

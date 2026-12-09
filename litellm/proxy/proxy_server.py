@@ -651,6 +651,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     ProxyHeadersHTTPException,
+    StreamingGuardrailRefusal,
     attribute_of,
     error_status_code,
     litellm_call_id_headers,
@@ -11159,13 +11160,21 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
-            error_frame: Final = error_state.format_failure(client_error)
+            error_frame: Final = (
+                error_state.format_error(sse_error_payload(client_error)[1])
+                if isinstance(e, StreamingGuardrailRefusal) and not error_state.terminal_emitted
+                else error_state.format_failure(client_error)
+            )
             if error_frame is not None:
                 yield error_frame
             if ends_with_openai_done:
                 yield _OPENAI_STREAM_DONE_FRAME
             return
-        if isinstance(e, HTTPException) and (not stream_started or not ends_with_openai_done):
+        if (
+            isinstance(e, HTTPException)
+            and not isinstance(e, StreamingGuardrailRefusal)
+            and (not stream_started or not ends_with_openai_done)
+        ):
             raise client_error
         error_returned: Final = json.dumps(
             {

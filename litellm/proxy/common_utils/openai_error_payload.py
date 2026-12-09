@@ -300,6 +300,10 @@ class ProxyHeadersHTTPException(HTTPException):
     pass
 
 
+class StreamingGuardrailRefusal(HTTPException):
+    pass
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     if not isinstance(exc, HTTPException) or not exc.headers:
         return {}

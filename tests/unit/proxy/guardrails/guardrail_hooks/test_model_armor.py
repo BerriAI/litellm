@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -4028,6 +4029,85 @@ _ANTHROPIC_SSE_CARD_ON_A_DATA_LINE_NO_SCAN_READS: Final = (
     b'event: content_block_delta\n data: {"type":"content_block_delta","index":0,'
     b'"delta":{"type":"text_delta","text":" and 5500-0000-0000-0004"}}\n\n'
 )
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses", [False, True], ids=["chat", "responses"])
+@pytest.mark.parametrize("sent_ping", [False, True], ids=["before-first-frame", "after-ping"])
+async def test_model_armor_refusal_reaches_openai_stream_clients(
+    monkeypatch: pytest.MonkeyPatch, responses: bool, sent_ping: bool
+) -> None:
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_request_processing import (
+        OPENAI_FIRST_CHUNK_FRAMING,
+        RESPONSES_FIRST_CHUNK_FRAMING,
+        create_response,
+    )
+    from litellm.proxy.proxy_server import select_data_generator
+
+    message: Final = "Streaming response blocked by Model Armor"
+    failures: Final[list[Exception]] = []
+
+    class FailureRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            original_exception: Exception,
+            request_data: dict[str, object],
+            traceback_str: str | None = None,
+        ) -> None:
+            failures.append(original_exception)
+
+    guardrail: Final = _surface_guardrail(event_hook=GuardrailEventHooks.post_call, default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, FailureRecorder()])
+    chunks: Final[Sequence[object]] = _responses_api_events() if responses else _chat_completion_chunks()
+
+    async def upstream() -> AsyncGenerator[object, None]:
+        for chunk in chunks:
+            yield chunk
+
+    async def stream() -> AsyncGenerator[str, None]:
+        if sent_ping:
+            yield ": ping\n\n"
+        route: Final = "/v1/responses" if responses else "/v1/chat/completions"
+        generator: Final = select_data_generator(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(request_route=route),
+            request_data={"model": "gpt-4o-mini", "metadata": {"guardrails": ["model-armor-test"]}},
+            responses_stream_errors=responses,
+        )
+        async with contextlib.aclosing(generator) as selected:
+            async for frame in selected:
+                yield frame
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)):
+        response: Final = await create_response(
+            stream(),
+            "text/event-stream",
+            {},
+            framing=RESPONSES_FIRST_CHUNK_FRAMING if responses else OPENAI_FIRST_CHUNK_FRAMING,
+        )
+        if sent_ping:
+            assert isinstance(response, StreamingResponse)
+            assert response.status_code == 200
+            frames: Final = tuple([frame async for frame in response.body_iterator])
+            assert frames[0] == ": ping\n\n"
+            if responses:
+                assert frames[1].startswith("event: error\n")
+                assert len(frames) == 2
+            else:
+                assert frames[2:] == ("data: [DONE]\n\n",)
+            refusal: Final = json.loads(next(line[6:] for line in frames[1].splitlines() if line.startswith("data: ")))
+            assert refusal["error"]["message"] == message
+        else:
+            assert isinstance(response, JSONResponse)
+            assert response.status_code == 400
+            assert json.loads(response.body)["error"]["message"] == message
+
+    assert len(failures) == 1
+    assert isinstance(failures[0], HTTPException)
+    assert failures[0].detail["error"] == message
 
 
 @pytest.mark.asyncio
