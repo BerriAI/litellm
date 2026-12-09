@@ -104,7 +104,7 @@ function BackendPicker({
             <DropdownMenuGroup>
               <DropdownMenuLabel>{t("conversationChat.models")}</DropdownMenuLabel>
               {models.map((item) => (
-                <DropdownMenuRadioItem value={item.id} key={item.id}>
+                    <DropdownMenuRadioItem value={item.id} key={item.id} closeOnClick>
                   <Cpu /> {item.name}
                 </DropdownMenuRadioItem>
               ))}
@@ -114,7 +114,7 @@ function BackendPicker({
             <DropdownMenuGroup>
               <DropdownMenuLabel>{t("conversationChat.agents")}</DropdownMenuLabel>
               {agents.map((item) => (
-                <DropdownMenuRadioItem value={item.id} key={item.id}>
+                    <DropdownMenuRadioItem value={item.id} key={item.id} closeOnClick>
                   <Bot /> {item.name}
                 </DropdownMenuRadioItem>
               ))}
