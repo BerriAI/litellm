@@ -211,6 +211,20 @@ async def test_a_blocked_update_gets_its_page_back_even_when_its_old_visibility_
 
 
 @pytest.mark.asyncio
+async def test_publishing_over_an_artifact_whose_stored_page_cannot_be_read_replaces_it(prisma):
+    broken = await _publish()
+
+    def unreadable_page():
+        raise OSError("the stored page is gone")
+
+    prisma.db.litellm_artifacttable.before_page_read = unreadable_page
+
+    repaired = await _publish(artifact_id=broken["artifact_id"], html="<p>v2</p>")
+
+    assert (repaired["url"], stored_pages(prisma)) == (broken["url"], ["<p>v2</p>"])
+
+
+@pytest.mark.asyncio
 async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_stored(prisma, monkeypatch):
     async def blocking_hook(data, user_api_key_dict, call_type, guardrails_only=False):
         raise HTTPException(status_code=400, detail=f"blocked {data['mcp_arguments']['title']}")

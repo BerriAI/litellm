@@ -9,12 +9,14 @@ from urllib.parse import quote
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
     Artifact,
     ArtifactSettings,
     ArtifactVisibility,
+    OpenedArtifact,
     PublishRequest,
     Refused,
     Viewer,
@@ -192,6 +194,17 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     return {**arguments, "html": f"<{len(html)} characters>"} if isinstance(html, str) else arguments
 
 
+async def _page_to_put_back(
+    artifact_id: str, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+) -> OpenedArtifact | None:
+    """None when the stored page cannot be read, so a publish can still repair an artifact whose page is lost."""
+    try:
+        return await service.opened(prisma_client, settings, viewer, artifact_id)
+    except Exception as error:  # noqa: BLE001  # any storage failure means there is no page to put back
+        verbose_proxy_logger.warning("Artifact %s has no readable page to restore: %s", artifact_id, error)
+        return None
+
+
 async def _published(
     call: PublishRequest, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
 ) -> "GatewayNativeToolRun":
@@ -201,15 +214,17 @@ async def _published(
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
     replaced: Final = (
-        None if call.artifact_id is None else await service.opened(prisma_client, settings, viewer, call.artifact_id)
+        None if call.artifact_id is None else await _page_to_put_back(call.artifact_id, prisma_client, settings, viewer)
     )
     published: Final = await service.publish(prisma_client, settings, viewer, call)
     if isinstance(published, Refused):
         return GatewayNativeToolRun(_result(published.reason, is_error=True))
 
     async def undo() -> None:
-        if replaced is None:
+        if call.artifact_id is None:
             _ = await service.delete(prisma_client, settings, viewer, published.artifact_id)
+            return
+        if replaced is None:
             return
         content: Final = PublishRequest(
             artifact_id=replaced.artifact_id,
