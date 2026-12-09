@@ -217,14 +217,16 @@ def _links_web_media_gemini_fetches(
 
 
 # https://docs.cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-create
-_VERTEX_CACHED_CONTENT_MAX_BYTES: Final = 10_000_000
+_VERTEX_CACHED_CONTENT_MAX_BYTES: Final = 10 * 1024 * 1024
+# Vertex counts more of a cache than content_bytes measures, so downloads stop short of its limit
+_CACHE_DOWNLOAD_BUDGET_BYTES: Final = 10_000_000
 _VERTEX_DEFAULT_CACHE_TTL_SECONDS: Final = 3600.0
 
 
 def _cache_bytes_left(
-    system_messages: Sequence[AllMessageValues], turns: Sequence[AllMessageValues], tools: object
+    limit: int, system_messages: Sequence[AllMessageValues], turns: Sequence[AllMessageValues], tools: object
 ) -> int:
-    return _VERTEX_CACHED_CONTENT_MAX_BYTES - content_bytes((*system_messages, *turns)) - content_bytes(tools)
+    return limit - content_bytes((*system_messages, *turns)) - content_bytes(tools)
 
 
 def _download_seconds(timeout: float | httpx.Timeout | None) -> float:
@@ -316,7 +318,9 @@ def _inline_cached_turns(
                 inline_remote_media,
                 turns,
                 should_inline=cache_inlines,
-                max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+                max_total_bytes=_cache_bytes_left(
+                    _CACHE_DOWNLOAD_BUDGET_BYTES, cached_messages[:turns_start], turns, tools
+                ),
                 timeout=seconds,
             ),
         ),
@@ -358,7 +362,9 @@ async def _async_inline_cached_turns(
             async_inline_remote_media(
                 turns,
                 should_inline=cache_inlines,
-                max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+                max_total_bytes=_cache_bytes_left(
+                    _CACHE_DOWNLOAD_BUDGET_BYTES, cached_messages[:turns_start], turns, tools
+                ),
                 timeout=seconds,
             ),
             seconds,
@@ -391,7 +397,10 @@ def _fits_the_cache(
     tools: object,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
 ) -> bool:
-    return custom_llm_provider == "gemini" or _cache_bytes_left(cached_messages, (), tools) >= 0
+    return (
+        custom_llm_provider == "gemini"
+        or _cache_bytes_left(_VERTEX_CACHED_CONTENT_MAX_BYTES, cached_messages, (), tools) >= 0
+    )
 
 
 def _cached_contents_accepts(

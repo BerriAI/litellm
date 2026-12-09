@@ -720,17 +720,23 @@ def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[Re
     return any(matches(_remote_media(remote)) for remote in remotes)
 
 
-_DATA_URL_FIELDS: Final = frozenset(("url", "image_url", "video_url", "file_data"))
+_DATA_URL_FIELDS: Final = frozenset(("url", "image_url", "video_url", "file", "file_data"))
 
 
 def _is_base64_data_url(value: str) -> bool:
     return value.startswith("data:") and ";base64," in value
 
 
+def _is_raw_base64_file_data(field: object, value: str) -> bool:
+    return field in ("file", "file_data") and not value.startswith(("data:", "gs://", *_REMOTE_URL_PREFIXES))
+
+
 def _field_bytes(field: object, value: object, depth: int) -> int:
     match value:
         case str() if field in _DATA_URL_FIELDS and _is_base64_data_url(value):
             return _data_url_bytes(value)
+        case str() if _is_raw_base64_file_data(field, value):
+            return _base64_bytes(value)
         case _:
             return content_bytes(value, depth)
 
@@ -741,7 +747,7 @@ def content_bytes(content: object, depth: int = 0) -> int:
     match content:
         case str():
             return len(content.encode())
-        case {"type": "base64", "data": str(data)}:
+        case {"type": "base64", "data": str(data)} | {"type": "input_audio", "input_audio": {"data": str(data)}}:
             return _base64_bytes(data)
         case Mapping():
             return sum(_field_bytes(field, value, depth + 1) for field, value in content.items())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one
