@@ -15,12 +15,17 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import LiteLLMPromptInjectionParams
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -507,6 +512,74 @@ def test_a_failed_request_keeps_its_error_class_and_code_but_not_its_error_text_
     body: Final = endpoint.last_request.body
     assert b"BadRequestError" in body and b"openai" in body
     assert (b"lens-private-error-text" in body, b"lens-private-stack-text" in body) == (captures, captures)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+async def test_proxy_failure_span_respects_the_gateway_capture_switch(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "<API_KEY>", sends_as_gateway=True)
+    with TracerProvider().get_tracer("proxy").start_as_current_span("proxy-request") as parent:
+        await logger.async_post_call_failure_hook(
+            {}, ValueError("provider rejected: private prompt excerpt"), UserAPIKeyAuth(parent_otel_span=parent)
+        )
+
+    assert logger._tracer_provider.force_flush()
+    assert (b"private prompt excerpt" in endpoint.last_request.body) is captures
+
+
+@pytest.mark.asyncio
+async def test_the_moderator_respects_the_callers_collection_rule(
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lens_collection(
+        CollectionSettings(mode="everyone", message_content=True, rules={"organization:private-org": False})
+    )
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "<API_KEY>", sends_as_gateway=True)
+    detector: Final = OPTIONAL_PromptInjectionDetection(
+        prompt_injection_params=LiteLLMPromptInjectionParams(
+            heuristics_check=False,
+            llm_api_check=True,
+            llm_api_name="moderator",
+            llm_api_system_prompt="Return SAFE or UNSAFE.",
+            llm_api_fail_call_string="UNSAFE",
+        )
+    )
+    detector.update_environment(
+        router=litellm.Router(
+            model_list=[
+                {
+                    "model_name": "moderator",
+                    "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>", "mock_response": "SAFE"},
+                }
+            ]
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [detector, logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+    proxy: Final = ProxyLogging(user_api_key_cache=DualCache())
+
+    for org, prompt in (("public-org", "public moderator input"), ("private-org", "private moderator input")):
+        await proxy.during_call_hook(
+            data={"model": "moderated", "messages": [{"role": "user", "content": prompt}]},
+            user_api_key_dict=UserAPIKeyAuth(org_id=org),
+            call_type="acompletion",
+        )
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert logger._tracer_provider.force_flush()
+    exported: Final = tuple(request.body for request in endpoint.request_history)
+    assert any(b"public moderator input" in body for body in exported)
+    assert not any(b"private moderator input" in body for body in exported)
 
 
 @pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))

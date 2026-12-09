@@ -106,10 +106,13 @@ class LensLogger(OpenTelemetry):
             return super()._resolve_capture_mode()
         return CAPTURE_MODE_SPAN_AND_EVENT if capture else CAPTURE_MODE_NO_CONTENT
 
+    def _capture_proxy_failure_exception_text(self) -> bool:
+        return not self.sends_as_gateway or self._resolve_capture_mode() != CAPTURE_MODE_NO_CONTENT
+
     def _record_exception_on_span(self, span: Span, kwargs: _FailureKwargsView) -> str | None:
         """With message capture off a gateway trace keeps an error's class, status code, and provider, and leaves out
         the text that can quote the request: the message, the stack trace, and the exception itself."""
-        if not self.sends_as_gateway or self._resolve_capture_mode() != CAPTURE_MODE_NO_CONTENT:
+        if self._capture_proxy_failure_exception_text():
             return super()._record_exception_on_span(span, kwargs)
         payload: Final = kwargs.get("standard_logging_object") or {}
         information: Final = payload.get("error_information") or {}
