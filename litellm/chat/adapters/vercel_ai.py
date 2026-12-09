@@ -305,6 +305,13 @@ async def _owned_chat(store: ConversationStore, owner: str, chat_id: str) -> Cha
     return record
 
 
+def _check_mcp_selection(runtime: ChatRouterBackend, record: ChatRecord, body: _Send) -> None:
+    from fastapi import HTTPException
+
+    if "mcp_server_ids" in body.model_fields_set and (record.a2a_agent_id is not None or runtime.resolve_mcp is None):
+        raise HTTPException(422, "MCP server selection is not supported for this conversation")
+
+
 def create_chat_router(
     *,
     chat: Chat | None = None,
@@ -404,10 +411,7 @@ def create_chat_router(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         record: Final = await _owned_chat(runtime.store, owner, body.id)
-        if "mcp_server_ids" in body.model_fields_set and (
-            record.a2a_agent_id is not None or runtime.resolve_mcp is None
-        ):
-            raise HTTPException(422, "MCP server selection is not supported for this conversation")
+        _check_mcp_selection(runtime, record, body)
         selected_backend, model = await runtime.resolve(owner, record, body.model)
         toolsets: Final = (
             await runtime.resolve_mcp(tuple(dict.fromkeys(body.mcp_server_ids)))

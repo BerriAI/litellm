@@ -4,6 +4,17 @@ import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import ConversationsPage from "./page";
 
+const { settings, replace } = vi.hoisted(() => ({
+  settings: { enabled: true, loading: false },
+  replace: vi.fn(),
+}));
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
+  useUISettings: () => ({ data: { values: { enable_chat_ui: settings.enabled } }, isLoading: settings.loading }),
+}));
+
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "test-session" }),
 }));
@@ -13,7 +24,26 @@ vi.mock("@/components/networking", () => ({
   getGlobalLitellmHeaderName: () => "Authorization",
 }));
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  settings.enabled = true;
+  settings.loading = false;
+  replace.mockClear();
+  vi.unstubAllGlobals();
+});
+
+it("redirects a disabled Chat deep link without loading conversation data", async () => {
+  settings.enabled = false;
+  const fetchGateway = vi.fn();
+  vi.stubGlobal("fetch", fetchGateway);
+  render(
+    <NuqsTestingAdapter searchParams="?conversation=saved">
+      <ConversationsPage />
+    </NuqsTestingAdapter>,
+  );
+  await waitFor(() => expect(replace).toHaveBeenCalled());
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(fetchGateway).not.toHaveBeenCalled();
+});
 
 it.each([
   { backend: "gpt-5.6-sol", model: { model: "gpt-5.6-sol" }, binding: { default_model: "gpt-5.6-sol" } },

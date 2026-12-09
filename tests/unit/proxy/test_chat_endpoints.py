@@ -1,8 +1,11 @@
 import asyncio
 import hashlib
 import json
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -24,6 +27,36 @@ from litellm.proxy.spend_tracking import budget_reservation
 class GatewayTestStore(InMemoryChatStore):
     async def user_owner(self, user_id: str) -> str:
         return f"user:{user_id}"
+
+
+@pytest.mark.asyncio
+async def test_chat_closes_the_relay_and_upstream_when_consumption_stops() -> None:
+    from litellm.proxy.common_request_processing import _UpstreamClosingStreamingResponse
+
+    closed = []
+
+    async def upstream() -> AsyncGenerator[str, None]:
+        try:
+            yield 'data: {"event": "first"}\n\n'
+        finally:
+            await anyio.lowlevel.checkpoint()
+            closed.append("upstream")
+
+    source = upstream()
+
+    async def relay() -> AsyncGenerator[str, None]:
+        try:
+            yield await anext(source)
+        finally:
+            await anyio.lowlevel.checkpoint()
+            closed.append("relay")
+
+    response = _UpstreamClosingStreamingResponse(relay(), upstream_generator=source)
+    with anyio.CancelScope() as scope:
+        async with aclosing(chat_endpoints._events(response)) as events:
+            assert await anext(events) == {"event": "first"}
+            scope.cancel()
+    assert closed == ["relay", "upstream"]
 
 
 def test_chat_mcp_lists_only_granted_registered_servers(monkeypatch) -> None:

@@ -3,6 +3,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol, TypeAlias, runtime_checkable
 from uuid import uuid4
@@ -61,6 +62,15 @@ class _State(Record):
 
 
 _Mutation: TypeAlias = Callable[[_State | None], _State | None]
+_TURN_LEASE: Final = timedelta(hours=1)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _has_active_turn(state: _State) -> bool:
+    return state.active is not None and state.active.expires_at is not None and state.active.expires_at > _now()
 
 
 def _require(state: _State | None) -> _State:
@@ -158,7 +168,7 @@ class _Store:
 
         def save(state: _State | None) -> _State:
             current: Final = _require(state)
-            if current.active is not None or any(message.id == user.id for message in current.chat.messages):
+            if _has_active_turn(current) or any(message.id == user.id for message in current.chat.messages):
                 raise TurnConflict("Conversation already has an active turn or message")
             return _append_turn(current.chat, user, turn)
 
@@ -183,7 +193,7 @@ class _Store:
 
     async def delete_chat(self, owner: str, chat_id: str) -> None:
         def delete(state: _State | None) -> None:
-            if _require(state).active is not None:
+            if _has_active_turn(_require(state)):
                 raise TurnConflict("Conversation already has an active turn")
 
         await self._mutate(owner, chat_id, delete)
@@ -191,7 +201,7 @@ class _Store:
     async def begin_turn(self, owner: str, chat_id: str, *, request: TurnRequest) -> TurnReservation:
         def reserve(state: _State | None) -> _State:
             current: Final = _require(state)
-            if current.active is not None:
+            if _has_active_turn(current):
                 raise TurnConflict("Conversation already has an active turn")
             if current.chat.a2a_agent_id is not None and request.model is not None:
                 raise TurnConflict("A2A conversations do not support model overrides")
@@ -199,7 +209,10 @@ class _Store:
                 raise TurnConflict("Message id has already been used")
             model: Final = current.chat.default_model if request.model is None else request.model
             return _State(
-                chat=current.chat, active=TurnReservation(id=uuid4().hex, request=request, requested_model=model)
+                chat=current.chat,
+                active=TurnReservation(
+                    id=uuid4().hex, request=request, requested_model=model, expires_at=_now() + _TURN_LEASE
+                ),
             )
 
         active: Final = _require(await self._mutate(owner, chat_id, reserve)).active

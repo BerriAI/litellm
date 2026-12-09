@@ -16,11 +16,13 @@ import {
   Square,
 } from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
+import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { getGatewayBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
@@ -762,10 +764,22 @@ function Conversations() {
   );
 }
 
+function EnabledConversations() {
+  const { data, isLoading } = useUISettings();
+  const router = useRouter();
+  const enabled = Boolean(data?.values?.enable_chat_ui);
+
+  useEffect(() => {
+    if (!isLoading && !enabled) router.replace(uiHref(""));
+  }, [enabled, isLoading, router]);
+
+  return !isLoading && enabled ? <Conversations /> : null;
+}
+
 export default function ConversationsPage() {
   return (
     <Suspense fallback={null}>
-      <Conversations />
+      <EnabledConversations />
     </Suspense>
   );
 }

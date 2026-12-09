@@ -92,6 +92,8 @@ def _request_with_body(
 
 
 async def _events(response: object) -> AsyncGenerator[Mapping[str, object], None]:
+    from litellm.proxy.common_request_processing import aclose_streaming_response
+
     if not isinstance(response, StreamingResponse) or response.status_code >= 400:
         raise RuntimeError("Expected an upstream event stream")
     iterator: Final = response.body_iterator
@@ -111,8 +113,8 @@ async def _events(response: object) -> AsyncGenerator[Mapping[str, object], None
                     raise RuntimeError("Upstream stream failed")
                 yield payload
     finally:
-        if isinstance(iterator, AsyncGenerator):
-            await iterator.aclose()
+        with anyio.CancelScope(shield=True):
+            await aclose_streaming_response(response)
 
 
 async def _authorize_native_role(route: str, request: Request, auth: UserAPIKeyAuth) -> None:

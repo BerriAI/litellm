@@ -5,6 +5,9 @@ from typing import Final, TypeAlias
 import anyio
 from pydantic import ConfigDict, Field
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.a2a.common_utils import unwrap_a2a_v1_envelope
+
 from .models import ChatDraft, ChatEvent, ChatRecord, Message, Record, StoredTurn, TextPart, TurnRequest, TurnStatus
 from .stores import ChatNotFound, ChatStore, TurnConflict, create_conversation, persist_turn, reserve_turn
 
@@ -20,6 +23,13 @@ class _Part(_WireRecord):
 class _Content(_WireRecord):
     parts: tuple[_Part, ...] = ()
 
+    def text(self) -> str:
+        return "".join(part.text for part in self.parts)
+
+
+class _Artifact(_Content):
+    artifact_id: str | None = Field(default=None, alias="artifactId")
+
 
 class _Status(_WireRecord):
     state: str = ""
@@ -32,14 +42,32 @@ class _Update(_Content):
     task_id: str | None = Field(default=None, alias="taskId")
     id: str | None = None
     status: _Status | None = None
-    artifact: _Content | None = None
-    artifacts: tuple[_Content, ...] = ()
+    append: bool = False
+    artifact: _Artifact | None = None
+    artifacts: tuple[_Artifact, ...] = ()
 
-    def text(self) -> str:
+    def content(self) -> tuple[_Content, ...]:
         status_message: Final = self.status.message if self.status is not None else None
-        contents: Final = (self, *self.artifacts, self.artifact, status_message)
-        groups: Final = (content.parts for content in contents if content is not None)
-        return "".join("".join(part.text for part in group) for group in groups)
+        return tuple(part for part in (self, *self.artifacts, self.artifact, status_message) if part is not None)
+
+
+def _apply_content(
+    content: _Content,
+    *,
+    append: bool,
+    text: dict[str | int, str],  # mutable-ok: ordered accumulated stream content
+) -> str:
+    delta: Final = content.text()
+    if not isinstance(content, _Artifact) or content.artifact_id is None:
+        if delta:
+            text[len(text)] = delta
+        return delta
+    artifact_id: Final = content.artifact_id
+    previous: Final = text.get(artifact_id, "")
+    text[artifact_id] = previous + delta if append else delta
+    if append:
+        return delta
+    return delta[len(previous) :] if delta.startswith(previous) else ""
 
 
 A2AStream: TypeAlias = Callable[[str, str, str, str | None, str | None], AsyncGenerator[object, None]]
@@ -79,7 +107,7 @@ class A2AChat:
         assistant_id: Final = f"assistant-{reservation.id}"
         context_id = record.a2a_context_id  # rebind-ok: agent may establish a context during the stream
         task_id = record.a2a_task_id  # rebind-ok: agent may establish or complete a task
-        text_parts: Final[list[str]] = []  # mutable-ok: accumulated streaming text
+        text_parts: Final[dict[str | int, str]] = {}  # mutable-ok: ordered accumulated stream content
         status: TurnStatus = "aborted"  # rebind-ok: finalized when streaming ends
         try:
             yield ChatEvent(type="start", id=assistant_id)
@@ -88,18 +116,25 @@ class A2AChat:
             updates: Final = self._stream(record.a2a_agent_id, message_id, text, context_id, task_id)
             async with aclosing(updates):
                 async for payload in updates:
-                    update = _Update.model_validate(payload)
+                    mapping: Final = as_str_mapping(payload)
+                    envelope, body = unwrap_a2a_v1_envelope(mapping) if mapping is not None else ((), payload)
+                    update = _Update.model_validate(body)
                     context_id = update.context_id or context_id
-                    task_id = update.task_id or (update.id if update.kind == "task" else None) or task_id
+                    task_id = (
+                        update.task_id
+                        or (update.id if update.kind == "task" or envelope == ("task",) else None)
+                        or task_id
+                    )
                     if update.status is not None:
-                        if update.status.state in {"failed", "canceled", "rejected", "auth-required"}:
+                        state = update.status.state.removeprefix("TASK_STATE_").lower().replace("_", "-")
+                        if state in {"failed", "canceled", "rejected", "auth-required"}:
                             raise RuntimeError("A2A task did not complete")
-                        if update.status.state == "completed":
+                        if state == "completed":
                             task_id = None
-                    delta = update.text()
-                    if delta:
-                        text_parts.append(delta)
-                        yield ChatEvent(type="text-delta", id=assistant_id, delta=delta)
+                    for content in update.content():
+                        delta = _apply_content(content, append=update.append, text=text_parts)
+                        if delta:
+                            yield ChatEvent(type="text-delta", id=assistant_id, delta=delta)
             status = "complete"  # rebind-ok: the remote stream ended successfully.
         except Exception:  # noqa: BLE001  # Do not disclose agent payloads after headers are sent.
             status = "failed"  # rebind-ok: the remote stream failed.
@@ -115,7 +150,9 @@ class A2AChat:
                         assistant=Message(
                             id=assistant_id,
                             role="assistant",
-                            parts=(TextPart(text="".join(text_parts)),) if status == "complete" and text_parts else (),
+                            parts=(TextPart(text="".join(text_parts.values())),)
+                            if status == "complete" and text_parts
+                            else (),
                             a2a_agent_id=record.a2a_agent_id,
                         ),
                         a2a_context_id=context_id,

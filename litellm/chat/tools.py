@@ -62,7 +62,8 @@ class PythonTool:
         }
 
     async def execute(self, arguments: str) -> str:
-        values: Final = self._input().model_validate_json(arguments).model_dump(mode="python")
+        validated: Final = self._input().model_validate_json(arguments)
+        values: Final = {name: value for name, value in validated}
         if inspect.iscoroutinefunction(self.function):
             result: Final[object] = await self.function(**values)  # pyright: ignore[reportAny]  # Callable reflection and invocation are dynamically typed.
             return _JSON.dump_json(_JSON.validate_python(result)).decode()

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,6 +12,7 @@ from httpx import ASGITransport, AsyncClient
 import litellm
 from litellm.chat import A2AChat, Chat
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
+from litellm.chat.models import ChatDraft, TextPart
 from litellm.chat.stores import InMemoryChatStore
 from litellm.types.utils import ModelResponseStream
 
@@ -78,6 +80,38 @@ def test_a2a_binding_resumes_remote_context_and_remains_readable_after_revocatio
     assert saved["a2a_context_id"] == "context"
     assert saved["a2a_task_id"] == "task"
     assert [message["metadata"]["a2aAgentId"] for message in saved["messages"][1::2]] == ["renewal", "renewal"]
+
+
+@pytest.mark.asyncio
+async def test_a2a_v1_emits_new_artifact_text_and_persists_completed_context() -> None:
+    async def stream(
+        _agent_id: str, _message_id: str, _text: str, _context_id: str | None, _task_id: str | None
+    ) -> AsyncGenerator[object, None]:
+        yield {"task": {"id": "task", "contextId": "context"}}
+        yield {"message": {"parts": [{"text": "Agent: "}]}}
+        for text, mode in (("Hello", {}), ("Hello world", {"append": False}), ("!", {"append": True})):
+            yield {"artifactUpdate": {"artifact": {"artifactId": "answer", "parts": [{"text": text}]}, **mode}}
+        yield {
+            "statusUpdate": {"status": {"state": "TASK_STATE_COMPLETED", "message": {"parts": [{"text": " Done."}]}}}
+        }
+
+    chat = A2AChat(store=InMemoryChatStore(), stream=stream)
+    record = await chat.create("owner", ChatDraft(a2a_agent_id="agent"))
+    events = [
+        event
+        async for event in chat.stream_turn(owner="owner", conversation_id=record.id, message_id="prompt", text="Hi")
+    ]
+    assert [event.delta for event in events if event.type == "text-delta"] == [
+        "Agent: ",
+        "Hello",
+        " world",
+        "!",
+        " Done.",
+    ]
+    saved = await chat.history("owner", record.id)
+    assert saved is not None
+    assert saved.messages[-1].parts == (TextPart(text="Agent: Hello world! Done."),)
+    assert (saved.a2a_context_id, saved.a2a_task_id) == ("context", None)
 
 
 @pytest.mark.parametrize("owner", [None, "", " \t", 42])

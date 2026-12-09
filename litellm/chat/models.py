@@ -1,6 +1,6 @@
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
 
 Identifier: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
@@ -95,6 +95,7 @@ class TurnReservation(Record):
     id: Identifier
     requested_model: Identifier | None = None
     request: TurnRequest
+    expires_at: AwareDatetime | None = None
 
 
 class StoredTurn(Record):

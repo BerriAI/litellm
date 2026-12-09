@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+from pydantic import BaseModel
 
 import litellm
 from litellm.chat import Chat, MCPToolset, PythonTool
@@ -9,6 +10,18 @@ from litellm.chat.stores import InMemoryChatStore, TurnConflict
 from litellm.types.utils import ModelResponseStream
 
 from .conftest import ProviderStream
+
+
+@pytest.mark.asyncio
+async def test_python_tool_receives_validated_model_arguments() -> None:
+    class City(BaseModel):
+        name: str
+
+    def lookup(city: City) -> str:
+        return city.name
+
+    tool = PythonTool.from_callable(lookup)
+    assert await tool.execute('{"city":{"name":"Boston"}}') == '"Boston"'
 
 
 @pytest.mark.asyncio

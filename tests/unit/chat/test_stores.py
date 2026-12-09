@@ -3,6 +3,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,32 @@ from litellm.chat.stores import ChatNotFound, ChatStore, InMemoryChatStore, SQLi
 
 
 class ChatStoreConformance:
+    async def test_abandoned_turn_allows_send_and_delete_after_lease(
+        self, store: ChatStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.chat import stores
+
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        monkeypatch.setattr(stores, "_now", lambda: now)
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        delete_chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        request = TurnRequest(message_id="prompt", text="Hello")
+        abandoned = await store.begin_turn("owner", chat.id, request=request)
+        await store.begin_turn("owner", delete_chat.id, request=request)
+        with pytest.raises(TurnConflict, match="active turn"):
+            await store.delete_chat("owner", delete_chat.id)
+
+        now += timedelta(hours=2)
+        replacement = await store.begin_turn("owner", chat.id, request=request)
+        assert replacement.id != abandoned.id
+        turn = StoredTurn(status="complete", assistant=Message(id="answer", role="assistant", parts=()))
+        with pytest.raises(TurnConflict, match="no longer active"):
+            await store.commit_turn("owner", chat.id, reservation=abandoned, turn=turn)
+        committed = await store.commit_turn("owner", chat.id, reservation=replacement, turn=turn)
+        assert [message.id for message in committed.messages] == ["prompt", "answer"]
+        await store.delete_chat("owner", delete_chat.id)
+        assert await store.load("owner", delete_chat.id) is None
+
     async def test_load_and_save_without_reservation(self, store: ChatStore) -> None:
         chat = await store.create_chat("owner", ChatDraft(default_model="default"))
         user = Message(id="prompt", role="user", parts=(TextPart(text="Hello"),))
