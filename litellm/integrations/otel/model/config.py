@@ -241,7 +241,9 @@ class OpenTelemetryV2Config(BaseSettings):
     emit_background_service_spans: bool = Field(
         default=DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
         validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
-        description="Emit service spans that have no valid ambient or explicit parent.",
+        description=(
+            "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
     )
     langfuse_span_scope: OtelSpanScope = Field(
         default="full",

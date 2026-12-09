@@ -9,16 +9,18 @@ export const getTimeRangeDisplay = (
   isCustomDate: boolean,
   startTime: string,
   endTime: string,
-  { t = i18n.t, language = i18n.language }: { t?: TFunction; language?: string } = {},
+  { t = i18n.t, language = i18n.language, utc = false }: { t?: TFunction; language?: string; utc?: boolean } = {},
 ) => {
   if (isCustomDate) {
     const format = (value: string) => {
       const date = moment(value);
+      if (utc) date.utc();
       const rangeDateOptions: Intl.DateTimeFormatOptions = {
         month: "short",
         day: "numeric",
         hour: "numeric",
         minute: "2-digit",
+        timeZone: utc ? "UTC" : undefined,
       };
       return formatDateWithEnglishPattern(date.toDate(), language, date.format("MMM D, h:mm A"), rangeDateOptions);
     };

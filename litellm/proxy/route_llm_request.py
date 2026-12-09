@@ -356,6 +356,84 @@ class ProxyMissingParamWithoutLoadedModelError(ProxyMissingRequiredParamError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class BodyParamShape:
+    accepted: tuple[type, ...]
+    description: str
+    null_allowed: bool = True
+
+
+_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
+_REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+# A single input item object is still accepted because the bridged providers wrap it into a one-item list.
+_RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+
+BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
+    {
+        "acompletion": MappingProxyType({"messages": _ARRAY}),
+        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+    }
+)
+
+
+def _json_type_description(value: object) -> str:
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a decimal"
+        case str():
+            return "a string"
+        case list():
+            return "an array"
+        case Mapping():
+            return "an object"
+        case _:
+            return type(value).__name__
+
+
+class ProxyMistypedBodyParamError(ProxyException):
+    def __init__(self, route: str, param: str, expected: str, received: object) -> None:
+        super().__init__(
+            message=(
+                f"{route}: Invalid type for '{param}': expected {expected}, "
+                f"but got {_json_type_description(received)} instead."
+            ),
+            type="invalid_request_error",
+            param=param,
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+def _fits(value: object, shape: BodyParamShape) -> bool:
+    return isinstance(value, shape.accepted) or (value is None and shape.null_allowed)
+
+
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
+    mistyped: Final = next(
+        (
+            (param, shape)
+            for param, shape in BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})).items()
+            if param in data and not _fits(data[param], shape)
+        ),
+        None,
+    )
+    if mistyped is None:
+        return
+    param, shape = mistyped
+    raise ProxyMistypedBodyParamError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        param=param,
+        expected=shape.description,
+        received=data.get(param),
+    )
+
+
 class ProxyCommaSeparatedModelsStreamError(ProxyException):
     def __init__(self) -> None:
         super().__init__(

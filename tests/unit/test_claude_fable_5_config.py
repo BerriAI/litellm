@@ -150,7 +150,7 @@ def test_fable_5_2_fast_mode_doubles_every_token_price_on_the_anthropic_api(loca
     """Anthropic bills fast mode at 2x the standard rate on every token type
     (platform.claude.com/docs/en/about-claude/pricing, read 2026-11-09), and the
     Anthropic cost path is the one that reads the row's `fast` multiplier."""
-    from litellm.litellm_core_utils.llm_cost_calc.utils import get_provider_specific_speed_multiplier
+    from litellm.cost.shared.utils import get_provider_specific_speed_multiplier
     from litellm.types.utils import Usage
 
     info: Final = litellm.get_model_info("claude-fable-5-2")

@@ -471,6 +471,8 @@ async def _copy_budget_for_project(
     actor: str,
 ) -> str | None:
     """Create the project's own copy of a shared budget row with the edit applied, or None when nothing changes."""
+    from prisma import Json
+
     shared_row: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": shared_budget_id})
     shared: Final = _BUDGET_ROW.validate_python(record_to_dict(shared_row)) if shared_row is not None else {}
     if all(shared.get(field) == requested.get(field) for field in budget_updates):
@@ -481,7 +483,13 @@ async def _copy_budget_for_project(
         if value is not None and column not in _UNCOPIED_BUDGET_COLUMNS and column not in BUDGET_REFERENCE_FIELDS
     }
     copied: Final = await tx.litellm_budgettable.create(
-        data={**_jsonified(prisma_client, carried), **budget_updates, "created_by": actor, "updated_by": actor}
+        data={
+            **_jsonified(prisma_client, carried),
+            **({"budget_limits": Json(carried["budget_limits"])} if "budget_limits" in carried else {}),
+            **budget_updates,
+            "created_by": actor,
+            "updated_by": actor,
+        }
     )
     return copied.budget_id
 
