@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { labelText, routeOf, sectionText, type MenuGroup } from "@/components/LeftNav";
 import { keepTerminology, type Term } from "@/lib/terminology";
 import i18n from "@/i18n/i18n";
+import { productNames } from "@/i18n/untranslated/productNames";
 
 export type PaletteScope = "keys" | "global";
 
@@ -54,9 +55,9 @@ export const matchNavItems = (items: readonly PaletteNavItem[], query: string): 
   const candidates = lens ? [...items, {
     ...lens,
     key: "lens-config",
-    label: `${lens.label} · Agents`,
+    label: productNames.lensPromptManagement,
     route: `${lens.route}?tab=agents`,
-    keywords: ["prompt management", "agent config", "agent prompts"],
+    keywords: ["agent config", "agent prompts"],
   }] : items;
   return candidates
     .map((item, index) => {
