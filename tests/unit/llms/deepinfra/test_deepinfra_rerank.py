@@ -7,6 +7,7 @@ import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 # Add litellm to path
@@ -411,7 +412,7 @@ def test_deepinfra_rerank_keeps_input_order_for_tied_scores() -> None:
     assert [r["index"] for r in response.results] == [1, 0, 2]
 
 
-@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, "Request timed out"])
+@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, 0.0, "0", "-2", "2.5", "Request timed out"])
 def test_deepinfra_rerank_rejects_invalid_top_n_before_calling_provider(top_n: object) -> None:
     client: Final = _deepinfra_client(True, [0.5, 0.9])
 
@@ -431,7 +432,7 @@ def test_deepinfra_rerank_rejects_invalid_top_n_before_calling_provider(top_n: o
 
 
 @pytest.mark.parametrize("use_global_setting", [True, False])
-@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, "2"])
+@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, "0", "Request timed out"])
 def test_deepinfra_rerank_drops_invalid_top_n_when_drop_params_is_set(
     top_n: object, use_global_setting: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -466,3 +467,37 @@ def test_deepinfra_rerank_applies_valid_top_n_when_drop_params_is_set() -> None:
     )
 
     assert [r["index"] for r in response.results] == [1, 2]
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize("top_n", [2.0, "2", np.int64(2)])
+def test_deepinfra_rerank_applies_a_whole_number_top_n_of_any_type(top_n: object, drop_params: bool) -> None:
+    client: Final = _deepinfra_client(True, [0.01, 0.95, 0.40])
+
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=top_n,
+        drop_params=drop_params,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=client,
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2]
+    assert "top_n" not in json.loads(client.post.call_args.kwargs["data"])
+
+
+def test_deepinfra_rerank_ranks_a_nan_score_last() -> None:
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=2,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=_deepinfra_client(True, [0.5, float("nan"), 0.9, 0.1]),
+    )
+
+    assert [r["index"] for r in response.results] == [2, 0]

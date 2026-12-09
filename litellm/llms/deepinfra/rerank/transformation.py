@@ -4,7 +4,9 @@ Translate between Cohere's `/rerank` format and Deepinfra's `/rerank` format.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Protocol
+from math import isnan
+from operator import index
+from typing import Final, Protocol, SupportsIndex
 
 import httpx
 from pydantic import TypeAdapter
@@ -65,12 +67,25 @@ class _InvalidTopN:
     pass
 
 
+def _whole_number(value: object) -> int | None:
+    match value:
+        case bool():
+            return None
+        case str() if value.isascii() and value.isdigit():
+            return int(value)
+        case float() if value.is_integer():
+            return int(value)
+        case SupportsIndex():
+            return index(value)
+        case _:
+            return None
+
+
 def _parse_top_n(top_n: object) -> int | None | _InvalidTopN:
     if top_n is None:
         return None
-    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
-        return _InvalidTopN()
-    return top_n
+    count: Final = _whole_number(top_n)
+    return _InvalidTopN() if count is None or count < 1 else count
 
 
 class DeepinfraRerankConfig(BaseRerankConfig):
@@ -224,7 +239,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
 
             results: Final[list[RerankResponseResult]] = sorted(
                 (RerankResponseResult(index=i, relevance_score=float(score)) for i, score in enumerate(scores)),
-                key=lambda result: result["relevance_score"],
+                key=lambda result: float("-inf") if isnan(result["relevance_score"]) else result["relevance_score"],
                 reverse=True,
             )[: self._client_side_top_n]
 
