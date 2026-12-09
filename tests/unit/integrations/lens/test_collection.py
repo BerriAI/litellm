@@ -89,7 +89,7 @@ async def test_a_worker_announces_the_first_saved_default_once_and_keeps_its_set
 
 
 @pytest.mark.asyncio
-async def test_a_worker_whose_gateway_traces_fail_to_start_keeps_refreshing_and_starts_them_on_a_later_read() -> None:
+async def test_a_worker_whose_gateway_traces_fail_to_start_follows_the_saved_settings_and_starts_them_later() -> None:
     attempts: Final[list[str]] = []
 
     def start_gateway_traces() -> None:
@@ -97,17 +97,17 @@ async def test_a_worker_whose_gateway_traces_fail_to_start_keeps_refreshing_and_
         if len(attempts) == 1:
             raise RuntimeError("the gateway logger could not be built")
 
-    state: Final = CollectionState(CollectionStore(CollectionSettings(mode="everyone")), start_gateway_traces)
+    state: Final = CollectionState(CollectionStore(CollectionSettings(mode="paused")), start_gateway_traces)
 
     await state.refresh()
-    assert (attempts, state.announced, state.settings) == (["start"], False, None)
+    assert (attempts, state.announced, state.settings) == (["start"], False, CollectionSettings(mode="paused"))
 
     await state.refresh()
     await state.refresh()
     assert (attempts, state.announced, state.settings) == (
         ["start", "start"],
         True,
-        CollectionSettings(mode="everyone"),
+        CollectionSettings(mode="paused"),
     )
 
 
