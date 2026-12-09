@@ -932,6 +932,13 @@ def _last_start_before(index_starts: Sequence[int], position: int) -> int | None
     return index_starts[started - 1] if started else None
 
 
+def _start_of_its_block(index_starts: Sequence[int], index_stops: Sequence[int], position: int) -> int | None:
+    stop_number: Final = bisect_left(index_stops, position)
+    is_a_stop: Final = stop_number < len(index_stops) and index_stops[stop_number] == position
+    stopped_start: Final = index_starts[stop_number] if is_a_stop and stop_number < len(index_starts) else position
+    return stopped_start if stopped_start < position else _last_start_before(index_starts, position)
+
+
 def _numbered(item: _StreamItem, number: int | None) -> _StreamItem:
     if number is None or not isinstance(item, Mapping) or item.get("type") not in _BLOCK_EVENT_TYPES:
         return item
@@ -943,20 +950,17 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
 
     A delta or stop sorts after the block at the list position its ``index`` names, as both Anthropic SDKs apply it,
     while the input it streams is of the block started at that ``index``. A stream that starts an index twice gets
-    its blocks numbered in the order they start, and there an event is of the block that last started at its
-    ``index`` before it, unless the stream sends an event at an index no block started at, which shows it numbers
-    blocks by list position.
+    its blocks numbered in the order they start, and there a delta is of the block that last started at its ``index``
+    before it and the n-th stop at an ``index`` stops the n-th block started there, unless the stream sends an event
+    at an index no block started at, which shows it numbers blocks by list position.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
+    stops_by_index: Final = _positions_by_block(items, "content_block_stop")
     restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
     names_blocks_by_start: Final = (
         restarts_an_index
-        and (
-            _positions_by_block(items, "content_block_delta").keys()
-            | _positions_by_block(items, "content_block_stop").keys()
-        )
-        <= starts_by_index.keys()
+        and (_positions_by_block(items, "content_block_delta").keys() | stops_by_index.keys()) <= starts_by_index.keys()
     )
 
     def started_at_its_index(position: int, item: _StreamItem) -> int:
@@ -970,10 +974,12 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
 
     def block_start(index: int, position: int) -> int:
         listed_start: Final = starts[index] if 0 <= index < len(starts) else position
-        last_start: Final = (
-            _last_start_before(starts_by_index.get(index, ()), position) if names_blocks_by_start else None
+        own_start: Final = (
+            _start_of_its_block(starts_by_index.get(index, ()), stops_by_index.get(index, ()), position)
+            if names_blocks_by_start
+            else None
         )
-        return listed_start if last_start is None else last_start
+        return listed_start if own_start is None else own_start
 
     ordered: Final = sorted(
         ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),

@@ -4914,6 +4914,12 @@ def _client_events(chunks: Sequence[object]) -> list[dict[str, object]]:
     return [event for line in lines if (event := _data_line_event(line)) is not None]
 
 
+def _blocks_left_open(events: Sequence[dict[str, object]]) -> frozenset[object]:
+    started: Final = frozenset(event.get("index") for event in events if event.get("type") == "content_block_start")
+    stopped: Final = frozenset(event.get("index") for event in events if event.get("type") == "content_block_stop")
+    return started - stopped
+
+
 def _is_tool_use_start(event: dict[str, object]) -> bool:
     block: Final = event.get("content_block")
     return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
@@ -5052,6 +5058,7 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
 
         calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
         assert calls == expected
+        assert _blocks_left_open(_client_events(out)) == frozenset()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -5064,6 +5071,7 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
 
         calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
         assert calls == [("tu_hosts", _HOSTS)]
+        assert _blocks_left_open(_client_events(out)) == frozenset()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("chunks", _ALLOWED_CALL_SHAPES.values(), ids=_ALLOWED_CALL_SHAPES)
