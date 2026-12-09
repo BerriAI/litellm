@@ -134,11 +134,9 @@ async def caller_may_use_artifacts(
     """Artifact tools act as the key's user across the whole gateway, so they need a caller with a user, on a
     request and a credential that are not narrowed to named MCP servers or a toolset, whose key has not opted out
     of MCP servers. ``scoped_to`` is the servers a request names with a server path or ``x-mcp-servers``."""
-    from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id
-
     if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
         return False
-    pinned: Final = bool(scoped_to) or mcp_active_toolset_id.get() is not None
+    pinned: Final = bool(scoped_to) or user_api_key_auth.mcp_toolset_id is not None
     if pinned or user_api_key_auth.mcp_session_resource_server_ids is not None:
         return False
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler

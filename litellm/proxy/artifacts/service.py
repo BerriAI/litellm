@@ -330,13 +330,7 @@ async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
         verbose_proxy_logger.warning("Could not delete artifact object %s: %s", storage_url, error)
 
 
-async def _page(
-    prisma_client: "PrismaClient", row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings
-) -> str:
-    if row.storage_url is not None:
-        return (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
-    with_page: Final = await _found(prisma_client, row.artifact_id, {"pages": True})
-    return "".join(page.html for page in (with_page.pages if with_page is not None else None) or ())
+_WITH_PAGE: Final = {**_WITH_SHARES, "pages": True}
 
 
 def _visibility_refused(visibility: ArtifactVisibility, team_id: str | None, sharing: Sharing) -> Refused | None:
@@ -596,11 +590,19 @@ async def opened(
     """The artifact with its page, or None when it does not exist or the viewer may not open it. ``viewer`` is
     None for a visitor who is not signed in, who can open only a public page. The page is read only once the
     viewer is allowed, so a refused request never loads it."""
+    sharing: Final = await sharing_for(prisma_client, settings)
     row: Final = await _found(prisma_client, artifact_id)
-    if row is None or not can_view(row, viewer, await sharing_for(prisma_client, settings)):
+    if row is None or not can_view(row, viewer, sharing):
         return None
-    html: Final = await _page(prisma_client, row, settings)
-    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": html})
+    if row.storage_url is not None:
+        stored: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
+        return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": stored.decode()})
+    # Read again with the page and checked again, so the page returned is never newer than the access it was given on.
+    current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
+    if current is None or not can_view(current, viewer, sharing):
+        return None
+    html: Final = "".join(page.html for page in current.pages or ())
+    return OpenedArtifact.model_validate({**_as_artifact(current, viewer).model_dump(), "html": html})
 
 
 async def update_sharing(

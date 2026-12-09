@@ -59,23 +59,20 @@ async def test_url_outside_the_configured_bucket_is_refused_before_any_request(m
 
 
 @pytest.mark.parametrize(
-    ("settings", "addressing", "endpoint"),
+    ("settings", "addressing"),
     [
-        (S3StorageSettings(bucket="pages", region="us-west-2"), "auto", "https://s3.us-west-2.amazonaws.com"),
-        (
-            S3StorageSettings(bucket="pages", region="auto", endpoint_url="https://r2.example"),
-            "path",
-            "https://r2.example",
-        ),
+        (S3StorageSettings(bucket="pages", region="us-west-2"), "auto"),
+        (S3StorageSettings(bucket="pages", region="us-west-2", endpoint_url="https://r2.example"), "path"),
     ],
 )
-def test_the_sdk_client_addresses_a_custom_endpoint_by_path_and_aws_as_the_sdk_decides(
-    monkeypatch, settings, addressing, endpoint
+def test_the_sdk_client_is_built_once_for_the_configured_region_and_addresses_a_custom_endpoint_by_path(
+    monkeypatch, settings, addressing
 ):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-" + "secret")
 
     client = s3_client(settings)
 
-    assert (client.meta.config.s3["addressing_style"], client.meta.endpoint_url) == (addressing, endpoint)
+    assert (client.meta.region_name, client.meta.config.s3["addressing_style"]) == ("us-west-2", addressing)
+    assert settings.endpoint_url is None or client.meta.endpoint_url == settings.endpoint_url
     assert s3_client(settings) is client

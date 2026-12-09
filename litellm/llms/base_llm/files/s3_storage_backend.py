@@ -57,7 +57,8 @@ def _object_name(filename: str, file_naming_strategy: str) -> str:
 @dataclass(frozen=True, slots=True)
 class S3StorageBackend(BaseFileStorageBackend):
     """Storage urls are ``s3://<bucket>/<key>``; a url naming any other bucket is refused, so a stored row cannot
-    point the gateway at a bucket the admin did not configure. The SDK's calls block, so each runs in a thread."""
+    point the gateway at a bucket the admin did not configure. The SDK blocks, on its calls and on resolving
+    credentials for a new client, so both happen in a worker thread."""
 
     settings: S3StorageSettings
 
@@ -67,8 +68,16 @@ class S3StorageBackend(BaseFileStorageBackend):
             raise ValueError("Storage url does not belong to the configured S3 bucket")
         return storage_url.removeprefix(own_prefix)
 
+    def _put(self, key: str, file_content: bytes, content_type: str) -> None:
+        _ = s3_client(self.settings).put_object(
+            Bucket=self.settings.bucket, Key=key, Body=file_content, ContentType=content_type
+        )
+
     def _read(self, key: str) -> bytes:
         return s3_client(self.settings).get_object(Bucket=self.settings.bucket, Key=key)["Body"].read()
+
+    def _delete(self, key: str) -> None:
+        _ = s3_client(self.settings).delete_object(Bucket=self.settings.bucket, Key=key)
 
     async def upload_file(
         self,
@@ -80,19 +89,11 @@ class S3StorageBackend(BaseFileStorageBackend):
     ) -> str:
         parts: Final = (self.settings.prefix.strip("/"), (path_prefix or "").strip("/"))
         key: Final = "/".join((*(part for part in parts if part), _object_name(filename, file_naming_strategy)))
-        _ = await asyncio.to_thread(
-            s3_client(self.settings).put_object,
-            Bucket=self.settings.bucket,
-            Key=key,
-            Body=file_content,
-            ContentType=content_type,
-        )
+        await asyncio.to_thread(self._put, key, file_content, content_type)
         return f"{S3_STORAGE_URL_PREFIX}{self.settings.bucket}/{key}"
 
     async def download_file(self, storage_url: str) -> bytes:
         return await asyncio.to_thread(self._read, self._key(storage_url))
 
     async def delete_file(self, storage_url: str) -> None:
-        _ = await asyncio.to_thread(
-            s3_client(self.settings).delete_object, Bucket=self.settings.bucket, Key=self._key(storage_url)
-        )
+        await asyncio.to_thread(self._delete, self._key(storage_url))

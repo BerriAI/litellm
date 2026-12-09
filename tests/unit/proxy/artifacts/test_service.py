@@ -163,6 +163,23 @@ async def test_only_an_allowed_open_reads_the_page():
 
 
 @pytest.mark.asyncio
+async def test_a_page_made_private_between_the_access_check_and_its_read_is_not_returned():
+    """The page is read after the check so a refused request never loads it. The row that comes back with the
+    page is checked again, or a visitor let in a moment earlier would be handed the newer, private page."""
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    published = await _publish(prisma, visibility="everyone")
+
+    def the_owner_takes_it_back() -> None:
+        table.rows[published.artifact_id].visibility = "private"
+
+    table.before_page_read = the_owner_takes_it_back
+
+    assert await _page(prisma, OUTSIDER, published.artifact_id) is None
+    assert await _page(prisma, OWNER, published.artifact_id) == "<p>v1</p>"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("artifact_id", ["a\x00b", "x\nforged log line", "", "A" * 5000, "../../etc/passwd"])
 async def test_an_id_the_gateway_could_not_have_issued_is_not_found_and_never_reaches_the_database(artifact_id):
     prisma = fake_prisma()

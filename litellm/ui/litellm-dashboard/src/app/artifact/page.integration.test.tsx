@@ -73,6 +73,18 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1"]);
   });
 
+  it("stops showing a page once the gateway refuses it on a later fetch", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
+
+    answers["/artifact/art-1"] = { status: 404, body: { detail: "Artifact not found" } };
+    await testQueryClient.refetchQueries();
+
+    expect(await screen.findByText("This artifact cannot be opened")).toBeInTheDocument();
+    expect(screen.queryByTitle("Artifact: Q4 report")).not.toBeInTheDocument();
+  });
+
   it("asks for the artifact only once the session and the gateway's address are known", async () => {
     answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
     session.loading = true;

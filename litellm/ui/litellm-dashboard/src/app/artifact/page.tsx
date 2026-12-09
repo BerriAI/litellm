@@ -54,7 +54,7 @@ function ArtifactViewer() {
   if (authLoading || opened.isLoading || mustSignIn) {
     return <div className="flex min-h-screen items-center justify-center">{t("artifacts.viewer.loading")}</div>;
   }
-  if (!opened.data) {
+  if (opened.isError || !opened.data) {
     return <Message title={t("artifacts.viewer.missingTitle")} body={t("artifacts.viewer.missingBody")} />;
   }
   return (

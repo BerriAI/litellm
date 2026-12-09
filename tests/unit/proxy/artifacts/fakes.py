@@ -61,12 +61,14 @@ def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
 
 class FakeArtifacts:
     """``before_write`` stands for another request that commits after this one's checks and just before its
-    write: it runs once, when this request takes its row lock. ``fail_next_write`` is a write the database
-    refuses, and ``lose_next_answer`` one it commits before the connection drops."""
+    write: it runs once, when this request takes its row lock. ``before_page_read`` is one that commits between an
+    open's access check and its read of the page. ``fail_next_write`` is a write the database refuses, and
+    ``lose_next_answer`` one it commits before the connection drops."""
 
     def __init__(self, users: dict[str, dict[str, object]], team_ids: set[str]) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
         self.before_write: Callable[[], Awaitable[None]] | None = None
+        self.before_page_read: Callable[[], None] | None = None
         self.users = users
         self.team_ids = team_ids
         self.fail_next_write = False
@@ -105,6 +107,10 @@ class FakeArtifacts:
             return None
         with_page = "pages" in (include or {})
         self.page_reads += with_page
+        if with_page and self.before_page_read is not None:
+            landing, self.before_page_read = self.before_page_read, None
+            landing()
+            row = self.rows.get(row.artifact_id, row)
         return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None})
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:

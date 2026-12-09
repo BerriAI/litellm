@@ -8,7 +8,6 @@ from mcp.types import CallToolResult, TextContent
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
-from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id
 from tests.unit.proxy.artifacts.fakes import fake_prisma, stored_pages
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
@@ -87,12 +86,9 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
 
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to) == ()
     assert await dispatch_artifact_tool("publish_artifact", publish, OWNER_KEY, scoped_to=scoped_to) is None
-    pinned_to_a_toolset = mcp_active_toolset_id.set("toolset-1")
-    try:
-        assert await artifact_tool_definitions(OWNER_KEY) == ()
-        assert await dispatch_artifact_tool("publish_artifact", publish, OWNER_KEY) is None
-    finally:
-        mcp_active_toolset_id.reset(pinned_to_a_toolset)
+    pinned_to_a_toolset = OWNER_KEY.model_copy(update={"mcp_toolset_id": "toolset-1"})
+    assert await artifact_tool_definitions(pinned_to_a_toolset) == ()
+    assert await dispatch_artifact_tool("publish_artifact", publish, pinned_to_a_toolset) is None
     assert prisma.db.litellm_artifacttable.rows == {}
     assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 3
 
