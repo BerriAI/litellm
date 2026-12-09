@@ -4996,7 +4996,7 @@ class ComplexityRouter(CustomLogger):
             )
             if previous_response is not None:
                 reused_model, reused_tier = previous_response
-                reused_params: Final = self._litellm_params_for_model(reused_tier, reused_model)
+                reused_params: Final = self._litellm_params_for_model(reused_tier, reused_model, request_kwargs)
                 verbose_router_logger.info(
                     "ComplexityRouter: routing decision cause=previous_response_reuse, routed_model=%s",
                     reused_model,

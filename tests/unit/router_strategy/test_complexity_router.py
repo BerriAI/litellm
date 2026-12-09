@@ -132,6 +132,16 @@ def _answer_deployments_named(router: MagicMock, model_list: Sequence[Mapping[st
     router.registry.return_value.deployments.side_effect = deployments
 
 
+def _answer_group_deployments(router: MagicMock, deployments: Mapping[str, Sequence[Mapping[str, object]]]) -> None:
+    """Make a mock router's registry answer `deployments(name)` from `deployments`,
+    the way Router answers from its index."""
+
+    def deployments_for_group(model_name: str | None = None, *, source: str = "group", **_: object) -> object:
+        return deployments.get(model_name, []) if source == "group" else DEFAULT
+
+    router.registry.return_value.deployments.side_effect = deployments_for_group
+
+
 @pytest.fixture
 def mock_router_instance():
     """Create a mock LiteLLM Router instance."""
@@ -18912,10 +18922,10 @@ class TestPreviousResponseReuse:
                 "o1-preview": "deployment-o1",
             }.items()
         }
-        mock_router_instance.get_model_list.side_effect = lambda model_name=None: deployments.get(model_name, [])
+        _answer_group_deployments(mock_router_instance, deployments)
         return ComplexityRouter(
             model_name="test-complexity-router",
-            litellm_router_instance=mock_router_instance,
+            ctx=RoutingContext(mock_router_instance),
             complexity_router_config={**basic_config, **overrides},
         )
 
@@ -18972,7 +18982,7 @@ class TestPreviousResponseReuse:
                 },
             ]
         }
-        mock_router_instance.get_model_list.side_effect = lambda model_name=None: deployments.get(model_name, [])
+        _answer_group_deployments(mock_router_instance, deployments)
         result = await router.async_pre_routing_hook(
             model="test-complexity-router",
             request_kwargs={"previous_response_id": self._encoded_response_id("deployment-mini")},
