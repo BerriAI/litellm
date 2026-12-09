@@ -3673,6 +3673,7 @@ async def _dispatch_local_mcp_tool(
         mcp_auth_header=upstream_credential,
         user_api_key_auth=user_api_key_auth,
         forwarded_headers=openapi_forwarded_headers,
+        authorization=auth_header_value,
     )
     _auth_token: Final = request_auth_header.set(auth_header_value)
     _extra_token: Final = request_extra_headers.set(forwarded_headers)
