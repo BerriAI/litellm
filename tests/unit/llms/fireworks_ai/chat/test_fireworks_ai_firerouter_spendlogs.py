@@ -14,7 +14,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payloa
 from litellm.types.utils import LlmProviders, ModelResponse, Usage
 
 
-def _make_raw_response(body: dict, headers: dict[str, str] | None = None) -> httpx.Response:
+def _make_raw_response(body: dict[str, object], headers: dict[str, str] | None = None) -> httpx.Response:
     return httpx.Response(
         status_code=200,
         json=body,
@@ -57,7 +57,7 @@ def test_fireworks_transform_response_propagates_usage_cost_and_served_model():
             model="accounts/fireworks/routers/auto",
             custom_llm_provider=LlmProviders.FIREWORKS_AI.value,
             call_type="completion",
-            optional_logging_fn=None,
+            optional_params={},
         )
         == 0.0042
     )
@@ -106,7 +106,9 @@ def test_fireworks_streaming_propagates_usage_cost_to_hidden_params():
 
 def test_get_fireworks_served_model_handles_casing_and_blanks():
     assert (
-        get_fireworks_served_model({"additional_headers": {"LLM_Provider-X-FireRouter-Served-Model": " glm-5p3-flash "}})
+        get_fireworks_served_model(
+            {"additional_headers": {"LLM_Provider-X-FireRouter-Served-Model": " glm-5p3-flash "}}
+        )
         == "glm-5p3-flash"
     )
     assert get_fireworks_served_model({"additional_headers": {"llm_provider-x-firerouter-served-model": "   "}}) is None
@@ -115,7 +117,7 @@ def test_get_fireworks_served_model_handles_casing_and_blanks():
 
 
 def test_standard_logging_and_spend_logs_record_fireworks_served_model():
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     response = ModelResponse(
         id="chatcmpl-auto-1",
         model="auto",
@@ -177,15 +179,13 @@ def test_standard_logging_and_spend_logs_record_fireworks_served_model():
 
 
 def test_non_fireworks_provider_ignores_firerouter_served_model_header():
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     response = ModelResponse(
         id="chatcmpl-openai-1",
         model="gpt-4o",
         usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
     )
-    response.hidden_params = {
-        "additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}
-    }
+    response.hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}}
     logging_obj = Logging(
         model="gpt-4o",
         messages=[{"role": "user", "content": "hi"}],

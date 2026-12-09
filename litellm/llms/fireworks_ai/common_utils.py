@@ -3,6 +3,7 @@ from types import MappingProxyType
 from typing import Final
 
 from httpx import Headers
+from pydantic import TypeAdapter
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.secret_managers.main import get_secret_str
@@ -146,6 +147,7 @@ class FireworksAIMixin:
 
 
 FIREWORKS_SERVED_MODEL_HEADER: Final = "llm_provider-x-firerouter-served-model"
+_ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[object, object])
 
 
 def get_fireworks_served_model(hidden_params: Mapping[str, object] | None) -> str | None:
@@ -155,9 +157,15 @@ def get_fireworks_served_model(hidden_params: Mapping[str, object] | None) -> st
     additional_headers: Final = hidden_params.get("additional_headers")
     if not isinstance(additional_headers, Mapping):
         return None
-    for key, value in additional_headers.items():
-        if isinstance(key, str) and key.lower() == FIREWORKS_SERVED_MODEL_HEADER and isinstance(value, str):
-            served: Final = value.strip()
-            if served:
-                return served
-    return None
+    headers: Final = _ADDITIONAL_HEADERS.validate_python(additional_headers)
+    return next(
+        (
+            value.strip()
+            for key, value in headers.items()
+            if isinstance(key, str)
+            and key.lower() == FIREWORKS_SERVED_MODEL_HEADER
+            and isinstance(value, str)
+            and value.strip()
+        ),
+        None,
+    )
