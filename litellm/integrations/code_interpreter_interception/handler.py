@@ -11,7 +11,6 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, runtime_checkable
 
 from pydantic import TypeAdapter, ValidationError
@@ -24,12 +23,11 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_auto_mode,
     allowed_tools_tool_choice_with_builtin_as_function,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none, require_get
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.llms.base_llm.sandbox.transformation import (
     CodeExecutionResult,
     ContainerHandle,
 )
-from litellm.responses.litellm_completion_transformation.custom_tools import signed_item_id_field
 from litellm.types.integrations.code_interpreter_interception import (
     CodeInterpreterInterceptionConfig,
 )
@@ -206,13 +204,6 @@ def _tool_call_arguments(arguments: object) -> str:
     if isinstance(arguments, str):
         return arguments
     return "" if arguments is None else str(arguments)
-
-
-def _responses_tool_call_fields(item: object) -> Mapping[str, object]:
-    fields: Final = as_str_mapping(item)
-    if fields is not None:
-        return fields
-    return MappingProxyType({key: attribute_or_none(item, key) for key in ("id", "call_id", "arguments")})
 
 
 def _narrow_tool_call(tool_call: Mapping[str, object]) -> CodeExecutionToolCall:
@@ -537,9 +528,6 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
                         "call_id": tool_call.get("call_id"),
                         "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
                         "arguments": arguments,
-                        **signed_item_id_field(
-                            {"type": "function_call", "id": tool_call.get("id"), "call_id": tool_call.get("call_id")}
-                        ),
                     }
                 )
                 input_list.append(
@@ -916,9 +904,16 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         return []
 
     def _extract_code_execution_tool_calls(self, response: object) -> list[CodeExecutionToolCall]:
-        output: Final = as_object_list(_response_output(response)) or ()
+        output: Final = _response_output(response)
+        if not isinstance(output, list):
+            return []
+
         return [
-            _narrow_tool_call(_responses_tool_call_fields(item))
+            {
+                "call_id": (item.get("call_id") if isinstance(item, dict) else getattr(item, "call_id", None)),
+                "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+                "arguments": (item.get("arguments") if isinstance(item, dict) else getattr(item, "arguments", "")),
+            }
             for item in output
             if self._is_code_execution_call(item)
         ]

@@ -36,12 +36,6 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_
 from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.litellm_core_utils.prompt_templates.factory import encode_tool_call_id_with_signature
-from litellm.responses.litellm_completion_transformation.custom_tools import (
-    openai_shaped_tool_call_item_id,
-    responses_call_id,
-)
-from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
 from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
@@ -285,45 +279,6 @@ async def test_pre_call_noop_on_chat_completion_without_code_interpreter_tool():
     assert result is None
     assert _ACTIVE_KEY not in kwargs
     assert _SANDBOX_KEY not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_build_plan_replays_the_gemini_thought_signature_of_the_code_call():
-    signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", "Ab+/" * 200)
-    code_call: Final = {
-        **_function_call_item(call_id=responses_call_id(signed_tool_id)),
-        "id": openai_shaped_tool_call_item_id("function_call", signed_tool_id),
-    }
-    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox(stdout="42"))
-    response: Final = FakeResponse(output=[code_call])
-    should_run, tools = await logger.async_should_run_agentic_loop(
-        response=response,
-        model="gemini-3.5-flash",
-        messages=[{"role": "user", "content": "x"}],
-        tools=[],
-        stream=False,
-        custom_llm_provider="gemini",
-        kwargs={"_code_interpreter_interception_active": True},
-    )
-    assert should_run is True
-
-    plan: Final = await logger.async_build_agentic_loop_plan(
-        tools=tools,
-        model="gemini-3.5-flash",
-        messages=[{"role": "user", "content": "x"}],
-        response=response,
-        anthropic_messages_provider_config=None,
-        anthropic_messages_optional_request_params={"tools": []},
-        logging_obj=FakeLogging(litellm_call_id="k1"),
-        stream=False,
-        kwargs={"litellm_call_id": "k1", _SANDBOX_KEY: "sbxkey1"},
-    )
-
-    replayed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=_iter_messages(plan), responses_api_request={}, replay_reasoning=True
-    )
-    assert [call["id"] for message in replayed for call in message.get("tool_calls") or ()] == [signed_tool_id]
-    assert [message.get("tool_call_id") for message in replayed if message.get("role") == "tool"] == [signed_tool_id]
 
 
 @pytest.mark.asyncio

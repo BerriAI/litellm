@@ -25,12 +25,6 @@ from litellm.types.integrations.custom_logger import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.factory import encode_tool_call_id_with_signature
-from litellm.responses.litellm_completion_transformation.custom_tools import (
-    openai_shaped_tool_call_item_id,
-    responses_call_id,
-)
-from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.types.utils import CallTypes, LlmProviders
 
 from .conftest import FINAL_ANSWER, offered_tool_names, request_bodies
@@ -266,49 +260,6 @@ async def test_build_responses_plan_produces_responses_input():
     assert "tool_choice" not in patch_obj.optional_params
     assert "_agentic_loop_api_surface" not in patch_obj.kwargs
     assert patch_obj.model == "openai/gpt-4o"
-
-
-@pytest.mark.asyncio
-async def test_responses_followup_replays_the_gemini_thought_signature_of_the_search_call():
-    signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", "Ab+/" * 200)
-    search_call: Final = SimpleNamespace(
-        type="function_call",
-        id=openai_shaped_tool_call_item_id("function_call", signed_tool_id),
-        call_id=responses_call_id(signed_tool_id),
-        name="litellm_web_search",
-        arguments='{"query": "latest ai news"}',
-    )
-    logger: Final = WebSearchInterceptionLogger(enabled_providers=[LlmProviders.GEMINI])
-    response: Final = SimpleNamespace(output=[search_call])
-    should_run, tools_dict = await logger.async_should_run_responses_agentic_loop(
-        response=response,
-        model="gemini-3.5-flash",
-        messages=[{"role": "user", "content": "What's the latest AI news?"}],
-        tools=[{"type": "function", "name": "litellm_web_search"}],
-        stream=False,
-        custom_llm_provider="gemini",
-        kwargs={},
-    )
-    assert should_run is True
-
-    with patch.object(logger, "_execute_search", new=AsyncMock(return_value=("Gemini shipped", None))):
-        plan: Final = await logger.async_build_responses_agentic_loop_plan(
-            tools=tools_dict,
-            model="gemini-3.5-flash",
-            messages=[{"role": "user", "content": "What's the latest AI news?"}],
-            response=response,
-            optional_params={"tools": [{"type": "function", "name": "litellm_web_search"}]},
-            logging_obj=MagicMock(),
-            stream=False,
-            kwargs={"custom_llm_provider": "gemini", "_agentic_loop_api_surface": RESPONSES_AGENTIC_SURFACE},
-        )
-
-    assert plan.request_patch is not None and plan.request_patch.messages is not None
-    replayed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=plan.request_patch.messages, responses_api_request={}, replay_reasoning=True
-    )
-    assert [call["id"] for message in replayed for call in message.get("tool_calls") or ()] == [signed_tool_id]
-    assert [message.get("tool_call_id") for message in replayed if message.get("role") == "tool"] == [signed_tool_id]
 
 
 _WEB_SEARCH_FUNCTION_CALL: Final = {

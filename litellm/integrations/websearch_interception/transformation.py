@@ -17,7 +17,6 @@ from litellm._logging import verbose_logger
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.exceptions import BadRequestError, RateLimitError
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.responses.litellm_completion_transformation.custom_tools import tool_call_item_id
 from litellm.types.integrations.websearch_interception import (
     SearchFailed,
     SearchOutcome,
@@ -169,7 +168,6 @@ class WebSearchTransformation:
                 {
                     "id": call_id,
                     "call_id": call_id,
-                    "item_id": tool_call_item_id(item),
                     "type": "function_call",
                     "name": item_name,
                     "arguments": arguments_str,
