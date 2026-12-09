@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeVar
@@ -79,18 +80,21 @@ def _has_user_turn(messages: Sequence[Mapping[str, object]], messages_format: To
             return messages_have_user_turn(messages)
 
 
-def pdf_free_messages(
+async def pdf_free_messages(
     messages: Sequence[_Message],
     messages_format: TokenCountMessagesFormat,
     target: DroppingCompletionTarget | None,
     continues_conversation: bool,
 ) -> tuple[_Message, ...] | PdfOnlyRequest | None:
-    if (
-        target is None
-        or not _has_pdf(messages, messages_format)
-        or not pdf_input_unreadable(
-            target.model, target.custom_llm_provider, target.model_info, target.base_model, drop_params=True
-        )
+    if target is None or not _has_pdf(messages, messages_format):
+        return None
+    if not await asyncio.to_thread(
+        pdf_input_unreadable,
+        target.model,
+        target.custom_llm_provider,
+        target.model_info,
+        target.base_model,
+        drop_params=True,
     ):
         return None
     kept: Final = _without_pdfs(messages, messages_format)
@@ -135,7 +139,9 @@ def inference_chat_params(
 def dropped_tool_params(target: DroppingCompletionTarget | None, sent_params: Mapping[str, object]) -> frozenset[str]:
     if target is None or not any(sent_params.get(name) is not None for name in TOOL_PARAMS):
         return frozenset()
-    prompt_tools: Final = frozenset({"tools"}) if tools_go_into_prompt(target.custom_llm_provider) else frozenset()
+    prompt_tools: Final[frozenset[str]] = (
+        frozenset({"tools"}) if tools_go_into_prompt(target.custom_llm_provider) else frozenset()
+    )
     return (
         TOOL_PARAMS
         - prompt_tools

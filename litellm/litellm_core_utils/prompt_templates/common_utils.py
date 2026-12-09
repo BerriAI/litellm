@@ -636,9 +636,13 @@ def content_parts(message: Mapping[str, object]) -> Sequence[object]:
 
 def is_anthropic_pdf_document(block: object) -> bool:
     match block:
-        case {"type": "document"}:
-            inline_document: Final = anthropic_inline_document(_CONTENT_PART.validate_python(block))
-            return inline_document is not None and inline_document.file_data.startswith("data:application/pdf")
+        case {
+            "type": "document",
+            "source": {"type": "base64", "data": str() as data, "media_type": str() as media_type},
+        } if data and media_type:
+            return media_type.startswith("application/pdf")
+        case {"type": "document", "source": {"type": "base64", "data": str() as data}} if data:
+            return True
         case _:
             return False
 

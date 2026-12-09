@@ -10,11 +10,12 @@ import json
 import logging
 import socket
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -80,6 +81,7 @@ from litellm.proxy.anthropic_endpoints.endpoints import (
     count_tokens as anthropic_count_tokens,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.common_utils.token_count_capability_drops import DroppingCompletionTarget, pdf_free_messages
 from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
     TokenCountModel,
@@ -9864,19 +9866,28 @@ def _stored_responses_turn(user_input: JsonValue) -> dict[str, JsonValue]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredSpendLogs:
+    rows: tuple[Mapping[str, JsonValue], ...]
+
+    async def query_raw(self, *_: object) -> tuple[Mapping[str, JsonValue], ...]:
+        return self.rows
+
+
+def _store_responses_turn(monkeypatch: pytest.MonkeyPatch, user_input: JsonValue) -> None:
+    stored: Final = _StoredSpendLogs((_stored_responses_turn(user_input),))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", SimpleNamespace(db=stored))
+
+
 @pytest.mark.asyncio
 async def test_responses_input_tokens_counts_a_follow_up_whose_only_new_input_is_a_pdf_the_model_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _store_responses_turn(monkeypatch, "What is the invoice total?")
+
     async def follow_up_tokens(model_info: Mapping[str, JsonValue]) -> int:
         monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
-        with patch.object(
-            ResponsesSessionHandler,
-            "get_all_spend_logs_for_previous_response_id",
-            new_callable=AsyncMock,
-            return_value=[_stored_responses_turn("What is the invoice total?")],
-        ):
-            return await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+        return await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
 
     pdf_dropped: Final = await follow_up_tokens({})
     pdf_read: Final = await follow_up_tokens({"supports_pdf_input": True})
@@ -9913,24 +9924,17 @@ async def test_bridged_responses_count_drops_pdfs_from_the_whole_conversation_li
     monkeypatch: pytest.MonkeyPatch, stored_input: JsonValue, rejected: bool
 ) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_claude_router())
+    _store_responses_turn(monkeypatch, stored_input)
     bodies: Final[list[str]] = []  # mutable-ok: collects what the mock peer receives
 
     def count_peer(request: httpx.Request) -> httpx.Response:
         bodies.append(request.content.decode())
         return httpx.Response(200, json={"input_tokens": 77}, request=request)
 
-    with (
-        patch.object(
-            ResponsesSessionHandler,
-            "get_all_spend_logs_for_previous_response_id",
-            new_callable=AsyncMock,
-            return_value=[_stored_responses_turn(stored_input)],
-        ),
-        patch.object(
-            anthropic_count_tokens_handler,
-            "get_async_httpx_client",
-            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
-        ),
+    with patch.object(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
     ):
         if rejected:
             with pytest.raises(ProxyException) as refused:
@@ -10211,3 +10215,38 @@ async def test_anthropic_count_tokens_rejects_a_pdf_only_first_turn_followed_by_
 
     assert isinstance(counted, JSONResponse) is rejected
     assert not isinstance(counted, JSONResponse) or "no user message is left" in bytes(counted.body).decode()
+
+
+@pytest.mark.asyncio
+async def test_pdf_check_keeps_the_event_loop_serving_while_a_hugging_face_lookup_is_slow() -> None:
+    ticks: Final = itertools.count()
+
+    async def tick() -> NoReturn:
+        while True:
+            next(ticks)
+            await asyncio.sleep(0.01)
+
+    def slow_hub(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.5)
+        return httpx.Response(404)
+
+    pdf_turn: Final = {
+        "role": "user",
+        "content": [
+            {"type": "file", "file": {"filename": "invoice.pdf", "file_data": f"data:application/pdf;base64,{_PDF_PAGE}"}},
+            _PDF_QUESTION,
+        ],
+    }
+    with respx.mock(assert_all_called=True) as hub:
+        hub.get(url__regex=r"^https://huggingface\.co/.+/raw/main/config\.json$").mock(side_effect=slow_hub)
+        ticker: Final = asyncio.create_task(tick())
+        kept: Final = await pdf_free_messages(
+            (pdf_turn,),
+            "openai",
+            DroppingCompletionTarget("pdf-org/pdf-reader-7b", "huggingface", None, None, {}),
+            continues_conversation=False,
+        )
+        ticker.cancel()
+
+    assert kept is None
+    assert next(ticks) > 10

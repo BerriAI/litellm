@@ -17072,7 +17072,7 @@ async def _count_request_tokens(
         None
         if sent_messages is None
         else _refusing_pdf_only_requests(
-            pdf_free_messages(
+            await pdf_free_messages(
                 sent_messages, messages_format, completion_target, continues_conversation=continues_conversation
             ),
             responses_request,
@@ -17166,7 +17166,7 @@ async def _count_request_tokens(
         else _chat_count_without_drops(
             chat_count,
             _refusing_pdf_only_requests(
-                pdf_free_messages(chat_count.messages, "openai", completion_target, continues_conversation=False),
+                await pdf_free_messages(chat_count.messages, "openai", completion_target, continues_conversation=False),
                 responses_request,
             ),
             dropped_tools,
