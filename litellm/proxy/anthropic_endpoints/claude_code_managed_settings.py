@@ -39,12 +39,15 @@ def _merge_values(base: JsonValue, override: JsonValue) -> JsonValue:
         return merge_managed_settings(base, override)
     if isinstance(base, list) and isinstance(override, list):
         return [*base, *(item for item in override if item not in base)]
+    if isinstance(base, (dict, list)):
+        return base
     return override
 
 
 def merge_managed_settings(base: Mapping[str, JsonValue], override: Mapping[str, JsonValue]) -> ManagedSettings:
-    """Objects merge key by key, lists keep every base entry and add the new override entries, other values
-    take the override, so a team can add a deny rule or hook but never drop one set globally."""
+    """Objects merge key by key, lists keep every base entry and add the new override entries, and scalars take
+    the override. A base object or list survives an override of another shape, so a team can add a deny rule or
+    hook but never drop one set globally."""
     return {
         **base,
         **{key: _merge_values(base[key], value) if key in base else value for key, value in override.items()},

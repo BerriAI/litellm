@@ -1989,6 +1989,7 @@ _ADMIN_ONLY_METADATA_KEYS: Final = (
     TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
+    CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY,
 )
 _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -2000,6 +2001,9 @@ _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
         ),
         REQUIRED_CUSTOMER_HEADERS_SETTING: (
             "It requires customer identity headers, so the holder cannot remove the policy."
+        ),
+        CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY: (
+            "It pushes Claude Code settings, including hooks that run commands, to every member of the team."
         ),
     }
 )

@@ -38,11 +38,14 @@ def test_hooks_from_both_levels_run_and_untouched_keys_survive():
     ("base", "override", "expected"),
     [
         pytest.param({"model": "a"}, {"model": "b"}, {"model": "b"}, id="scalar-replaced"),
-        pytest.param({"env": {"A": "1"}}, {"env": "off"}, {"env": "off"}, id="object-replaced-by-scalar"),
-        pytest.param({"deny": ["x"]}, {"deny": {"x": True}}, {"deny": {"x": True}}, id="list-replaced-by-object"),
+        pytest.param({"model": None}, {"model": {"a": 1}}, {"model": {"a": 1}}, id="scalar-replaced-by-object"),
+        pytest.param({"env": {"A": "1"}}, {"env": "off"}, {"env": {"A": "1"}}, id="object-kept-over-scalar"),
+        pytest.param({"hooks": {"Stop": []}}, {"hooks": None}, {"hooks": {"Stop": []}}, id="object-kept-over-null"),
+        pytest.param({"deny": ["x"]}, {"deny": None}, {"deny": ["x"]}, id="list-kept-over-null"),
+        pytest.param({"deny": ["x"]}, {"deny": {"x": True}}, {"deny": ["x"]}, id="list-kept-over-object"),
     ],
 )
-def test_values_of_different_shapes_take_the_team_value(
+def test_team_cannot_replace_a_global_object_or_list_with_another_shape(
     base: dict[str, JsonValue], override: dict[str, JsonValue], expected: dict[str, JsonValue]
 ):
     assert merge_managed_settings(base, override) == expected
