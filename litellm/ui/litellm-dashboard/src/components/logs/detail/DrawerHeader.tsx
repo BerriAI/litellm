@@ -13,6 +13,7 @@ import { AutoRouterTag } from "@/components/shared/table_cells";
 import { ClassifyTag } from "./ClassifyTag";
 import { SidebarToggle } from "./SidebarToggle";
 import { getProviderLogoAndName } from "../../provider_info_helpers";
+import { LogMetricsSummary } from "./LogMetricsSummary";
 
 interface DrawerHeaderProps {
   log: LogEntry;
@@ -84,6 +85,7 @@ export function DrawerHeader({
 
       {/* Row 2: Status + Env + Timestamp */}
       <StatusBar log={log} statusLabel={statusLabel} statusColor={statusColor} environment={environment} />
+      <LogMetricsSummary log={log} />
     </div>
   );
 }

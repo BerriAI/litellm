@@ -2,6 +2,7 @@ import { RequestLogTimeZone } from "../request/RequestLogTimeZone";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { LogMetricsSummary } from "./LogMetricsSummary";
 import { GuardrailJumpLink, LogDetailContent } from "./LogDetailContent";
 import type { LogEntry } from "../types";
 import { toast } from "@/lib/toast";
@@ -151,10 +152,10 @@ describe("LogDetailContent", () => {
     expect(screen.queryByText("Tags")).not.toBeInTheDocument();
   });
 
-  it("should display Metrics section with tokens and cost", () => {
+  it("shows the primary token and cost summary", () => {
     render(
-      <LogDetailContent
-        logEntry={createLogEntry({
+      <LogMetricsSummary
+        log={createLogEntry({
           prompt_tokens: 100,
           completion_tokens: 50,
           total_tokens: 150,
@@ -163,8 +164,8 @@ describe("LogDetailContent", () => {
       />,
     );
 
-    expect(screen.getByText("Metrics")).toBeInTheDocument();
-    expect(screen.getAllByText("$0.00200000").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("150 (100 prompt tokens + 50 completion tokens)")).toBeVisible();
+    expect(screen.getByText("$0.00200000")).toBeVisible();
   });
 
   it("shows reasoning tokens in Metrics when the usage breakout carries them", () => {
@@ -249,8 +250,8 @@ describe("LogDetailContent", () => {
 
   it("should show Input Tokens and Output Tokens for anthropic_messages when uncached text_tokens exist", () => {
     render(
-      <LogDetailContent
-        logEntry={createLogEntry({
+      <LogMetricsSummary
+        log={createLogEntry({
           call_type: "anthropic_messages",
           prompt_tokens: 34548,
           completion_tokens: 28,

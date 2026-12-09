@@ -33,24 +33,39 @@ const logEntry = (overrides: Partial<LogEntry>): LogEntry =>
     ...overrides,
   }) as LogEntry;
 
-const renderHeader = (log: LogEntry, isSidebarCollapsed: boolean) =>
-  render(
-    <DrawerHeader
-      log={log}
-      onClose={vi.fn()}
-      onPrevious={vi.fn()}
-      onNext={vi.fn()}
-      isSidebarCollapsed={isSidebarCollapsed}
-      onToggleSidebar={vi.fn()}
-      statusLabel="Failure"
-      statusColor="error"
-      environment="default"
-    />,
-  );
+const header = (log: LogEntry, isSidebarCollapsed: boolean) => (
+  <DrawerHeader
+    log={log}
+    onClose={vi.fn()}
+    onPrevious={vi.fn()}
+    onNext={vi.fn()}
+    isSidebarCollapsed={isSidebarCollapsed}
+    onToggleSidebar={vi.fn()}
+    statusLabel="Failure"
+    statusColor="error"
+    environment="default"
+  />
+);
+
+const renderHeader = (log: LogEntry, isSidebarCollapsed: boolean) => render(header(log, isSidebarCollapsed));
 
 const expandToggle = () => screen.getByLabelText("Expand trace sidebar");
 
 describe("DrawerHeader sidebar toggle", () => {
+  it("keeps the summary current when the selected request changes", () => {
+    const { rerender } = renderHeader(logEntry({ spend: 0.002, request_duration_ms: 1000 }), false);
+
+    expect(screen.getByText("$0.00200000")).toBeVisible();
+    expect(screen.getByText("1.000 s")).toBeVisible();
+
+    rerender(header(logEntry({ spend: 0.003, request_duration_ms: 2000, total_tokens: 20 }), false));
+
+    expect(screen.getByText("$0.00300000")).toBeVisible();
+    expect(screen.getByText("2.000 s")).toBeVisible();
+    expect(screen.getByText("20 (5 prompt tokens + 5 completion tokens)")).toBeVisible();
+    expect(screen.queryByText("$0.00200000")).not.toBeInTheDocument();
+  });
+
   it("stays out of the header while the sidebar owns it", () => {
     renderHeader(logEntry({}), false);
 

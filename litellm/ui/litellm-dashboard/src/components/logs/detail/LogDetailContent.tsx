@@ -30,7 +30,6 @@ import { VectorStoreViewer } from "./sections/VectorStoreViewer";
 import { CREDENTIAL_LABELS, KUBERNETES_POD_ROUTING_LABELS } from "../constants";
 import { TruncatedValue } from "./TruncatedValue";
 import { CustomerSection } from "./CustomerSection";
-import { TokenFlow } from "./TokenFlow";
 import { JsonViewer } from "./JsonViewer";
 import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
 import {
@@ -130,8 +129,6 @@ export function LogDetailContent({
         </div>
       )}
 
-      <MetricsSection logEntry={logEntry} metadata={metadata} />
-
       {/* Configuration Info Message */}
       {missingData && (
         <div className="mb-6">
@@ -206,6 +203,8 @@ export function LogDetailContent({
       </DetailSection>
 
       {/* Tags */}
+      <MetricsSection logEntry={logEntry} metadata={metadata} />
+
       {logEntry.request_tags && Object.keys(logEntry.request_tags).length > 0 && (
         <TagsSection tags={logEntry.request_tags} />
       )}
@@ -292,15 +291,6 @@ function DetailSection({ title, children }: { title: string; children: React.Rea
         <div className="border-t border-border px-4 py-4">{children}</div>
       </CollapsibleContent>
     </Collapsible>
-  );
-}
-
-function SummaryItem({ label, children, wide = false }: { label: string; children: React.ReactNode; wide?: boolean }) {
-  return (
-    <div className={wide ? "col-span-2 min-w-0" : "min-w-0"}>
-      <div className="mb-1 text-xs text-muted-foreground">{label}</div>
-      <div className="break-words font-medium tabular-nums">{children}</div>
-    </div>
   );
 }
 
@@ -411,19 +401,6 @@ function GuardrailLabel({ label, maskedCount }: { label: string; maskedCount: nu
   );
 }
 
-/**
- * Uncached input token count (billable non-cache prompt text), aligned with Cost Breakdown "Input".
- * Same sources as CostBreakdownViewer rawInputTokens.
- */
-function getUncachedInputTextTokens(metadata: Record<string, any>): number | undefined {
-  const raw =
-    metadata?.additional_usage_values?.prompt_tokens_details?.text_tokens ??
-    metadata?.usage_object?.prompt_tokens_details?.text_tokens;
-  if (raw === undefined || raw === null) return undefined;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : undefined;
-}
-
 const RESPONSE_CACHE_TOOLTIP: ParseKeys = "logs.detail.metrics.responseCacheTooltip";
 const RESPONSE_CACHE_DOCS_URL = "https://docs.litellm.ai/docs/proxy/caching";
 const CACHE_KEY_TOOLTIP: ParseKeys = "logs.detail.metrics.cacheKeyTooltip";
@@ -526,40 +503,10 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
   const promptCacheReadTokens = Number(metadata?.additional_usage_values?.cache_read_input_tokens) || 0;
   const promptCacheCreationTokens = Number(metadata?.additional_usage_values?.cache_creation_input_tokens) || 0;
 
-  const uncachedInputTokens = getUncachedInputTextTokens(metadata);
-  const showAnthropicMessagesInputOutput =
-    logEntry.call_type === "anthropic_messages" && uncachedInputTokens !== undefined;
   const reasoningTokens = getReasoningTokens(metadata);
 
   return (
     <div className="mb-4">
-      <div className="mb-4 grid grid-cols-2 gap-4 border-b border-border pb-5 text-sm sm:grid-cols-4">
-        {showAnthropicMessagesInputOutput ? (
-          <>
-            <SummaryItem label={t("logs.detail.metrics.inputTokens")}>
-              {formatNumberWithCommas(uncachedInputTokens)}
-            </SummaryItem>
-            <SummaryItem label={t("logs.detail.metrics.outputTokens")}>
-              {formatNumberWithCommas(logEntry.completion_tokens)}
-            </SummaryItem>
-          </>
-        ) : (
-          <SummaryItem label={t("logs.detail.metrics.tokens")} wide>
-            <TokenFlow
-              prompt={logEntry.prompt_tokens}
-              completion={logEntry.completion_tokens}
-              total={logEntry.total_tokens}
-            />
-          </SummaryItem>
-        )}
-        <SummaryItem label={t("logs.detail.metrics.cost")}>
-          ${formatNumberWithCommas(logEntry.spend || 0, 8)}
-        </SummaryItem>
-        <SummaryItem label={t("logs.detail.metrics.duration")}>
-          {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
-          {t("logs.detail.metrics.secondsSuffix")}
-        </SummaryItem>
-      </div>
       <DetailSection title={t("logs.detail.metrics.title")}>
         <DescriptionList>
           {reasoningTokens !== undefined && reasoningTokens > 0 && (
