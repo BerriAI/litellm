@@ -216,16 +216,24 @@ class KeyBudgetApprovalService:
         if is_enterprise:
             return BudgetApprovalQuota(
                 is_enterprise=True,
+                enterprise_required_for_unlimited=True,
                 used_all_time=used_all_time,
                 limit_all_time=None,
                 remaining=None,
+                upgrade_message=None,
             )
         remaining: Final = max(0, OSS_MAX_ALL_TIME_BUDGET_APPROVAL_REQUESTS - used_all_time)
+        upgrade_message: Final = (
+            f"LiteLLM OSS includes {OSS_MAX_ALL_TIME_BUDGET_APPROVAL_REQUESTS} free all-time budget approval requests "
+            f"({remaining} remaining). Upgrade to LiteLLM Enterprise for unlimited approvals."
+        )
         return BudgetApprovalQuota(
             is_enterprise=False,
+            enterprise_required_for_unlimited=True,
             used_all_time=used_all_time,
             limit_all_time=OSS_MAX_ALL_TIME_BUDGET_APPROVAL_REQUESTS,
             remaining=remaining,
+            upgrade_message=upgrade_message,
         )
 
     @staticmethod
@@ -310,6 +318,7 @@ class KeyBudgetApprovalService:
             request=created,
             config=config,
             chart_url=chart_url,
+            chart_png_base64=chart_b64,
         )
         if slack_meta is not None:
             updated_row: Final = await self._request_table().update(
@@ -444,7 +453,7 @@ class KeyBudgetApprovalService:
             raise LookupError(f"Budget approval request {request_id} disappeared after update")
         return updated
 
-    async def handle_slack_interaction(self, payload: SlackInteractionPayload) -> dict[str, object]:
+    async def handle_slack_interaction(self, payload: SlackInteractionPayload) -> Mapping[str, object]:
         if not payload.actions:
             raise ValueError("Slack interaction payload contained no actions")
         action: Final = payload.actions[0]
@@ -512,6 +521,16 @@ class KeyBudgetApprovalService:
         )
         return count > 0
 
+    async def _fetch_daily_spend_rows(self, *, token: str, start_date: str) -> Sequence[object]:
+        try:
+            return await self._db().litellm_dailyuserspend.find_many(
+                where={"api_key": token, "date": {"gte": start_date}},
+                order={"date": "asc"},
+            )
+        except Exception as exc:  # noqa: BLE001  # fallback to current spend if daily rollup table is unavailable
+            verbose_proxy_logger.warning("Failed to query LiteLLM_DailyUserSpend for chart: %s", exc)
+            return ()
+
     async def _load_usage_chart_data(
         self,
         *,
@@ -519,22 +538,15 @@ class KeyBudgetApprovalService:
         threshold_pct: int,
     ) -> UsageChartData:
         start_date: Final = (datetime.now(timezone.utc) - timedelta(days=6)).strftime("%Y-%m-%d")
-        rows: Sequence[object] = ()
-        try:
-            rows = await self._db().litellm_dailyuserspend.find_many(
-                where={"api_key": valid_token.token, "date": {"gte": start_date}},
-                order={"date": "asc"},
-            )
-        except Exception as exc:  # noqa: BLE001  # fallback to current spend if daily rollup table is unavailable
-            verbose_proxy_logger.warning("Failed to query LiteLLM_DailyUserSpend for chart: %s", exc)
+        rows: Final = await self._fetch_daily_spend_rows(token=valid_token.token, start_date=start_date)
 
         parsed_rows: Final = tuple(_DailySpendRow.model_validate(r) for r in rows)
-        daily_totals: dict[str, tuple[float, int]] = {}  # mutable-ok: aggregating rows by date
-        model_totals: dict[str, float] = {}  # mutable-ok: aggregating rows by model
+        daily_totals: Final[dict[str, tuple[float, int]]] = {}  # mutable-ok: aggregating rows by date
+        model_totals: Final[dict[str, float]] = {}  # mutable-ok: aggregating rows by model
         for row in parsed_rows:
             prev_spend, prev_reqs = daily_totals.get(row.date, (0.0, 0))
             daily_totals[row.date] = (prev_spend + row.spend, prev_reqs + row.api_requests)
-            model_name = row.model_group or row.model or "unknown"
+            model_name: Final = row.model_group or row.model or "unknown"
             model_totals[model_name] = model_totals.get(model_name, 0.0) + row.spend
 
         daily_points: Final = tuple(
@@ -580,8 +592,8 @@ class KeyBudgetApprovalService:
         from prisma import Json  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
 
         audit_id: Final = str(uuid4())
-        before_payload: Final[dict[str, object]] = {"max_budget": old_max_budget, "key_alias": key_alias}
-        updated_payload: Final[dict[str, object]] = {
+        before_payload: Final[Mapping[str, object]] = {"max_budget": old_max_budget, "key_alias": key_alias}
+        updated_payload: Final[Mapping[str, object]] = {
             "max_budget": new_max_budget,
             "key_alias": key_alias,
             "budget_approval_request_id": request_id,
@@ -608,6 +620,7 @@ class KeyBudgetApprovalService:
         request: KeyBudgetApprovalRequest,
         config: KeyBudgetApprovalConfig,
         chart_url: str,
+        chart_png_base64: str | None = None,
     ) -> tuple[str | None, str | None] | None:
         payload: Final = self._slack_blocks.build_pending_payload(request, chart_url=chart_url)
         liteadmin_url: Final = _safe_str(os.getenv("LITELLM_ADMIN_AGENT_URL"))
@@ -618,6 +631,7 @@ class KeyBudgetApprovalService:
                 payload={
                     "channel": config.approver_slack_target,
                     "request_id": request.request_id,
+                    "chart_png_base64": chart_png_base64,
                     "payload": payload,
                 },
                 headers={"X-LiteLLM-Admin-Agent-Token": liteadmin_token},
@@ -641,6 +655,18 @@ class KeyBudgetApprovalService:
             return (config.approver_slack_target, None)
         return None
 
+    async def _send_http_post(
+        self,
+        *,
+        url: str,
+        payload: Mapping[str, object],
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
+        if self._http_client is not None:
+            return await self._http_client.post(url, json=dict(payload), headers=headers)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            return await client.post(url, json=dict(payload), headers=headers)
+
     async def _post_json(
         self,
         *,
@@ -649,11 +675,7 @@ class KeyBudgetApprovalService:
         headers: Mapping[str, str] | None = None,
     ) -> object:
         try:
-            if self._http_client is not None:
-                response = await self._http_client.post(url, json=dict(payload), headers=headers)
-            else:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    response = await client.post(url, json=dict(payload), headers=headers)
+            response: Final = await self._send_http_post(url=url, payload=payload, headers=headers)
             response.raise_for_status()
         except Exception as exc:  # noqa: BLE001  # Slack delivery failure must not break proxy request path
             verbose_proxy_logger.warning("Budget approval Slack delivery failed: %s", exc)

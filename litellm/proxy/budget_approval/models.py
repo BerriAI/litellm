@@ -1,12 +1,13 @@
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from litellm.proxy.budget_approval.lens_insights import BudgetApprovalLensInsights
 
-KeyBudgetApprovalStatus = Literal["pending_review", "approved", "rejected"]
-ApprovalSource = Literal["slack", "ui", "api"]
+KeyBudgetApprovalStatus: TypeAlias = Literal["pending_review", "approved", "rejected"]
+ApprovalSource: TypeAlias = Literal["slack", "ui", "api"]
 
 
 class KeyBudgetApprovalConfig(BaseModel):
@@ -94,14 +95,16 @@ class BudgetApprovalAuditRecord(BaseModel):
     action: str
     table_name: str
     object_id: str
-    before_value: dict[str, object] | str | None = None
-    updated_values: dict[str, object] | str | None = None
+    before_value: Mapping[str, object] | str | None = None
+    updated_values: Mapping[str, object] | str | None = None
 
 
 class BudgetApprovalQuota(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     is_enterprise: bool
+    enterprise_required_for_unlimited: bool = True
     used_all_time: int
     limit_all_time: int | None = None
     remaining: int | None = None
+    upgrade_message: str | None = None

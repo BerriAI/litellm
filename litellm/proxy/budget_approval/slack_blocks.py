@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.proxy.budget_approval.lens_insights import format_lens_slack_line
@@ -35,11 +36,11 @@ class SlackBudgetApprovalBlocks:
         request: KeyBudgetApprovalRequest,
         *,
         chart_url: str,
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         key_label: Final = request.key_alias or f"{request.token[:10]}..."
         team_label: Final = request.team_alias or request.team_id or "Unassigned"
         bump_50: Final = round(request.current_max_budget * 1.5, 6)
-        bump_2x: Final = round(request.requested_max_budget, 6)
+        bump_2x: Final = round(request.current_max_budget * 2.0, 6)
         fallback: Final = (
             f"Budget approval · {key_label}: "
             f"{_format_usd(request.current_spend)} / {_format_usd(request.current_max_budget)}"
@@ -119,23 +120,20 @@ class SlackBudgetApprovalBlocks:
         *,
         chart_url: str,
         audit_log_id: str | None = None,
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         key_label: Final = request.key_alias or f"{request.token[:10]}..."
         reviewer: Final = request.reviewed_by or "Unknown reviewer"
 
-        if request.status == "approved":
-            new_cap: Final = request.approved_max_budget or request.requested_max_budget
-            status_line = (
-                f"*Approved* · `{key_label}` · "
-                f"{_format_usd(request.current_max_budget)} -> *{_format_usd(new_cap)}* by {reviewer}"
-            )
-        else:
-            status_line = (
-                f"*Denied* · `{key_label}` · cap unchanged at {_format_usd(request.current_max_budget)} by {reviewer}"
-            )
+        new_cap: Final = request.approved_max_budget or request.requested_max_budget
+        status_line: Final = (
+            f"*Approved* · `{key_label}` · "
+            f"{_format_usd(request.current_max_budget)} -> *{_format_usd(new_cap)}* by {reviewer}"
+            if request.status == "approved"
+            else f"*Denied* · `{key_label}` · cap unchanged at {_format_usd(request.current_max_budget)} by {reviewer}"
+        )
 
         audit_part: Final = f" · Audit `{audit_log_id[:8]}`" if audit_log_id else ""
-        blocks: Final[list[dict[str, object]]] = [
+        blocks: Final[tuple[Mapping[str, object], ...]] = (
             {"type": "section", "text": {"type": "mrkdwn", "text": status_line}},
             {
                 "type": "image",
@@ -151,5 +149,5 @@ class SlackBudgetApprovalBlocks:
                     },
                 ],
             },
-        ]
-        return {"replace_original": True, "text": status_line, "blocks": blocks}
+        )
+        return {"replace_original": True, "text": status_line, "blocks": list(blocks)}

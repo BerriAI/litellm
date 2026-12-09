@@ -1,4 +1,5 @@
 import os
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Final
 from urllib.parse import parse_qs
 
@@ -44,9 +45,9 @@ async def list_budget_approval_requests(
     team_id: Annotated[str | None, Query()] = None,
     token: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-) -> list[KeyBudgetApprovalRequest]:
+) -> Sequence[KeyBudgetApprovalRequest]:
     service: Final = _get_service()
-    return list(await service.list_requests(status=status, team_id=team_id, token=token, limit=limit))
+    return await service.list_requests(status=status, team_id=team_id, token=token, limit=limit)
 
 
 @router.get("/requests/{request_id}", response_model=KeyBudgetApprovalRequest)
@@ -75,7 +76,7 @@ async def approve_budget_approval_request(
     request_id: str,
     auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     body: ApprovalDecisionInput | None = None,
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     service: Final = _get_service()
     decision: Final = body or ApprovalDecisionInput()
     reviewer: Final = decision.reviewed_by or auth.user_id or auth.key_alias or "proxy_admin"
@@ -117,7 +118,7 @@ async def reject_budget_approval_request(
 
 
 @router.post("/slack/interactions")
-async def slack_budget_approval_interaction(request: Request) -> dict[str, object]:
+async def slack_budget_approval_interaction(request: Request) -> Mapping[str, object]:
     raw_body: Final = await request.body()
     signing_secret: Final = os.getenv("SLACK_SIGNING_SECRET", "").strip()
     if signing_secret:
@@ -132,14 +133,7 @@ async def slack_budget_approval_interaction(request: Request) -> dict[str, objec
             raise HTTPException(status_code=401, detail="Invalid Slack signature")
 
     content_type: Final = request.headers.get("content-type", "")
-    if "application/x-www-form-urlencoded" in content_type:
-        form: Final = parse_qs(raw_body.decode("utf-8"))
-        payload_list: Final = form.get("payload", [])
-        if not payload_list:
-            raise HTTPException(status_code=400, detail="Missing Slack payload field")
-        payload = SlackInteractionPayload.model_validate_json(payload_list[0])
-    else:
-        payload = SlackInteractionPayload.model_validate_json(raw_body)
+    payload: Final = _parse_slack_interaction_payload(raw_body=raw_body, content_type=content_type)
 
     service: Final = _get_service()
     try:
@@ -150,11 +144,21 @@ async def slack_budget_approval_interaction(request: Request) -> dict[str, objec
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+def _parse_slack_interaction_payload(*, raw_body: bytes, content_type: str) -> SlackInteractionPayload:
+    if "application/x-www-form-urlencoded" in content_type:
+        form: Final = parse_qs(raw_body.decode("utf-8"))
+        payload_list: Final = form.get("payload", [])
+        if not payload_list:
+            raise HTTPException(status_code=400, detail="Missing Slack payload field")
+        return SlackInteractionPayload.model_validate_json(payload_list[0])
+    return SlackInteractionPayload.model_validate_json(raw_body)
+
+
 @router.get("/audit_logs", response_model=list[BudgetApprovalAuditRecord])
 async def list_budget_approval_audit_logs(
     _auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     token: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 25,
-) -> list[BudgetApprovalAuditRecord]:
+) -> Sequence[BudgetApprovalAuditRecord]:
     service: Final = _get_service()
-    return list(await service.list_budget_audit_logs(token=token, limit=limit))
+    return await service.list_budget_audit_logs(token=token, limit=limit)

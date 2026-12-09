@@ -3,11 +3,11 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict
 
-LensVerdict = Literal["healthy_growth", "optimize_available", "anomaly_detected"]
+LensVerdict: TypeAlias = Literal["healthy_growth", "optimize_available", "anomaly_detected"]
 
 
 class LensInsightFinding(BaseModel):
@@ -23,6 +23,7 @@ class BudgetApprovalLensInsights(BaseModel):
 
     verdict: LensVerdict
     verdict_label: str
+    productivity_score: int = 85
     recommendation: str
     top_model: str | None = None
     top_model_share_pct: float = 0.0
@@ -101,11 +102,11 @@ class BudgetApprovalLensInsightsService:
     ) -> BudgetApprovalLensInsights:
         model_totals: Final[dict[str, float]] = defaultdict(float)  # mutable-ok: local aggregation
         day_totals: Final[dict[str, float]] = defaultdict(float)  # mutable-ok: local aggregation
-        total_requests = 0
-        failed_requests = 0
-        prompt_tokens = 0
-        completion_tokens = 0
-        cache_read_tokens = 0
+        total_requests: Final = sum(_to_int(getattr(row, "api_requests", 0)) for row in daily_rows)
+        failed_requests: Final = sum(_to_int(getattr(row, "failed_requests", 0)) for row in daily_rows)
+        prompt_tokens: Final = sum(_to_int(getattr(row, "prompt_tokens", 0)) for row in daily_rows)
+        completion_tokens: Final = sum(_to_int(getattr(row, "completion_tokens", 0)) for row in daily_rows)
+        cache_read_tokens: Final = sum(_to_int(getattr(row, "cache_read_input_tokens", 0)) for row in daily_rows)
 
         for row in daily_rows:
             model: Final = str(getattr(row, "model", None) or getattr(row, "model_group", None) or "unknown")
@@ -114,11 +115,6 @@ class BudgetApprovalLensInsightsService:
             model_totals[model] += spend
             if day:
                 day_totals[day] += spend
-            total_requests += _to_int(getattr(row, "api_requests", 0))
-            failed_requests += _to_int(getattr(row, "failed_requests", 0))
-            prompt_tokens += _to_int(getattr(row, "prompt_tokens", 0))
-            completion_tokens += _to_int(getattr(row, "completion_tokens", 0))
-            cache_read_tokens += _to_int(getattr(row, "cache_read_input_tokens", 0))
 
         total_model_spend: Final = sum(model_totals.values())
         top_model: Final = max(model_totals.items(), key=lambda item: item[1])[0] if model_totals else None
@@ -171,21 +167,16 @@ class BudgetApprovalLensInsightsService:
                 )
             )
 
-        verdict: LensVerdict
-        verdict_label: str
-        recommendation: str
-        if error_rate_pct >= 10.0:
-            verdict = "anomaly_detected"
-            verdict_label = "Anomaly Detected"
-            recommendation = "Review error/retry traces in Lens before approving 2x; prefer +50% or Deny"
-        elif cache_hit_rate_pct < 15.0 and prompt_tokens >= 200:
-            verdict = "optimize_available"
-            verdict_label = "Optimization Available"
-            recommendation = "Approve +50% now and enable prompt caching to reduce burn"
-        else:
-            verdict = "healthy_growth"
-            verdict_label = "Healthy Growth"
-            recommendation = "Steady traffic with low error rate — safe to approve +50% or 2x"
+        verdict, verdict_label, recommendation = _classify_verdict(
+            error_rate_pct=error_rate_pct,
+            cache_hit_rate_pct=cache_hit_rate_pct,
+            prompt_tokens=prompt_tokens,
+        )
+        productivity_score: Final = _compute_productivity_score(
+            error_rate_pct=error_rate_pct,
+            cache_hit_rate_pct=cache_hit_rate_pct,
+            prompt_tokens=prompt_tokens,
+        )
 
         lens_enabled: Final = bool(os.getenv("LITELLM_LENS_URL"))
         base: Final = public_base_url.rstrip("/")
@@ -194,6 +185,7 @@ class BudgetApprovalLensInsightsService:
         return BudgetApprovalLensInsights(
             verdict=verdict,
             verdict_label=verdict_label,
+            productivity_score=productivity_score,
             recommendation=recommendation,
             top_model=top_model,
             top_model_share_pct=top_model_share_pct,
@@ -208,11 +200,55 @@ class BudgetApprovalLensInsightsService:
         )
 
 
+def _classify_verdict(
+    *,
+    error_rate_pct: float,
+    cache_hit_rate_pct: float,
+    prompt_tokens: int,
+) -> tuple[LensVerdict, str, str]:
+    if error_rate_pct >= 10.0:
+        return (
+            "anomaly_detected",
+            "Anomaly Detected",
+            "Review error/retry traces in Lens before approving 2x; prefer +50% or Deny",
+        )
+    if cache_hit_rate_pct < 15.0 and prompt_tokens >= 200:
+        return (
+            "optimize_available",
+            "Optimization Available",
+            "Approve +50% now and enable prompt caching to reduce burn",
+        )
+    return (
+        "healthy_growth",
+        "Healthy Growth",
+        "Steady traffic with low error rate — safe to approve +50% or 2x",
+    )
+
+
+def _compute_productivity_score(
+    *,
+    error_rate_pct: float,
+    cache_hit_rate_pct: float,
+    prompt_tokens: int,
+) -> int:
+    error_penalty: Final = min(55.0, error_rate_pct * 2.5)
+    cache_bonus: Final = min(12.0, cache_hit_rate_pct * 0.25)
+    low_cache_penalty: Final = 10.0 if (cache_hit_rate_pct < 15.0 and prompt_tokens >= 200) else 0.0
+    raw: Final = round(88.0 - error_penalty - low_cache_penalty + cache_bonus)
+    return max(10, min(100, raw))
+
+
 def format_lens_slack_line(insights: BudgetApprovalLensInsights) -> str:
     driver: Final = (
         f"{insights.top_model} ({insights.top_model_share_pct:.0f}%)" if insights.top_model else "active traffic"
     )
+    burn: Final = (
+        f"${insights.daily_burn_rate_usd:,.2f}/d"
+        if insights.daily_burn_rate_usd >= 0.01
+        else f"${insights.daily_burn_rate_usd:.5f}/d"
+    )
     return (
-        f"*Lens Insight ({insights.verdict_label}):* {insights.recommendation}\n"
+        f"*Lens Productivity: {insights.productivity_score}/100 ({insights.verdict_label})* — {insights.recommendation}\n"
+        f"Burn: `{burn}` · Reqs: `{insights.total_requests:,}` · Avg: `{insights.avg_tokens_per_request:,} tok` · "
         f"Driver: `{driver}` · Errors: `{insights.error_rate_pct:.1f}%` · Cache: `{insights.cache_hit_rate_pct:.0f}%`"
     )
