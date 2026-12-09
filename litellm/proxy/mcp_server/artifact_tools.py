@@ -21,6 +21,7 @@ from litellm.proxy.artifacts.service import (
 )
 
 if TYPE_CHECKING:
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
     from litellm.proxy.utils import PrismaClient
 
 PUBLISH_ARTIFACT_TOOL_NAME: Final = "publish_artifact"
@@ -191,45 +192,62 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     return {**arguments, "html": f"<{len(html)} characters>"} if isinstance(html, str) else arguments
 
 
-class _PublishedId(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
+async def _published(
+    call: PublishRequest, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+) -> "GatewayNativeToolRun":
+    """Publish, with an undo that deletes the artifact this call created or puts back the page, the title and
+    the sharing this call replaced."""
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
-    artifact_id: str
+    replaced: Final = (
+        None if call.artifact_id is None else await service.opened(prisma_client, settings, viewer, call.artifact_id)
+    )
+    published: Final = await service.publish(prisma_client, settings, viewer, call)
+    if isinstance(published, Refused):
+        return GatewayNativeToolRun(_result(published.reason, is_error=True))
 
+    async def undo() -> None:
+        if replaced is None:
+            _ = await service.delete(prisma_client, settings, viewer, published.artifact_id)
+            return
+        restored: Final = await service.publish(
+            prisma_client,
+            settings,
+            viewer,
+            PublishRequest(
+                artifact_id=replaced.artifact_id,
+                html=replaced.html,
+                title=replaced.title,
+                visibility=replaced.visibility,
+                share_with=tuple(recipient.user_id for recipient in replaced.shared_with),
+            ),
+        )
+        if isinstance(restored, Refused):
+            raise RuntimeError(f"Artifact {replaced.artifact_id} was not restored: {restored.reason}")
 
-def _created_artifact_id(name: str, arguments: Mapping[str, object], result: CallToolResult) -> str | None:
-    """The ID of the artifact this call created, or None for a call that created none: another tool, an update
-    of an existing artifact, or a publish that was refused."""
-    if name != PUBLISH_ARTIFACT_TOOL_NAME or arguments.get("artifact_id") is not None or result.is_error:
-        return None
-    texts: Final = tuple(block.text for block in result.content if isinstance(block, TextContent))
-    try:
-        return _PublishedId.model_validate_json(texts[0]).artifact_id if texts else None
-    except ValidationError:
-        return None
+    return GatewayNativeToolRun(_result(_listed(published).model_dump_json()), undo)
 
 
 async def _run(
     call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
-) -> CallToolResult:
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
     match call:
         case PublishRequest():
-            published: Final = await service.publish(prisma_client, settings, viewer, call)
-            return (
-                _result(published.reason, is_error=True)
-                if isinstance(published, Refused)
-                else _result(_listed(published).model_dump_json())
-            )
+            return await _published(call, prisma_client, settings, viewer)
         case _ListArguments():
             page: Final = await service.list_own(prisma_client, viewer, offset=call.offset)
-            return _result(
-                _ArtifactListing(
-                    artifacts=tuple(_listed(artifact) for artifact in page.artifacts), has_more=page.has_more
-                ).model_dump_json()
+            return GatewayNativeToolRun(
+                _result(
+                    _ArtifactListing(
+                        artifacts=tuple(_listed(artifact) for artifact in page.artifacts), has_more=page.has_more
+                    ).model_dump_json()
+                )
             )
         case _DeleteArguments():
             refused: Final = await service.delete(prisma_client, settings, viewer, call.artifact_id)
-            return (
+            return GatewayNativeToolRun(
                 _result(f"Deleted artifact {call.artifact_id}")
                 if refused is None
                 else _result(refused.reason, is_error=True)
@@ -261,7 +279,7 @@ async def dispatch_artifact_tool(
         or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
     ):
         return None
-    from litellm.proxy.mcp_server.operations import call_gateway_native_tool
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun, call_gateway_native_tool
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -276,23 +294,17 @@ async def dispatch_artifact_tool(
         return _result(service.NO_USER, is_error=True)
     viewer: Final = replace(caller, is_admin=False)
 
-    async def run(guarded_arguments: Mapping[str, object]) -> CallToolResult:
+    async def run(guarded_arguments: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
             return await _run(_parsed(name, guarded_arguments), prisma_client, settings, viewer)
         except ValidationError as error:
-            return _invalid(name, error)
-
-    async def discard_created(result: CallToolResult) -> None:
-        created: Final = _created_artifact_id(name, given, result)
-        if created is not None:
-            _ = await service.delete(prisma_client, settings, viewer, created)
+            return GatewayNativeToolRun(_invalid(name, error))
 
     return await call_gateway_native_tool(
         name=name,
         arguments=given,
         logged_arguments=_logged(given),
         run=run,
-        undo=discard_created,
         server_name=ARTIFACT_SERVER_NAME,
         user_api_key_auth=user_api_key_auth,
         raw_headers=raw_headers,

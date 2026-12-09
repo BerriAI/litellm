@@ -3149,16 +3149,30 @@ async def _fire_mcp_tool_call_logging(
     return result
 
 
+@dataclass(frozen=True)
+class GatewayNativeToolRun:
+    result: CallToolResult
+    undo: Callable[[], Awaitable[None]] | None = None
+
+
+async def _undone(ran: GatewayNativeToolRun, name: str) -> None:
+    if ran.undo is None:
+        return
+    try:
+        await ran.undo()
+    except Exception:
+        verbose_logger.exception("Could not undo the gateway tool call %s after a guardrail rejected its result", name)
+
+
 async def call_gateway_native_tool(
     name: str,
     arguments: Mapping[str, object],
     logged_arguments: Mapping[str, object],
-    run: Callable[[Mapping[str, object]], Awaitable[CallToolResult]],
+    run: Callable[[Mapping[str, object]], Awaitable[GatewayNativeToolRun]],
     server_name: str,
     user_api_key_auth: UserAPIKeyAuth,
     raw_headers: Mapping[str, str] | None,
     client_ip: str | None,
-    undo: Callable[[CallToolResult], Awaitable[None]] | None = None,
 ) -> CallToolResult:
     """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
     opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
@@ -3167,8 +3181,8 @@ async def call_gateway_native_tool(
     pre-call hook against this log entry, so a call that skipped the logging would hold it until it expired.
 
     ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
-    large to keep. ``run`` gets the arguments as the guardrails left them. ``undo`` gets the tool's result when a
-    ``post_mcp_call`` guardrail rejects it, so a call the caller is told failed leaves nothing behind.
+    large to keep. ``run`` gets the arguments as the guardrails left them. Its ``undo`` runs when a
+    ``post_mcp_call`` guardrail rejects the result, so a call the caller is told failed changes nothing.
     """
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
@@ -3247,7 +3261,7 @@ async def call_gateway_native_tool(
         ran: Final = await run(guarded_arguments)
         try:
             result: Final = await _run_post_mcp_call_guardrails(
-                result=ran,
+                result=ran.result,
                 litellm_logging_obj=logging_obj,
                 original_auth=user_api_key_auth,
                 guardrail_auth=None,
@@ -3255,8 +3269,7 @@ async def call_gateway_native_tool(
                 server_guardrails=(),
             )
         except Exception:
-            if undo is not None:
-                await undo(ran)
+            await _undone(ran, name)
             raise
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)

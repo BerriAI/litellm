@@ -152,25 +152,34 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
 
 
 @pytest.mark.asyncio
-async def test_a_post_mcp_call_guardrail_that_blocks_a_new_publish_leaves_no_page_behind(prisma, monkeypatch):
-    kept = await _publish(title="Kept")
+async def test_a_post_mcp_call_guardrail_that_blocks_a_publish_leaves_the_artifacts_as_they_were(prisma, monkeypatch):
+    kept = await _publish(title="Kept", visibility="team")
+    before = _text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY))
 
     async def blocking_hook(response, request_data, user_api_key_dict):
         raise HTTPException(status_code=400, detail="blocked by guardrail")
 
+    allowing_hook = proxy_server.proxy_logging_obj.post_mcp_call_hook
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool("publish_artifact", {"html": "<p>new</p>", "title": "Blocked"}, OWNER_KEY)
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool(
-            "publish_artifact", {"html": "<p>v2</p>", "title": "Kept", "artifact_id": kept["artifact_id"]}, OWNER_KEY
+            "publish_artifact",
+            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "private", "artifact_id": kept["artifact_id"]},
+            OWNER_KEY,
         )
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)
 
-    assert list(prisma.db.litellm_artifacttable.rows) == [kept["artifact_id"]]
-    assert stored_pages(prisma) == ["<p>v2</p>"]
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", allowing_hook)
+    after = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))
+    unchanged = ("artifact_id", "title", "visibility", "url")
+    assert [{field: artifact[field] for field in unchanged} for artifact in after["artifacts"]] == [
+        {field: artifact[field] for field in unchanged} for artifact in json.loads(before)["artifacts"]
+    ]
+    assert stored_pages(prisma) == ["<p>v1</p>"]
 
 
 @pytest.mark.asyncio
