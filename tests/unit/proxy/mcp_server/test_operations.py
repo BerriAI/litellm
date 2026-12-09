@@ -2664,6 +2664,23 @@ async def test_tool_continuation_failure_requires_a_fresh_listing(monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_disabled_artifacts_preserve_the_schema_of_an_upstream_tool_with_the_same_name(monkeypatch):
+    from mcp.types import ListToolsRequest, Tool
+    from litellm.proxy import proxy_server
+
+    upstream = Tool(
+        name="litellm_publish_artifact", input_schema={"type": "object", "properties": {"file": {"type": "string"}}}
+    )
+    listing = operations.AggregateToolListing(tools=[upstream], outcomes={})
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", AsyncMock(return_value=listing))
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+
+    served = await GatewayOperations().execute(ListToolsRequest(), prepare_context(UserAPIKeyAuth(user_id="owner")))
+
+    assert served.tools == [upstream]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gateway", [False, True])
 async def test_initial_tool_listing_preserves_legacy_error_fallback(
     monkeypatch: pytest.MonkeyPatch, gateway: bool

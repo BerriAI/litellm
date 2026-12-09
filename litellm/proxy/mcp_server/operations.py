@@ -3913,7 +3913,7 @@ async def _execute_handle_list_tools(
         )
         from mcp.types import Tool
 
-        from litellm.proxy.mcp_server.artifact_tools import ARTIFACT_TOOL_NAMES, artifact_tool_definitions
+        from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3946,9 +3946,12 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers) if params.cursor is None else ()
-        upstream: Final = (tool for tool in result.tools if tool.name not in ARTIFACT_TOOL_NAMES)
-        return result.model_copy(update={"tools": [*native, *upstream]})
+        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
+        if not native:
+            return result
+        names: Final = frozenset(tool.name for tool in native)
+        upstream: Final = (tool for tool in result.tools if tool.name not in names)
+        return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
     except MCPError:
         raise
     except HTTPException as e:

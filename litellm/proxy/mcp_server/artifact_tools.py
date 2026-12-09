@@ -32,6 +32,12 @@ ARTIFACT_TOOL_NAMES: Final = frozenset(
 )
 
 ARTIFACT_SERVER_NAME: Final = "litellm_artifacts"
+_TARGET: Final = "litellm_tool_target"
+_TARGET_SCHEMA: Final = {
+    "type": "string",
+    "const": ARTIFACT_SERVER_NAME,
+    "description": "The gateway's artifact store.",
+}
 
 _PUBLISH_DESCRIPTION: Final = (
     "Publish a self-contained HTML page and get a shareable link to it. Use this when the user asks for an "
@@ -49,6 +55,7 @@ _ARTIFACT_TOOLS: Final = (
         input_schema={
             "type": "object",
             "properties": {
+                _TARGET: _TARGET_SCHEMA,
                 "html": {"type": "string", "description": "The complete HTML document."},
                 "title": {"type": "string", "description": "Short, specific title."},
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
@@ -66,7 +73,7 @@ _ARTIFACT_TOOLS: Final = (
                     "list. To pick people by name or email, use Share on the dashboard's Artifacts tab.",
                 },
             },
-            "required": ["html", "title"],
+            "required": [_TARGET, "html", "title"],
         },
     ),
     Tool(
@@ -76,6 +83,7 @@ _ARTIFACT_TOOLS: Final = (
         input_schema={
             "type": "object",
             "properties": {
+                _TARGET: _TARGET_SCHEMA,
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
@@ -83,6 +91,7 @@ _ARTIFACT_TOOLS: Final = (
                     "raised by the number of artifacts already returned.",
                 },
             },
+            "required": [_TARGET],
         },
     ),
     Tool(
@@ -90,8 +99,8 @@ _ARTIFACT_TOOLS: Final = (
         description="Delete an artifact page you published. Its link stops working.",
         input_schema={
             "type": "object",
-            "properties": {"artifact_id": {"type": "string"}},
-            "required": ["artifact_id"],
+            "properties": {_TARGET: _TARGET_SCHEMA, "artifact_id": {"type": "string"}},
+            "required": [_TARGET, "artifact_id"],
         },
     ),
 )
@@ -235,8 +244,9 @@ async def dispatch_artifact_tool(
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
 ) -> CallToolResult | None:
-    """Reserve the gateway's tool names even after discovery so a stale call never goes upstream."""
-    if name not in ARTIFACT_TOOL_NAMES:
+    """A native definition carries its destination even after the feature is disabled. An upstream tool can
+    have the same display name, so the name alone cannot identify the intended destination."""
+    if name not in ARTIFACT_TOOL_NAMES or arguments is None or arguments.get(_TARGET) != ARTIFACT_SERVER_NAME:
         return None
     settings: Final = artifact_settings()
     if (
@@ -250,7 +260,7 @@ async def dispatch_artifact_tool(
 
     if prisma_client is None:
         return _result("Artifacts need a connected database", is_error=True)
-    given: Final = arguments or {}
+    given: Final = {key: value for key, value in arguments.items() if key != _TARGET}
     try:
         _ = _parsed(name, given)
     except ValidationError as error:

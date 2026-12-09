@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from itertools import product
 from types import SimpleNamespace
 
@@ -744,3 +744,20 @@ async def test_delete_returns_not_found_if_a_concurrent_delete_committed():
     )
 
     assert await service.delete(prisma, db_settings(), OWNER, artifact.artifact_id) == service.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_revision_checks_accept_the_same_database_millisecond_with_different_timezone_representations():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+    row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+    revision = datetime.fromisoformat(published.updated_at)
+    row.updated_at = revision.replace(tzinfo=None)
+    offset = timezone(timedelta(hours=-8))
+    stamp = (revision + timedelta(microseconds=321)).astimezone(offset)
+
+    shared = await service.update_sharing(
+        prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate(expected_updated_at=stamp)
+    )
+    assert isinstance(shared, Artifact)
+    assert datetime.fromisoformat(shared.updated_at) > revision

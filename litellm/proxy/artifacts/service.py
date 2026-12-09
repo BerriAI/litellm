@@ -475,7 +475,7 @@ async def _updated(
             locked: Final = _LOCKED_ARTIFACT.validate_python(await tx.query_raw(_ARTIFACT_LOCK_SQL, artifact_id))
             if not locked:
                 return NOT_FOUND
-            if locked[0].updated_at != expected_updated_at:
+            if _utc_milliseconds(locked[0].updated_at) != _utc_milliseconds(expected_updated_at):
                 return STALE_ARTIFACT
             updated: Final = await ArtifactRepository(_OpenTransaction(tx)).table.update(
                 where={"artifact_id": artifact_id},
@@ -503,10 +503,14 @@ async def _discard_unless_saved(
         await _discard(storage_url, settings)
 
 
+def _utc_milliseconds(value: datetime) -> datetime:
+    utc: Final = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return utc.replace(microsecond=(utc.microsecond // 1000) * 1000)
+
+
 def _next_revision(previous: datetime | None) -> datetime:
-    now: Final = datetime.now(timezone.utc)
-    milliseconds: Final = now.replace(microsecond=(now.microsecond // 1000) * 1000)
-    return milliseconds if previous is None else max(milliseconds, previous + timedelta(milliseconds=1))
+    now: Final = _utc_milliseconds(datetime.now(timezone.utc))
+    return now if previous is None else max(now, _utc_milliseconds(previous) + timedelta(milliseconds=1))
 
 
 @dataclass(frozen=True, slots=True)

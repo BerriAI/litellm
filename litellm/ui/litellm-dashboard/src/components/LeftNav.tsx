@@ -128,17 +128,12 @@ export interface MenuGroup {
   roles?: string[];
 }
 
-export interface MenuVisibilityContext {
+export interface MenuVisibilityContext extends SidebarProps {
   userRole: string;
   isViewOnly: boolean;
   isOrgAdmin: boolean;
   isTeamAdmin: boolean;
   hasAppGrant?: boolean;
-  enabledPagesInternalUsers?: string[] | null;
-  disableAgentsForInternalUsers?: boolean;
-  allowAgentsForTeamAdmins?: boolean;
-  disableVectorStoresForInternalUsers?: boolean;
-  allowVectorStoresForTeamAdmins?: boolean;
 }
 
 const adminPageVisibility = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean | null => {

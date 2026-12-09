@@ -155,7 +155,10 @@ describe("Artifacts page", () => {
     const page = renderPage();
     await openShareDialog(user);
     expect(await screen.findByLabelText("Invite people")).toBeInTheDocument();
-    vi.stubGlobal("fetch", vi.fn(async () => json({ artifacts: [], has_more: false })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ artifacts: [], has_more: false })),
+    );
     useAuthorizedMock.mockReturnValue({ accessToken: "second-test-token", userId: "u2", userRole: "Internal User" });
 
     page.rerender(<Artifacts />);
