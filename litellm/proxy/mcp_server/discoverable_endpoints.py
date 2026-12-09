@@ -127,6 +127,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
+    lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
 from litellm.secret_managers.main import get_secret_bool
@@ -2498,6 +2499,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_teams_from_database=lookup_consent_teams_from_database,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(

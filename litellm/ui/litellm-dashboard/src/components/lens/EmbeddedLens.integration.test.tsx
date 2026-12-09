@@ -108,6 +108,46 @@ it.each([
   expect(new URL(reopened.src).search).toBe(window.location.search);
 });
 
+it("keeps the Lens view and open prompt in the dashboard URL and clears them when Lens drops them", async () => {
+  window.history.replaceState(null, "", "/ui/lens/?tab=traces&host_setting=kept");
+  ready();
+  const first = renderWithBrowserUrl();
+  await screen.findByTitle("Lens");
+  const publish = (search: string) =>
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: screen.getByTitle<HTMLIFrameElement>("Lens").contentWindow!,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search },
+        }),
+      );
+    });
+  const location = () => Object.fromEntries(new URLSearchParams(window.location.search));
+  publish(
+    "tab=prompts&experience=developer&demo=true&demo_view=developer&prompt=support%2Ftriage&prompt_version=2&prompt_view=edit&prompt_tab=config",
+  );
+  const saved = {
+    tab: "prompts",
+    host_setting: "kept",
+    experience: "developer",
+    demo: "true",
+    demo_view: "developer",
+    prompt: "support/triage",
+    prompt_version: "2",
+    prompt_view: "edit",
+    prompt_tab: "config",
+  };
+  await waitFor(() => expect(location()).toEqual(saved));
+  first.unmount();
+  ready();
+  renderWithBrowserUrl();
+  const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(Object.fromEntries(new URL(reopened.src).searchParams)).toEqual(saved);
+  publish("tab=overview&experience=company");
+  await waitFor(() => expect(location()).toEqual({ tab: "overview", host_setting: "kept", experience: "company" }));
+});
+
 it("reopens a silent bearer frame and clears its recovery message after the new frame responds", async () => {
   vi.useFakeTimers();
   try {
@@ -252,7 +292,18 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       expect.objectContaining({ command: { type: "tab", value: "alerts" } }),
       window.location.origin,
     );
-    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toBeVisible();
+    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/lens",
+    );
+    send({
+      ...message,
+      navigation: { ...message.navigation, docsUrl: "https://docs.litellm.ai/docs/proxy/lens/agent-development" },
+    });
+    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/lens/agent-development",
+    );
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(
       { channel: "litellm-lens:v1", command: { type: "tab", value: "findings" } },

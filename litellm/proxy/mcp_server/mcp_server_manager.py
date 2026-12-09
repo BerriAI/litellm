@@ -108,6 +108,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
+from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
 from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
@@ -1549,6 +1550,8 @@ def resolve_openapi_tool_auth(
     credential, never also in the forwarded headers, because the resolver pops Authorization out of
     those and would otherwise have two sources to reconcile.
     """
+    if mcp_server.uses_auth_profile:
+        return None, None, None
     forwarded: Final = _openapi_forwarded_extra_headers(mcp_server, raw_headers, user_api_key_auth)
     per_server: Final = (
         lookup_mcp_server_auth_in_headers(
@@ -2574,6 +2577,9 @@ class MCPServerManager:
         needed_endpoint: Callable[[MCPServer], str | None] | None = None,
         _retry_stale: bool = True,
     ) -> MCPServer:
+        if server.uses_auth_profile:
+            self.catalog.assert_current(server)
+            return server
         return await self.catalog.resolve_oauth_metadata(
             server,
             lambda selected: self._ensure_oauth_metadata_discovered(
@@ -2666,7 +2672,7 @@ class MCPServerManager:
 
     def _remember_upstream_initialize_instructions(self, server: MCPServer, client: MCPClient) -> None:
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
-        if raw and str(raw).strip():
+        if raw and str(raw).strip() and not server.uses_auth_profile:
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
     async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
@@ -3355,8 +3361,23 @@ class MCPServerManager:
 
     def server_owning_tool_name_prefix(self, tool_name: str) -> MCPServer | None:
         prefix_to_server: Final = self._known_prefix_to_server()
-        matched: Final = match_known_server_prefix(tool_name, prefix_to_server.keys())
-        return None if matched is None else prefix_to_server.get(matched[0])
+        return self._prefix_owner(tool_name, prefix_to_server, max(map(len, prefix_to_server), default=0))
+
+    @staticmethod
+    def _prefix_owner(
+        tool_name: str, prefix_to_server: Mapping[str, MCPServer], longest_prefix: int
+    ) -> MCPServer | None:
+        if not MCP_TOOL_PREFIX_SEPARATOR:
+            matched: Final = match_known_server_prefix(tool_name, prefix_to_server.keys())
+            return None if matched is None else prefix_to_server.get(matched[0])
+        boundary = tool_name.rfind(  # rebind-ok: scan prefix boundaries from right to left
+            MCP_TOOL_PREFIX_SEPARATOR, 0, longest_prefix + len(MCP_TOOL_PREFIX_SEPARATOR)
+        )
+        while boundary > 0:
+            if (owner := prefix_to_server.get(tool_name[:boundary])) is not None:
+                return owner
+            boundary = tool_name.rfind(MCP_TOOL_PREFIX_SEPARATOR, 0, boundary + len(MCP_TOOL_PREFIX_SEPARATOR) - 1)
+        return None
 
     def remove_server(self, mcp_server: LiteLLM_MCPServerTable):
         """
@@ -4971,7 +4992,11 @@ class MCPServerManager:
         return listing.page_to_serve()
 
     def _remember_instructions_if_missing(self, server: MCPServer, seen_by_this_caller: str | None) -> None:
-        if seen_by_this_caller and not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
+        if (
+            seen_by_this_caller
+            and not server.uses_auth_profile
+            and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
+        ):
             self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
@@ -5069,10 +5094,13 @@ class MCPServerManager:
             else self._tool_subject_token(server, caller.oauth2_headers, caller.raw_headers, auth)
         )
         identity: Final = None if auth is None else _admission_identity(auth, caller.raw_headers)
-        if not (identity or caller.mcp_auth_header or forwarded or stdio_env or caller_bearer):
+        if not (
+            identity or caller.mcp_auth_header or forwarded or stdio_env or caller_bearer or server.auth_profile_id
+        ):
             return None
+        profile: Final = () if server.auth_profile_id is None else (server.auth_profile_id,)
         material: Final = json.dumps(
-            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer),
+            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer, *profile),
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -5160,6 +5188,7 @@ class MCPServerManager:
                 subject_token,
                 credential_fingerprint,
                 page_cursor,
+                *(() if server.auth_profile_id is None else (server.auth_profile_id,)),
             ),
             sort_keys=True,
             separators=(",", ":"),
@@ -6265,34 +6294,44 @@ class MCPServerManager:
         Returns:
             List of tools with prefixed names
         """
+        prefix: Final = get_server_prefix(server)
+        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        if defer_bare_names and listing_updates is not None:
+            listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
+        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        prefixed_tools: Final = [
+            to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
+            for tool in tools
+        ]
+        verbose_logger.info("Successfully fetched %s tools from server %s", len(prefixed_tools), server.name)
+        return prefixed_tools
+
+    def _register_tool_spellings(
+        self, tools: Sequence[MCPTool], server: MCPServer, *, register_bare_names: bool
+    ) -> None:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
-        if register_bare_names and listing_updates is not None:
-            listing_updates.callback(self._create_prefixed_tools, tools, server, add_prefix=add_prefix)
-            register_bare_names = False
-
-        prefixed_tools: Final = list[MCPTool]()
         prefix: Final = get_server_prefix(server)
+        known_prefixes: Final = tuple(iter_known_server_prefixes(server)) if tools else ()
+        prefix_to_server: Final[Mapping[str, MCPServer]] = (
+            self._known_prefix_to_server() if tools else MappingProxyType({})
+        )
+        longest_prefix: Final = max(map(len, prefix_to_server), default=0)
 
         for tool in tools:
-            original_name = tool.name
-            prefixed_name = add_server_prefix_to_name(original_name, prefix)
-            prefixed_tools.append(to_gateway_tool(tool, prefixed_name if add_prefix else original_name))
-
             # Register every known prefix form (alias, server_name, server_id,
             # short ID) so call_tool can resolve regardless of which form a
             # caller / cached client is using.
-            for spelling in iter_known_tool_name_spellings(original_name, server):
-                namespace_owner = self.server_owning_tool_name_prefix(spelling)
-                if namespace_owner is not None and namespace_owner.server_id != server.server_id:
+            for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
+                if not register_bare_names and spelling == tool.name:
+                    continue
+                if (namespace_owner := self._prefix_owner(spelling, prefix_to_server, longest_prefix)) is not None and (
+                    namespace_owner.server_id != server.server_id
+                ):
                     continue
                 if namespace_owner is None and global_mcp_tool_registry.get_tool(spelling) is not None:
                     continue
-                if register_bare_names or spelling != original_name:
-                    self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
-
-        verbose_logger.info("Successfully fetched %s tools from server %s", len(prefixed_tools), server.name)
-        return prefixed_tools
+                self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
         identity: Final = self._listed_tools_identity(server, caller)
@@ -7566,7 +7605,9 @@ class MCPServerManager:
             CallToolResult from the MCP server
         """
         start_time: Final = datetime.datetime.now()
-        mcp_server: Final = self._resolve_mcp_server_for_tool_call(server_name, name)
+        mcp_server: Final = await resolve_usable_server(
+            self._resolve_mcp_server_for_tool_call(server_name, name), user_api_key_auth, preflight_token=False
+        )
         effective_guardrail_auth: Final = await MCPRequestHandler.guardrail_auth_for_call(
             guardrail_auth=guardrail_auth,
             user_api_key_auth=user_api_key_auth,
@@ -7612,6 +7653,7 @@ class MCPServerManager:
         )
         if "arguments" in hook_result:
             arguments = hook_result["arguments"]
+        await verify_profile_token(mcp_server, user_api_key_auth)
 
         # Prepare tasks for during hooks
         tasks: Final = []

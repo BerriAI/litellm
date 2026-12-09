@@ -1721,3 +1721,59 @@ def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_wi
     assert rows
 
     assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []
+
+
+def _regional_twins(prices: CostMap) -> Iterator[tuple[str, str]]:
+    for key in prices:
+        if key.startswith("qwen_ai_platform/"):
+            yield key, f"dashscope/{key.removeprefix('qwen_ai_platform/')}"
+        elif key.startswith("tencent/ap-guangzhou/"):
+            yield key, f"tencent/{key.removeprefix('tencent/ap-guangzhou/')}"
+
+
+def _price_parts(entry: Mapping[str, JsonValue]) -> tuple[tuple[str, Mapping[str, JsonValue]], ...]:
+    tiers: Final = entry.get("tiered_pricing")
+    tier_parts: Final = tuple(enumerate(tiers)) if isinstance(tiers, list) else ()
+    return (("", entry), *((f"tier {index} ", tier) for index, tier in tier_parts if isinstance(tier, dict)))
+
+
+def _part_cache_fields(entry: Mapping[str, JsonValue]) -> Iterator[str]:
+    for prefix, part in _price_parts(entry):
+        yield from (prefix + field for field in part if "cache" in field and "_cost" in field)
+
+
+def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
+    return frozenset(_part_cache_fields(entry))
+
+
+def test_regional_rows_price_every_cache_field_their_default_region_prices(prices: CostMap) -> None:
+    missing: Final = {
+        regional: sorted(_cache_fields(prices[base]) - _cache_fields(prices[regional]))
+        for regional, base in _regional_twins(prices)
+        if regional.startswith("tencent/")
+        and base in prices
+        and _cache_fields(prices[base]) - _cache_fields(prices[regional])
+    }
+    assert missing == {}
+
+
+def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: CostMap) -> None:
+    def over(entry: Mapping[str, JsonValue]) -> bool:
+        def part_over(part: Mapping[str, JsonValue]) -> bool:
+            cache_read: Final = part.get("cache_read_input_token_cost")
+            input_rate: Final = part.get("input_cost_per_token")
+            return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+
+        return any(part_over(part) for _, part in _price_parts(entry))
+
+    assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
+
+
+def test_chinese_provider_rows_that_price_a_cache_never_declare_prompt_caching_unsupported(prices: CostMap) -> None:
+    providers: Final = ("dashscope/", "qwencloud/", "qwen_ai_platform/", "tencent/")
+    contradicting: Final = [
+        key
+        for key, entry in prices.items()
+        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is False
+    ]
+    assert contradicting == []
