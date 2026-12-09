@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import Final, NamedTuple
 
@@ -98,16 +99,15 @@ def parse_changed_lines(diff_text: str) -> Mapping[str, frozenset[int]]:
         for path, match in _hunks(diff_text)
         if match.group(2) != "0"
     )
-    return {path: frozenset(n for p, lines in hunks if p == path for n in lines) for path, _ in hunks}
+    return {path: frozenset(chain.from_iterable(lines for p, lines in hunks if p == path)) for path, _ in hunks}
 
 
 def _hunks(diff_text: str) -> Iterator[tuple[str, re.Match[str]]]:
-    path = None
-    for line in diff_text.splitlines():
-        if line.startswith("+++ b/"):
-            path = line[6:]
-        elif path is not None and (match := _HUNK.match(line)):
-            yield path, match
+    for section in f"\n{diff_text}".split("\n+++ b/")[1:]:
+        lines: Final = section.splitlines()
+        for line in lines[1:]:
+            if match := _HUNK.match(line):
+                yield lines[0], match
 
 
 def breaches(
