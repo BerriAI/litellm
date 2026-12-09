@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from litellm._version import version as LITELLM_VERSION
 from litellm.proxy.db.proxy_worker_heartbeat import (
     BEAT_SQL,
     COUNT_SQL,
@@ -30,7 +31,13 @@ async def test_beat_upserts_own_row_then_prunes_stale_rows():
     heartbeat = ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="worker-1")
     await heartbeat.beat()
     calls = prisma.db.execute_raw.call_args_list
-    assert calls[0].args == (BEAT_SQL, "worker-1", heartbeat.hostname)
+    assert calls[0].args == (
+        BEAT_SQL,
+        "worker-1",
+        heartbeat.hostname,
+        LITELLM_VERSION,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
+    )
     assert calls[1].args == (PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)
 
 
