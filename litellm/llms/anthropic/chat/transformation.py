@@ -221,7 +221,6 @@ NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
-    """The tokens a ``usage.iterations`` entry reports under ``field``, zero when it is not a positive number."""
     count: Final = iteration.get(field)
     return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
 
