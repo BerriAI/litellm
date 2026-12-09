@@ -125,6 +125,7 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
+from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -173,6 +174,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
+    web_search_call_tool_id,
 )
 from litellm.types.utils import (
     ChatCompletionAnnotation,
@@ -798,6 +800,12 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
 
 def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") == "web_search_call" and input_item.get("status") == "in_progress"
+
+
+def _is_gemini_search(input_item: Mapping[str, object]) -> bool:
+    call_id: Final = input_item.get("id")
+    tool_id: Final = web_search_call_tool_id(call_id) if isinstance(call_id, str) else None
+    return tool_id is not None and tool_id.startswith(GEMINI_SEARCH_TOOL_ID_PREFIX)
 
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
@@ -2907,6 +2915,8 @@ class LiteLLMCompletionResponsesConfig:
         - ItemReference
         """
         if input_item.get("type") == "web_search_call":
+            if _is_gemini_search(input_item):
+                return []
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:

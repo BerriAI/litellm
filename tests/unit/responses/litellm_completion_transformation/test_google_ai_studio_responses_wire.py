@@ -730,6 +730,40 @@ async def test_a_turn_replaying_gemini_web_search_calls_sends_valid_gemini_conte
 
 
 @pytest.mark.asyncio
+async def test_resent_gemini_web_search_calls_add_nothing_to_the_gemini_request() -> None:
+    with respx.mock() as mock_router:
+        route: Final = mock_router.post(f"{_GEMINI_3_URL}:generateContent").mock(
+            side_effect=[
+                httpx.Response(200, json=_searched_body([*_SEARCH_PARTS, _TEXT_PART], _GROUNDING)),
+                httpx.Response(200, json=_GEMINI_3_8_REPLY),
+                httpx.Response(200, json=_GEMINI_3_8_REPLY),
+            ]
+        )
+        first_turn: Final = await litellm.aresponses(
+            model="gemini/gemini-3-flash-preview",
+            api_key="test-key",
+            input=_SEARCH_PROMPT,
+            tools=[{"type": "web_search"}],
+        )
+        assert isinstance(first_turn, ResponsesAPIResponse)
+        output: Final = _JSON_OBJECT_LIST.validate_json(
+            json.dumps(first_turn.model_dump(mode="json", exclude_none=True)["output"])
+        )
+        without_searches: Final = [item for item in output if item["type"] != "web_search_call"]
+        for history in (output, without_searches):
+            await litellm.aresponses(
+                model="gemini/gemini-3-flash-preview",
+                api_key="test-key",
+                input=[{"role": "user", "content": _SEARCH_PROMPT}, *history, {"role": "user", "content": "Thanks"}],
+            )
+        resent, control = (_GEMINI_CONTENTS.validate_json(call.request.content).contents for call in route.calls[1:])
+
+    assert len(output) - len(without_searches) == len(_SEARCHED_QUERIES)
+    assert tuple(content.role for content in control) == ("user", "model", "user")
+    assert resent == control
+
+
+@pytest.mark.asyncio
 async def test_bridged_gemini_search_tool_calls_bill_like_chat_completions() -> None:
     searched_body: Final = _searched_body([*_SEARCH_PARTS, _SHELL_CALL_PART], None)
     unsearched_body: Final = _searched_body([_SHELL_CALL_PART], None)
