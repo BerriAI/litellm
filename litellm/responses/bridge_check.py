@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import get_supported
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
     azure_ai_supports_native_responses,
@@ -651,6 +652,19 @@ def chat_completion_ends_in_responses_api(
         base_model=base_model or (declared_base_model if isinstance(declared_base_model, str) else None),
     )
     return model_info.get("mode") == "responses"
+
+
+_CHAT_INSTRUCTIONS_DROPS: Final = frozenset({"instructions", "extra_body.instructions"})
+
+
+def chat_bridge_instructions(params: Mapping[str, object]) -> str | None:
+    if drop_policy(params).additional_drop_params & _CHAT_INSTRUCTIONS_DROPS:
+        return None
+    top_level: Final = params.get("instructions")
+    instructions: Final = (
+        top_level if top_level is not None else (as_str_mapping(params.get("extra_body")) or {}).get("instructions")
+    )
+    return instructions if isinstance(instructions, str) else None
 
 
 _USER_TURN_ROLES: Final = frozenset({"user", "tool", "function"})

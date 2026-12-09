@@ -101,6 +101,7 @@ CALLER_RULES: Final = "Caller rule: answer in plain words."
 DEPLOYMENT_RULES: Final = "Deployment rule: keep every reply short."
 OVER_CAP_RULES: Final = "r" * (RESPONSES_INSTRUCTIONS_MAX_LENGTH + 1)
 MARKED_SYSTEM: Final = ({"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}},)
+DROPS_INSTRUCTIONS: Final = {"additional_drop_params": ["instructions"]}
 
 
 @pytest.mark.asyncio
@@ -188,6 +189,9 @@ async def test_count_leaves_out_the_instructions_a_drop_setting_strips_from_gene
         ({}, {"instructions": OVER_CAP_RULES, "truncation": "auto"}, "Be brief."),
         ({}, {"instructions": OVER_CAP_RULES[1:], "truncation": "auto"}, "Be brief."),
         ({"instructions": OVER_CAP_RULES}, {}, None),
+        (DROPS_INSTRUCTIONS, {"instructions": OVER_CAP_RULES, "truncation": "auto"}, "Be brief."),
+        (DROPS_INSTRUCTIONS, {"instructions": OVER_CAP_RULES[1:], "truncation": "auto"}, "Be brief."),
+        (DROPS_INSTRUCTIONS, {"truncation": "auto"}, OVER_CAP_RULES),
     ],
 )
 async def test_count_moves_instructions_over_the_length_cap_into_input_as_generation_does(
@@ -199,6 +203,7 @@ async def test_count_moves_instructions_over_the_length_cap_into_input_as_genera
     generated, counted = await _generated_and_counted(monkeypatch, configured, requested, system)
 
     assert "instructions" not in generated
+    assert OVER_CAP_RULES[1:] in json.dumps(generated["input"])
     assert ("instructions" in counted, counted["input"]) == (False, generated["input"])
 
 
@@ -656,6 +661,104 @@ async def test_openai_format_moves_a_system_prompt_over_the_length_cap_into_inpu
             {"role": "user", "content": "hi"},
         ],
     }
+
+
+CHAT_MESSAGES: Final = ({"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"})
+
+
+def _chat_deployment(configured: Mapping[str, object], model_info: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model_name": "qa-chat",
+        "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", **configured},
+        "model_info": dict(model_info),
+    }
+
+
+async def _openai_format_count_body(
+    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object]
+) -> dict[str, JsonValue]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[dict(message) for message in CHAT_MESSAGES],
+            contents=None,
+            deployment=deployment,
+            request_model="openai/gpt-6.2-sol",
+            messages_format="openai",
+        )
+    return json.loads(route.calls.last.request.content)
+
+
+def _system_turns(body: Mapping[str, JsonValue]) -> list[JsonValue]:
+    sent_input: Final = body["input"]
+    assert isinstance(sent_input, list)
+    return [item for item in sent_input if isinstance(item, dict) and item.get("role") == "system"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"instructions": DEPLOYMENT_RULES},
+        {"instructions": DEPLOYMENT_RULES, "truncation": "auto"},
+        {"extra_body": {"instructions": DEPLOYMENT_RULES}},
+        {"instructions": DEPLOYMENT_RULES, "extra_body": {"instructions": CALLER_RULES}},
+        {"instructions": DEPLOYMENT_RULES, "additional_drop_params": ["instructions"]},
+        {"instructions": DEPLOYMENT_RULES, "additional_drop_params": ["extra_body.instructions"]},
+        {"instructions": OVER_CAP_RULES, "truncation": "auto"},
+        {},
+    ],
+)
+async def test_openai_format_count_sends_the_instructions_the_chat_to_responses_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = _chat_deployment(configured, {"mode": "responses"})
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[deployment], num_retries=0).acompletion(
+            model="qa-chat", messages=[dict(message) for message in CHAT_MESSAGES]
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = await _openai_format_count_body(monkeypatch, deployment)
+
+    assert (counted.get("instructions"), _system_turns(counted)) == (
+        generated.get("instructions"),
+        _system_turns(generated),
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_format_count_leaves_out_deployment_instructions_when_chat_goes_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with_rules: Final = await _openai_format_count_body(
+        monkeypatch, _chat_deployment({"instructions": DEPLOYMENT_RULES}, {})
+    )
+
+    assert with_rules == await _openai_format_count_body(monkeypatch, _chat_deployment({}, {}))
+
+
+@pytest.mark.asyncio
+async def test_openai_format_count_answers_an_error_for_a_responses_deployment_with_a_malformed_api_base() -> None:
+    deployment: Final = _chat_deployment(
+        {"api_base": "http://[bad", "instructions": DEPLOYMENT_RULES}, {"mode": "responses"}
+    )
+
+    result: Final = await OpenAITokenCounter().count_tokens(
+        model_to_use="gpt-6.2-sol",
+        messages=[dict(message) for message in CHAT_MESSAGES],
+        contents=None,
+        deployment=deployment,
+        request_model="openai/gpt-6.2-sol",
+        messages_format="openai",
+    )
+
+    assert result is not None and result.error
 
 
 @pytest.mark.asyncio

@@ -95,6 +95,7 @@ from litellm.proxy.proxy_server import (
     count_request_tokens,
     token_counter,
 )
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
@@ -9770,3 +9771,93 @@ async def test_azure_chat_count_leaves_out_the_instructions_chat_completions_doe
     assert await _azure_counted_tokens(
         monkeypatch, deployment, {"instructions": _AZURE_RULES}
     ) == await _azure_counted_tokens(monkeypatch, deployment, {})
+
+
+_AZURE_OVER_CAP_RULES: Final = "\n".join((_AZURE_RULES,) * (RESPONSES_INSTRUCTIONS_MAX_LENGTH // len(_AZURE_RULES) + 1))
+
+
+@pytest.mark.asyncio
+async def test_azure_responses_count_keeps_instructions_the_length_cap_moves_into_input_past_the_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "azure/gpt-5.1-codex-2025-11-13"
+    model_info: Final = {"deferred_tools": "native"}
+    requested: Final[Mapping[str, JsonValue]] = {"instructions": _AZURE_OVER_CAP_RULES}
+    kept: Final = _azure_deployment(model, model_info, {"truncation": "auto"})
+    dropped: Final = _azure_deployment(
+        model, model_info, {"truncation": "auto", "additional_drop_params": ["instructions"]}
+    )
+
+    counted_with_drop: Final = await _azure_counted_tokens(monkeypatch, dropped, requested)
+    counted_without_drop: Final = await _azure_counted_tokens(monkeypatch, kept, requested)
+    plain: Final = await _azure_counted_tokens(monkeypatch, kept, {})
+
+    assert isinstance(counted_with_drop, int) and isinstance(plain, int)
+    assert counted_with_drop == counted_without_drop
+    assert counted_with_drop > plain + len(_AZURE_OVER_CAP_RULES) // 8
+
+
+async def _azure_utils_counted_tokens(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], messages: Sequence[Mapping[str, str]]
+) -> int:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    response: Final = await count_request_tokens(
+        request=TokenCountRequest(model="azure-rules", messages=[dict(message) for message in messages]),
+        call_endpoint=True,
+    )
+    assert response.count_source == "local_estimate"
+    return response.total_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "configured", "counts_rules"),
+    [
+        ({"mode": "responses"}, {"instructions": _AZURE_RULES}, True),
+        ({"mode": "responses"}, {"extra_body": {"instructions": _AZURE_RULES}}, True),
+        ({"mode": "responses"}, {"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, False),
+        ({}, {"instructions": _AZURE_RULES}, False),
+    ],
+    ids=["responses_top_level", "responses_nested", "responses_dropped", "chat_completions"],
+)
+async def test_utils_count_estimates_the_deployment_instructions_the_chat_to_responses_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    model_info: Mapping[str, object],
+    configured: Mapping[str, object],
+    counts_rules: bool,
+) -> None:
+    messages: Final = ({"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"})
+    bare: Final = _azure_deployment("azure/gpt-4o", model_info)
+
+    counted: Final = await _azure_utils_counted_tokens(
+        monkeypatch, _azure_deployment("azure/gpt-4o", model_info, configured), messages
+    )
+    expected: Final = await _azure_utils_counted_tokens(
+        monkeypatch, bare, ({"role": "system", "content": _AZURE_RULES}, *messages) if counts_rules else messages
+    )
+
+    assert counted == expected
+
+
+@pytest.mark.asyncio
+async def test_utils_count_estimates_a_deployment_with_instructions_and_a_malformed_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = {
+        "model_name": "malformed-base",
+        "litellm_params": {
+            "model": "openai/gpt-6.2-sol",
+            "api_key": "sk-test",
+            "api_base": "http://[bad",
+            "instructions": _AZURE_RULES,
+        },
+        "model_info": {"mode": "responses"},
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+
+    response: Final = await count_request_tokens(
+        request=TokenCountRequest(model="malformed-base", messages=[{"role": "user", "content": "hi"}]),
+        call_endpoint=False,
+    )
+
+    assert response.total_tokens > 0

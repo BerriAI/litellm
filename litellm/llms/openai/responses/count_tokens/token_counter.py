@@ -20,8 +20,9 @@ from litellm.llms.anthropic.messages.context_management import AnthropicContextM
 from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
     count_messages_as_sent,
+    instructions_survive_drop,
+    joined_instructions,
     preserves_system_instructions,
-    sent_instructions,
     sent_system,
 )
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
@@ -104,10 +105,60 @@ def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, 
     }
 
 
-def _sent_request_parts(parts: ResponsesCountRequestParts) -> ResponsesCountRequestParts:
+def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
     input_items, instructions, tools, text = parts
     sent: Final = with_long_instructions_in_input({"input": list(input_items), "instructions": instructions})
-    return OpenAICountTokensConfig.count_request_parts(sent.get("input"), sent.get("instructions"), tools, text)
+    return OpenAICountTokensConfig.count_request_parts(
+        sent.get("input"), sent.get("instructions") if keeps_instructions else None, tools, text
+    )
+
+
+def _chat_ends_in_responses(request_params: Mapping[str, object]) -> bool:
+    from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
+
+    model: Final = request_params.get("model")
+    api_base: Final = request_params.get("api_base")
+    if not isinstance(model, str):
+        return False
+    try:
+        return chat_completion_ends_in_responses_api(
+            model,
+            LlmProviders.OPENAI.value,
+            as_str_mapping(request_params.get("model_info")),
+            api_base=api_base if isinstance(api_base, str) else None,
+        )
+    except ValueError:
+        return False
+
+
+def _chat_bridge_keeps_system_in_instructions(request_params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    return "auto" in (request_params.get("truncation"), extra_body.get("truncation"))
+
+
+def _chat_bridge_request_parts(
+    input_items: Sequence[object],
+    system_instructions: str | None,
+    tools: Sequence[Mapping[str, object]] | None,
+    request_params: Mapping[str, object],
+) -> ResponsesCountRequestParts:
+    from litellm.responses.bridge_check import chat_bridge_instructions
+
+    if not _chat_ends_in_responses(request_params):
+        return OpenAICountTokensConfig.count_request_parts(input_items, system_instructions, tools)
+    caller: Final = chat_bridge_instructions(request_params)
+    if not system_instructions:
+        return OpenAICountTokensConfig.count_request_parts(input_items, caller, tools)
+    if _chat_bridge_keeps_system_in_instructions(request_params):
+        return OpenAICountTokensConfig.count_request_parts(
+            input_items, f"{system_instructions}\n{caller}" if caller else system_instructions, tools
+        )
+    system_item: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": system_instructions}],
+    }
+    return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools)
 
 
 def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
@@ -153,14 +204,23 @@ class OpenAITokenCounter(BaseTokenCounter):
                         preserve_system_instructions=preserves_system_instructions(request_params),
                     )
                 )
-                return sent_input, sent_instructions(system_instructions, request_params), sent_tools, text
+                return _sent_request_parts(
+                    (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
+                    keeps_instructions=instructions_survive_drop(request_params),
+                )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
                 )
                 fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
-                return OpenAICountTokensConfig.count_request_parts(
-                    input_items, instructions if instructions is not None else fallback_instructions, tools
+                return _sent_request_parts(
+                    _chat_bridge_request_parts(
+                        input_items,
+                        instructions if instructions is not None else fallback_instructions,
+                        tools,
+                        request_params,
+                    ),
+                    keeps_instructions=True,
                 )
             case _:
                 assert_never(messages_format)
@@ -230,16 +290,14 @@ class OpenAITokenCounter(BaseTokenCounter):
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
 
-        input_items, instructions, counted_tools, text = _sent_request_parts(
-            self._responses_request_parts(
-                model_to_use=model_to_use,
-                messages=sent_messages,
-                tools=tools,
-                system=system,
-                messages_format=messages_format,
-                output_format=output_format,
-                request_params=_generation_kwargs(deployment),
-            )
+        input_items, instructions, counted_tools, text = self._responses_request_parts(
+            model_to_use=model_to_use,
+            messages=sent_messages,
+            tools=tools,
+            system=system,
+            messages_format=messages_format,
+            output_format=output_format,
+            request_params=_generation_kwargs(deployment),
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting
