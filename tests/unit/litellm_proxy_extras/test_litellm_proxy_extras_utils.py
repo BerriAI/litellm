@@ -414,6 +414,7 @@ class TestMigrationSQLIdempotency:
         "20260224203854_add_agent_object_permissions_table",
         "20261113120000_drop_customer_budget_reset_at",
         "20261113130000_customer_hierarchy_schema_cleanup",
+        "20261208000000_add_daily_scope_spend",
     }
 
     def test_no_drop_column_statements(self, all_migrations):

@@ -124,6 +124,6 @@ BEGIN
     DROP INDEX IF EXISTS "LiteLLM_DailyTeamSpend_dimensions_key";
     CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"
         ON "LiteLLM_DailyTeamSpend"("team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint");
-    ALTER TABLE "LiteLLM_DailyTeamSpend" DROP COLUMN "user_id", DROP COLUMN "ai_tool";
+    ALTER TABLE "LiteLLM_DailyTeamSpend" DROP COLUMN IF EXISTS "user_id", DROP COLUMN IF EXISTS "ai_tool";
 END
 $$;
