@@ -141,8 +141,6 @@ class _DeploymentFailureLabelValues(TypedDict):
     user_email: ReadOnly[object]
     team: ReadOnly[str | None]
     team_alias: ReadOnly[str | None]
-    project_id: ReadOnly[str | None]
-    project_alias: ReadOnly[str | None]
     hashed_api_key: ReadOnly[str | None]
     client_ip: ReadOnly[object]
     user_agent: ReadOnly[object]
@@ -664,6 +662,20 @@ def _is_deployment_failure(exception: openai.APIError, logged_call: Mapping[str,
             and not caused_by_entra_rejection(exception)
         )
         or _used_a_caller_credential(logged_call)
+    )
+
+
+def _failed_request_project(logged_metadata: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """The project id and alias of a failed request: the authenticated key's, or the logged ones for a request
+    refused before authorization finished."""
+    request_auth: Final = REQUEST_AUTH.get()
+    if request_auth is not None:
+        return request_auth.project_id, request_auth.project_alias
+    project_id: Final = logged_metadata.get("user_api_key_project_id")
+    project_alias: Final = logged_metadata.get("user_api_key_project_alias")
+    return (
+        project_id if isinstance(project_id, str) else None,
+        project_alias if isinstance(project_alias, str) else None,
     )
 
 
@@ -3190,7 +3202,7 @@ class PrometheusLogger(CustomLogger):
         user_api_team_alias: Final = standard_logging_payload["metadata"]["user_api_key_team_alias"]
         user_api_key_org_id: Final = standard_logging_payload["metadata"].get("user_api_key_org_id")
 
-        request_auth: Final = REQUEST_AUTH.get()
+        project_id, project_alias = _failed_request_project(standard_logging_payload["metadata"])
         try:
             enum_values: Final = UserAPIKeyLabelValues(
                 end_user=end_user_id,
@@ -3199,8 +3211,8 @@ class PrometheusLogger(CustomLogger):
                 model=model,
                 team=user_api_team,
                 team_alias=user_api_team_alias,
-                project_id=request_auth.project_id if request_auth is not None else None,
-                project_alias=request_auth.project_alias if request_auth is not None else None,
+                project_id=project_id,
+                project_alias=project_alias,
                 user=user_id,
                 model_id=standard_logging_payload.get("model_id", ""),
                 requested_model=standard_logging_payload.get("model_group"),
@@ -3656,7 +3668,6 @@ class PrometheusLogger(CustomLogger):
 
         # Extract user_api_key_auth if present (proxy injects this, skipped in merge)
         user_api_key_auth: Final = _litellm_params_metadata.get("user_api_key_auth")
-        request_auth: Final = REQUEST_AUTH.get()
 
         def _get_api_key_alias() -> str | None:
             val = _metadata.get("user_api_key_alias")
@@ -3718,8 +3729,6 @@ class PrometheusLogger(CustomLogger):
             "user_email": _get_user_email(),
             "team": _get_team_id(),
             "team_alias": _get_team_alias(),
-            "project_id": request_auth.project_id if request_auth is not None else None,
-            "project_alias": request_auth.project_alias if request_auth is not None else None,
             "hashed_api_key": _get_hashed_api_key(),
             "client_ip": _metadata.get("requester_ip_address") or _litellm_params_metadata.get("requester_ip_address"),
             "user_agent": _metadata.get("user_agent") or _litellm_params_metadata.get("user_agent"),
@@ -3789,6 +3798,7 @@ class PrometheusLogger(CustomLogger):
             team_alias: Final = fallback_values.get("team_alias") or _metadata.get("user_api_key_team_alias")
             client_ip: Final = fallback_values.get("client_ip") or _metadata.get("requester_ip_address")
             user_agent: Final = fallback_values.get("user_agent") or _metadata.get("user_agent")
+            project_id, project_alias = _failed_request_project(_metadata)
 
             # exception_status: prefer status_code, fallback to exception class for known types
             exception_status = None
@@ -3840,8 +3850,8 @@ class PrometheusLogger(CustomLogger):
                 user_email=user_email,
                 team=team,
                 team_alias=team_alias,
-                project_id=fallback_values["project_id"],
-                project_alias=fallback_values["project_alias"],
+                project_id=project_id,
+                project_alias=project_alias,
                 tags=standard_logging_payload.get("request_tags", []),
                 client_ip=client_ip,
                 user_agent=user_agent,

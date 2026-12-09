@@ -766,6 +766,8 @@ def test_deployment_cooled_down_emits_every_declared_label(
 
 
 _PROJECT_LABEL_VALUES: Final = ("proj-id", "proj-alias")
+_LOGGED_PROJECT_LABEL_VALUES: Final = ("other-id", "other-alias")
+_NO_PROJECT_LABEL_VALUES: Final = ("None", "None")
 _PROJECT_METADATA: Final = {"user_api_key_project_id": "other-id", "user_api_key_project_alias": "other-alias"}
 _DEPLOYMENT_FAILURE_METRICS: Final = (
     "litellm_deployment_failure_responses_total",
@@ -789,12 +791,12 @@ def _project_key() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(token="test-token", project_id="proj-id", project_alias="proj-alias")
 
 
-@pytest.fixture(params=(True, False), ids=("authenticated", "no authenticated identity"))
-def request_project_labels(request: pytest.FixtureRequest) -> Iterator[tuple[str, str]]:
+@pytest.fixture(params=(True, False), ids=("authenticated", "refused before authorization finished"))
+def request_is_authenticated(request: pytest.FixtureRequest) -> Iterator[bool]:
     authenticated: Final = request.param is True
     token: Final = REQUEST_AUTH.set(_project_key() if authenticated else None)
     try:
-        yield _PROJECT_LABEL_VALUES if authenticated else ("None", "None")
+        yield authenticated
     finally:
         REQUEST_AUTH.reset(token)
 
@@ -832,18 +834,24 @@ async def test_proxy_failure_metrics_label_a_bare_project_alias_from_the_key(
 
 
 @pytest.mark.parametrize(
-    ("logged_metadata", "params_metadata"),
+    ("logged_metadata", "params_metadata", "labels_when_refused"),
     [
-        pytest.param(_PROJECT_METADATA, {}, id="logged payload"),
-        pytest.param({}, _PROJECT_METADATA, id="litellm_params metadata"),
-        pytest.param({}, {"user_api_key_auth": UserAPIKeyAuth(project_id="other-id")}, id="key auth object"),
+        pytest.param(_PROJECT_METADATA, {}, _LOGGED_PROJECT_LABEL_VALUES, id="logged payload"),
+        pytest.param({}, _PROJECT_METADATA, _NO_PROJECT_LABEL_VALUES, id="litellm_params metadata"),
+        pytest.param(
+            {},
+            {"user_api_key_auth": UserAPIKeyAuth(project_id="other-id")},
+            _NO_PROJECT_LABEL_VALUES,
+            id="key auth object",
+        ),
     ],
 )
 def test_deployment_failure_metrics_label_a_bare_project_alias(
     project_labeled_logger: PrometheusLogger,
-    request_project_labels: tuple[str, str],
+    request_is_authenticated: bool,
     logged_metadata: Mapping[str, object],
     params_metadata: Mapping[str, object],
+    labels_when_refused: tuple[str, str],
 ):
     project_labeled_logger.set_llm_deployment_failure_metrics(
         {
@@ -854,14 +862,15 @@ def test_deployment_failure_metrics_label_a_bare_project_alias(
         }
     )
 
+    expected: Final = _PROJECT_LABEL_VALUES if request_is_authenticated else labels_when_refused
     assert {name: _project_labels_of(name) for name in _DEPLOYMENT_FAILURE_METRICS} == {
-        name: [request_project_labels] for name in _DEPLOYMENT_FAILURE_METRICS
+        name: [expected] for name in _DEPLOYMENT_FAILURE_METRICS
     }
 
 
 @pytest.mark.asyncio
 async def test_llm_api_failure_metric_labels_a_bare_project_alias(
-    project_labeled_logger: PrometheusLogger, request_project_labels: tuple[str, str]
+    project_labeled_logger: PrometheusLogger, request_is_authenticated: bool
 ):
     logged: Final = _standard_logging_payload_with_requester_metadata()
 
@@ -876,17 +885,21 @@ async def test_llm_api_failure_metric_labels_a_bare_project_alias(
         end_time=None,
     )
 
-    assert _project_labels_of("litellm_llm_api_failed_requests_metric_total") == [request_project_labels]
+    assert _project_labels_of("litellm_llm_api_failed_requests_metric_total") == [
+        _PROJECT_LABEL_VALUES if request_is_authenticated else _LOGGED_PROJECT_LABEL_VALUES
+    ]
 
 
 @pytest.mark.parametrize(("event", "metric_name"), _FALLBACK_EVENTS)
 @pytest.mark.asyncio
 async def test_fallback_metrics_label_a_bare_project_alias(
     project_labeled_logger: PrometheusLogger,
-    request_project_labels: tuple[str, str],
+    request_is_authenticated: bool,
     event: _FallbackEvent,
     metric_name: str,
 ):
     await _log_fallback(project_labeled_logger, event, {"model": "model-b", "metadata": dict(_PROJECT_METADATA)})
 
-    assert _project_labels_of(metric_name) == [request_project_labels]
+    assert _project_labels_of(metric_name) == [
+        _PROJECT_LABEL_VALUES if request_is_authenticated else _NO_PROJECT_LABEL_VALUES
+    ]
