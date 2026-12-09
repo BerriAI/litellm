@@ -1192,6 +1192,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             user_api_key_dict=tool_logging_auth,
                         )
 
+                    succeeded_tool_calls.append(tool_call)
                     if litellm_logging_obj:
                         try:
                             litellm_logging_obj.post_call(original_response=result)
@@ -1213,7 +1214,6 @@ class LiteLLM_Proxy_MCP_Handler:
                             verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
 
                     # Format result for inclusion in response
-                    succeeded_tool_calls.append(tool_call)
                     result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
                     tool_results.append(
                         {
@@ -1321,18 +1321,18 @@ class LiteLLM_Proxy_MCP_Handler:
                         ),
                     )
                     unbilled_batch_cost: Final = max(reserved_batch_cost - charged_batch_cost, 0.0)
-                    if unbilled_batch_cost > 0:
-                        await release_additional_budget(
-                            budget_reservation=budget_reservation,
-                            additional_cost=unbilled_batch_cost,
-                            reserved_at=batch_reserved_at,
-                        )
                     if charged_batch_cost > 0:
                         await release_additional_budget(
                             budget_reservation=budget_reservation,
                             additional_cost=charged_batch_cost,
                             reserved_at=batch_reserved_at,
                             decrement_counters=False,
+                        )
+                    if unbilled_batch_cost > 0:
+                        await release_additional_budget(
+                            budget_reservation=budget_reservation,
+                            additional_cost=unbilled_batch_cost,
+                            reserved_at=batch_reserved_at,
                         )
 
         return tool_results
