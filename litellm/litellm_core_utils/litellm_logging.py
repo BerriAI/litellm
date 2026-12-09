@@ -770,6 +770,37 @@ def _provider_response_id(source: object) -> str | None:
     return candidate if isinstance(candidate, str) and candidate else None
 
 
+def prompt_management_hooks_will_run(
+    non_default_params: Mapping[str, object],
+    prompt_id: str | None = None,
+    tools: Sequence[Mapping[str, object]] | None = None,
+) -> bool:
+    if prompt_id:
+        return True
+
+    model: Final = non_default_params.get("model", "")
+    if isinstance(model, str) and model.startswith("litellm_agent/"):
+        return True
+
+    return _prompt_management_hooks_run_without_prompt_id(non_default_params, tools)
+
+
+def _prompt_management_hooks_run_without_prompt_id(
+    non_default_params: Mapping[str, object],
+    tools: Sequence[Mapping[str, object]] | None,
+) -> bool:
+    """
+    Certain prompt management hooks don't need a `prompt_id` to be passed in, they are triggered by dynamic params
+
+    eg. AnthropicCacheControlHook and BedrockKnowledgeBaseHook both don't require a `prompt_id` to be passed in, they are triggered by dynamic params
+    """
+    if any(non_default_params.get(param) for param in DynamicPromptManagementParamLiteral.list_all_params()):
+        return True
+    return litellm.vector_store_registry is not None and bool(
+        litellm.vector_store_registry.get_vector_store_to_run(non_default_params=non_default_params, tools=tools)
+    )
+
+
 def mask_api_base_credentials(api_base: str) -> str:
     if "key=" not in api_base:
         return api_base
@@ -1878,45 +1909,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Return True if prompt management hooks should be run
         """
-        if prompt_id:
-            return True
-
-        # Check if model uses litellm_agent prefix (model replacement without prompt_id)
-        model: Final = non_default_params.get("model", "")
-        if isinstance(model, str) and model.startswith("litellm_agent/"):
-            return True
-
-        if self._should_run_prompt_management_hooks_without_prompt_id(
-            non_default_params=non_default_params,
-            tools=tools,
-        ):
-            return True
-
-        return False
-
-    def _should_run_prompt_management_hooks_without_prompt_id(
-        self,
-        non_default_params: Mapping[str, object],
-        tools: Sequence[Mapping[str, object]] | None = None,
-    ) -> bool:
-        """
-        Certain prompt management hooks don't need a `prompt_id` to be passed in, they are triggered by dynamic params
-
-        eg. AnthropicCacheControlHook and BedrockKnowledgeBaseHook both don't require a `prompt_id` to be passed in, they are triggered by dynamic params
-        """
-        for param in DynamicPromptManagementParamLiteral.list_all_params():
-            if non_default_params.get(param):
-                return True
-
-        #############################################################################
-        # Check if Vector Store / Knowledge Base hooks should be applied to the prompt
-        #############################################################################
-        if litellm.vector_store_registry is not None:
-            if litellm.vector_store_registry.get_vector_store_to_run(
-                non_default_params=non_default_params, tools=tools
-            ):
-                return True
-        return False
+        return prompt_management_hooks_will_run(non_default_params, prompt_id, tools)
 
     def get_chat_completion_prompt(
         self,

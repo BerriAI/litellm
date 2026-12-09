@@ -3128,6 +3128,40 @@ def _sync_cache_hit(model_prefix: str | None, monkeypatch: pytest.MonkeyPatch) -
     return completion(model="databricks/served-model", messages=messages, caching=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_cache_hit_returns_the_same_body_whether_or_not_its_writer_asked_for_vllm_prompt_fields(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    async def hit(writer_params: Mapping[str, object]) -> ModelResponse:
+        cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+        monkeypatch.setattr(litellm, "cache", cache)
+        stored: Final = ModelResponse(
+            id="chatcmpl-stored",
+            created=1,
+            model="hosted_vllm/served-model",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+        )
+        cache.add_cache(stored, model="hosted_vllm/served-model", messages=messages, **writer_params)
+        response: Final = (
+            await litellm.acompletion(
+                model="hosted_vllm/served-model", messages=messages, caching=True, **writer_params
+            )
+            if is_async
+            else completion(model="hosted_vllm/served-model", messages=messages, caching=True, **writer_params)
+        )
+        assert isinstance(response, ModelResponse)
+        return response
+
+    asked: Final = await hit({"extra_body": {"return_token_ids": True}})
+    not_asked: Final = await hit({})
+
+    assert asked.model_dump() == not_asked.model_dump()
+    assert asked._hidden_params.get("cache_hit") is True
+
+
 def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

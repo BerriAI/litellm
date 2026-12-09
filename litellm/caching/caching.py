@@ -23,13 +23,14 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
 from litellm.constants import (
+    CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
     CACHED_STREAMING_CHUNK_DELAY,
     CALLER_MESSAGE_COUNT_KEY,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
@@ -46,6 +47,7 @@ from litellm.litellm_core_utils.model_param_helper import (
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
+from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
@@ -402,12 +404,53 @@ def _stored_response_fields(result: object) -> Mapping[str, object]:
     return {"response": result.response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
 
 
-def _with_stored_model_prefix(response: object, entry: Mapping[str, object]) -> object:
+def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
     model_prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return {
+        **({LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix} if isinstance(model_prefix, str) else {}),
+        **({CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True} if entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True else {}),
+    }
+
+
+def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
     fields: Final = as_str_mapping(response)
-    if not isinstance(model_prefix, str) or fields is None:
+    stored: Final = _stored_entry_fields(entry)
+    if fields is None or not stored:
         return response
-    return {**fields, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}
+    return {**fields, **stored}
+
+
+_REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def prompt_is_filled_after_the_cache_lookup(model: object, request_kwargs: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.litellm_logging import prompt_management_hooks_will_run
+
+    if request_kwargs.get("litellm_system_prompt"):
+        return True
+    if prompt_management_applied(request_kwargs):
+        return False
+    raw_tools: Final = request_kwargs.get("tools")
+    try:
+        tools: Final = None if raw_tools is None else _REQUEST_TOOLS.validate_python(raw_tools)
+    except ValidationError:
+        return True
+    prompt_id: Final = request_kwargs.get("prompt_id")
+    return prompt_management_hooks_will_run(
+        non_default_params={**request_kwargs, "model": model},
+        prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+        tools=tools,
+    )
+
+
+def _prompt_follows_cache_key(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
+
+    if not asks_for_prompt_derived_fields(request_kwargs):
+        return {}
+    if prompt_is_filled_after_the_cache_lookup(request_kwargs.get("model"), request_kwargs):
+        return {}
+    return {CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True}
 
 
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
@@ -1005,7 +1048,7 @@ class Cache:
                     )  # Convert string to dictionary
             except Exception:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return _with_stored_model_prefix(cached_response, cached_result)
+            return _with_stored_entry_fields(cached_response, cached_result)
         return cached_result
 
     _get_cache_logic = get_cache_logic
@@ -1155,6 +1198,7 @@ class Cache:
                 cached_data: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
+                    **_prompt_follows_cache_key(kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
                 if ttl is not None:

@@ -5177,6 +5177,7 @@ async def _log_a_vllm_cache_hit(
     prompts: tuple[str, str],
     request_params: Mapping[str, object],
     prompt_managers: tuple[CustomLogger, ...] = (),
+    hit_params: Mapping[str, object] | None = None,
 ) -> tuple[str, ModelResponse]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5215,7 +5216,7 @@ async def _log_a_vllm_cache_hit(
         while len(logged) < count:
             await asyncio.sleep(0.01)
 
-    async def call(prompt: str, logged_after: int) -> ModelResponse:
+    async def call(prompt: str, logged_after: int, params: Mapping[str, object]) -> ModelResponse:
         response: Final = await litellm.acompletion(
             model="hosted_vllm/Qwen/Qwen3-0.6B",
             messages=[{"role": "user", "content": prompt}],
@@ -5226,14 +5227,14 @@ async def _log_a_vllm_cache_hit(
             ),
             caching=True,
             extra_body={"return_token_ids": True},
-            **request_params,
+            **params,
         )
         await asyncio.wait_for(logged_at_least(logged_after), timeout=10.0)
         assert isinstance(response, ModelResponse)
         return response
 
-    await call(prompts[0], 1)
-    client_hit: Final = await call(prompts[1], 2)
+    await call(prompts[0], 1, request_params)
+    client_hit: Final = await call(prompts[1], 2, request_params if hit_params is None else hit_params)
 
     assert [kwargs.get("cache_hit") for kwargs in logged] == [None, True]
     standard_logging_object: Final = logged[1]["standard_logging_object"]
@@ -5438,6 +5439,31 @@ async def test_a_cache_hit_drops_vllm_prompt_fields_when_a_system_prompt_is_adde
         {"litellm_system_prompt": f"My phone is {_VLLM_PHONE}"},
     )
 
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer_params",
+    [
+        {"prompt_id": "phone-note", "prompt_variables": {"phone": _VLLM_PHONE}},
+        {"litellm_system_prompt": f"My phone is {_VLLM_PHONE}"},
+    ],
+    ids=["prompt-template", "system-prompt"],
+)
+async def test_a_plain_cache_hit_drops_vllm_prompt_fields_stored_by_a_request_whose_prompt_was_filled_in_after_the_cache(
+    monkeypatch: pytest.MonkeyPatch, writer_params: Mapping[str, object]
+) -> None:
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        writer_params,
+        (_PhoneTemplate(),),
+        hit_params={},
+    )
+
+    assert getattr(client_hit, "prompt_token_ids") == [151644, 872]
     assert "prompt_token_ids" not in logged_hit
 
 
@@ -12098,6 +12124,15 @@ def test_set_cost_breakdown_stores_vertex_location():
         cost_for_built_in_tools_cost_usd_dollar=0.0,
     )
     assert no_location.cost_breakdown.get("vertex_location") is None
+
+
+def test_prompt_hooks_run_without_a_prompt_id_only_for_a_model_behind_the_agent_routing_prefix(
+    logging_obj, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "vector_store_registry", None)
+
+    assert logging_obj.should_run_prompt_management_hooks(non_default_params={"model": "litellm_agent/openai/gpt"})
+    assert not logging_obj.should_run_prompt_management_hooks(non_default_params={"model": "openai/gpt"})
 
 
 def test_prompt_hooks_skip_prompt_managers_when_no_prompt_id(logging_obj, tmp_path, monkeypatch):
