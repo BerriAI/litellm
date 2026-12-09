@@ -54,6 +54,7 @@ pub(crate) enum Key {
     Gssencmode,
     Krbsrvname,
     TargetSessionAttrs,
+    ChannelBinding,
 }
 
 impl Key {
@@ -90,7 +91,8 @@ impl Key {
             | Self::Service
             | Self::Gssencmode
             | Self::Krbsrvname
-            | Self::TargetSessionAttrs => true,
+            | Self::TargetSessionAttrs
+            | Self::ChannelBinding => true,
             Self::Schema
             | Self::Sslaccept
             | Self::Sslidentity

@@ -269,7 +269,7 @@ mod tests {
     #[rstest]
     #[case::quaint_keys_dropped_and_libpq_keys_kept(
         "postgresql://u@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000",
-        "postgresql://u@pooler:6543/db?connect_timeout=3&options=-c%20statement_timeout%3D5000"
+        "postgresql://u@pooler:6543/db?connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000"
     )]
     #[case::an_unverified_mode_is_passed_on_as_written(
         "postgresql://writer/db?sslmode=allow",
