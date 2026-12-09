@@ -931,6 +931,7 @@ def test_an_unsupported_name_in_the_list_leaves_the_supported_sink_writing(rig_w
     lines: Final = Lines(
         inputs=(_input_line("listed-1", "asked with s3 listed"),), outputs=(_success_line("listed-1"),), errors=()
     )
+    already_written: Final = _line_item_objects(rig)
     batch: Final = _submit(rig, lines, {})
     try:
         records: Final = _written(rig.s3, _object_name(f"{S3_PREFIX}/", batch.batch_id))
@@ -942,7 +943,7 @@ def test_an_unsupported_name_in_the_list_leaves_the_supported_sink_writing(rig_w
         ("listed-1", lines.inputs[0], lines.outputs[0])
     ]
     assert records[0]["response_cost"] == pytest.approx(spend)
-    assert _line_item_objects(rig) == {_object_name(f"{S3_PREFIX}/", batch.batch_id)}
+    assert _line_item_objects(rig) - already_written == {_object_name(f"{S3_PREFIX}/", batch.batch_id)}
 
 
 def test_a_null_list_bills_the_batch_and_writes_no_line_items(rig_with_a_null_list: Rig) -> None:
