@@ -953,6 +953,25 @@ async def get_all_mcp_servers(
     return list(_readable_mcp_servers(mcp_servers))
 
 
+_GRANTED_PROFILE_SERVERS_SQL: Final = """
+SELECT DISTINCT entry.key AS server_id
+FROM "LiteLLM_ObjectPermissionTable",
+     LATERAL jsonb_each_text(mcp_auth_profiles) AS entry(key, value)
+WHERE jsonb_typeof(mcp_auth_profiles) = 'object'
+  AND LOWER(entry.value) <> 'default'
+"""
+
+
+async def get_server_ids_with_profile_grants(prisma_client: PrismaClient) -> frozenset[str]:
+    """Return server_ids referenced by at least one non-default stored auth profile grant."""
+    try:
+        rows: Final = await prisma_client.db.query_raw(_GRANTED_PROFILE_SERVERS_SQL)
+    except Exception as exc:  # noqa: BLE001  # best effort: unmigrated DB or test stub during catalog reload
+        verbose_proxy_logger.warning("Could not read MCP auth profile grant server ids (%s)", type(exc).__name__)
+        return frozenset()
+    return frozenset(server_id for row in rows if isinstance(server_id := row.get("server_id"), str))
+
+
 async def get_runtime_mcp_server_rows(
     prisma_client: PrismaClient,
 ) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:

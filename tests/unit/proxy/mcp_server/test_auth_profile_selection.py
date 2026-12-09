@@ -444,18 +444,16 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_fail_every_server_including_servers_without_profiles(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_unreadable_grants_fail_only_the_servers_with_profiles(caplog: pytest.LogCaptureFixture) -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
-    assert resolutions.usable == ()
-    assert resolutions.left_out == ((plain, UnreadableGrants()), (profiled, UnreadableGrants()))
+    assert resolutions.usable == (plain,)
+    assert resolutions.left_out == ((profiled, UnreadableGrants()),)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "plain:" in warnings[0] and "profiled:" in warnings[0]
+    assert len(warnings) == 1 and "plain:" not in warnings[0] and "profiled:" in warnings[0]
 
 
 @pytest.mark.asyncio
@@ -467,17 +465,20 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
         resolutions: Final = await resolve_effective_servers(servers, None, _Source(UnreadableGrants()))
     assert [resolution.server for resolution in resolutions.outcomes] == list(servers)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
+    assert (
+        len(warnings) == 1
+        and "plain:" not in warnings[0]
+        and all(f"{name}:" in warnings[0] for name in ("a", "b", "c"))
+    )
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_uses_default_when_ungranted_and_refuses_a_named_grant() -> None:
+async def test_a_server_without_profiles_skips_grant_reads_and_uses_default() -> None:
     server: Final = _server(profiles=())
-    assert await resolve_effective_server(server, None, _Source(())) is server
-    assert await resolve_effective_server(server, None, _Source((_grants({"tickets": "default"}),))) is server
-    assert await resolve_effective_server(
-        server, UserAPIKeyAuth(user_id="first"), _Source((_grants({"tickets": "Build"}),))
-    ) == MissingProfile("tickets", "Build")
+    assert (
+        await resolve_effective_server(server, UserAPIKeyAuth(user_id="first", agent_id="agent-1"), _ForbiddenSource())
+        is server
+    )
 
 
 @pytest.mark.asyncio

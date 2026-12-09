@@ -140,6 +140,10 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
     return profile_credentials_error(server_id, (profile,)) is None
 
 
+def has_auth_profiles(server: MCPServer) -> bool:
+    return server.additional_auth is not None or server.auth_profiles_unreadable
+
+
 def _takes_profiles(server: MCPServer) -> bool:
     return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
 
@@ -339,7 +343,7 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile:
+    if server.uses_auth_profile or not has_auth_profiles(server):
         return server
     carriers: Final = await _read_grants(caller, source)
     if isinstance(carriers, UnreadableGrants):

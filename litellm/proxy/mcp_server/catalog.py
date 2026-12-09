@@ -564,6 +564,14 @@ class CatalogSnapshots:
             if previous_registry.get(server_id) != registered_registry.get(server_id):
                 self.manager.invalidate_server_definition_caches(server_id)
                 self.manager.invalidate_oauth_discovery_state(server_id)
+        from litellm.proxy.mcp_server.db import get_server_ids_with_profile_grants
+
+        granted_profile_server_ids: Final = await get_server_ids_with_profile_grants(prisma_client)
+        for server_id in granted_profile_server_ids:
+            for pool in (registered_registry, self.manager.config_mcp_servers):
+                server = pool.get(server_id)
+                if server is not None and server.additional_auth is None and not server.auth_profiles_unreadable:
+                    server.additional_auth = ()
         self._database_identity = database_identity
         self.manager.registry = registered_registry
         if not reuse_unchanged:

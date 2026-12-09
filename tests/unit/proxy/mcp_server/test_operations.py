@@ -2980,17 +2980,37 @@ async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_refuses_when_grants_are_unreadable(
+async def test_a_server_without_profiles_serves_default_when_grants_are_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = ProfileUpstream()
     server: Final = tickets_server(profiles=())
     install_profile_manager(monkeypatch, profile_manager(server, upstream))
 
+    result: Final = await call_tickets_add(
+        server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row")
+    )
+
+    assert not result.is_error
+    assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
+
+
+@pytest.mark.asyncio
+async def test_cold_tool_call_surfaces_503_when_oauth_profile_token_endpoint_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    manager: Final = profile_manager(server, upstream)
+    manager.tool_name_to_mcp_server_name_mapping.clear()
+    monkeypatch.setattr(manager, "profile_token_failure", AsyncMock(return_value="upstream_unavailable"))
+    install_profile_manager(monkeypatch, manager)
+
     with pytest.raises(HTTPException) as refused:
-        await call_tickets_add(server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row"))
+        await call_tickets_add(server, caller_granted("ops"))
 
     assert refused.value.status_code == 503
+    assert "token" in str(refused.value.detail).lower()
     assert upstream.request_count() == 0
 
 

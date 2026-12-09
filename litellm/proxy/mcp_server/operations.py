@@ -2221,6 +2221,7 @@ async def _list_tools_before_first_call(
         return
     if not _admits(allowed_mcp_servers, server):
         return
+    await verify_profile_token(server, user_api_key_auth)
     try:
         await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
