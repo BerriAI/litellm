@@ -38,12 +38,15 @@ def _malformed_logprobs_params(non_default_params: Mapping[str, object]) -> froz
 def _replayable_message(message: AllMessageValues) -> AllMessageValues:
     if message["role"] != "assistant" or "thinking_blocks" not in message:
         return message
-    fields: Final = without(message, "thinking_blocks")
-    if "reasoning_content" not in message or message["reasoning_content"] is None:
-        reasoning: Final = reasoning_content_from_thinking_blocks(message["thinking_blocks"] or ())
-        if reasoning:
-            fields["reasoning_content"] = reasoning
-    return cast(AllMessageValues, fields)  # cast-ok: preserves the assistant shape with the replayable reasoning field
+    reasoning: Final = (
+        reasoning_content_from_thinking_blocks(message["thinking_blocks"] or ())
+        if "reasoning_content" not in message or message["reasoning_content"] is None
+        else ""
+    )
+    return cast(  # cast-ok: preserves the assistant shape with the replayable reasoning field
+        AllMessageValues,
+        {**without(message, "thinking_blocks"), **({"reasoning_content": reasoning} if reasoning else {})},
+    )
 
 
 class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):

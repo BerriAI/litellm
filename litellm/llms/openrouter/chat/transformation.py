@@ -74,12 +74,15 @@ def _replay_reasoning_details(fields: Mapping[str, object]) -> AllMessageValues:
     if provider_fields is None or "reasoning_details" not in provider_fields:
         return cast(AllMessageValues, fields)  # cast-ok: caller passes a chat message
     remaining_fields: Final = without(provider_fields, "reasoning_details")
+    reasoning_details: Final = fields.get("reasoning_details")
     return cast(  # cast-ok: preserves the assistant message and moves one provider extension
         AllMessageValues,
         {
             **without(fields, "provider_specific_fields"),
             **({"provider_specific_fields": remaining_fields} if remaining_fields else {}),
-            "reasoning_details": fields.get("reasoning_details", provider_fields["reasoning_details"]),
+            "reasoning_details": reasoning_details
+            if reasoning_details is not None
+            else provider_fields["reasoning_details"],
         },
     )
 

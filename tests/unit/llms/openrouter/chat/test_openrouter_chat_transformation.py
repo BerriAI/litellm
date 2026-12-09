@@ -74,6 +74,34 @@ def test_openrouter_replays_ordered_reasoning_details_at_message_level(
     assert sent[2] == {"role": "tool", "tool_call_id": "weather_1", "content": "Cloudy."}
 
 
+@pytest.mark.parametrize("top_level", [None, []])
+def test_openrouter_request_uses_nested_reasoning_details_only_when_top_level_is_null(
+    top_level: object,
+) -> None:
+    details: Final = [{"type": "reasoning.encrypted", "data": "opaque reasoning", "index": 0}]
+    body: Final = OpenrouterConfig().transform_request(
+        model="deepseek/deepseek-chat",
+        messages=[
+            {
+                "role": "assistant",
+                "content": "The weather is cloudy.",
+                "reasoning_details": top_level,
+                "provider_specific_fields": {"reasoning_details": details},
+            }
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+    assert body["messages"] == [
+        {
+            "role": "assistant",
+            "content": "The weather is cloudy.",
+            "reasoning_details": details if top_level is None else top_level,
+        }
+    ]
+
+
 class TestOpenRouterChatCompletionStreamingHandler:
     def test_chunk_parser_successful(self):
         handler = OpenRouterChatCompletionStreamingHandler(

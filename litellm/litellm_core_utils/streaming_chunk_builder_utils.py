@@ -2003,14 +2003,14 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         chain.from_iterable(as_object_list(fields.get("thought_signatures")) or () for fields in provider_field_dicts)
     )
     combined_provider_fields: Final = {
-        key: value
-        for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
-        for key, value in fields.items()
-        if key != "citation"
+        **{
+            key: value
+            for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
+            for key, value in fields.items()
+            if key != "citation"
+        },
+        **({"thought_signatures": thought_signatures} if thought_signatures else {}),
     }
-
-    if thought_signatures:
-        combined_provider_fields["thought_signatures"] = thought_signatures
 
     if combined_provider_fields:
         yield "provider_specific_fields", combined_provider_fields
