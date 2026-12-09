@@ -75,6 +75,12 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
 )
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    ProfileUnavailable,
+    resolve_effective_servers,
+    resolve_usable_server,
+    verify_profile_token,
+)
 from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache,
     byok_credential_cache_key,
@@ -1006,6 +1012,17 @@ async def _get_allowed_mcp_servers(
     return allowed_mcp_servers
 
 
+async def get_usable_mcp_servers(
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    client_ip: str | None = None,
+) -> Sequence[MCPServer]:
+    allowed: Final = await _get_allowed_mcp_servers(
+        user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
+    )
+    return list((await resolve_effective_servers(allowed, user_api_key_auth)).usable_or_refuse())
+
+
 def _client_has_per_server_auth_header(
     server: MCPServer,
     mcp_server_auth_headers: dict[str, dict[str, str]] | None,
@@ -1296,10 +1313,15 @@ async def find_mcp_proxy_tool(
     from litellm.proxy.mcp_server.catalog import get_filtered_server_tools
     from litellm.proxy.mcp_server.tool_search import mcp_proxy_tool_id
 
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+    authorized_mcp_servers: Final = await _get_allowed_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
+    )
+    allowed_mcp_servers: Final = list(
+        (
+            await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
+        ).usable_or_refuse()
     )
     if mcp_servers and not allowed_mcp_servers:
         await raise_denied_scoped_mcp_access(
@@ -1330,7 +1352,7 @@ async def find_mcp_proxy_tool(
         page, _ = await get_filtered_server_tools(
             server,
             context=context,
-            allowed_mcp_servers=allowed_mcp_servers,
+            allowed_mcp_servers=authorized_mcp_servers,
             prefetched_oauth_creds=prefetched_oauth_creds,
             use_tool_list_cache=False,
         )
@@ -1348,6 +1370,16 @@ async def find_mcp_proxy_tool(
     finally:
         for lookup in lookups:
             lookup.cancel()
+
+
+async def _log_tool_listing_success(
+    logging_obj: LiteLLMLoggingObj, tools: Sequence[object], start_time: datetime, end_time: datetime
+) -> None:
+    await logging_obj.async_success_handler(
+        result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in tools],
+        start_time=start_time,
+        end_time=end_time,
+    )
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
@@ -1460,10 +1492,15 @@ async def _get_tools_from_mcp_servers(
             litellm_logging_obj = None
 
     try:
-        allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+        authorized_mcp_servers: Final = await _get_allowed_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_servers=mcp_servers,
             client_ip=client_ip,
+        )
+        allowed_mcp_servers: Final = list(
+            (
+                await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
+            ).usable_or_refuse()
         )
         if mcp_servers and not allowed_mcp_servers:
             await raise_denied_scoped_mcp_access(
@@ -1497,7 +1534,7 @@ async def _get_tools_from_mcp_servers(
             page, outcome = await get_filtered_server_tools(
                 server,
                 context=context,
-                allowed_mcp_servers=allowed_mcp_servers,
+                allowed_mcp_servers=authorized_mcp_servers,
                 prefetched_oauth_creds=_prefetched_oauth_creds,
                 record_listing=record_listing,
                 use_tool_list_cache=use_tool_list_cache,
@@ -1563,18 +1600,9 @@ async def _get_tools_from_mcp_servers(
 
             end_time: Final = datetime.now()
             try:
-                await litellm_logging_obj.async_success_handler(
-                    result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in all_tools],
-                    start_time=list_tools_start_time,
-                    end_time=end_time,
-                )
-            except Exception as log_exc:
-                # list_tools responses must not be dropped due to non-blocking
-                # observability/serialization failures.
-                verbose_logger.warning(
-                    "MCP list_tools success logging failed (continuing): %s",
-                    log_exc,
-                )
+                await _log_tool_listing_success(litellm_logging_obj, all_tools, list_tools_start_time, end_time)
+            except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
+                verbose_logger.warning("MCP list_tools success logging failed (continuing): %s", log_exc)
 
         verbose_logger.info("Successfully fetched %s tools total from all MCP servers", len(all_tools))
 
@@ -2126,6 +2154,10 @@ async def _check_byok_credential(
         )
 
 
+def _admits(allowed_mcp_servers: Sequence[MCPServer], server: MCPServer) -> bool:
+    return any(allowed.server_id == server.server_id for allowed in allowed_mcp_servers)
+
+
 def _challenge_missing_token_exchange_subject(
     server: MCPServer | None,
     requested_server: MCPServer | None,
@@ -2145,7 +2177,7 @@ def _challenge_missing_token_exchange_subject(
         return
     if requested_server is not None and requested_server.server_id != server.server_id:
         return
-    if all(allowed.server_id != server.server_id for allowed in allowed_mcp_servers):
+    if not _admits(allowed_mcp_servers, server):
         return
     if global_mcp_server_manager.extract_subject_token(oauth2_headers, raw_headers, user_api_key_auth) is not None:
         return
@@ -2157,6 +2189,14 @@ def _challenge_missing_token_exchange_subject(
     )
 
     raise_token_exchange_challenge(server, root_path=get_request_root_path())
+
+
+async def _caller_view_if_admitted(
+    server: MCPServer | None, allowed_mcp_servers: Sequence[MCPServer], user_api_key_auth: UserAPIKeyAuth | None
+) -> MCPServer | None:
+    if server is None or not _admits(allowed_mcp_servers, server):
+        return server  # admission refuses first; a profile refusal must not precede it
+    return await resolve_usable_server(server, user_api_key_auth, preflight_token=False)
 
 
 async def _list_tools_before_first_call(
@@ -2180,8 +2220,9 @@ async def _list_tools_before_first_call(
     """
     if server is None or global_mcp_server_manager.server_exposes_tool(server, tool_name):
         return
-    if all(allowed.server_id != server.server_id for allowed in allowed_mcp_servers):
+    if not _admits(allowed_mcp_servers, server):
         return
+    await verify_profile_token(server, user_api_key_auth)
     try:
         await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
@@ -2195,6 +2236,8 @@ async def _list_tools_before_first_call(
             enforce_rate_limits=False,
             use_tool_list_cache=False,
         )
+    except ProfileUnavailable:
+        raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
 
@@ -2313,10 +2356,12 @@ async def _execute_mcp_tool(
                 all_registry_prefixes.add(normalize_server_name(known_prefix))
         name_is_prefixed = is_tool_name_prefixed(name, known_server_prefixes=all_registry_prefixes)
 
-    first_call_target: Final = (
+    first_call_target: Final = await _caller_view_if_admitted(
         requested_server
         if requested_server is not None and not name_is_prefixed
-        else global_mcp_server_manager.server_owning_tool_name_prefix(name)
+        else global_mcp_server_manager.server_owning_tool_name_prefix(name),
+        allowed_mcp_servers,
+        user_api_key_auth,
     )
     first_call_tool_name: Final = (
         name
@@ -2414,6 +2459,11 @@ async def _execute_mcp_tool(
     if mcp_server is None:
         mcp_server = global_mcp_server_manager.get_mcp_server_from_tool_name(  # rebind-ok: pre-existing rebinding on a rename-only line
             name
+        )
+
+    if mcp_server is not None:
+        mcp_server = await resolve_usable_server(  # rebind-ok: dispatch continues with the caller's profile view
+            mcp_server, user_api_key_auth, preflight_token=False
         )
 
     effective_guardrail_auth: Final = await MCPRequestHandler.guardrail_auth_for_call(
@@ -2529,38 +2579,17 @@ async def _execute_mcp_tool(
         # arguments; honor them on the local path too.
         if isinstance(hook_result, dict) and "arguments" in hook_result:
             arguments = hook_result["arguments"]
-
-        verbose_logger.debug("Executing local registry tool: %s", name)
-        # The credential rides ContextVars because the tool function has its
-        # headers baked into the closure at registration time.
-        auth_header_value, openapi_forwarded_headers, upstream_credential = resolve_openapi_tool_auth(
+        response = await _dispatch_local_mcp_tool(
+            tool_name=name,
+            arguments=arguments,
             mcp_server=mcp_server,
+            user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_server_auth_headers=mcp_server_auth_headers,
-            raw_headers=raw_headers,
-            user_api_key_auth=user_api_key_auth,
-        )
-        (
-            resolved_auth_headers,
-            forwarded_headers,
-        ) = await global_mcp_server_manager.resolve_openapi_upstream_auth(
-            mcp_server=mcp_server,
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
-            mcp_auth_header=upstream_credential,
-            user_api_key_auth=user_api_key_auth,
-            forwarded_headers=openapi_forwarded_headers,
+            wire_compat=wire_compat,
         )
-
-        _auth_token: Final = request_auth_header.set(auth_header_value)
-        _extra_token: Final = request_extra_headers.set(forwarded_headers)
-        _resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
-        try:
-            response = await _handle_local_mcp_tool(name, arguments, wire_compat)
-        finally:
-            request_auth_header.reset(_auth_token)
-            request_extra_headers.reset(_extra_token)
-            request_resolved_auth_headers.reset(_resolved_token)
 
     # Try managed MCP server tool (the name is bare; the prefix boundary was
     # already resolved above against this server's registered prefixes)
@@ -2618,74 +2647,90 @@ async def _execute_mcp_tool(
         # 404 and nothing runs, so demanding a server here would turn every
         # unknown tool name into a misleading 503.
         registered_local_tool: Final = global_mcp_tool_registry.get_tool(original_tool_name)
-        if registered_local_tool is not None:
-            # `mcp_server` is None here because the tool name is not in the
-            # tool -> server mapping, but the name still carries a prefix
-            # that the server-level check above compared against the
-            # caller's `allowed_mcp_servers` by exact `name`. So the named
-            # server is in that list and can carry the tool-level checks,
-            # even with the mapping cold. Resolve it from
-            # `allowed_mcp_servers` rather than the registry: the registry
-            # would happily return a server the caller holds no grant for,
-            # and matching anything other than `name` would accept a server
-            # the check never validated.
-            prefix_server: Final = _server_named(allowed_mcp_servers, server_name)
-            if prefix_server is None:
-                # A non-empty prefix that passed the server-level check
-                # always matches here, so this arm only fires when the
-                # prefix was empty, which is exactly the case that check
-                # skips. Fail closed rather than dispatch with no server to
-                # evaluate a tool ceiling against.
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        f"MCP server for tool '{original_tool_name}' is not available; "
-                        "refusing to dispatch without authorization checks. "
-                        "Retry once the server is registered."
-                    ),
-                )
+        if registered_local_tool is None:
+            raise HTTPException(status_code=404, detail=f"Tool '{original_tool_name}' not found")
 
-            if (
-                registered_local_tool.server_id is not None
-                and registered_local_tool.server_id != prefix_server.server_id
-            ):
-                raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
-
-            from litellm.proxy.proxy_server import proxy_logging_obj
-
-            hook_result = await global_mcp_server_manager.pre_call_tool_check(
-                name=original_tool_name,
-                arguments=arguments,
-                server_name=server_name,
-                user_api_key_auth=user_api_key_auth,
-                proxy_logging_obj=proxy_logging_obj,
-                server=prefix_server,
-                raw_headers=raw_headers,
-                litellm_logging_obj=litellm_logging_obj,
-                guardrail_context=guardrail_context,
-                tool=global_mcp_server_manager.get_listed_tool(
-                    prefix_server,
-                    original_tool_name,
-                    listed_tools_caller_for(
-                        prefix_server,
-                        user_api_key_auth,
-                        client_auth_header,
-                        mcp_server_auth_headers,
-                        raw_headers,
-                        oauth2_headers,
-                    ),
+        # `mcp_server` is None here because the tool name is not in the
+        # tool -> server mapping, but the name still carries a prefix
+        # that the server-level check above compared against the
+        # caller's `allowed_mcp_servers` by exact `name`. So the named
+        # server is in that list and can carry the tool-level checks,
+        # even with the mapping cold. Resolve it from
+        # `allowed_mcp_servers` rather than the registry: the registry
+        # would happily return a server the caller holds no grant for,
+        # and matching anything other than `name` would accept a server
+        # the check never validated.
+        prefix_server: Final = _server_named(allowed_mcp_servers, server_name)
+        if prefix_server is None:
+            # A non-empty prefix that passed the server-level check
+            # always matches here, so this arm only fires when the
+            # prefix was empty, which is exactly the case that check
+            # skips. Fail closed rather than dispatch with no server to
+            # evaluate a tool ceiling against.
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"MCP server for tool '{original_tool_name}' is not available; "
+                    "refusing to dispatch without authorization checks. "
+                    "Retry once the server is registered."
                 ),
-                incoming_bearer_token=incoming_bearer_token,
-                guardrail_auth=effective_guardrail_auth,
+            )
+
+        if registered_local_tool.server_id is not None and registered_local_tool.server_id != prefix_server.server_id:
+            raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
+
+        effective_prefix_server: Final = await resolve_usable_server(
+            prefix_server, user_api_key_auth, preflight_token=False
+        )
+        from litellm.proxy.proxy_server import proxy_logging_obj
+
+        hook_result = await global_mcp_server_manager.pre_call_tool_check(
+            name=original_tool_name,
+            arguments=arguments,
+            server_name=server_name,
+            user_api_key_auth=user_api_key_auth,
+            proxy_logging_obj=proxy_logging_obj,
+            server=effective_prefix_server,
+            raw_headers=raw_headers,
+            litellm_logging_obj=litellm_logging_obj,
+            guardrail_context=guardrail_context,
+            tool=global_mcp_server_manager.get_listed_tool(
+                effective_prefix_server,
+                original_tool_name,
+                listed_tools_caller_for(
+                    effective_prefix_server,
+                    user_api_key_auth,
+                    client_auth_header,
+                    mcp_server_auth_headers,
+                    raw_headers,
+                    oauth2_headers,
+                ),
+            ),
+            incoming_bearer_token=incoming_bearer_token,
+            guardrail_auth=effective_guardrail_auth,
+            mcp_auth_header=mcp_auth_header,
+            mcp_server_auth_headers=mcp_server_auth_headers,
+            oauth2_headers=oauth2_headers,
+            client_ip=client_ip,
+        )
+        if "arguments" in hook_result:
+            arguments = hook_result["arguments"]  # pyright: ignore[reportAny]  # hook returns untyped args
+
+        response = (
+            await _dispatch_local_mcp_tool(
+                tool_name=original_tool_name,
+                arguments=arguments,
+                mcp_server=effective_prefix_server,
+                user_api_key_auth=user_api_key_auth,
                 mcp_auth_header=mcp_auth_header,
                 mcp_server_auth_headers=mcp_server_auth_headers,
                 oauth2_headers=oauth2_headers,
-                client_ip=client_ip,
+                raw_headers=raw_headers,
+                wire_compat=wire_compat,
             )
-            if "arguments" in hook_result:
-                arguments = hook_result["arguments"]  # pyright: ignore[reportAny]  # hook returns untyped args
-
-        response = await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+            if registered_local_tool.server_id == prefix_server.server_id
+            else await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+        )
 
     converted: Final = to_call_tool_result(response, wire_compat)
     if isinstance(converted, InputRequiredResult):
@@ -3536,6 +3581,53 @@ async def _handle_managed_mcp_tool(
     )
     verbose_logger.debug("CALL TOOL RESULT: %s", call_tool_result)
     return call_tool_result
+
+
+async def _dispatch_local_mcp_tool(
+    *,
+    tool_name: str,
+    arguments: Mapping[str, object],
+    mcp_server: MCPServer,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_auth_header: str | None,
+    mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None,
+    oauth2_headers: Mapping[str, str] | None,
+    raw_headers: Mapping[str, str] | None,
+    wire_compat: WireCompat,
+) -> CallToolResult:
+    await verify_profile_token(mcp_server, user_api_key_auth)
+    verbose_logger.debug("Executing local registry tool: %s", tool_name)
+    # The credential rides ContextVars because the tool function has its
+    # headers baked into the closure at registration time.
+    per_server_headers: Final = (
+        {k: dict(v) for k, v in mcp_server_auth_headers.items()} if mcp_server_auth_headers is not None else None
+    )
+    raw_header_dict: Final = dict(raw_headers) if raw_headers is not None else None
+    oauth2_header_dict: Final = dict(oauth2_headers) if oauth2_headers is not None else None
+    auth_header_value, openapi_forwarded_headers, upstream_credential = resolve_openapi_tool_auth(
+        mcp_server=mcp_server,
+        mcp_auth_header=mcp_auth_header,
+        mcp_server_auth_headers=per_server_headers,
+        raw_headers=raw_header_dict,
+        user_api_key_auth=user_api_key_auth,
+    )
+    resolved_auth_headers, forwarded_headers = await global_mcp_server_manager.resolve_openapi_upstream_auth(
+        mcp_server=mcp_server,
+        oauth2_headers=oauth2_header_dict,
+        raw_headers=raw_header_dict,
+        mcp_auth_header=upstream_credential,
+        user_api_key_auth=user_api_key_auth,
+        forwarded_headers=openapi_forwarded_headers,
+    )
+    _auth_token: Final = request_auth_header.set(auth_header_value)
+    _extra_token: Final = request_extra_headers.set(forwarded_headers)
+    _resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
+    try:
+        return await _handle_local_mcp_tool(tool_name, dict(arguments), wire_compat)
+    finally:
+        request_auth_header.reset(_auth_token)
+        request_extra_headers.reset(_extra_token)
+        request_resolved_auth_headers.reset(_resolved_token)
 
 
 async def _handle_local_mcp_tool(

@@ -617,8 +617,13 @@ def catalog_operation(
         @wraps(function)
         async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
 
-            async with manager().catalog.operation():
-                return await function(*args, **kwargs)
+            from litellm.proxy.mcp_server.auth_profile_selection import (  # noqa: PLC0415  # lazy: catalog cycle
+                shared_grant_memo,
+            )
+
+            with shared_grant_memo():
+                async with manager().catalog.operation():
+                    return await function(*args, **kwargs)
 
         return wrapped
 
@@ -895,6 +900,7 @@ async def get_filtered_server_tools(
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
@@ -959,11 +965,12 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        filtered_tools = await filter_tools_by_key_team_permissions(
-            tools=filtered_tools,
-            server_id=server.server_id,
-            user_api_key_auth=user_api_key_auth,
-        )
+        with CatalogEntitlements.without_snapshot():
+            filtered_tools = await filter_tools_by_key_team_permissions(
+                tools=filtered_tools,
+                server_id=server.server_id,
+                user_api_key_auth=user_api_key_auth,
+            )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix
@@ -1022,6 +1029,9 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         | frozenset({"authorization"})
         | frozenset(map(str.lower, chain.from_iterable(server.extra_headers or () for server in servers)))
     )
+    profile_ids: Final = tuple(
+        sorted((server.server_id, server.auth_profile_id) for server in servers if server.auth_profile_id is not None)
+    )
     material: Final = (
         caller.model_dump(include={"api_key", "user_id", "team_id", "org_id", "end_user_id", "user_role"}, mode="json")
         if caller is not None
@@ -1033,6 +1043,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         {key.lower(): value for key, value in headers.items() if key.lower() in credential_names},
         context.protocol_version,
         context.mcp_proxy_mode,
+        *((profile_ids,) if profile_ids else ()),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -1194,7 +1205,7 @@ async def list_gateway_catalog(
     )
 
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
         global_mcp_server_manager,
@@ -1204,7 +1215,8 @@ async def list_gateway_catalog(
     context = replace(context, _caller=await MCPRequestHandler.refresh_catalog_authority(context.user_api_key_auth))
     params: Final = request.params or PaginatedRequestParams()
     if isinstance(request, ListToolsRequest):
-        return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
+        with CatalogEntitlements().bind():
+            return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
     caller: Final = context.user_api_key_auth
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip

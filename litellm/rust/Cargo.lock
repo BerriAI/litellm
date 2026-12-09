@@ -4168,10 +4168,12 @@ name = "litellm-db"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "litellm-call-scope",
  "litellm-circuit-breaker",
  "litellm-error",
  "litellm-secret-value",
  "rstest",
+ "rustls",
  "serde",
  "sqlx",
  "sqlx-core",
@@ -4209,10 +4211,12 @@ version = "0.1.0"
 dependencies = [
  "rstest",
  "sqlx",
+ "strum",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5045,6 +5049,7 @@ dependencies = [
 name = "litellm-redis-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
  "litellm-circuit-breaker",
  "litellm-python-compat",
@@ -5057,6 +5062,7 @@ dependencies = [
  "rstest",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -5179,6 +5185,8 @@ dependencies = [
  "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",
+ "litellm-db-resolve",
+ "litellm-db-testing",
  "litellm-error",
  "litellm-python-compat",
  "macro_rules_attribute",
