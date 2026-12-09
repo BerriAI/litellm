@@ -517,7 +517,13 @@ async def test_request_scans_every_message_and_writes_redactions_back() -> None:
             "request",
         )
 
-    assert scanned == ["system prompt\nfirst turn a@b.com\nreply\nmail a@b.com now"]
+    assert scanned == [
+        "system prompt\nfirst turn a@b.com\nreply\nmail a@b.com now",
+        "system prompt",
+        "first turn a@b.com",
+        "reply",
+        "mail a@b.com now",
+    ]
     assert result["texts"] == ["system prompt", "first turn [EMAIL]", "reply", "mail [EMAIL] now"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "success"
@@ -578,7 +584,13 @@ async def test_chat_completions_scans_and_redacts_every_role_including_multipart
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == ["mail a@b.com\nprevious reply\nmail a@b.com\nmail a@b.com"]
+    assert scanned == [
+        "mail a@b.com\nprevious reply\nmail a@b.com\nmail a@b.com",
+        "mail a@b.com",
+        "previous reply",
+        "mail a@b.com",
+        "mail a@b.com",
+    ]
     assert out["messages"] == [
         {"role": "user", "content": "mail [EMAIL]"},
         {"role": "assistant", "content": "previous reply"},
@@ -628,7 +640,7 @@ async def test_converse_redaction_preserves_native_field_positions(
         )
 
     expected_parts: Final = ["lookup", *tool_input.values(), "mail a@b.com", tool_result, "a@b.com"]
-    assert scanned == ["\n".join(expected_parts)]
+    assert scanned == ["\n".join(expected_parts), *expected_parts]
     assert request_data["data"] == {
         "messages": [
             *original_history,
@@ -673,7 +685,7 @@ async def test_system_and_assistant_messages_without_user_turn_are_scanned() -> 
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == ["System a@b.com\nAssistant a@b.com"]
+    assert scanned == ["System a@b.com\nAssistant a@b.com", "System a@b.com", "Assistant a@b.com"]
     assert out["messages"] == [
         {"role": "system", "content": "System [EMAIL]"},
         {"role": "assistant", "content": "Assistant [EMAIL]"},
@@ -749,7 +761,7 @@ async def test_fail_open_still_masks_later_window_when_earlier_window_fails() ->
             "request",
         )
 
-    assert scanned == ["transient-error\n", "mail a@b.com"]
+    assert scanned == ["transient-error\n", "mail a@b.com", "transient-error", "mail a@b.com"]
     assert result["texts"] == ["transient-error", "mail [EMAIL]"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "guardrail_failed_to_respond"
@@ -837,19 +849,118 @@ async def test_payload_exceeding_max_scan_windows_is_rejected_without_scanning(
 
 
 @pytest.mark.asyncio
+async def test_multi_message_redaction_preserves_role_boundaries_when_mask_lengths_shift() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        prompt: Final = body["prompt"]
+        redacted: Final = prompt.replace("a@b.com", "[E]").replace("c@d.com", "[EMAILADDR]")
+        if redacted != prompt:
+            return httpx.Response(200, json={"action": "allow", "redactedRequest": {"prompt": redacted}})
+        return httpx.Response(200, json={"action": "allow"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        out: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+            data={
+                "model": "gpt-5.4",
+                "messages": [
+                    {"role": "system", "content": "Secret a@b.com"},
+                    {"role": "user", "content": "Hello c@d.com"},
+                ],
+                "metadata": {},
+            },
+            guardrail_to_apply=_guardrail(async_handler=client),
+        )
+
+    assert out["messages"] == [
+        {"role": "system", "content": "Secret [E]"},
+        {"role": "user", "content": "Hello [EMAILADDR]"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cross_boundary_redaction_that_vanishes_per_message_fails_closed() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        prompt: Final = body["prompt"]
+        if "foo\nbar" in prompt:
+            return httpx.Response(
+                200,
+                json={"action": "allow", "redactedRequest": {"prompt": prompt.replace("foo\nbar", "*******")}},
+            )
+        return httpx.Response(200, json={"action": "allow"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="redaction") as raised:
+            await guardrail.apply_guardrail(
+                inputs={
+                    "texts": ["foo", "bar"],
+                    "structured_messages": [
+                        {"role": "system", "content": "foo"},
+                        {"role": "user", "content": "bar"},
+                    ],
+                },
+                request_data=request_data,
+                input_type="request",
+            )
+
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_multi_message_redaction_exceeding_max_scan_windows_is_rejected() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    texts: Final = ["a@b.com", *(f"msg-{index}" for index in range(MAX_SCAN_WINDOWS))]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="scan limit exceeded") as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": texts},
+                request_data=request_data,
+                input_type="request",
+            )
+
+    assert raised.value.status_code == 400
+    assert len(scanned) == 1
+
+
+def test_utf8_windows_max_windows_bounds_lazy_generation() -> None:
+    chunk_size: Final = 32_768
+    content: Final = "a" * (chunk_size + 1_024)
+    windows: Final = utf8_windows(
+        content,
+        chunk_size_bytes=chunk_size,
+        overlap_chars=chunk_size - 1,
+        max_windows=MAX_SCAN_WINDOWS + 1,
+    )
+
+    assert len(windows) == MAX_SCAN_WINDOWS + 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("input_type", "redacted_payload"),
     [
         pytest.param("request", {"unexpected": 1}, id="request-missing-prompt"),
+        pytest.param("request", "not-an-object", id="request-string-payload"),
+        pytest.param("request", ["not-an-object"], id="request-list-payload"),
         pytest.param("response", {"choices": []}, id="response-empty-choices"),
+        pytest.param("response", "not-an-object", id="response-string-payload"),
+        pytest.param(
+            "response",
+            {"choices": [{"message": {"content": "ok"}}, {"message": {"content": None}}]},
+            id="response-partial-missing-content",
+        ),
     ],
 )
 async def test_unusable_redacted_payload_fails_closed_even_under_fail_open(
     input_type: Literal["request", "response"],
-    redacted_payload: Mapping[str, object],
+    redacted_payload: object,
 ) -> None:
     def respond(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"action": "allow", "redactedRequest": dict(redacted_payload)})
+        return httpx.Response(200, json={"action": "allow", "redactedRequest": redacted_payload})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
@@ -1037,7 +1148,7 @@ async def test_response_scans_every_choice() -> None:
             "response",
         )
 
-    assert scanned == ["first SECRET\nsecond SECRET"]
+    assert scanned == ["first SECRET\nsecond SECRET", "first SECRET", "second SECRET"]
     assert result["texts"] == ["first ******", "second ******"]
 
 
@@ -1104,7 +1215,13 @@ async def test_responses_redaction_keeps_instructions_and_tool_items() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == ["be terse\nmail a@b.com\na@b.com\nmail a@b.com"]
+    assert scanned == [
+        "be terse\nmail a@b.com\na@b.com\nmail a@b.com",
+        "be terse",
+        "mail a@b.com",
+        "a@b.com",
+        "mail a@b.com",
+    ]
     assert out["instructions"] == "be terse"
     assert out["input"] == [
         {"role": "user", "content": "mail [EMAIL]"},
@@ -1136,7 +1253,13 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == ["be terse\nfirst a@b.com\nreply\nmail a@b.com"]
+    assert scanned == [
+        "be terse\nfirst a@b.com\nreply\nmail a@b.com",
+        "be terse",
+        "first a@b.com",
+        "reply",
+        "mail a@b.com",
+    ]
     assert out["system"] == "be terse"
     assert out["messages"] == [
         {"role": "user", "content": "first [EMAIL]"},
@@ -1153,7 +1276,7 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
     ("prompt", "expected", "expected_scanned"),
     [
         ("mail a@b.com", "mail [EMAIL]", ["mail a@b.com"]),
-        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["mail \na@b.com"]),
+        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["mail \na@b.com", "mail ", "a@b.com"]),
     ],
 )
 async def test_text_completion_redaction_still_rewrites_the_prompt(

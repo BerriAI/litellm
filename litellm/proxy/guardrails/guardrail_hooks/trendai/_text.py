@@ -3,7 +3,7 @@
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain
+from itertools import accumulate, chain, islice
 from typing import Final
 
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts
@@ -13,19 +13,36 @@ from ._models import TrendAITextWindow
 
 
 @dataclass(frozen=True, slots=True)
-class CombinedTexts:
+class TextGroup:
+    parts: tuple[str, ...]
     content: str
     spans: tuple[tuple[int, int], ...]
 
 
-def utf8_windows(content: str, *, chunk_size_bytes: int, overlap_chars: int) -> tuple[TrendAITextWindow, ...]:
+@dataclass(frozen=True, slots=True)
+class CombinedTexts:
+    content: str
+    groups: tuple[TextGroup, ...]
+
+
+def utf8_windows(
+    content: str,
+    *,
+    chunk_size_bytes: int,
+    overlap_chars: int,
+    max_windows: int | None = None,
+) -> tuple[TrendAITextWindow, ...]:
     """Split ``content`` into windows of at most ``chunk_size_bytes`` UTF-8 bytes.
 
     Consecutive windows share their last ``overlap_chars`` characters so a finding that straddles a
     window boundary is still seen whole by one scan. The overlap is capped below the window length so
-    every window makes forward progress.
+    every window makes forward progress. When ``max_windows`` is set, generation stops lazily after
+    that many windows so rejected inputs do not allocate unbounded memory.
     """
-    return tuple(_iter_utf8_windows(content, chunk_size_bytes, overlap_chars))
+    windows: Final = _iter_utf8_windows(content, chunk_size_bytes, overlap_chars)
+    if max_windows is None:
+        return tuple(windows)
+    return tuple(islice(windows, max_windows))
 
 
 def _iter_utf8_windows(content: str, chunk_size_bytes: int, overlap_chars: int) -> Iterator[TrendAITextWindow]:
@@ -80,44 +97,43 @@ def _aligned_message_slot_counts(
     return tuple(len(slots) for slots in slots_per_message if slots)
 
 
-def _join_separators(
+def _group_counts(
     texts: Sequence[str],
     structured_messages: Sequence[AllMessageValues] | None,
-) -> tuple[str, ...]:
-    if len(texts) <= 1:
-        return ()
+) -> tuple[int, ...]:
     counts: Final = _aligned_message_slot_counts(texts, structured_messages)
-    if counts is None:
-        return ("\n",) * (len(texts) - 1)
-    boundaries: Final = frozenset(accumulate(counts))
-    return tuple("\n" if index in boundaries else "" for index in range(1, len(texts)))
+    if counts is not None:
+        return counts
+    return (1,) * len(texts)
+
+
+def _build_group(parts: tuple[str, ...]) -> TextGroup:
+    content: Final = "".join(parts)
+    starts: Final = (0, *accumulate(len(part) for part in parts[:-1]))
+    spans: Final = tuple((start, start + len(part)) for start, part in zip(starts, parts, strict=True))
+    return TextGroup(parts=parts, content=content, spans=spans)
 
 
 def combine_texts(
     texts: Sequence[str],
     structured_messages: Sequence[AllMessageValues] | None = None,
 ) -> CombinedTexts:
-    """Combine text entries into one scannable string while recording each entry's character span.
-
-    Parts belonging to the same structured message are concatenated directly so tokens split
-    across multipart blocks are scanned whole; separate messages are delimited with newlines.
-    """
+    """Group same-message multipart texts together and join distinct groups with newlines."""
     parts: Final = tuple(texts)
     if not parts:
-        return CombinedTexts(content="", spans=())
-    separators: Final = _join_separators(parts, structured_messages)
-    trailing_seps: Final = (*separators, "")
-    content: Final = "".join(chain.from_iterable(zip(parts, trailing_seps, strict=True)))
-    steps: Final = tuple(len(part) + len(sep) for part, sep in zip(parts, trailing_seps, strict=True))
-    starts: Final = (0, *accumulate(steps[:-1]))
-    spans: Final = tuple((start, start + len(part)) for start, part in zip(starts, parts, strict=True))
-    return CombinedTexts(content=content, spans=spans)
+        return CombinedTexts(content="", groups=())
+    counts: Final = _group_counts(parts, structured_messages)
+    starts: Final = (0, *accumulate(counts[:-1]))
+    groups: Final = tuple(
+        _build_group(parts[start : start + count]) for start, count in zip(starts, counts, strict=True)
+    )
+    return CombinedTexts(content="\n".join(group.content for group in groups), groups=groups)
 
 
-def split_combined_redaction(combined: CombinedTexts, redacted: str) -> tuple[str, ...] | None:
-    """Map a redacted combined string back onto the original text entries."""
-    if len(combined.spans) == 1:
+def split_group_redaction(group: TextGroup, redacted: str) -> tuple[str, ...] | None:
+    """Map a single group's redacted text back onto its original text slots."""
+    if len(group.spans) == 1:
         return (redacted,)
-    if len(redacted) != len(combined.content):
+    if len(redacted) != len(group.content):
         return None
-    return tuple(redacted[start:end] for start, end in combined.spans)
+    return tuple(redacted[start:end] for start, end in group.spans)

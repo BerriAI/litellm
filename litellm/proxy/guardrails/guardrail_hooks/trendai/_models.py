@@ -1,7 +1,6 @@
 # Derived from tm-v1-ai-guard-litellm-plugin revision 6cafc143f62962a98d4eb5abe9f608c61ff194d4.
 # This file has been modified for integration into LiteLLM.
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
@@ -101,7 +100,7 @@ class TrendAIResponse(BaseModel, frozen=True):
     action: str
     reasons: tuple[str, ...] = ()
     reason: str = ""
-    redacted_request: Mapping[str, object] | None = Field(default=None, alias="redactedRequest")
+    redacted_request: object = Field(default=None, alias="redactedRequest")
     sensitive_information: TrendAISensitiveInformation | None = Field(default=None, alias="sensitiveInformation")
     prompt_attacks: tuple[TrendAIPromptAttack, ...] | None = Field(default=None, alias="promptAttacks")
     harmful_content: tuple[TrendAIHarmfulContent, ...] | None = Field(default=None, alias="harmfulContent")
