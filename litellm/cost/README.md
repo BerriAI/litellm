@@ -4,11 +4,11 @@ This folder turns a finished LLM call into a USD cost. `completion_cost` in `ent
 
 ## Where to make a pricing change
 
-A new price for a model is a data change. Edit the model's row in the root `model_prices_and_context_window.json` and mirror it in `litellm/model_prices_and_context_window_backup.json`. No file in this folder changes, because every route reads its rates from the row.
+A new price for a model is a data change. Edit the model's row in the root `model_prices_and_context_window.json` and mirror it in `litellm/model_prices_and_context_window_backup.json`. No file in this folder changes, because the routes read a model's rates from its row. The few rates written in code are fallbacks for when a row has none, such as the Gemini search and Maps grounding fees in `chat/providers/gemini.py`, the extra result fee in `search/providers/parallel_ai.py`, and the Together AI, Fireworks AI, and Replicate defaults in `litellm/constants.py`.
 
-A change to how one provider's token usage is billed goes in that provider's file under `chat/providers/`, which is the function its branch in `cost_per_token` calls. For Gemini on Google AI Studio that is `chat/providers/gemini.py`, and for Gemini on Vertex AI it is `chat/providers/vertex_ai.py`. `completion_cost` and direct `cost_per_token` callers both reach that one function, so there is no second copy to update.
+A change to how one provider's token usage is billed goes in that provider's file under `chat/providers/`, which is the function its branch in `cost_per_token` calls. For Gemini on Google AI Studio that is `chat/providers/gemini.py`, and for Gemini on Vertex AI it is `chat/providers/vertex_ai.py`. For a provider Rust does not price, `completion_cost` and direct `cost_per_token` callers both reach that one function, so there is no second copy to update.
 
-Two cases sit outside that file. The arithmetic that turns a row and a usage block into prompt and completion cost (tiers, cache rates, service tier, regional uplifts) runs in Rust through `RustPrices` in `shared/utils.py`, and its rules live in `litellm/rust/crates/cost`. Claude completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` are priced end to end by that crate first (`shared/rust_pricing.py`), and Python prices them only when Rust hands the call back.
+Two cases sit outside that file. The arithmetic that turns a row and a usage block into prompt and completion cost (tiers, cache rates, service tier, regional uplifts) runs in Rust through `RustPrices` in `shared/utils.py`, and its rules live in `litellm/rust/crates/cost`. Completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` are offered to that crate first (`shared/rust_pricing.py`), whatever the model, and Python prices them only when Rust hands the call back. Rust takes every Anthropic, Bedrock, and Azure AI model except the Azure model router, and on Vertex AI it takes the partner models that `VERTEX_TOKEN_PRICED` in `litellm/rust/crates/cost/src/tokens/rule.rs` names and leaves Gemini to Python. For those four providers `completion_cost` bills the Rust number while a direct `cost_per_token` call still runs the Python provider file, so a rule change is made in both places.
 
 ## Tracing a request
 
@@ -35,7 +35,7 @@ The routes are listed in the order `cost_route` checks them.
 | `RerankRoute` | `rerank`, `arerank` | `rerank/route.py` |
 | `SpeechRoute` | `speech`, `aspeech` | `speech/route.py` |
 | `TranscriptionRoute` | `transcription`, `atranscription` | `transcription/route.py` |
-| `ImageRoute` | image generation and image edit | `image/route.py` |
+| `ImageRoute` | image generation, image edit, and passthrough image generation | `image/route.py` |
 | `VideoRoute` | video create, edit, and remix | `video/route.py` |
 | `RealtimeRoute` | `arealtime` | `realtime/route.py` |
 | `TokenRoute` | every other call type | `chat/token_route.py` |
@@ -72,4 +72,4 @@ The rerank, speech, and transcription routes read their billed units off the res
 | `shared/` | code more than one route uses, such as model resolution, the candidate loop, usage parsing, the Rust bridge, and the cost breakdown |
 | `billing/` | clients that fetch daily cost from OpenAI, Azure, and AWS billing APIs. They are not part of the request path |
 
-Tests live under `tests/unit/cost/`.
+Unit tests live under `tests/unit/cost/`, and the suites that compare Rust and Python pricing live under `tests/integration/cost_calculation/`.
