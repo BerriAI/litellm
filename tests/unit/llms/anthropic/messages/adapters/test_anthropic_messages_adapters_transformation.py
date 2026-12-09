@@ -7144,6 +7144,29 @@ def test_invalid_tool_choice_raises_cooldown_exempt_malformed_request_error(tool
         )
 
 
+@pytest.mark.parametrize(
+    ("tool_choice_type", "echoed_tag"),
+    [
+        ("x" * 10_000, "<str>"),
+        ({"nested": "y" * 10_000}, "<dict>"),
+        (["auto"] * 10_000, "<list>"),
+        (7, "<int>"),
+    ],
+)
+def test_oversized_or_non_string_tool_choice_type_is_not_echoed(tool_choice_type: object, echoed_tag: str) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, {"type": tool_choice_type})
+        )
+
+    message: Final = exc_info.value.message
+    assert exc_info.value.status_code == 400
+    assert f"tool_choice: Input tag {echoed_tag} found using 'type'" in message
+    assert "x" * 100 not in message
+    assert "y" * 100 not in message
+    assert len(message) < 300
+
+
 _TOOL_LOOP_FROM_AN_OPEN_MODEL: Final = [
     {"role": "user", "content": "Solve it."},
     {

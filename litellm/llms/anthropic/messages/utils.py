@@ -697,6 +697,9 @@ def normalize_reasoning_effort_value(
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
 
 
+_MAX_ECHOED_TOOL_CHOICE_TAG_LENGTH: Final = 64
+
+
 def validate_anthropic_tool_choice(tool_choice: object) -> None:
     # MalformedRequestFieldError: rejected by litellm before the deployment is called, so the
     # router leaves the deployment out of cooldown even under a BadRequestErrorAllowedFails policy.
@@ -712,10 +715,18 @@ def validate_anthropic_tool_choice(tool_choice: object) -> None:
             model="",
             llm_provider="anthropic",
         )
-    if tool_choice["type"] not in ("auto", "any", "tool", "none"):
+    tool_choice_type: Final = tool_choice["type"]
+    if not isinstance(tool_choice_type, str) or tool_choice_type not in ("auto", "any", "tool", "none"):
+        # Only a short string tag is echoed; a large or nested value is described by its type so the
+        # error that /v1/messages logs stays small and redaction cannot stall the worker.
+        echoed_tag: Final = (
+            repr(tool_choice_type)
+            if isinstance(tool_choice_type, str) and len(tool_choice_type) <= _MAX_ECHOED_TOOL_CHOICE_TAG_LENGTH
+            else f"<{type(tool_choice_type).__name__}>"
+        )
         raise MalformedRequestFieldError(
             message=(
-                f"tool_choice: Input tag {tool_choice['type']!r} found using 'type' "
+                f"tool_choice: Input tag {echoed_tag} found using 'type' "
                 "does not match any of the expected tags: 'auto', 'any', 'tool', 'none'"
             ),
             model="",
