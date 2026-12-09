@@ -5,6 +5,7 @@ from typing import Final, Protocol
 
 from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.shared.utils import TokenTypeCostBreakdown
+from litellm.types.images.main import ImageSVGAuthorDeployment
 from litellm.types.utils import ImageResponse, ModelInfo
 
 
@@ -30,6 +31,7 @@ class ImageGenerationCostRequest:
     model_info: ModelInfo | None = None
     vertex_location: str | None = None
     service_tier: str | None = None
+    svg_author: ImageSVGAuthorDeployment | None = None
     include_breakdown: bool = False
 
 
@@ -52,6 +54,7 @@ class ProviderImageGenerationCostCalculator:
             model_info=request.model_info,
             vertex_location=request.vertex_location,
             service_tier=request.service_tier,
+            svg_author=request.svg_author,
             report_token_cost=itemization.record_token_cost if request.include_breakdown else None,
         )
         return itemization.result(total, request.completion_response.svg_usage is not None)

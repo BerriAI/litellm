@@ -1292,6 +1292,139 @@ async def test_a_live_session_charges_a_delegated_response_to_the_delegated_mode
 
 
 @pytest.mark.asyncio
+async def test_svg_authoring_is_charged_to_the_author_models_budget_and_still_to_the_image_models():
+    from litellm.types.utils import ImageResponse
+
+    svg_cost: Final = (
+        1000 * litellm.model_cost["gpt-5-nano"]["input_cost_per_token"]
+        + 500 * litellm.model_cost["gpt-5-nano"]["output_cost_per_token"]
+    )
+    image_cost: Final = 0.02
+    budget: Final = {"budget_limit": 1.0, "time_period": "1d"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "aimage_generation",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "aimage_generation",
+                "response_cost": image_cost + svg_cost,
+                "model": "gpt-image-1",
+                "model_group": "gpt-image-1",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {"user_api_key_model_max_budget": {"gpt-image-1": budget, "gpt-5-nano": budget}}
+            },
+        },
+        response_obj=ImageResponse(
+            data=[{"b64_json": "svg"}],
+            svg_usage={"model": "gpt-5-nano", "input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+        ),
+    )
+
+    assert {
+        model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d")
+        for model in ("gpt-image-1", "gpt-5-nano")
+    } == {"gpt-image-1": pytest.approx(image_cost + svg_cost), "gpt-5-nano": pytest.approx(svg_cost)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_entry", ["*", "gpt-*"])
+async def test_svg_authoring_is_charged_once_to_a_budget_entry_the_image_and_author_models_share(shared_entry: str):
+    from litellm.types.utils import ImageResponse
+
+    svg_cost: Final = (
+        1000 * litellm.model_cost["gpt-5-nano"]["input_cost_per_token"]
+        + 500 * litellm.model_cost["gpt-5-nano"]["output_cost_per_token"]
+    )
+    request_cost: Final = 0.02 + svg_cost
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "aimage_generation",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "aimage_generation",
+                "response_cost": request_cost,
+                "model": "gpt-image-1",
+                "model_group": "gpt-image-1",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {shared_entry: {"budget_limit": 1.0, "time_period": "1d"}}
+                }
+            },
+        },
+        response_obj=ImageResponse(
+            data=[{"b64_json": "svg"}],
+            svg_usage={"model": "gpt-5-nano", "input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+        ),
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{shared_entry}:1d") == pytest.approx(request_cost)
+
+
+@pytest.mark.asyncio
+async def test_svg_authoring_is_charged_only_to_the_svg_model_names_it_was_admitted_under(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY
+    from litellm.types.utils import ImageResponse
+
+    calls_the_model: Final = {"model": "openai/gpt-5-nano", "api_key": "sk-test"}
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(
+            model_list=[
+                {"model_name": "my-nano", "litellm_params": calls_the_model},
+                {"model_name": "other-nano", "litellm_params": calls_the_model},
+            ]
+        ),
+    )
+    svg_cost: Final = (
+        1000 * litellm.model_cost["gpt-5-nano"]["input_cost_per_token"]
+        + 500 * litellm.model_cost["gpt-5-nano"]["output_cost_per_token"]
+    )
+    budget: Final = {"budget_limit": 1.0, "time_period": "1d"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "aimage_generation",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "aimage_generation",
+                "response_cost": 0.02 + svg_cost,
+                "model": "gpt-image-1",
+                "model_group": "gpt-image-1",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {"my-nano": budget, "other-nano": budget},
+                    SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: [{"sent_as": "gpt-5-nano", "budget_models": ["my-nano"]}],
+                }
+            },
+        },
+        response_obj=ImageResponse(
+            data=[{"b64_json": "svg"}],
+            svg_usage={"model": "gpt-5-nano", "input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+        ),
+    )
+
+    assert {
+        model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") for model in ("my-nano", "other-nano")
+    } == {"my-nano": pytest.approx(svg_cost), "other-nano": 0.0}
+
+
+@pytest.mark.asyncio
 async def test_a_delegated_response_is_charged_to_every_budgeted_group_that_calls_its_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1471,3 +1604,49 @@ async def test_a_delegated_response_is_charged_at_the_regional_price_of_its_sess
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") == pytest.approx(regional_cost), model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_model", ["gpt-5-nano", "gpt-5-nano-2025-08-07"])
+async def test_svg_authoring_is_charged_only_to_the_author_that_ran_when_the_request_named_two(
+    reported_model: str,
+) -> None:
+    from litellm.constants import SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY
+    from litellm.types.utils import ImageResponse
+
+    budget: Final = {"budget_limit": 1.0, "time_period": "1d"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    svg_cost: Final = sum(litellm.cost_per_token(model=reported_model, prompt_tokens=1000, completion_tokens=500))
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "aimage_generation",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "aimage_generation",
+                "response_cost": 0.02 + svg_cost,
+                "model": "gpt-image-1",
+                "model_group": "gpt-image-1",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {"my-nano": budget, "my-sol": budget},
+                    SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: [
+                        {"sent_as": "gpt-5-nano", "budget_models": ["my-nano"]},
+                        {"sent_as": "gpt-5.5", "budget_models": ["my-sol"]},
+                    ],
+                }
+            },
+        },
+        response_obj=ImageResponse(
+            data=[{"b64_json": "svg"}],
+            svg_usage={"model": reported_model, "input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+        ),
+    )
+
+    assert svg_cost > 0
+    assert {
+        model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") for model in ("my-nano", "my-sol")
+    } == {"my-nano": pytest.approx(svg_cost), "my-sol": 0.0}

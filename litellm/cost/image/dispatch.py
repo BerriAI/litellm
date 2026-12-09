@@ -9,6 +9,7 @@ import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing
+from litellm.types.images.main import ImageSVGAuthorDeployment
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -132,6 +133,7 @@ class CostCalculatorUtils:
         model_info: ModelInfo | None = None,
         vertex_location: str | None = None,
         service_tier: str | None = None,
+        svg_author: ImageSVGAuthorDeployment | None = None,
         *,
         report_token_cost: ImageTokenCostReporter | None = None,
     ) -> float:
@@ -275,6 +277,7 @@ class CostCalculatorUtils:
                     image_response=completion_response,
                     custom_llm_provider=custom_llm_provider,
                     model_info=pricing,
+                    svg_author=svg_author,
                     report_token_cost=report_token_cost,
                 )
             # Fall through to default for DALL-E models

@@ -8,6 +8,7 @@ from litellm.cost.image.calculator import (
     ImageGenerationCostRequest,
     ProviderImageGenerationCostCalculator,
 )
+from litellm.cost.image.svg_author import svg_author_deployment_of
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.types.utils import ModelInfo
 from litellm.utils import ImageResponse
@@ -45,6 +46,7 @@ def image_response_cost(
             model_info=model_info,
             vertex_location=vertex_location,
             service_tier=service_tier,
+            svg_author=svg_author_deployment_of(logging_obj, completion_response),
             include_breakdown=logging_obj is not None,
         )
     )

@@ -16,10 +16,14 @@ from typing import (
     cast,  # noqa: TID251  # untyped callback payload requires explicit narrowing
 )
 
+from pydantic import TypeAdapter, ValidationError
+
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.constants import SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY
+from litellm.cost.image.svg_author import is_snapshot_of, svg_authoring_model_cost
 from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
 from litellm.litellm_core_utils.batch_utils import (
@@ -46,6 +50,7 @@ from litellm.router_strategy.budget_limiter import (
     budget_window_seconds,
     cost_left_after_failed_attempts,
 )
+from litellm.types.images.main import ImageSVGAuthorBudget
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import BudgetConfig, LiteLLMRealtimeStreamLoggingObject, LlmProviders, StandardLoggingPayload
 
@@ -934,6 +939,83 @@ def _live_delegated_costs(kwargs: Mapping[str, object], response_obj: object) ->
     )
 
 
+_SVG_AUTHOR_BUDGETS: Final = TypeAdapter(tuple[ImageSVGAuthorBudget, ...])
+
+
+def _svg_author_budgets(value: object) -> tuple[ImageSVGAuthorBudget, ...]:
+    try:
+        return _SVG_AUTHOR_BUDGETS.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _svg_budget_names(author_model: str, admitted: tuple[ImageSVGAuthorBudget, ...]) -> tuple[str, ...]:
+    """The svg.model names the author OpenAI ran was admitted under, or every admitted name when the reported model
+    matches none of them."""
+    ran: Final = tuple(budget for budget in admitted if is_snapshot_of(author_model, budget.sent_as))
+    names: Final = tuple(
+        dict.fromkeys(itertools.chain.from_iterable(budget.budget_models for budget in ran or admitted))
+    )
+    return names or budget_names_of(author_model)
+
+
+def _svg_authoring_charges(
+    kwargs: Mapping[str, object], response_obj: object, metadata: Mapping[str, object]
+) -> tuple[tuple[tuple[str, ...], float], ...]:
+    """What the model OpenAI ran to write an SVG cost, charged to the svg.model names the request was admitted under,
+    on top of the image model's budget, which keeps counting the whole request."""
+    admitted: Final = _svg_author_budgets(metadata.get(SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY))
+    return tuple(
+        (_svg_budget_names(author_model, admitted), cost)
+        for author_model, cost in svg_authoring_model_cost(
+            response_obj, kwargs.get("custom_llm_provider"), kwargs.get("litellm_params")
+        )
+    )
+
+
+def _counters_not_in(
+    counters: tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...],
+    counted: frozenset[tuple[Litellm_EntityType, str, str]],
+) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
+    return tuple(counter for counter in counters if (counter[0], counter[1], counter[2].budget_model) not in counted)
+
+
+def budgeted_names_for(model: str, team_id: str | None) -> tuple[str, ...]:
+    """`model` and every other name its delegated spend is charged under, so admission reads the budgets it draws down."""
+    router: Final = _proxy_router()
+    deployments: Final = () if router is None else router.registry().deployments(model, team_id=team_id) or ()
+    provider_models: Final = sorted(
+        {
+            provider_model.rsplit("/", 1)[-1]
+            for deployment in deployments
+            if isinstance(provider_model := (as_str_mapping(deployment["litellm_params"]) or {}).get("model"), str)
+        }
+    )
+    return tuple(
+        dict.fromkeys((model, *itertools.chain.from_iterable(map(budget_names_of, provider_models or (model,)))))
+    )
+
+
+async def delegated_model_over_budget(model: str, caller: UserAPIKeyAuth) -> str | None:
+    """The first name `model`'s delegated spend is charged under whose per-model budget `caller` has used up."""
+    return await model_over_budget(budgeted_names_for(model, caller.team_id), caller)
+
+
+async def model_over_budget(models: Iterable[str], caller: UserAPIKeyAuth) -> str | None:
+    """The first of `models` whose per-model budget `caller` has used up."""
+    from litellm.proxy.auth.user_api_key_auth import (
+        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the same per-model budget walk a request's own model gets
+    )
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    for model in models:
+        if not await _is_within_every_model_budget(
+            valid_token=caller, model_max_budget_limiter=model_max_budget_limiter, model=model
+        ):
+            return model
+    return None
+
+
 _DATED_SNAPSHOT: Final = re.compile(r"-\d{4}-\d{2}-\d{2}")
 
 
@@ -1458,13 +1540,21 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 key_model_max_budget,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             )
 
-        delegated_costs: Final = _live_delegated_costs(
-            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
-            response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+        live_delegated_charges: Final = tuple(
+            (budget_names_of(delegated_model), cost)
+            for delegated_model, cost in _live_delegated_costs(
+                kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+                response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+            )
         )
         charges: Final = (
-            ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),
-            *((budget_names_of(delegated_model), cost) for delegated_model, cost in delegated_costs),
+            ((model,), max(response_cost - sum(cost for _, cost in live_delegated_charges), 0.0)),
+            *live_delegated_charges,
+        )
+        svg_authoring_charges: Final = _svg_authoring_charges(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+            _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
         )
 
         def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
@@ -1484,7 +1574,18 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 }.values()
             )
 
-        resolved_charges: Final = tuple((_counters(budget_names), cost) for budget_names, cost in charges)
+        resolved_request_charges: Final = tuple((_counters(budget_names), cost) for budget_names, cost in charges)
+        counted_in_full: Final = frozenset(
+            (entity_type, entity_id, resolved.budget_model)
+            for entity_type, entity_id, resolved in resolved_request_charges[0][0]
+        )
+        resolved_charges: Final = (
+            *resolved_request_charges,
+            *(
+                (_counters_not_in(_counters(budget_names), counted_in_full), cost)
+                for budget_names, cost in svg_authoring_charges
+            ),
+        )
         budgeted_charges: Final = tuple(charge for charge in resolved_charges if charge[0])
         if not budgeted_charges:
             verbose_proxy_logger.debug(
