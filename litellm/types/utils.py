@@ -4880,6 +4880,7 @@ class LlmProviders(str, Enum):
     PUBLICAI = "publicai"
     V0 = "v0"
     VISPARK = "vispark"
+    KIMCHI = "kimchi"
     MORPH = "morph"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
