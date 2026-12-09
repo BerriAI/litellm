@@ -276,77 +276,77 @@ def test_long_unit_spelling_resets_on_the_schedule_it_is_charged_for(long_spelli
             datetime(2026, 5, 15, 10, 30, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
             "6mo",
             datetime(2026, 9, 15, 10, 30, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2027, 3, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
             "6mo",
-            datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
             "6mo",
-            datetime(2026, 5, 1, 8, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc),
             "UTC",
             time(12, 0),
-            datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc),
         ),
         (
             "6mo",
-            datetime(2026, 5, 1, 14, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 14, 0, tzinfo=timezone.utc),
             "UTC",
             time(12, 0),
-            datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc),
         ),
         (
             "2mo",
             datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2027, 2, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
             "3mo",
             datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
             "UTC",
             time(6, 30),
-            datetime(2026, 8, 1, 6, 30, tzinfo=timezone.utc),
+            datetime(2026, 7, 1, 6, 30, tzinfo=timezone.utc),
         ),
         (
             "18mo",
             datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2027, 11, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2027, 7, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
             "24mo",
             datetime(2026, 5, 15, 10, 0, tzinfo=timezone.utc),
             "UTC",
             time(0),
-            datetime(2028, 5, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
         ),
         (
-            "6mo",
+            "2mo",
             datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/New_York"), fold=0),
             "America/New_York",
             time(1, 30),
             datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0),
         ),
         (
-            "6mo",
+            "2mo",
             datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/New_York"), fold=1),
             "America/New_York",
             time(1, 30),
-            datetime(2027, 5, 1, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+            datetime(2027, 1, 1, 1, 30, tzinfo=ZoneInfo("America/New_York")),
         ),
     ],
 )
@@ -361,6 +361,18 @@ def test_multi_month_reset_advances_calendar_months(
         timezone.utc
     ) == reset.astimezone(timezone.utc)
     assert get_budget_window_end(duration, start, zone, reset_time_of_day=reset_time) == reset.astimezone(timezone.utc)
+
+
+def test_multi_month_reset_stays_stationary_across_months_and_late_catchup() -> None:
+    jan_reset: Final = get_next_standardized_reset_time("6mo", datetime(2026, 1, 15, tzinfo=timezone.utc), "UTC")
+    feb_reset: Final = get_next_standardized_reset_time("6mo", datetime(2026, 2, 2, tzinfo=timezone.utc), "UTC")
+    jun_reset: Final = get_next_standardized_reset_time("6mo", datetime(2026, 6, 30, 23, 59, tzinfo=timezone.utc), "UTC")
+    assert jan_reset == feb_reset == jun_reset == datetime(2026, 7, 1, tzinfo=timezone.utc)
+    assert get_budget_window_start("6mo", feb_reset, "UTC") == datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    late_catchup: Final = get_next_standardized_reset_time("6mo", datetime(2026, 8, 5, tzinfo=timezone.utc), "UTC")
+    assert late_catchup == datetime(2027, 1, 1, tzinfo=timezone.utc)
+    assert get_budget_window_start("6mo", late_catchup, "UTC") == datetime(2026, 7, 1, tzinfo=timezone.utc)
 
 
 def test_zero_month_duration_expires_immediately() -> None:

@@ -374,15 +374,14 @@ def _handle_month_reset(
     reset_time_of_day: time,
 ) -> datetime:
     """
-    Handle monthly reset times. Resets land on the 1st at `reset_time_of_day`; if the
-    1st of the current month at that time has already passed, roll forward by `value`
-    calendar months (12 months resets annually on January 1st).
+    Handle monthly reset times on fixed calendar-month boundaries aligned from
+    January 1 (e.g. 1mo monthly, 3mo quarterly, 6mo semi-annually, 12mo annually)
+    at `reset_time_of_day`.
 
     Args:
         current_time: Current datetime
         base_midnight: Midnight of current day
-        value: Number of months (0 for immediate expiration, 12 for annual resets,
-            or any positive month count)
+        value: Number of months (0 for immediate expiration, or any positive month count)
         reset_time_of_day: Wall-clock time the reset lands on
 
     Returns:
@@ -392,17 +391,12 @@ def _handle_month_reset(
         return current_time
     if value < 0:
         raise ValueError("Month reset interval must be non-negative")
-    if value == 12:
-        first_of_year: Final = base_midnight.replace(month=1, day=1)
-        annual_candidate: Final = _apply_time_of_day(first_of_year, reset_time_of_day)
-        return (
-            _apply_time_of_day(first_of_year.replace(year=first_of_year.year + 1), reset_time_of_day)
-            if annual_candidate.astimezone(timezone.utc) <= current_time.astimezone(timezone.utc)
-            else annual_candidate
-        )
 
-    first_of_this_month: Final = base_midnight.replace(day=1)
-    candidate: Final = _apply_time_of_day(first_of_this_month, reset_time_of_day)
+    months_since_year_one: Final = (base_midnight.year - 1) * 12 + (base_midnight.month - 1)
+    period_start_months: Final = (months_since_year_one // value) * value
+    start_year_offset, start_month_index = divmod(period_start_months, 12)
+    period_start: Final = base_midnight.replace(year=start_year_offset + 1, month=start_month_index + 1, day=1)
+    candidate: Final = _apply_time_of_day(period_start, reset_time_of_day)
     if candidate.astimezone(timezone.utc) <= current_time.astimezone(timezone.utc):
-        return _apply_time_of_day(_shift_months(first_of_this_month, value), reset_time_of_day)
+        return _apply_time_of_day(_shift_months(period_start, value), reset_time_of_day)
     return candidate
