@@ -134,6 +134,12 @@ class FailedCacheDownloads:
                 dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (cache_key, (now + seconds, next_lookup))))
             )
 
+    def forget(self, cache_key: str) -> None:
+        with self._lock:
+            self._fallbacks = MappingProxyType(
+                {key: times for key, times in self._fallbacks.items() if key != cache_key}
+            )
+
     def recalls(self, cache_key: str) -> bool:
         return self._fallbacks.get(cache_key, (0.0, 0.0))[0] > self._clock()
 
@@ -815,11 +821,9 @@ class ContextCachingEndpoints(VertexBase):
             vertex_auth_header=vertex_auth_header,
             model=model,
         )
-        if (
-            not google_cache_name
-            and downloads_web_media_gemini_fetches
-            and self._failed_downloads.recalls(fallback_key)
-        ):
+        if google_cache_name:
+            self._failed_downloads.forget(fallback_key)
+        elif downloads_web_media_gemini_fetches and self._failed_downloads.recalls(fallback_key):
             return without_web_media_downloads()
         try:
             inlined_turns: Final = (
@@ -1046,11 +1050,9 @@ class ContextCachingEndpoints(VertexBase):
             vertex_auth_header=vertex_auth_header,
             model=model,
         )
-        if (
-            not google_cache_name
-            and downloads_web_media_gemini_fetches
-            and self._failed_downloads.recalls(fallback_key)
-        ):
+        if google_cache_name:
+            self._failed_downloads.forget(fallback_key)
+        elif downloads_web_media_gemini_fetches and self._failed_downloads.recalls(fallback_key):
             return await without_web_media_downloads()
         try:
             cache_turns: Final = (

@@ -3521,6 +3521,7 @@ async def test_a_worker_that_could_not_fetch_a_web_video_finds_the_full_cache_an
 
     assert await uncached_turns(worker, 30) == turns
     assert await uncached_turns(worker, 31) == turns[-2:]
+    assert await uncached_turns(worker, 1) == turns[-2:]
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
