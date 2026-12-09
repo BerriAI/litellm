@@ -254,13 +254,16 @@ def sync_total_timeout_keyword(
             yield rest
 
 
-def within_total_timeout(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def within_total_timeout(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     """A sync attempt's kwargs with its provider ``timeout`` cut to the time its total_timeout has left, since
-    nothing can interrupt a sync provider call. An ``httpx.Timeout`` keeps its own per-phase limits."""
+    nothing can interrupt a sync provider call, or ``None`` once no time is left. An ``httpx.Timeout`` keeps its
+    own per-phase limits."""
     deadline: Final = _CURRENT.get()
     left: Final = None if deadline is None else deadline.remaining()
     if left is None:
         return kwargs
+    if left <= 0:
+        return None
     configured: Final = kwargs.get("timeout")
     if configured is None:
         return {**kwargs, "timeout": left}

@@ -3272,9 +3272,9 @@ class RustCore(
                 driver.log_outcomes_sync()
             match step["kind"]:
                 case "attempt":
-                    if (outlasted := _error_outlasting_total_timeout(driver, 0)) is not None:
-                        raise outlasted
-                    outcome = driver.attempt_sync(step)
+                    if isinstance(attempted := driver.attempt_sync(step), BaseException):
+                        raise attempted
+                    outcome = attempted
                 case "sleep":
                     if (outlasted := _error_outlasting_total_timeout(driver, _sleep_seconds(step))) is not None:
                         raise outlasted
@@ -4202,6 +4202,10 @@ def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseEx
     deadline: Final = current_total_deadline()
     if deadline is None or deadline.allows_wait(seconds):
         return None
+    return _total_timeout_error(driver)
+
+
+def _total_timeout_error(driver: "_Driver") -> BaseException:
     if driver.last_error is not None:
         return driver.last_error
     model: Final = driver.requested_model
@@ -5945,7 +5949,7 @@ class _Driver:
                 sent=stream.request,
             )
 
-    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object] | BaseException:
         step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: see attempt
         # A guardrail configuration error is terminal and never a provider attempt failure.
@@ -5967,10 +5971,13 @@ class _Driver:
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
                 # The sync path records no outcome for a refused pre-call check: no cooldown.
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
+            bounded: Final = within_total_timeout(call.kwargs)
+            if bounded is None:
+                return _total_timeout_error(self)
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**within_total_timeout(call.kwargs))  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):
