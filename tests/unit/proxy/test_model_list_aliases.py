@@ -770,3 +770,56 @@ async def test_model_group_info_describes_a_paused_global_by_itself_when_a_team_
     rows: Final = await _model_group_rows(caller)
 
     assert rows["shared"]["providers"] == ["openai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["visible", "shared"], ["shared", "visible"]])
+@pytest.mark.parametrize(
+    "alias_settings",
+    [
+        {"aliases": {"visible": "shared"}},
+        {"router_settings": {"model_group_alias": {"visible": "shared"}}},
+        {"team_id": "team9", "team_model_aliases": {"visible": "shared"}},
+    ],
+)
+async def test_model_group_info_describes_a_listed_model_by_itself_when_an_alias_reuses_its_name(
+    shared_name_router: Router, models: list[str], alias_settings: dict[str, object]
+) -> None:
+    caller: Final = UserAPIKeyAuth.model_validate(
+        {
+            "api_key": "<API_KEY>",
+            "user_id": "u",
+            "user_role": LitellmUserRoles.INTERNAL_USER,
+            "models": models,
+            "team_models": models,
+            **alias_settings,
+        }
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["visible"]["providers"] == ["gemini"]
+    assert await _model_group_rows(caller, model_group="visible") == {"visible": rows["visible"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize(("team_id", "providers"), [(None, None), ("team1", ["anthropic"])])
+async def test_model_group_info_lists_a_key_alias_to_a_paused_shared_name_only_where_its_calls_still_go(
+    monkeypatch: pytest.MonkeyPatch, models: list[str], team_id: str | None, providers: list[str] | None
+) -> None:
+    _ = _shared_name_router(monkeypatch, blocked=True)
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team_id,
+        team_models=models if team_id else [],
+        models=models,
+        aliases={"z": "shared"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert (rows["z"]["providers"] if "z" in rows else None) == providers
+    assert await _model_group_rows(caller, model_group="z") == {name: row for name, row in rows.items() if name == "z"}
