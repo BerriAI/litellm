@@ -12,6 +12,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy import proxy_server
 from litellm.types.utils import LiteLLMBatch
+from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
 BATCH_COST: Final = 0.42
 
@@ -85,15 +86,21 @@ def _batch(batch_id: str, status: str = "completed") -> LiteLLMBatch:
     )
 
 
-async def _log_retrieve(logger: PrometheusLogger, response_obj: object, call_type: str = "aretrieve_batch") -> None:
+async def _log_retrieve(
+    logger: PrometheusLogger,
+    response_obj: object,
+    call_type: str = "aretrieve_batch",
+    polled_video_id: str | None = None,
+) -> None:
     now: Final = datetime.datetime(2026, 1, 1)
     await logger.async_log_success_event(
         kwargs={
             "model": "gemini-2.5-flash",
             "call_type": call_type,
             "response_cost": BATCH_COST,
-            "litellm_params": {"metadata": {}},
+            "litellm_params": {"metadata": {}, "video_id": polled_video_id},
             "standard_logging_object": _payload(call_type),
+            POLLED_VIDEO_STATUS_KWARG: "completed" if polled_video_id else None,
         },
         response_obj=response_obj,
         start_time=now,
@@ -124,6 +131,14 @@ async def test_each_finished_batch_counts_its_own_cost(prometheus_logger: Promet
     await _log_retrieve(prometheus_logger, _batch("batch-1"))
 
     assert _spend_counted() == pytest.approx(2 * BATCH_COST)
+
+
+@pytest.mark.asyncio
+async def test_repeat_status_polls_of_a_finished_video_count_its_cost_once(prometheus_logger: PrometheusLogger):
+    for _ in range(3):
+        await _log_retrieve(prometheus_logger, None, call_type="avideo_status", polled_video_id="video-1")
+
+    assert _spend_counted() == pytest.approx(BATCH_COST)
 
 
 @pytest.mark.asyncio
