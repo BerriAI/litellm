@@ -799,7 +799,7 @@ pub(crate) mod keys;
 
 #[cfg(test)]
 #[path = "../../../tests/jwt/mod.rs"]
-mod jwt;
+pub(crate) mod jwt;
 
 #[cfg(test)]
 mod tests {
