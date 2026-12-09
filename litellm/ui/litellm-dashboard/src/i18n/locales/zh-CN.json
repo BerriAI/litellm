@@ -47,8 +47,6 @@
     "askAdmin": "请联系网关管理员连接 Lens。",
     "check": "检查连接",
     "unreachable": "无法连接到 Lens。请检查部署并重试。",
-    "setupLink": "设置",
-    "connection": "检查连接",
     "default": "网关默认设置",
     "rule": "收集规则",
     "find": "查找组织、团队、用户或密钥",
