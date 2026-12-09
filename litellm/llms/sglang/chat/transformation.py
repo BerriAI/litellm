@@ -11,8 +11,8 @@ from ...hosted_vllm.chat.transformation import HostedVLLMChatConfig
 
 class SGLangChatConfig(HostedVLLMChatConfig):
     """
-    SGLang serves the same OpenAI-compatible chat API as a hosted vLLM server, so requests and
-    responses are translated the same way. Only the credential environment variables differ.
+    SGLang serves an OpenAI-compatible chat API, so it reuses the existing translation.
+    Only the credential environment variables differ.
     """
 
     def _get_openai_compatible_provider_info(

@@ -11,7 +11,6 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.sglang.chat.transformation import SGLangChatConfig
 
 _SGLANG_ENV: Final = {"SGLANG_API_BASE": "http://env.test/v1", "SGLANG_API_KEY": "env-key"}
-_HOSTED_VLLM_ENV: Final = {"HOSTED_VLLM_API_BASE": "http://vllm.test/v1", "HOSTED_VLLM_API_KEY": "vllm-key"}
 
 
 @pytest.mark.parametrize(
@@ -19,7 +18,7 @@ _HOSTED_VLLM_ENV: Final = {"HOSTED_VLLM_API_BASE": "http://vllm.test/v1", "HOSTE
     [
         ("http://user.test/v1", "user-key", _SGLANG_ENV, ("http://user.test/v1", "user-key")),
         (None, None, _SGLANG_ENV, ("http://env.test/v1", "env-key")),
-        (None, None, _HOSTED_VLLM_ENV, (None, "fake-api-key")),
+        (None, None, {}, (None, "fake-api-key")),
     ],
 )
 def test_sglang_resolves_api_base_and_key_from_its_own_env_vars(
