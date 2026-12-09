@@ -115,7 +115,7 @@ export function LogDetailContent({
   };
 
   return (
-    <div className="px-6 pt-5">
+    <div className="px-4 pt-5 sm:px-6">
       {/* Error Alert */}
       {hasError && errorInfo && (
         <div
@@ -701,10 +701,10 @@ function RequestResponseSection({
   const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
 
   return (
-    <div className="mb-4 w-full max-w-full overflow-hidden rounded-lg border border-border bg-card">
+    <div className="@container/payload mb-4 w-full max-w-full overflow-hidden rounded-lg border border-border bg-card">
       <Collapsible open={open} onOpenChange={setOpen}>
         <Tabs value={viewMode} onValueChange={(value) => setViewMode(value as "pretty" | "json")}>
-          <div className="flex w-full items-center justify-between">
+          <div className="flex w-full flex-col items-stretch justify-between @min-[24rem]/payload:flex-row @min-[24rem]/payload:items-center">
             <CollapsibleTrigger className="flex flex-1 items-center gap-2 px-4 py-3 text-left hover:bg-muted/50 active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
               {open ? (
                 <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
@@ -713,13 +713,13 @@ function RequestResponseSection({
               )}
               <h3 className="m-0 text-sm font-medium text-foreground">{t("logs.detail.requestResponse.title")}</h3>
             </CollapsibleTrigger>
-            <TabsList className="mr-4">
+            <TabsList className="mx-4 mb-3 self-start @min-[24rem]/payload:ml-0 @min-[24rem]/payload:mb-0 @min-[24rem]/payload:self-auto">
               <TabsTrigger value="pretty">{t("logs.detail.requestResponse.pretty")}</TabsTrigger>
               <TabsTrigger value="json">JSON</TabsTrigger>
             </TabsList>
           </div>
           <CollapsibleContent>
-            <div className="border-t border-border px-4 pb-2">
+            <div className="border-t border-border px-2 pb-2 @min-[24rem]/payload:px-4">
               <TabsContent value="pretty">
                 <PrettyMessagesView
                   request={getRawRequest()}
@@ -734,8 +734,8 @@ function RequestResponseSection({
               </TabsContent>
               <TabsContent value="json">
                 <Tabs value={activeTab} onValueChange={(key) => setActiveTab(key as typeof activeTab)}>
-                  <div className="flex items-center justify-between">
-                    <TabsList>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <TabsList className="max-w-full overflow-x-auto">
                       <TabsTrigger value="request">{t("logs.detail.requestResponse.request")}</TabsTrigger>
                       <TabsTrigger value="response">{t("logs.detail.requestResponse.response")}</TabsTrigger>
                     </TabsList>

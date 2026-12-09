@@ -50,7 +50,7 @@ export function DrawerHeader({
     log.litellm_call_id && log.litellm_call_id !== log.request_id ? log.litellm_call_id : null;
 
   return (
-    <div className="@container/log-header sticky top-0 z-chrome border-b border-border bg-background px-6 py-4">
+    <div className="@container/log-header sticky top-0 z-chrome border-b border-border bg-background px-4 py-4 sm:px-6">
       {/* Row 0: Model + Provider with Logo */}
       <div className="mb-3 flex flex-col items-start justify-between gap-3 @min-[28rem]/log-header:flex-row">
         <div className="flex min-w-0 items-center gap-2">
