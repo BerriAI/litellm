@@ -125,6 +125,18 @@ def test_render_rejects_wrong_variables(values: dict, error: str) -> None:
         prompt.render(**values)
 
 
+def test_optional_variable_renders_empty_when_omitted() -> None:
+    prompt = AgentPrompt.model_validate(
+        {
+            "template": "Hello {{name}}!",
+            "variables": {"name": {"type": "str", "required": False}},
+        }
+    )
+
+    assert prompt.render() == "Hello !"
+    assert prompt.render(name="Alex") == "Hello Alex!"
+
+
 def test_pull_writes_importable_typed_render_functions(
     configure: None, transport: respx.MockRouter, tmp_path: Path
 ) -> None:

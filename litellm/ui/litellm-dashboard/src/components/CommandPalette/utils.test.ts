@@ -121,6 +121,12 @@ describe("matchNavItems", () => {
   it("returns every item in its original order for an empty query", () => {
     expect(matchNavItems(items, "  ")).toEqual(items);
   });
+
+  it("finds Lens Agents for prompt management only when Lens is visible", () => {
+    const lens = { key: "lens", label: "Lens", section: "Observability", route: "lens" };
+    expect(matchNavItems([lens], "Prompt management")).toMatchObject([{ route: "lens?tab=agents" }]);
+    expect(matchNavItems([], "Prompt management")).toEqual([]);
+  });
 });
 
 describe("shortcutLabel", () => {

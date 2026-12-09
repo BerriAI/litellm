@@ -23,11 +23,13 @@ _MAX_CACHE_ENTRIES: Final = 128
 
 class ScalarVariable(BaseModel):
     type: Literal["str", "int", "float", "bool"]
+    required: bool = True
 
 
 class EnumVariable(BaseModel):
     type: Literal["enum"]
     values: list[str]
+    required: bool = True
 
 
 Variable = Annotated[ScalarVariable | EnumVariable, Field(discriminator="type")]
@@ -62,7 +64,7 @@ class AgentPrompt(BaseModel):
     output_schema: dict[str, object] | None = None
 
     def render(self, **variables: VariableValue) -> str:
-        missing = self.variables.keys() - variables.keys()
+        missing = {name for name, spec in self.variables.items() if spec.required and name not in variables}
         extra = variables.keys() - self.variables.keys()
         if missing or extra:
             errors: list[str] = []
@@ -71,7 +73,10 @@ class AgentPrompt(BaseModel):
             if extra:
                 errors.append(f"Unknown variables: {', '.join(sorted(extra))}")
             raise ValueError("; ".join(errors))
-        rendered = {name: _stringify(spec, variables[name], name) for name, spec in self.variables.items()}
+        rendered = {
+            name: _stringify(spec, variables[name], name) if name in variables else ""
+            for name, spec in self.variables.items()
+        }
         return _PLACEHOLDER.sub(lambda match: rendered[match[1]], self.template)
 
     def to_langchain_messages(self, **variables: VariableValue) -> list["SystemMessage"]:

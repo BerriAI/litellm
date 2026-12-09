@@ -10,12 +10,17 @@ from litellm.agent_config import AgentConfig, EnumVariable, Label, Variable, get
 _IDENTIFIER: Final = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
-def _type_source(variable: Variable) -> str:
+def _value_type(variable: Variable) -> str:
     if isinstance(variable, EnumVariable):
         if not variable.values:
             raise ValueError("An enum variable must define at least one value")
         return f"Literal[{', '.join(map(repr, variable.values))}]"
     return variable.type
+
+
+def _type_source(variable: Variable) -> str:
+    value_type = _value_type(variable)
+    return value_type if variable.required else f"NotRequired[{value_type}]"
 
 
 def generate_prompt_module(config: AgentConfig) -> str:
@@ -39,7 +44,8 @@ def generate_prompt_module(config: AgentConfig) -> str:
             f"def render_{name}({signature}) -> str:\n    return config.prompt({name!r}).render({render})"
         )
     if any(prompt.variables for prompt in config.prompts.values()):
-        imports.insert(0, "from typing_extensions import TypedDict, Unpack")
+        optional = any(not value.required for prompt in config.prompts.values() for value in prompt.variables.values())
+        imports.insert(0, f"from typing_extensions import {'NotRequired, ' if optional else ''}TypedDict, Unpack")
     if has_enum:
         imports.insert(0, "from typing import Literal")
     return "\n\n\n".join(["\n".join(imports), *definitions]) + "\n"
