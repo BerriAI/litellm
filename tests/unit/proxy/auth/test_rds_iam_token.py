@@ -247,7 +247,9 @@ def test_explicit_credentials_take_precedence_over_the_default_chain(
 
 def _blank_credentials_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     credentials_file: Final = tmp_path / "credentials"
-    credentials_file.write_text("[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n")
+    credentials_file.write_text(
+        "[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n"
+    )
     for name in (
         "AWS_PROFILE",
         "AWS_DEFAULT_PROFILE",

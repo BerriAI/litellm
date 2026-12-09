@@ -245,9 +245,10 @@ impl AwsAuthConfig {
             secret_access_key: self
                 .secret_access_key
                 .or_else(|| non_empty(env_lookup(AWS_SECRET_ACCESS_KEY)).map(SecretValue::new)),
-            session_token: self
-                .session_token
-                .or_else(|| non_empty(env_lookup(AWS_SESSION_TOKEN)).map(SecretValue::new)),
+            session_token: match self.session_token {
+                Some(token) => Some(token).filter(|token| !token.expose().is_empty()),
+                None => non_empty(env_lookup(AWS_SESSION_TOKEN)).map(SecretValue::new),
+            },
             region_name: self
                 .region_name
                 .or_else(|| non_empty(env_lookup(AWS_REGION_NAME))),
@@ -1189,9 +1190,7 @@ pub fn aws_auth_config(
     AwsAuthConfig {
         access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
         secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),
-        session_token: lookup_setting(params, &AwsParams::SESSION_TOKEN, env_lookup)
-            .filter(|token| !token.is_empty())
-            .map(SecretValue::new),
+        session_token: secret(&AwsParams::SESSION_TOKEN),
         region_name: setting(&AwsParams::REGION),
         session_name: setting(&AwsParams::SESSION_NAME),
         profile_name: setting(&AwsParams::PROFILE_NAME),
@@ -1695,7 +1694,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn blank_ambient_session_name_keeps_the_web_identity_flow() {
         let env = |key: &str| match key {
             AWS_WEB_IDENTITY_TOKEN => Some("credential-value".to_owned()),
@@ -1710,8 +1709,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn blank_session_token_param_keeps_the_static_keys_flow() {
+    #[rstest::rstest]
+    #[case::blank_ambient_token("")]
+    #[case::ambient_token_of_other_keys("ambient-token")]
+    fn blank_session_token_param_keeps_the_static_keys_flow(#[case] ambient_session_token: &str) {
         let params = AwsParams {
             aws_access_key_id: Some("access".into()),
             aws_secret_access_key: Some("secret".into()),
@@ -1719,7 +1720,7 @@ mod tests {
             aws_region_name: Some("eu-west-1".into()),
             ..AwsParams::default()
         };
-        let env = |key: &str| (key == AWS_SESSION_TOKEN).then(String::new);
+        let env = |key: &str| (key == AWS_SESSION_TOKEN).then(|| ambient_session_token.to_owned());
 
         assert_eq!(
             classify_auth(aws_auth_config(&params, &env), &env),

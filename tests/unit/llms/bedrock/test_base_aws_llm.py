@@ -117,7 +117,9 @@ def test_ambient_env_credentials_use_iam_cache_across_instances():
 
 def _blank_aws_env_with_shared_credentials_file(tmp_path: Path) -> Dict[str, str]:
     credentials_file: Final = tmp_path / "credentials"
-    credentials_file.write_text("[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n")
+    credentials_file.write_text(
+        "[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n"
+    )
     return {
         **_os_environ_without_aws_keys(),
         "AWS_ACCESS_KEY_ID": "",
