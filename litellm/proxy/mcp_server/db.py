@@ -1377,6 +1377,21 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _record_mcp_server_update(
+    tx: _UserEnvVarsTransactionClient,
+    config_change: ConfigChange,
+    before: "prisma_db_models.LiteLLM_MCPServerTable",
+    updated: "prisma_db_models.LiteLLM_MCPServerTable",
+) -> None:
+    if updated.approval_status not in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
+        return
+    prior: Final = mcp_config_snapshot(before)
+    snapshot: Final = mcp_config_snapshot(updated)
+    if snapshot != prior or config_change.change_type == "rollback":
+        await config_change.record(tx, updated.server_id, prior, baseline=True)
+        await config_change.record(tx, updated.server_id, snapshot)
+
+
 async def _update_mcp_server_row(
     prisma_client: PrismaClient,
     *,
@@ -1423,14 +1438,8 @@ async def _update_mcp_server_row(
         updated: Final = await _update(table)
         if binding_write and updated is not None and (failure := _stored_binding_failure(updated)):
             raise _RollbackInvalidBinding(failure)
-        if config_change is None or before is None or updated is None:
-            return updated
-        if updated.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
-            prior: Final = mcp_config_snapshot(before)
-            snapshot: Final = mcp_config_snapshot(updated)
-            if snapshot != prior or config_change.change_type == "rollback":
-                await config_change.record(tx, server_id, prior, baseline=True)
-                await config_change.record(tx, server_id, snapshot)
+        if config_change is not None and before is not None and updated is not None:
+            await _record_mcp_server_update(tx, config_change, before, updated)
         return updated
 
     needs_row_lock: Final = protocol_write or binding_write or config_change is not None
