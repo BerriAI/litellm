@@ -2,8 +2,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, groupby, islice, repeat
-from os.path import commonprefix
+from itertools import accumulate, chain, groupby, repeat
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -100,65 +99,15 @@ def _leaves(tool: Tool) -> Mapping[str, object]:
     return dict(chain.from_iterable(_field_leaves(key, value) for key, value in tool.items()))
 
 
-def _one_contains_the_other(left: object, right: object) -> bool:
-    return isinstance(left, str) and isinstance(right, str) and (left in right or right in left)
-
-
-def _shared_length(left: str, right: str) -> int:
-    prefix: Final = len(commonprefix((left, right)))
-    return prefix + len(commonprefix((left[prefix:][::-1], right[prefix:][::-1])))
-
-
-def _unrecognized_length(edited: object, original: object) -> int:
-    if not isinstance(edited, str) or not isinstance(original, str):
-        return 0
-    shared: Final = _shared_length(edited, original)
-    return len(edited) - shared if 2 * shared > len(original) else len(edited)
-
-
-def _points_to(edited: object, nearest: object, other: object) -> bool:
-    if edited == nearest:
-        return True
-    if not isinstance(edited, str) or not isinstance(nearest, str) or not isinstance(other, str):
-        return False
-    kept_of_nearest: Final = _shared_length(edited, nearest)
-    kept_beyond_other: Final = kept_of_nearest - _shared_length(edited, other)
-    return 2 * kept_of_nearest > len(nearest) and 2 * kept_beyond_other > len(nearest) - _shared_length(nearest, other)
-
-
-def _rules_out(edited: Tool, nearest: Tool, other: Tool) -> bool:
-    edited_leaves: Final = _leaves(_comparable(edited, with_description=True))
-    nearest_leaves: Final = _leaves(_comparable(nearest, with_description=True))
-    other_leaves: Final = _leaves(_comparable(other, with_description=True))
-    telling: Final = tuple(
-        key for key in nearest_leaves.keys() | other_leaves.keys() if nearest_leaves.get(key) != other_leaves.get(key)
-    )
-    return any(
-        _points_to(edited_leaves.get(key), nearest_leaves.get(key), other_leaves.get(key)) for key in telling
-    ) and not any(_points_to(edited_leaves.get(key), other_leaves.get(key), nearest_leaves.get(key)) for key in telling)
-
-
-Difference: TypeAlias = tuple[int, int, int]
-
-
-def _difference(left: Tool, right: Tool) -> Difference:
+def _difference(left: Tool, right: Tool) -> int:
     left_leaves: Final = _leaves(_comparable(left, with_description=True))
     right_leaves: Final = _leaves(_comparable(right, with_description=True))
-    changed: Final = tuple(
-        (left_leaves.get(key), right_leaves.get(key))
-        for key in left_leaves.keys() | right_leaves.keys()
-        if left_leaves.get(key) != right_leaves.get(key)
-    )
-    return (
-        len(changed),
-        sum(not _one_contains_the_other(left_value, right_value) for left_value, right_value in changed),
-        sum(_unrecognized_length(left_value, right_value) for left_value, right_value in changed),
-    )
+    return sum(left_leaves.get(key) != right_leaves.get(key) for key in left_leaves.keys() | right_leaves.keys())
 
 
 Anchor: TypeAlias = tuple[int, int]
 OrderBreaks: TypeAlias = Callable[[int, int], int]
-Distance: TypeAlias = Callable[[int, int], tuple[Difference, int]]
+Distance: TypeAlias = Callable[[int, int], tuple[int, int]]
 
 
 def _order_breaks(
@@ -178,8 +127,14 @@ def _order_breaks(
 
 def _kept_distance(
     guardrailed: Sequence[Tool], originals: Sequence[Tool], order_breaks: OrderBreaks, kept: int, candidate: int
-) -> tuple[Difference, int]:
+) -> tuple[int, int]:
     return (_difference(guardrailed[kept], originals[candidate]), order_breaks(kept, candidate))
+
+
+@dataclass(frozen=True, slots=True)
+class _Source:
+    owner: tuple[object, object]
+    rebuildable: Tool | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,153 +154,36 @@ def _paired(kept: Sequence[int], candidates: Sequence[int], *, rebuilt: bool) ->
     return tuple((index, _Match(ordinal, rebuilt)) for index, ordinal in zip(kept, candidates))
 
 
-Forward: TypeAlias = Callable[[Tool], str]
-Forwarded: TypeAlias = Callable[[int, int], str]
-LookAlike: TypeAlias = Callable[[Sequence[int]], bool]
-RulesOut: TypeAlias = Callable[[int, int, int], bool]
+Pairs: TypeAlias = tuple[tuple[int, int], ...]
 
 
-def _forwarded_view(forwards: Sequence[Forward], kept_tools: Sequence[Tool], kept: int, candidate: int) -> str:
-    return forwards[candidate](kept_tools[kept])
-
-
-def _forwarded_the_same(forwarded: Forwarded, candidates: Sequence[int], kept: int) -> bool:
-    return len({forwarded(kept, candidate) for candidate in candidates}) == 1
-
-
-def _look_alike(originals: Sequence[Tool], candidates: Sequence[int]) -> bool:
-    return len({_view(originals[candidate], with_description=True) for candidate in candidates}) == 1
-
-
-def _ruled_out_by_kept(
-    kept_tools: Sequence[Tool], originals: Sequence[Tool], kept: int, nearest: int, other: int
-) -> bool:
-    return _rules_out(kept_tools[kept], originals[nearest], originals[other])
-
-
-@dataclass(frozen=True, slots=True)
-class _Pick:
-    kept: int
-    candidate: int
-    equally_close: tuple[int, ...]
-    rivals: tuple[int, ...]
-
-
-def _with_nearest(
-    candidates: Sequence[int], distance: Distance, picks: tuple[_Pick, ...], index: int
-) -> tuple[_Pick, ...]:
-    claimed: Final = frozenset(pick.candidate for pick in picks)
-    unclaimed: Final = tuple(candidate for candidate in candidates if candidate not in claimed)
-    distances: Final = tuple(distance(index, candidate) for candidate in unclaimed)
-    nearest: Final = min(distances)
-    equally_close: Final = tuple(
-        candidate for candidate, (difference, _) in zip(unclaimed, distances) if difference == nearest[0]
+def _with_nearest(candidates: Sequence[int], distance: Distance, pairs: Pairs, index: int) -> Pairs:
+    claimed: Final = frozenset(candidate for _, candidate in pairs)
+    nearest: Final = min(
+        (candidate for candidate in candidates if candidate not in claimed),
+        key=lambda candidate: (distance(index, candidate), candidate),
     )
-    return (
-        *picks,
-        _Pick(
-            kept=index,
-            candidate=unclaimed[distances.index(nearest)],
-            equally_close=equally_close,
-            rivals=tuple(candidate for candidate in unclaimed if candidate not in equally_close),
-        ),
-    )
+    return (*pairs, (index, nearest))
 
 
-@dataclass(frozen=True, slots=True)
-class _Claim:
-    candidates: tuple[int, ...]
-    certain: Callable[[], bool]
+def _nearest_pairs(kept: Sequence[int], candidates: Sequence[int], distance: Distance) -> Pairs:
+    no_pairs: Final[Pairs] = ()
+    return reduce(partial(_with_nearest, candidates, distance), kept, no_pairs)
 
 
-Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], _Claim]
-Certain: TypeAlias = Callable[[Sequence[int], Sequence[int]], bool]
+Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], tuple[int, ...]]
 
 
-def _contenders(rules_out: RulesOut, pick: _Pick) -> tuple[int, ...]:
-    return (
-        *pick.equally_close,
-        *(rival for rival in pick.rivals if not rules_out(pick.kept, pick.candidate, rival)),
-    )
+def _nearest_claim(distance: Distance, kept: Sequence[int], candidates: Sequence[int]) -> tuple[int, ...]:
+    return tuple(sorted(candidate for _, candidate in _nearest_pairs(kept, candidates, distance)))
 
 
-def _picks_forwarded_the_same(forwarded: Forwarded, rules_out: RulesOut, picks: Sequence[_Pick]) -> bool:
-    return all(_forwarded_the_same(forwarded, _contenders(rules_out, pick), pick.kept) for pick in picks)
-
-
-def _nearest_claim(
-    distance: Distance,
-    forwarded: Forwarded,
-    rules_out: RulesOut,
-    kept: Sequence[int],
-    candidates: Sequence[int],
-) -> _Claim:
-    no_picks: Final[tuple[_Pick, ...]] = ()
-    picks: Final = reduce(partial(_with_nearest, candidates, distance), kept, no_picks)
-    return _Claim(
-        candidates=tuple(sorted(pick.candidate for pick in picks)),
-        certain=partial(_picks_forwarded_the_same, forwarded, rules_out, picks),
-    )
-
-
-def _ordered_claim(certain: Certain, kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
-    return _Claim(candidates=tuple(candidates[: len(kept)]), certain=partial(certain, kept, candidates))
-
-
-def _description(tool: Tool) -> object:
-    return _function_fields(tool).get("description")
-
-
-def _forwarded_undescribed(forward: Forward, tool: Tool, function: Tool) -> str:
-    return forward({**tool, "function": {**function, "description": "\0"}})
-
-
-def _forwarded_the_same_for_any_pick(
-    forwards: Sequence[Forward], by_description: Mapping[str, int], kept: Tool
-) -> bool:
-    description: Final = _description(kept)
-    if not isinstance(description, str):
-        return False
-    described: Final = by_description.get(description)
-    if described is None:
-        return True
-    other: Final = next(
-        (candidate for key, candidate in islice(by_description.items(), 2) if key != description), described
-    )
-    return forwards[described](kept) == forwards[other](kept)
-
-
-def _forwarded_the_same_whichever_picked(
-    forwards: Sequence[Forward],
-    originals: Sequence[Tool],
-    kept_tools: Sequence[Tool],
-    kept: Sequence[int],
-    candidates: Sequence[int],
-) -> bool:
-    functions: Final = tuple(_function_fields(originals[candidate]) for candidate in candidates)
-    descriptions: Final = tuple(function.get("description") for function in functions)
-    undescribed: Final = (
-        _forwarded_undescribed(forwards[candidate], originals[candidate], function)
-        for candidate, function in zip(candidates, functions)
-    )
-    if len(set(undescribed)) != 1:
-        return False
-    by_description: Final = MappingProxyType(
-        {
-            description: candidate
-            for description, candidate in zip(descriptions, candidates)
-            if isinstance(description, str)
-        }
-    )
-    return all(_forwarded_the_same_for_any_pick(forwards, by_description, kept_tools[index]) for index in kept)
+def _ordered_claim(kept: Sequence[int], candidates: Sequence[int]) -> tuple[int, ...]:
+    return tuple(candidates[: len(kept)])
 
 
 def _class_resolution(
-    kept: tuple[int, ...],
-    candidates: tuple[int, ...],
-    rebuildable: Sequence[Tool | None],
-    claim: Claim,
-    look_alike: LookAlike,
+    kept: tuple[int, ...], candidates: tuple[int, ...], sources: Sequence[_Source], claim: Claim
 ) -> _Resolution | None:
     if not kept or len(kept) >= len(candidates):
         return _Resolution(
@@ -353,17 +191,15 @@ def _class_resolution(
             passed=kept[len(candidates) :],
             remaining=candidates[len(kept) :],
         )
-    claimed: Final = claim(kept, candidates)
-    if (
-        any(rebuildable[candidate] is None for candidate in candidates)
-        and not look_alike(candidates)
-        and not claimed.certain()
-    ):
+    if any(sources[candidate].owner != sources[candidates[0]].owner for candidate in candidates):
         return None
-    rebuilt: Final = any(rebuildable[candidate] != rebuildable[candidates[0]] for candidate in candidates)
-    taken: Final = frozenset(claimed.candidates)
+    rebuilt: Final = any(
+        sources[candidate].rebuildable != sources[candidates[0]].rebuildable for candidate in candidates
+    )
+    claimed: Final = claim(kept, candidates)
+    taken: Final = frozenset(claimed)
     return _Resolution(
-        pairs=_paired(kept, claimed.candidates, rebuilt=rebuilt),
+        pairs=_paired(kept, claimed, rebuilt=rebuilt),
         remaining=tuple(candidate for candidate in candidates if candidate not in taken),
     )
 
@@ -378,18 +214,16 @@ def _classes(tools: Sequence[Tool], indexes: Sequence[int], *, with_description:
 def _round(
     originals: Sequence[Tool],
     guardrailed: Sequence[Tool],
-    rebuildable: Sequence[Tool | None],
+    sources: Sequence[_Source],
     previous: _Resolution,
     claim: Claim,
-    look_alike: LookAlike,
     *,
     with_description: bool,
 ) -> _Resolution | None:
     candidate_classes: Final = _classes(originals, previous.remaining, with_description=with_description)
     kept_classes: Final = _classes(guardrailed, previous.passed, with_description=with_description)
     resolved: Final = tuple(
-        _class_resolution(kept, candidate_classes.get(view, ()), rebuildable, claim, look_alike)
-        for view, kept in kept_classes.items()
+        _class_resolution(kept, candidate_classes.get(view, ()), sources, claim) for view, kept in kept_classes.items()
     )
     if any(resolution is None for resolution in resolved):
         return None
@@ -405,18 +239,17 @@ def _round(
 def _content_matches(
     originals: Sequence[Tool],
     guardrailed: Sequence[Tool],
-    rebuildable: Sequence[Tool | None],
+    sources: Sequence[_Source],
     claim: Claim,
-    look_alike: LookAlike,
 ) -> tuple[_Match | None, ...] | None:
     start: Final = _Resolution(passed=tuple(range(len(guardrailed))), remaining=tuple(range(len(originals))))
-    exact: Final = _round(originals, guardrailed, rebuildable, start, claim, look_alike, with_description=True)
+    exact: Final = _round(originals, guardrailed, sources, start, claim, with_description=True)
     if exact is None:
         return None
-    loose: Final = _round(originals, guardrailed, rebuildable, exact, claim, look_alike, with_description=False)
+    loose: Final = _round(originals, guardrailed, sources, exact, claim, with_description=False)
     if loose is None:
         return None
-    leftover: Final = _class_resolution(loose.passed, loose.remaining, rebuildable, claim, look_alike)
+    leftover: Final = _class_resolution(loose.passed, loose.remaining, sources, claim)
     if leftover is None:
         return None
     match_by_index: Final = MappingProxyType(dict(chain(loose.pairs, leftover.pairs)))
@@ -428,8 +261,7 @@ def _positioned_matches(
     guardrailed: Sequence[Tool],
     flattened_positions: Sequence[int],
     guardrailed_positions: Sequence[int],
-    rebuildable_originals: Mapping[int, Tool],
-    forwards: Sequence[Forward],
+    sources: Sequence[_Source],
     anchors: Sequence[Anchor],
     *,
     scored: bool,
@@ -437,25 +269,13 @@ def _positioned_matches(
     originals: Final = tuple(map(flattened.__getitem__, flattened_positions))
     kept_tools: Final = tuple(map(guardrailed.__getitem__, guardrailed_positions))
     order_breaks: Final = partial(_order_breaks, anchors, guardrailed_positions, flattened_positions)
-    candidate_forwards: Final = tuple(map(forwards.__getitem__, flattened_positions))
     claim: Final[Claim] = (
-        partial(
-            _nearest_claim,
-            partial(_kept_distance, kept_tools, originals, order_breaks),
-            partial(_forwarded_view, candidate_forwards, kept_tools),
-            partial(_ruled_out_by_kept, kept_tools, originals),
-        )
+        partial(_nearest_claim, partial(_kept_distance, kept_tools, originals, order_breaks))
         if scored
-        else partial(
-            _ordered_claim, partial(_forwarded_the_same_whichever_picked, candidate_forwards, originals, kept_tools)
-        )
+        else _ordered_claim
     )
     matches: Final = _content_matches(
-        originals,
-        kept_tools,
-        tuple(map(rebuildable_originals.get, flattened_positions)),
-        claim,
-        partial(_look_alike, originals),
+        originals, kept_tools, tuple(map(sources.__getitem__, flattened_positions)), claim
     )
     if matches is None:
         return None
@@ -496,8 +316,7 @@ def _guardrailed_keys(
     flattened: Sequence[Tool],
     flattened_positions: Mapping[str, tuple[int, ...]],
     guardrailed: Sequence[Tool],
-    rebuildable_originals: Mapping[int, Tool],
-    forwards: Sequence[Forward],
+    sources: Sequence[_Source],
 ) -> _GuardrailedKeys | None:
     keys: Final = tuple(map(_chat_tool_key, guardrailed))
     positions: Final = _key_positions(keys)
@@ -514,8 +333,7 @@ def _guardrailed_keys(
             guardrailed,
             flattened_positions[key],
             kept,
-            rebuildable_originals,
-            forwards,
+            sources,
             anchors,
             scored=key in scored_keys,
         )
@@ -617,10 +435,6 @@ def _rebuilt_namespace(
     return ({**original, "tools": list(rebuilt_members)},)
 
 
-def _members_line_up(members: Sequence[Tool], flattened_group: Sequence[Tool]) -> bool:
-    return sum(map(_has_chat_tool, members)) == len(flattened_group)
-
-
 def _merged_original(
     original: Tool,
     flattened_group: Sequence[Tool],
@@ -634,7 +448,7 @@ def _merged_original(
     if guardrailed_group == tuple(flattened_group) and rebuilt_keys.isdisjoint(group_keys):
         return (original,)
     members: Final = _namespace_members(original) if original.get("type") == "namespace" else ()
-    if _members_line_up(members, flattened_group):
+    if members and sum(map(_has_chat_tool, members)) == len(flattened_group):
         return _rebuilt_namespace(original, members, flattened_group, group_keys, guardrailed_by_key)
     if not guardrailed_group:
         return ()
@@ -647,43 +461,15 @@ def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:
     return original.get("type") == "function" or tuple(group) == (original,)
 
 
-def _rebuildable_originals(
-    original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]
-) -> Mapping[int, Tool]:
-    owners: Final = chain.from_iterable(
-        repeat(original if _rebuilds_from_chat_tools(original, group) else None, len(group))
-        for original, group in zip(original_tools, flattened_groups)
-    )
-    return MappingProxyType({position: original for position, original in enumerate(owners) if original is not None})
+def _source(original: Tool, group: Sequence[Tool]) -> _Source:
+    rebuildable: Final = original if _rebuilds_from_chat_tools(original, group) else None
+    return _Source(owner=(original.get("type"), original.get("name")), rebuildable=rebuildable)
 
 
-def _forwarded_member(owner: int, member: Tool, flattened: Tool, namespace_description: str, guardrailed: Tool) -> str:
-    rebuilt: Final = _rebuilt_member(member, flattened, guardrailed, namespace_description)
-    return json.dumps([owner, rebuilt], sort_keys=True, default=str)
-
-
-def _forwarded_from_chat(guardrailed: Tool) -> str:
-    return json.dumps(guardrailed, sort_keys=True, default=str)
-
-
-def _group_forwards(owner: int, original: Tool, group: Sequence[Tool]) -> tuple[Forward, ...]:
-    members: Final = _namespace_members(original) if original.get("type") == "namespace" else ()
-    if not _members_line_up(members, group):
-        return tuple(repeat(_forwarded_from_chat, len(group)))
-    namespace_description: Final = str(original.get("description") or "")
-    return tuple(
-        partial(_forwarded_member, owner, member, flattened, namespace_description)
-        for member, flattened in zip(filter(_has_chat_tool, members), group)
-    )
-
-
-def _flattened_forwards(
-    original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]
-) -> tuple[Forward, ...]:
+def _sources(original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]) -> tuple[_Source, ...]:
     return tuple(
         chain.from_iterable(
-            _group_forwards(owner, original, group)
-            for owner, (original, group) in enumerate(zip(original_tools, flattened_groups))
+            repeat(_source(original, group), len(group)) for original, group in zip(original_tools, flattened_groups)
         )
     )
 
@@ -699,11 +485,7 @@ def merge_guardrailed_tools(
     flattened_positions: Final = _key_positions(flattened_names)
     flattened_keys: Final = _indexed_keys(flattened_names, flattened_positions)
     realigned: Final = _guardrailed_keys(
-        flattened,
-        flattened_positions,
-        guardrailed,
-        _rebuildable_originals(original_tools, flattened_groups),
-        _flattened_forwards(original_tools, flattened_groups),
+        flattened, flattened_positions, guardrailed, _sources(original_tools, flattened_groups)
     )
     if realigned is None:
         return None
