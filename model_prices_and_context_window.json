@@ -110745,12 +110745,12 @@
     "replicate/prunaai/p-video-2-pro-replace": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
-        "output_cost_per_second": 0.05,
-        "output_cost_per_second_1080p": 0.06,
-        "output_cost_per_second_2k": 0.07,
-        "output_cost_per_second_480p": 0.025,
-        "output_cost_per_second_4k": 0.09,
-        "output_cost_per_second_768p": 0.05,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_4k": 0.18,
+        "output_cost_per_second_768p": 0.1,
         "source": "https://replicate.com/prunaai/p-video-2-pro-replace"
     },
     "replicate/prunaai/p-video-animate": {
