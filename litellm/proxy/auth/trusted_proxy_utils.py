@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+from itertools import chain
 from typing import Final
 
 from fastapi import Request
@@ -10,6 +12,21 @@ from litellm.proxy.auth.network import (
 )
 
 TRUSTED_PROXY_RANGES_KEY: Final = "trusted_proxy_ranges"
+MCP_TRUSTED_PROXY_RANGES_KEY: Final = "mcp_trusted_proxy_ranges"
+X_FORWARDED_FOR_FROM_ANY_PEER_KEY: Final = "x_forwarded_for_from_any_peer"
+_FORWARDED_FOR_PROXY_RANGE_KEYS: Final = (TRUSTED_PROXY_RANGES_KEY, MCP_TRUSTED_PROXY_RANGES_KEY)
+_LOCAL_NETWORKS: Final = parse_trusted_proxy_ranges(
+    (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
 
 
 def _get_proxy_general_settings() -> dict[str, object]:
@@ -43,6 +60,46 @@ def _get_direct_client_ip(request: Request) -> str | None:
     if isinstance(client_host, str):
         return client_host
     return None
+
+
+def _forwarded_for_proxy_ranges_declared(settings: Mapping[str, object]) -> bool:
+    return any(settings.get(key) is not None for key in _FORWARDED_FOR_PROXY_RANGE_KEYS)
+
+
+def is_forwarded_for_trusted(request: Request, general_settings: Mapping[str, object] | None = None) -> bool:
+    settings: Final = _get_proxy_general_settings() if general_settings is None else general_settings
+    if settings.get(X_FORWARDED_FOR_FROM_ANY_PEER_KEY) is True:
+        return True
+    networks: Final = (
+        parse_trusted_proxy_ranges(
+            tuple(
+                chain.from_iterable(
+                    normalize_cidr_ranges(settings.get(key), setting_name=key)
+                    for key in _FORWARDED_FOR_PROXY_RANGE_KEYS
+                )
+            )
+        )
+        if _forwarded_for_proxy_ranges_declared(settings)
+        else _LOCAL_NETWORKS
+    )
+    return ip_in_networks(_get_direct_client_ip(request), networks)
+
+
+def warn_forwarded_for_without_trusted_proxies(settings: Mapping[str, object]) -> None:
+    if (
+        settings.get("use_x_forwarded_for") is not True
+        or settings.get(X_FORWARDED_FOR_FROM_ANY_PEER_KEY) is True
+        or _forwarded_for_proxy_ranges_declared(settings)
+    ):
+        return
+    verbose_proxy_logger.warning(
+        "use_x_forwarded_for is on but %s is not set, so X-Forwarded-For is read only from a private, loopback "
+        "or link-local peer. Set %s to your load balancer's address ranges if it has a public address, or "
+        "%s: true to read it from any peer as before.",
+        TRUSTED_PROXY_RANGES_KEY,
+        TRUSTED_PROXY_RANGES_KEY,
+        X_FORWARDED_FOR_FROM_ANY_PEER_KEY,
+    )
 
 
 def require_trusted_proxy_request(

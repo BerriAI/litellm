@@ -281,7 +281,8 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         user_api_key_cache_ttl: _,
         user_api_key_cache_max_size: _,
         allowed_routes: _,
-        use_x_forwarded_for: _,
+        use_x_forwarded_for,
+        x_forwarded_for_from_any_peer,
         allowed_ips: _,
         disable_budget_reservation: _,
         completion_model,
@@ -359,6 +360,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         by: [
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
+            use_x_forwarded_for => |enabled: &bool| *enabled && !*x_forwarded_for_from_any_peer,
         ]
     )
     .chain(other(
@@ -1102,6 +1104,39 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>(),
             ["USE_AWS_KMS"]
+        );
+    }
+
+    #[rstest]
+    #[case::opted_in_any_peer(
+        "general_settings:\n  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: true\n",
+        vec![]
+    )]
+    #[case::explicit_false(
+        "general_settings:\n  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: false\n",
+        vec!["general_settings.use_x_forwarded_for"]
+    )]
+    #[case::unset_opt_out(
+        "general_settings:\n  use_x_forwarded_for: true\n",
+        vec!["general_settings.use_x_forwarded_for"]
+    )]
+    #[case::forwarded_for_off(
+        "general_settings:\n  use_x_forwarded_for: false\n  x_forwarded_for_from_any_peer: false\n",
+        vec![]
+    )]
+    fn use_x_forwarded_for_requires_any_peer_opt_out_to_stay_in_rust(
+        #[case] yaml: &str,
+        #[case] named: Vec<&str>,
+    ) {
+        assert_eq!(
+            unhonored_settings(
+                &Config::from_yaml(yaml).unwrap(),
+                &Environment::default(),
+                Companion::Python,
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
+            named
         );
     }
 }
