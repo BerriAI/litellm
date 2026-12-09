@@ -125,7 +125,9 @@ class DeferredContracts:
                 if not _ROWS.validate_python(await transaction.query_raw(step.pending_sql)):
                     continue
                 census = _CENSUS_ROWS.validate_python(
-                    await transaction.query_raw(CENSUS_SQL, LITELLM_VERSION, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+                    await transaction.query_raw(
+                        CENSUS_SQL, LITELLM_VERSION, quiet, PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+                    )
                 )[0]
                 if census["other_workers"] > 0 or census["unsettled_workers"] > 0 or census["same_workers"] == 0:
                     verbose_proxy_logger.warning(
