@@ -428,6 +428,31 @@ class AdmittedProviderDestination:
     selection: ProviderCredentialSelection | None
 
 
+async def _provider_selection_for_dispatch(
+    admitted_destination: AdmittedProviderDestination | None,
+    *,
+    pre_approved: bool,
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    custom_llm_provider: str,
+) -> ProviderCredentialSelection | None:
+    live_selection: Final = await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    if admitted_destination is None and not pre_approved:
+        return live_selection
+    if admitted_destination is not None and live_selection == admitted_destination.selection:
+        return live_selection
+    raise ProxyException(
+        message=(
+            "The provider deployment this upload would use changed after pre-call hooks approved it, because it "
+            "was removed, blocked, or had its credentials changed, or because a different deployment now applies; "
+            "retry the upload or pass the destination model explicitly in `model`."
+        ),
+        type="invalid_request_error",
+        param="model",
+        code=400,
+    )
+
+
 def _resolve_credential_upload_model_name(
     selector: str,
     llm_router: Router | None,
@@ -983,7 +1008,9 @@ async def route_create_file(
     5. Else -> use custom_llm_provider with files_settings
 
     Callers that already authorized the selectors and showed the destination to pre-call hooks pass
-    `approved_targets`, plus `admitted_provider_destination` for a provider-only upload.
+    `approved_targets`, plus `admitted_provider_destination` for a provider-only upload. The provider
+    branch then forwards only if the live router still selects that exact deployment with the same
+    credentials, and rejects the upload otherwise.
     """
 
     explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
@@ -1144,10 +1171,12 @@ async def route_create_file(
         return await _with_recorded_owner(
             loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
         )
-    provider_selection: Final = (
-        admitted_provider_destination.selection
-        if admitted_provider_destination is not None
-        else await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    provider_selection: Final = await _provider_selection_for_dispatch(
+        admitted_provider_destination,
+        pre_approved=approved_targets is not None,
+        llm_router=llm_router,
+        user_api_key_dict=user_api_key_dict,
+        custom_llm_provider=custom_llm_provider,
     )
     apply_provider_credential_selection(
         data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
@@ -1678,7 +1707,9 @@ async def create_file(
             target_storage=target_storage,
             approved_model=expected_resolved_model,
             approved_targets=expected_resolved_targets,
-            admitted_provider_destination=AdmittedProviderDestination(provider_selection),
+            admitted_provider_destination=(
+                AdmittedProviderDestination(provider_selection) if uses_provider_route else None
+            ),
         )
 
         if response is None:

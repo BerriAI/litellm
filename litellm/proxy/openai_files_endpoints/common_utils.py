@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
     from litellm.router_api import RouterRegistry
+    from litellm.types.router import Deployment
     from litellm.types.utils import LiteLLMBatch
 
 
@@ -131,6 +132,7 @@ class TeamProviderDeployment:
 
 @dataclass(frozen=True, slots=True)
 class ProviderCredentialSelection:
+    deployment_id: str
     model_name: str
     credentials: Mapping[str, object]
 
@@ -708,7 +710,9 @@ async def model_less_provider_selection(
     )
     if team_deployment is None:
         return None
-    return ProviderCredentialSelection(team_deployment.public_model_name, team_deployment.credentials)
+    return ProviderCredentialSelection(
+        team_deployment.deployment_id, team_deployment.public_model_name, team_deployment.credentials
+    )
 
 
 async def team_deployment_as_the_caller_reaches_it(
@@ -1034,6 +1038,26 @@ def _provider_credentials(
     return MappingProxyType({key: value for key, value in credentials.items() if key != "model"})
 
 
+def _selector_model_name(selector: str, deployment: "Deployment") -> str:
+    if selector == deployment.model_info.id or "*" not in deployment.model_name:
+        return deployment.model_name
+    return selector
+
+
+def _provider_selection(
+    registry: "RouterRegistry", model_id: str, team_id: str | None, custom_llm_provider: str
+) -> ProviderCredentialSelection | None:
+    credentials: Final = _provider_credentials(registry, model_id, team_id, custom_llm_provider)
+    if credentials is None:
+        return None
+    deployment: Final = registry.credentials(model_id, form="deployment", team_id=team_id)
+    if deployment is None:
+        return None
+    return ProviderCredentialSelection(
+        deployment.model_info.id or model_id, _selector_model_name(model_id, deployment), credentials
+    )
+
+
 def _team_provider_deployments(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
@@ -1142,9 +1166,9 @@ def _accessible_provider_selection(
     )
     return next(
         (
-            ProviderCredentialSelection(model_id, credentials)
+            selection
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
-            if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
+            if (selection := _provider_selection(registry, model_id, team_id, custom_llm_provider)) is not None
         ),
         None,
     )

@@ -41,12 +41,14 @@ from litellm.proxy.openai_files_endpoints.file_content_streaming_handler import 
 )
 from litellm.proxy.openai_files_endpoints.files_endpoints import route_create_file
 from litellm.proxy.proxy_server import app
+from litellm.router_api import ChangeSet
 from litellm.types.llms.openai import (
     FileListPage,
     FileTypes,
     HttpxBinaryResponseContent,
     OpenAIFileObject,
 )
+from litellm.types.router import Deployment
 from litellm.types.utils import ExtractedFileData
 
 client = TestClient(app)
@@ -7179,36 +7181,38 @@ def test_create_file_provider_only_upload_lets_hooks_block_the_selected_team_dep
     assert provider_route.call_count == 0
 
 
+def _file_object_response(file_id: str) -> respx.MockResponse:
+    return respx.MockResponse(
+        status_code=200,
+        json={
+            "id": file_id,
+            "object": "file",
+            "bytes": 17,
+            "created_at": 1234567890,
+            "filename": "labels.jsonl",
+            "purpose": "user_data",
+            "status": "uploaded",
+        },
+    )
+
+
 @respx.mock
 def test_create_file_provider_only_upload_forwards_with_the_deployment_the_hook_saw(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.router_api import ChangeSet
-
-    router: Final = _team_openai_plus_global_anthropic_router()
     seen: list[dict[str, object]] = []
 
-    class DeploymentRemovingHook(CustomLogger):
+    class RecordingHook(CustomLogger):
         async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
             seen.append({"model": data.get("model"), "has_requested_model": "requested_model" in data})
-            router.apply(ChangeSet(delete=["team-a-openai"]))
 
     provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
-        return_value=respx.MockResponse(
-            status_code=200,
-            json={
-                "id": "file-team",
-                "object": "file",
-                "bytes": 17,
-                "created_at": 1234567890,
-                "filename": "labels.jsonl",
-                "purpose": "user_data",
-                "status": "uploaded",
-            },
-        )
+        return_value=_file_object_response("file-team")
     )
 
-    response: Final = _post_provider_only_openai_upload(monkeypatch, router, DeploymentRemovingHook())
+    response: Final = _post_provider_only_openai_upload(
+        monkeypatch, _team_openai_plus_global_anthropic_router(), RecordingHook()
+    )
 
     assert response.status_code == 200, response.text
     assert seen == [{"model": "team-gpt", "has_requested_model": False}]
@@ -7216,6 +7220,142 @@ def test_create_file_provider_only_upload_forwards_with_the_deployment_the_hook_
     assert provider_route.calls.last.request.headers["Authorization"] == "Bearer team-openai-key"
     forwarded_body: Final = provider_route.calls.last.request.content
     assert b'name="model"' not in forwarded_body
+
+
+def _team_gpt_deployment(api_key: str, *, blocked: bool) -> Deployment:
+    return Deployment(
+        model_name="team-gpt",
+        litellm_params={"model": "openai/gpt-4o", "api_key": api_key},
+        model_info={
+            "id": "team-a-openai",
+            "team_id": "team-a",
+            "team_public_model_name": "team-gpt",
+            "blocked": blocked,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ChangeSet(delete=["team-a-openai"]),
+        ChangeSet(upsert=[_team_gpt_deployment("rotated-team-openai-key", blocked=False)]),
+        ChangeSet(upsert=[_team_gpt_deployment("team-openai-key", blocked=True)]),
+    ],
+    ids=["deleted", "credentials_rotated", "blocked"],
+)
+@respx.mock
+def test_create_file_provider_only_upload_rejects_deployment_changed_after_hook_approval(
+    monkeypatch: pytest.MonkeyPatch,
+    change: ChangeSet,
+) -> None:
+    router: Final = _team_openai_plus_global_anthropic_router()
+    seen_models: list[object] = []
+
+    class DeploymentChangingHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_models.append(data.get("model"))
+            router.apply(change)
+
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=_file_object_response("file-never")
+    )
+
+    response: Final = _post_provider_only_openai_upload(monkeypatch, router, DeploymentChangingHook())
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "model"
+    assert "changed after pre-call hooks approved it" in response.json()["error"]["message"]
+    assert seen_models == ["team-gpt"]
+    assert provider_route.call_count == 0
+
+
+@respx.mock
+def test_create_file_provider_only_upload_shows_hooks_the_model_group_a_deployment_id_grant_selects(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    seen_models: list[object] = []
+
+    class ModelGroupPolicyHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_models.append(data.get("model"))
+            if data.get("model") == "gpt-3.5-turbo":
+                return "uploads to gpt-3.5-turbo are blocked"
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(
+        "litellm.proxy.openai_files_endpoints.files_endpoints.files_config",
+        [{"custom_llm_provider": "openai"}],
+    )
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(litellm, "callbacks", [ModelGroupPolicyHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(
+            api_key="<PROXY_KEY>",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            user_id="id-granted-user",
+            models=["gpt-3.5-turbo-id"],
+        ),
+    )
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=_file_object_response("file-never")
+    )
+
+    try:
+        response: Final = client.post(
+            "/v1/files",
+            files={"file": ("labels.jsonl", b'{"label": "id"}', "application/json")},
+            data={"purpose": "user_data"},
+            headers={"Authorization": "Bearer <PROXY_KEY>", "custom-llm-provider": "openai"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert "uploads to gpt-3.5-turbo are blocked" in response.text
+    assert seen_models == ["gpt-3.5-turbo"]
+    assert provider_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_route_create_file_never_falls_through_to_a_provider_destination_hooks_did_not_approve(
+    llm_router: Router,
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=_file_object_response("file-never")
+    )
+
+    with pytest.raises(ProxyException) as rejection:
+        await route_create_file(
+            llm_router=llm_router,
+            _create_file_request=CreateFileRequest(
+                file=("labels.jsonl", b"{}", "application/json"), purpose="user_data"
+            ),
+            purpose="user_data",
+            proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=None)),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+            target_model_names_list=[],
+            is_router_model=True,
+            router_model="gpt-3.5-turbo",
+            custom_llm_provider="openai",
+            approved_model="gpt-3.5-turbo",
+            approved_targets=(),
+        )
+
+    assert str(rejection.value.code) == "400"
+    assert rejection.value.param == "model"
+    assert provider_route.call_count == 0
 
 
 @respx.mock
