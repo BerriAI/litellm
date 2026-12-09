@@ -4060,7 +4060,9 @@ class TestStructuredMessagesWriteBack:
         replayed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=result["input"], responses_api_request={}, replay_reasoning=True
         )
-        replayed_call_ids: Final = [call["id"] for message in replayed for call in message.get("tool_calls") or ()]
+        replayed_call_ids: Final = [
+            call["id"] for call in chain.from_iterable(message.get("tool_calls") or () for message in replayed)
+        ]
         assert replayed_call_ids == [signed_tool_id]
 
     @pytest.mark.asyncio
