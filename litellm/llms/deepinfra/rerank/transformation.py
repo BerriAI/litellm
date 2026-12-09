@@ -171,7 +171,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
                     optional_rerank_params["instruction"] = v
                 elif k == "webhook" and v is not None:
                     optional_rerank_params["webhook"] = v
-        if top_n is not None:
+        if top_n is not None and not (drop_params and isinstance(_parse_top_n(top_n), _InvalidTopN)):
             optional_rerank_params["top_n"] = top_n
         return OptionalRerankParams(**optional_rerank_params)
 

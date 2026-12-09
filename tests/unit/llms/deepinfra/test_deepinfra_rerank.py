@@ -428,3 +428,41 @@ def test_deepinfra_rerank_rejects_invalid_top_n_before_calling_provider(top_n: o
 
     assert exc_info.value.status_code == 400
     client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("use_global_setting", [True, False])
+@pytest.mark.parametrize("top_n", [0, -1, True, 1.5, "2"])
+def test_deepinfra_rerank_drops_invalid_top_n_when_drop_params_is_set(
+    top_n: object, use_global_setting: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client: Final = _deepinfra_client(True, [0.01, 0.95, 0.40])
+    monkeypatch.setattr(litellm, "drop_params", use_global_setting)
+
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=top_n,
+        drop_params=not use_global_setting,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=client,
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2, 0]
+    assert "top_n" not in json.loads(client.post.call_args.kwargs["data"])
+
+
+def test_deepinfra_rerank_applies_valid_top_n_when_drop_params_is_set() -> None:
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=2,
+        drop_params=True,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=_deepinfra_client(True, [0.01, 0.95, 0.40]),
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2]
