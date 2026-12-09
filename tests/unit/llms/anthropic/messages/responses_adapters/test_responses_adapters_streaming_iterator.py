@@ -1576,28 +1576,65 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
     )
 
 
-class _ProviderStreamThatRepeatsItsDeltasAsAWholeReasoningItem(httpx.AsyncByteStream):
+class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx.AsyncByteStream):
+    def __init__(self, streamed: str, whole_item_parts: tuple[str, ...]) -> None:
+        self._streamed: Final = streamed
+        self._whole_item_parts: Final = whole_item_parts
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        thinking: Final = "Weighing which fox story fits best."
         reasoning_item: Final = {
             "type": "reasoning",
             "id": "rs_whole",
-            "summary": [{"type": "summary_text", "text": thinking}],
+            "summary": [{"type": "summary_text", "text": text} for text in self._whole_item_parts],
             "encrypted_content": None,
         }
         for event in (
             _CREATED_TOOL_RESPONSE_EVENT,
-            {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "delta": thinking},
+            {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "delta": self._streamed},
             {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning_item},
         ):
             yield f"data: {json.dumps(event)}\n\n".encode()
         await asyncio.Event().wait()
 
 
+@pytest.mark.parametrize(
+    ("streamed", "whole_item_parts", "billed_once"),
+    [
+        pytest.param(
+            "Weighing which fox story fits best.",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_repeats_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking the river one.",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_repeats_the_deltas_as_two_summary_parts",
+        ),
+        pytest.param(
+            "Weighing which",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_carries_more_than_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.",
+            ("Checking the ending lands.",),
+            "Weighing which fox story fits best.Checking the ending lands.",
+            id="whole_item_is_other_thinking",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_thinking_streamed_without_an_item_id_and_repeated_as_a_whole_item_is_billed_once() -> None:
+async def test_thinking_streamed_without_an_item_id_and_replayed_as_a_whole_item_is_billed_once(
+    streamed: str, whole_item_parts: tuple[str, ...], billed_once: str
+) -> None:
     upstream: Final = ResponsesAPIStreamingIterator(
-        response=httpx.Response(200, stream=_ProviderStreamThatRepeatsItsDeltasAsAWholeReasoningItem()),
+        response=httpx.Response(
+            200,
+            stream=_ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(streamed, whole_item_parts),
+        ),
         model="gpt-5.4-nano",
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
         logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
@@ -1611,9 +1648,7 @@ async def test_thinking_streamed_without_an_item_id_and_repeated_as_a_whole_item
     await sse.aclose()
 
     assert partial is not None
-    assert partial.response.usage.output_tokens == litellm.token_counter(
-        model="gpt-5.4-nano", text="Weighing which fox story fits best."
-    )
+    assert partial.response.usage.output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=billed_once)
 
 
 @pytest.mark.asyncio
