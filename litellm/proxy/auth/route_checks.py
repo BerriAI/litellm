@@ -930,7 +930,15 @@ class RouteChecks:
         )
         if prefix is None:
             return (route,)
-        return RouteChecks.forwarded_subpath_routes(prefix=prefix, subpath=route[len(prefix) :])
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            HttpPassThroughEndpointHelpers,
+        )
+
+        subpath: Final = route[len(prefix) :]
+        return (
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(_url_path(subpath))}",
+            *RouteChecks.forwarded_subpath_routes(prefix=prefix, subpath=subpath),
+        )
 
     @staticmethod
     def forwarded_subpath_routes(prefix: str, subpath: str) -> tuple[str, ...]:

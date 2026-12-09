@@ -5050,6 +5050,11 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             id="fal-ai-deny-empty-and-single-dot-segments",
         ),
         pytest.param(
+            "/fal_ai/fal-ai/flux-pro/%2e%2e/x",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-encoded-dot-dot-forwarded-as-sent",
+        ),
+        pytest.param(
             "/langfuse/api/public/ingestion/../traces",
             {"allowed_passthrough_routes": ["/langfuse/api/public/ingestion"]},
             id="langfuse-grant",
