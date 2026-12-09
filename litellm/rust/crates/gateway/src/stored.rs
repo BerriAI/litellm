@@ -28,12 +28,12 @@ use litellm_config::{
     Config, Object, Value,
     db::{
         models::{DbCredential, DbModel, MissingCredential},
-        settings::{Section, SettingsRows, UiSettings},
+        settings::{Section, SettingsRows, StoredEnvironmentPolicy, UiSettings},
         switches::{DbObject, FipsMode, store_model_in_db},
     },
 };
 use litellm_config_load::Document;
-use litellm_env::Lookup;
+use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_error::Report;
 use litellm_repositories::{
     ConfigParam, ConfigRepository, Credential, CredentialRepository, Database, ProxyModel,
@@ -566,7 +566,8 @@ fn decrypted_object(column: &RawJson, key: Option<&AtRestKey>) -> Option<Object>
 }
 
 /// The settings rows by section. A row that is `null` or not an object is an empty section, and
-/// a stored variable that is not a string is left out, as `os.environ` takes only strings.
+/// a stored variable that is not a string is left out, as `os.environ` takes only strings. Which
+/// stored variables are layered in is up to the process environment, never the file or a row.
 pub(crate) fn settings_rows(rows: &[ConfigParam], key: Option<&AtRestKey>) -> SettingsRows {
     let section = |section: Section| {
         rows.iter()
@@ -587,6 +588,7 @@ pub(crate) fn settings_rows(rows: &[ConfigParam], key: Option<&AtRestKey>) -> Se
             })
             .collect(),
         ui_settings: UiSettings::default(),
+        environment_policy: StoredEnvironmentPolicy::from_process(&ProcessEnvironment),
     }
 }
 

@@ -122,6 +122,7 @@ from litellm.proxy.common_utils.customer_usage import (
     customer_usage_http_status,
     normalize_customer_key_metadata,
 )
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.key_expiry_alerts import key_expiry_alert_metadata_error
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, proxy_exception_for
 from litellm.proxy.common_utils.rbac_utils import check_org_admin_can_generate_keys
@@ -6758,9 +6759,11 @@ async def reencrypt_credentials_for_aes_migration(
                 environment_variables_dict = _env_vars_param_value(c)
 
         if environment_variables_dict:
-            decrypted_env_vars: Final = proxy_config.decrypt_and_set_db_env_variables(
-                environment_variables=dict[str, str](environment_variables_dict)
-            )
+            decrypted_env_vars: Final = {
+                key: decrypted
+                for key, value in environment_variables_dict.items()
+                if (decrypted := decrypt_value_helper(value=value, key=key)) is not None
+            }
             encrypted_env_vars: Final = proxy_config.encrypt_env_variables(
                 environment_variables=decrypted_env_vars,
                 new_encryption_key=encryption_key,

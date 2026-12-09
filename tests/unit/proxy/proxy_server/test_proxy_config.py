@@ -4619,6 +4619,430 @@ def test_ProxyConfig__load_environment_variables_cannot_enable_mcp_stdio(monkeyp
     assert os.environ.get("LITELLM_ENABLE_MCP_STDIO") is None
 
 
+_CONFIG_PROCESS_LEVEL_ENVIRONMENT_KEYS: Final = (
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "HOME",
+    "USER",
+    "SHELL",
+    "LOGNAME",
+    "NO_PROXY",
+    "no_proxy",
+)
+_DB_HOST_RUNTIME_ENVIRONMENT_KEYS: Final = (
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "HOME",
+    "USER",
+    "SHELL",
+    "LOGNAME",
+)
+_DB_AWS_ENDPOINT_ENVIRONMENT_KEYS: Final = (
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_STS_ENDPOINT",
+    "AWS_COST_EXPLORER_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_BEDROCK_RUNTIME_ENDPOINT",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "aws_endpoint_url_sts",
+)
+
+
+def _unset_for_the_test(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    for name in names:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize(
+    "stored_key",
+    (*_DB_HOST_RUNTIME_ENVIRONMENT_KEYS, *_DB_AWS_ENDPOINT_ENVIRONMENT_KEYS),
+)
+def test_ProxyConfig__decrypt_and_set_db_env_variables_keeps_operator_value_of_blocked_keys(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+    )
+    monkeypatch.setenv(stored_key, "operator-value")
+    returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+        {stored_key: "database-value"}, return_original_value=True
+    )
+    assert returned == {}
+    assert os.environ[stored_key] == "operator-value"
+
+
+@pytest.mark.parametrize(
+    "stored_key",
+    [
+        "LD_PRELOAD",
+        "ld_preload",
+        "Ld_Preload",
+        "ld_audit",
+        "PYTHONPATH",
+        "pythonpath",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        "aws_endpoint_url_sts",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+    ],
+)
+def test_ProxyConfig__decrypt_and_set_db_env_variables_does_not_add_blocked_keys(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        stored_key,
+        stored_key.upper(),
+        "KEY_X",
+    )
+    returned: Final = ProxyConfig()._decrypt_and_set_db_env_variables(
+        {stored_key: "blocked-value", "KEY_X": "x"}, return_original_value=True
+    )
+    assert returned == {"KEY_X": "x"}
+    assert os.environ.get("KEY_X") == "x"
+    assert os.environ.get(stored_key) is None
+    assert os.environ.get(stored_key.upper()) is None
+
+
+def test_ProxyConfig__decrypt_and_set_db_env_variables_warns_once_per_ignored_key_with_policy_guidance(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "LD_PRELOAD",
+        "AWS_ENDPOINT_URL_S3",
+    )
+    pc: Final = ProxyConfig()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            pc._decrypt_and_set_db_env_variables(
+                {"LD_PRELOAD": "/nonexistent", "AWS_ENDPOINT_URL_S3": "http://example.invalid"},
+                return_original_value=True,
+            )
+    host_warnings: Final = [m for m in caplog.messages if "Ignoring LD_PRELOAD stored in the database" in m]
+    aws_warnings: Final = [m for m in caplog.messages if "Ignoring AWS_ENDPOINT_URL_S3 stored in the database" in m]
+    assert len(host_warnings) == 1
+    assert ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR in host_warnings[0]
+    assert len(aws_warnings) == 1
+    assert ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR in aws_warnings[0]
+
+
+@pytest.mark.parametrize("stored_key", ["NO_PROXY", "no_proxy"])
+def test_ProxyConfig__apply_db_environment_variables_preserves_db_no_proxy_on_upgrade(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "NO_PROXY",
+        "no_proxy",
+    )
+    ProxyConfig()._apply_db_environment_variables(
+        {stored_key: "localhost,127.0.0.1,.internal"}, revision=1, environment_before_db={}, read=1
+    )
+    assert os.environ.get(stored_key) == "localhost,127.0.0.1,.internal"
+    assert os.environ.get("NO_PROXY") == "localhost,127.0.0.1,.internal"
+
+
+def test_host_runtime_allowlist_is_narrow_and_cannot_disable_aws_or_control_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "HOME",
+        "USER",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    )
+    monkeypatch.setenv(
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        f"home, USER, AWS_ENDPOINT_URL_S3, {ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR}",
+    )
+    ProxyConfig()._apply_db_environment_variables(
+        {
+            "HOME": "/srv/litellm",
+            "user": "litellm",
+            "LD_PRELOAD": "/nonexistent.so",
+            "LD_AUDIT": "/nonexistent-audit.so",
+            "AWS_ENDPOINT_URL_S3": "http://example.invalid",
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://example.invalid",
+            ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: "true",
+        },
+        revision=1,
+        environment_before_db={},
+        read=1,
+    )
+    assert os.environ.get("HOME") == "/srv/litellm"
+    assert os.environ.get("USER") == "litellm"
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("LD_AUDIT") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") is None
+    assert os.environ.get(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR) is None
+
+
+def test_db_env_policy_controls_capture_post_init_startup_env_before_first_db_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "HOME",
+        "LD_PRELOAD",
+        "AWS_ENDPOINT_URL_S3",
+    )
+    pc: Final = ProxyConfig()
+    monkeypatch.setenv(ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR, "HOME")
+    monkeypatch.setenv(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR, "true")
+
+    pc._apply_db_environment_variables(
+        {
+            "HOME": "/srv/litellm",
+            "LD_PRELOAD": "/nonexistent.so",
+            "AWS_ENDPOINT_URL_S3": "http://s3.internal",
+        },
+        revision=1,
+        environment_before_db={},
+        read=1,
+    )
+    assert os.environ.get("HOME") == "/srv/litellm"
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") == "http://s3.internal"
+    assert os.environ.get("LD_PRELOAD") is None
+
+    monkeypatch.setenv(ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR, "LD_PRELOAD")
+    pc._apply_db_environment_variables(
+        {"LD_PRELOAD": "/nonexistent.so"},
+        revision=2,
+        environment_before_db={},
+        read=2,
+    )
+    assert os.environ.get("LD_PRELOAD") is None
+
+
+def test_aws_override_opt_in_cannot_disable_host_runtime_or_control_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        "LD_PRELOAD",
+        "HOME",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+        "aws_endpoint_url_sts",
+        "AWS_ENDPOINT_URL_STS",
+    )
+    monkeypatch.setenv(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR, "true")
+    ProxyConfig()._apply_db_environment_variables(
+        {
+            "LD_PRELOAD": "/nonexistent.so",
+            "HOME": "/srv/litellm",
+            "AWS_ENDPOINT_URL_S3": "http://s3.internal",
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://bedrock.internal",
+            "AWS_BEDROCK_RUNTIME_ENDPOINT": "http://bedrock-legacy.internal",
+            "aws_endpoint_url_sts": "http://sts.internal",
+            ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR: "LD_PRELOAD,HOME",
+        },
+        revision=1,
+        environment_before_db={},
+        read=1,
+    )
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") == "http://s3.internal"
+    assert os.environ.get("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") == "http://bedrock.internal"
+    assert os.environ.get("AWS_BEDROCK_RUNTIME_ENDPOINT") == "http://bedrock-legacy.internal"
+    assert os.environ.get("AWS_ENDPOINT_URL_STS") == "http://sts.internal"
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("HOME") is None
+    assert os.environ.get(ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR) is None
+
+
+def test_db_rows_cannot_enable_either_policy_control_across_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "LD_PRELOAD",
+        "AWS_ENDPOINT_URL_S3",
+        "SAFE_VAR",
+    )
+    monkeypatch.setenv("HOME", "/operator-home")
+    pc: Final = ProxyConfig()
+    pc._apply_db_environment_variables(
+        {
+            ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR: "LD_PRELOAD,HOME",
+            ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: "true",
+            "HOME": "/db-home",
+            "SAFE_VAR": "rev1",
+        },
+        revision=1,
+        environment_before_db={"HOME": "/operator-home"},
+        read=1,
+    )
+    pc._apply_db_environment_variables(
+        {
+            "LD_PRELOAD": "/nonexistent.so",
+            "AWS_ENDPOINT_URL_S3": "http://example.invalid",
+            "SAFE_VAR": "rev2",
+        },
+        revision=2,
+        environment_before_db={"HOME": "/operator-home"},
+        read=2,
+    )
+    assert os.environ.get("HOME") == "/operator-home"
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") is None
+    assert os.environ.get("SAFE_VAR") == "rev2"
+
+
+@pytest.mark.asyncio
+async def test_get_config_and_sso_refresh_enforce_shared_db_env_policy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from litellm.proxy.utils import evict_config_param
+
+    _unset_for_the_test(
+        monkeypatch,
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        "LD_PRELOAD",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        "NO_PROXY",
+        "SAFE_VAR",
+        "GENERIC_CLIENT_ID",
+    )
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-value")
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings: {}\n")
+
+    pc: Final = ProxyConfig()
+    stored: Final = pc.encrypt_env_variables(
+        {
+            "LD_PRELOAD": "/nonexistent.so",
+            "AWS_ENDPOINT_URL_S3": "http://example.invalid",
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://example.invalid",
+            "NO_PROXY": "localhost,.internal",
+            "SAFE_VAR": "ok",
+            ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: "true",
+        }
+    )
+
+    sso_stored: Final = pc.encrypt_env_variables(
+        {
+            "ld_preload": "/sso-blocked.so",
+            "aws_endpoint_url_sts": "http://sso-blocked.invalid",
+            "generic_client_id": "test-client-id",
+        }
+    )
+
+    class _FakePrisma:
+        def __init__(self) -> None:
+            self.sso_table = SimpleNamespace(
+                find_unique=AsyncMock(return_value=SimpleNamespace(sso_settings=dict(sso_stored)))
+            )
+            self.db = SimpleNamespace(litellm_ssoconfig=self.sso_table)
+            self.writer_db = self.db
+
+        async def get_generic_data(self, key: str, value: str, table_name: str) -> SimpleNamespace | None:
+            if value == "environment_variables":
+                return SimpleNamespace(param_name=value, param_value=stored)
+            return None
+
+    fake_prisma: Final = _FakePrisma()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", fake_prisma)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    for section in pc._settings_stores:
+        await evict_config_param(section)
+    try:
+        config: Final = await pc.get_config(config_file_path=str(config_file))
+        await pc._init_sso_settings_in_db(
+            prisma_client=fake_prisma  # pyright: ignore[reportArgumentType]  # test stub for PrismaClient
+        )
+    finally:
+        for section in pc._settings_stores:
+            await evict_config_param(section)
+
+    assert config["environment_variables"] == {"NO_PROXY": "localhost,.internal", "SAFE_VAR": "ok"}
+    assert os.environ.get("NO_PROXY") == "localhost,.internal"
+    assert os.environ.get("SAFE_VAR") == "ok"
+    assert os.environ.get("GENERIC_CLIENT_ID") == "test-client-id"
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_STS") is None
+    assert os.environ.get(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR) is None
+
+
+@pytest.mark.parametrize("config_key", _CONFIG_PROCESS_LEVEL_ENVIRONMENT_KEYS)
+def test_ProxyConfig__load_environment_variables_still_skips_a_process_level_key(
+    monkeypatch: pytest.MonkeyPatch, config_key: str
+) -> None:
+    monkeypatch.setenv(config_key, "operator-value")
+    _unset_for_the_test(monkeypatch, "KEY_X")
+    ProxyConfig()._load_environment_variables({"environment_variables": {config_key: "config-value", "KEY_X": "x"}})
+    assert os.environ[config_key] == "operator-value"
+    assert os.environ.get("KEY_X") == "x"
+
+
+def test_ProxyConfig__load_environment_variables_allows_yaml_aws_endpoints_but_ignores_control_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _unset_for_the_test(
+        monkeypatch,
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+        ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+        ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+    )
+    ProxyConfig()._load_environment_variables(
+        {
+            "environment_variables": {
+                "AWS_ENDPOINT_URL_S3": "http://yaml-s3.internal",
+                "AWS_BEDROCK_RUNTIME_ENDPOINT": "http://yaml-bedrock.internal",
+                ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR: "LD_PRELOAD",
+                ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: "true",
+            }
+        }
+    )
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") == "http://yaml-s3.internal"
+    assert os.environ.get("AWS_BEDROCK_RUNTIME_ENDPOINT") == "http://yaml-bedrock.internal"
+    assert os.environ.get(ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR) is None
+    assert os.environ.get(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR) is None
+
+
 def test_ProxyConfig__decrypt_and_set_db_env_variables_invalid_dict_raises():
     pc = ProxyConfig()
     with pytest.raises(AttributeError):

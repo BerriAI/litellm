@@ -950,7 +950,7 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 )
 from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
-from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
+from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_flag_key
 from litellm.proxy.memory.memory_endpoints import router as memory_router
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableRequestMetricsMiddleware,
@@ -5970,7 +5970,9 @@ class ProxyConfig:
         self._last_cyberark_config: dict[str, object] | None = None  # mutable-ok: change-detection cache
         self._last_cleanup_schedule_attempt: tuple[object, ...] | None = None
         self._cleanup_reschedule_failed: bool = False
-        self._warned_db_mcp_stdio_flag_ignored: bool = False
+        self._warned_db_blocked_env_keys: frozenset[str] = frozenset()
+        self._db_allowed_host_runtime_env_keys: frozenset[str] | None = None
+        self._db_allow_aws_endpoint_overrides: bool | None = None
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
@@ -6781,6 +6783,87 @@ class ProxyConfig:
         "NO_PROXY",
         "no_proxy",
     }
+    DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR: Final = "LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS"
+    DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: Final = "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES"
+    _DB_POLICY_CONTROL_ENV_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+            DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        }
+    )
+    _DB_HOST_RUNTIME_BLOCKED_ENV_KEYS: Final[frozenset[str]] = frozenset(
+        key.upper() for key in _BLOCKED_ENV_KEYS if key.upper() != "NO_PROXY"
+    ) | {"LD_AUDIT"}
+    _DB_AWS_ENDPOINT_URL_PREFIX: Final = "AWS_ENDPOINT_URL_"
+    _DB_AWS_ENDPOINT_OVERRIDE_ENV_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ENDPOINT_URL_STS",
+            "AWS_STS_ENDPOINT",
+            "AWS_COST_EXPLORER_ENDPOINT",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_BEDROCK_RUNTIME_ENDPOINT",
+        }
+    )
+
+    @staticmethod
+    def _parse_allowed_db_host_runtime_env_keys(raw_value: str | None) -> frozenset[str]:
+        if not raw_value:
+            return frozenset()
+        return frozenset(item.strip().upper() for item in raw_value.split(",") if item.strip())
+
+    def _ensure_db_env_policy_controls(self) -> tuple[frozenset[str], bool]:
+        if self._db_allowed_host_runtime_env_keys is None:
+            self._db_allowed_host_runtime_env_keys = self._parse_allowed_db_host_runtime_env_keys(
+                os.getenv(self.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR)
+            )
+        if self._db_allow_aws_endpoint_overrides is None:
+            self._db_allow_aws_endpoint_overrides = (
+                str_to_bool(os.getenv(self.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR)) is True
+            )
+        return self._db_allowed_host_runtime_env_keys, self._db_allow_aws_endpoint_overrides
+
+    def _is_blocked_db_env_key(self, key: str) -> bool:
+        controls: Final = self._ensure_db_env_policy_controls()
+        allowed_host_runtime_keys: Final = controls[0]
+        allow_aws_endpoint_overrides: Final = controls[1]
+        normalized: Final = key.upper()
+        if normalized in self._DB_POLICY_CONTROL_ENV_KEYS or is_mcp_stdio_flag_key(normalized):
+            return True
+        if normalized in self._DB_HOST_RUNTIME_BLOCKED_ENV_KEYS:
+            return normalized not in allowed_host_runtime_keys
+        if normalized in self._DB_AWS_ENDPOINT_OVERRIDE_ENV_KEYS or normalized.startswith(
+            self._DB_AWS_ENDPOINT_URL_PREFIX
+        ):
+            return not allow_aws_endpoint_overrides
+        return False
+
+    def _warn_ignored_db_env_key(self, key: str) -> None:
+        normalized: Final = key.upper()
+        if normalized in self._warned_db_blocked_env_keys:
+            return
+        if is_mcp_stdio_flag_key(normalized) or normalized in self._DB_POLICY_CONTROL_ENV_KEYS:
+            verbose_proxy_logger.warning(
+                "Ignoring %s stored in the database. Set it in the proxy's environment instead",
+                normalized,
+            )
+        elif normalized in self._DB_HOST_RUNTIME_BLOCKED_ENV_KEYS:
+            verbose_proxy_logger.warning(
+                "Ignoring %s stored in the database. Set it in the proxy's environment instead, "
+                "or allow it via %s in the proxy's environment",
+                normalized,
+                self.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR,
+            )
+        else:
+            verbose_proxy_logger.warning(
+                "Ignoring %s stored in the database. Set it in the config file or proxy's environment instead, "
+                "or set %s=true in the proxy's environment",
+                normalized,
+                self.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+            )
+        self._warned_db_blocked_env_keys = self._warned_db_blocked_env_keys | {normalized}
 
     def _load_environment_variables(self, config: dict):
         ## ENVIRONMENT VARIABLES
@@ -6793,10 +6876,10 @@ class ProxyConfig:
                 if key in self._BLOCKED_ENV_KEYS:
                     verbose_proxy_logger.warning("Skipping blocked environment variable key: %s", key)
                     continue
-                if is_mcp_stdio_flag_key(key):
+                if is_mcp_stdio_flag_key(key) or key.upper() in self._DB_POLICY_CONTROL_ENV_KEYS:
                     verbose_proxy_logger.warning(
                         "Ignoring %s set in the config file. Set it in the proxy's environment instead",
-                        MCP_STDIO_ENABLED_ENV_VAR,
+                        key.upper(),
                     )
                     continue
                 #########################################################
@@ -8291,13 +8374,8 @@ class ProxyConfig:
         """
         decrypted_env_vars: Final = {}
         for k, v in environment_variables.items():
-            if isinstance(k, str) and is_mcp_stdio_flag_key(k):
-                if not self._warned_db_mcp_stdio_flag_ignored:
-                    verbose_proxy_logger.warning(
-                        "Ignoring %s stored in the database. Set it in the proxy's environment instead",
-                        MCP_STDIO_ENABLED_ENV_VAR,
-                    )
-                    self._warned_db_mcp_stdio_flag_ignored = True
+            if isinstance(k, str) and self._is_blocked_db_env_key(k):
+                self._warn_ignored_db_env_key(k)
                 continue
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
@@ -8832,8 +8910,9 @@ class ProxyConfig:
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
         row: Final = _as_settings_mapping(value)
+        decrypted_raw: Final = self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
         decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
-            self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+            {key: stored for key, stored in decrypted_raw.items() if not self._is_blocked_db_env_key(key)}
         )
         applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
         os.environ.update(applied)

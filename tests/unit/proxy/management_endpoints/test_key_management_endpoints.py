@@ -10485,6 +10485,62 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variabl
 
 
 @pytest.mark.asyncio
+async def test_reencrypt_credentials_for_aes_migration_rotates_blocked_env_keys_without_setting_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from typing import Final
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+    from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.delenv(ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR, raising=False)
+    monkeypatch.delenv(ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR, raising=False)
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+    monkeypatch.delenv("ROTATION_NORMAL_KEY", raising=False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "test-old-master-key")
+    prisma_client: Final = AsyncMock()
+    prisma_client.db = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_config.update = AsyncMock()
+    prisma_client.writer_db.litellm_config.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                param_name="environment_variables",
+                param_value={
+                    "LD_PRELOAD": encrypt_value_helper("/nonexistent/blocked.so"),
+                    "AWS_ENDPOINT_URL_S3": encrypt_value_helper("http://example.invalid"),
+                    "ROTATION_NORMAL_KEY": encrypt_value_helper("normal-value"),
+                },
+            )
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", ProxyConfig())
+
+    await reencrypt_credentials_for_aes_migration(
+        prisma_client=prisma_client,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="test-admin-key"),
+        current_master_key="test-old-master-key",
+        new_master_key="test-new-master-key",
+    )
+
+    stored: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    assert decrypt_if_encrypted_with(stored["LD_PRELOAD"], "test-new-master-key") == "/nonexistent/blocked.so"
+    assert decrypt_if_encrypted_with(stored["AWS_ENDPOINT_URL_S3"], "test-new-master-key") == "http://example.invalid"
+    assert decrypt_if_encrypted_with(stored["ROTATION_NORMAL_KEY"], "test-new-master-key") == "normal-value"
+    assert os.environ.get("LD_PRELOAD") is None
+    assert os.environ.get("AWS_ENDPOINT_URL_S3") is None
+    assert os.environ.get("ROTATION_NORMAL_KEY") is None
+
+
+@pytest.mark.asyncio
 async def test_reencrypt_credentials_for_aes_migration_keeps_an_environment_variable_the_read_replica_has_not_caught_up_on(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock

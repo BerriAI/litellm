@@ -17,13 +17,16 @@
 //! - `litellm_settings` takes only the keys a stored row changes in the proxy
 //! - `general_settings.pass_through_endpoints` is the stored endpoints followed by each file
 //!   endpoint whose `path` no stored endpoint has
-//! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` in any case, and adds each stored
-//!   name upper-cased beside the name as stored, as the proxy exports both
+//! - `environment_variables` drops the names [`StoredEnvironmentPolicy`] keeps to the proxy's own
+//!   environment, in any case, and adds each stored name upper-cased beside the name as stored, as
+//!   the proxy exports both
 
 mod keys;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use litellm_env::Lookup;
+use litellm_python_compat::flags::str_to_bool;
 use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use serde_yaml_ng::Mapping;
@@ -34,6 +37,99 @@ use crate::{Object, Value};
 /// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`.
 const MCP_STDIO_ENABLED: &str = "LITELLM_ENABLE_MCP_STDIO";
 const PASS_THROUGH_ENDPOINTS: &str = "pass_through_endpoints";
+
+/// `ProxyConfig.DB_ALLOWED_HOST_RUNTIME_ENV_KEYS_ENV_VAR`: the comma-separated host runtime names
+/// the database may set.
+pub const ALLOWED_HOST_RUNTIME_KEYS: &str = "LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS";
+/// `ProxyConfig.DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR`: `true` lets the database set AWS endpoints.
+pub const AWS_ENDPOINT_OVERRIDES: &str = "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES";
+/// `ProxyConfig._DB_HOST_RUNTIME_BLOCKED_ENV_KEYS`, sorted. `NO_PROXY` is not one of them.
+const HOST_RUNTIME_KEYS: &[&str] = &[
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "HOME",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LOGNAME",
+    "PATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "SHELL",
+    "USER",
+];
+/// `ProxyConfig._DB_AWS_ENDPOINT_OVERRIDE_ENV_KEYS`, sorted.
+const AWS_ENDPOINT_KEYS: &[&str] = &[
+    "AWS_BEDROCK_RUNTIME_ENDPOINT",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_COST_EXPLORER_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_STS_ENDPOINT",
+];
+/// `ProxyConfig._DB_AWS_ENDPOINT_URL_PREFIX`: every service-specific AWS endpoint.
+const AWS_ENDPOINT_URL_PREFIX: &str = "AWS_ENDPOINT_URL_";
+
+/// Which stored `environment_variables` the proxy takes from the database, as
+/// `ProxyConfig._is_blocked_db_env_key` decides. The proxy reads the two controls only from its
+/// own process environment, so a stored row or the config file never changes them. Host runtime
+/// names and AWS endpoints are kept apart: each has its own control, and neither control opens the
+/// other. The default takes neither, which is what a proxy without the controls set does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredEnvironmentPolicy {
+    allowed_host_runtime_keys: BTreeSet<String>,
+    aws_endpoint_overrides: bool,
+}
+
+impl StoredEnvironmentPolicy {
+    /// The policy the controls in `process`, the proxy's own environment, set. The AWS control is
+    /// read by `str_to_bool`, not the one flag rule, so it opens in Rust only on the `true` that
+    /// opens it in the Python proxy.
+    pub fn from_process(process: &dyn Lookup) -> Self {
+        let allowed_host_runtime_keys = process
+            .get(ALLOWED_HOST_RUNTIME_KEYS)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_uppercase)
+            .collect();
+        let aws_endpoint_overrides = process
+            .get(AWS_ENDPOINT_OVERRIDES)
+            .and_then(|text| str_to_bool(&text))
+            .unwrap_or(false);
+        Self {
+            allowed_host_runtime_keys,
+            aws_endpoint_overrides,
+        }
+    }
+
+    /// Whether a stored variable named `name`, in any case, is layered into the config.
+    fn takes(&self, name: &str) -> bool {
+        let name = name.to_uppercase();
+        if [
+            MCP_STDIO_ENABLED,
+            ALLOWED_HOST_RUNTIME_KEYS,
+            AWS_ENDPOINT_OVERRIDES,
+        ]
+        .contains(&&*name)
+        {
+            return false;
+        }
+        if HOST_RUNTIME_KEYS.binary_search(&&*name).is_ok() {
+            return self.allowed_host_runtime_keys.contains(&name);
+        }
+        if AWS_ENDPOINT_KEYS.binary_search(&&*name).is_ok()
+            || name.starts_with(AWS_ENDPOINT_URL_PREFIX)
+        {
+            return self.aws_endpoint_overrides;
+        }
+        true
+    }
+}
 
 /// A section of the config a `LiteLLM_Config` row of the same name layers over.
 #[derive(
@@ -53,7 +149,7 @@ pub enum Section {
 /// The `param_value` of each settings row of `LiteLLM_Config`, decrypted by the caller, and the
 /// `LiteLLM_UISettings` row. A missing row, a `null` one or one that is not a JSON object is an
 /// empty section. A stored variable the caller could not decrypt, or that is `null`, is left out of
-/// `environment_variables`.
+/// `environment_variables`, and so is one `environment_policy` does not take.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SettingsRows {
@@ -62,6 +158,8 @@ pub struct SettingsRows {
     pub litellm_settings: Object,
     pub environment_variables: BTreeMap<String, SecretValue>,
     pub ui_settings: UiSettings,
+    #[serde(skip)]
+    pub environment_policy: StoredEnvironmentPolicy,
 }
 
 /// The `ui_settings` column of the `LiteLLM_UISettings` row, read as
@@ -179,7 +277,7 @@ impl SettingsRows {
         let stored = self
             .environment_variables
             .iter()
-            .filter(|(name, _)| name.to_uppercase() != MCP_STDIO_ENABLED);
+            .filter(|(name, _)| self.environment_policy.takes(name));
         let upper = stored
             .clone()
             .map(|(name, value)| (name.to_uppercase(), value));
@@ -271,8 +369,20 @@ mod tests {
     use rstest::rstest;
     use serde::Deserialize;
 
-    use super::{Section, SettingsRows, Shadowed, UiSettings, keys, overlay};
+    use super::{
+        Section, SettingsRows, Shadowed, StoredEnvironmentPolicy, UiSettings, keys, overlay,
+    };
     use crate::Value;
+
+    /// The policy a process environment holding only `controls` sets.
+    fn policy(controls: &'static [(&'static str, &'static str)]) -> StoredEnvironmentPolicy {
+        StoredEnvironmentPolicy::from_process(&|name: &str| {
+            controls
+                .iter()
+                .find(|(control, _)| *control == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
 
     fn yaml(text: &str) -> Value {
         litellm_yaml::from_str(text).expect("test YAML parses")
@@ -493,6 +603,110 @@ mod tests {
 
         assert_eq!(overlaid.document, yaml(expected));
         assert_eq!(overlaid.shadowed, shadowed(expected_shadowed));
+    }
+
+    const HOST_ALLOWED: &[(&str, &str)] =
+        &[("LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS", " home , path ")];
+    const AWS_ALLOWED: &[(&str, &str)] = &[("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", " True ")];
+    const BOTH_ALLOWED: &[(&str, &str)] = &[
+        ("LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS", "HOME"),
+        ("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", "true"),
+    ];
+    const AWS_NOT_TRUE: &[(&str, &str)] = &[("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", "1")];
+
+    #[rstest]
+    #[case::other_names_are_taken(&[], "OPENAI_API_KEY", true)]
+    #[case::no_proxy_is_taken(&[], "NO_PROXY", true)]
+    #[case::lower_no_proxy_is_taken(&[], "no_proxy", true)]
+    #[case::host_runtime_name_is_dropped(&[], "HOME", false)]
+    #[case::lower_host_runtime_name_is_dropped(&[], "ld_preload", false)]
+    #[case::ld_audit_is_dropped(&[], "LD_AUDIT", false)]
+    #[case::aws_endpoint_is_dropped(&[], "AWS_BEDROCK_RUNTIME_ENDPOINT", false)]
+    #[case::lower_aws_endpoint_is_dropped(&[], "aws_sts_endpoint", false)]
+    #[case::aws_endpoint_url_is_dropped(&[], "AWS_ENDPOINT_URL", false)]
+    #[case::aws_service_endpoint_url_is_dropped(&[], "AWS_ENDPOINT_URL_BEDROCK_RUNTIME", false)]
+    #[case::lower_aws_service_endpoint_url_is_dropped(&[], "aws_endpoint_url_secrets_manager", false)]
+    #[case::aws_metadata_endpoint_is_dropped(&[], "AWS_EC2_METADATA_SERVICE_ENDPOINT", false)]
+    #[case::aws_credentials_uri_is_dropped(&[], "AWS_CONTAINER_CREDENTIALS_FULL_URI", false)]
+    #[case::aws_cost_explorer_endpoint_is_dropped(&[], "AWS_COST_EXPLORER_ENDPOINT", false)]
+    #[case::other_aws_names_are_taken(&[], "AWS_REGION_NAME", true)]
+    #[case::mcp_stdio_flag_is_dropped(BOTH_ALLOWED, "litellm_enable_mcp_stdio", false)]
+    #[case::host_runtime_control_is_dropped(
+        BOTH_ALLOWED,
+        "LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS",
+        false
+    )]
+    #[case::aws_control_is_dropped(BOTH_ALLOWED, "litellm_allow_db_aws_endpoint_overrides", false)]
+    #[case::allowed_host_runtime_name_is_taken(HOST_ALLOWED, "home", true)]
+    #[case::second_allowed_host_runtime_name_is_taken(HOST_ALLOWED, "PATH", true)]
+    #[case::unlisted_host_runtime_name_stays_dropped(HOST_ALLOWED, "LD_PRELOAD", false)]
+    #[case::host_runtime_control_leaves_aws_endpoints_dropped(
+        HOST_ALLOWED,
+        "AWS_ENDPOINT_URL_S3",
+        false
+    )]
+    #[case::aws_control_takes_aws_endpoints(AWS_ALLOWED, "AWS_BEDROCK_RUNTIME_ENDPOINT", true)]
+    #[case::aws_control_takes_aws_endpoint_urls(
+        AWS_ALLOWED,
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        true
+    )]
+    #[case::aws_control_leaves_host_runtime_names_dropped(AWS_ALLOWED, "HOME", false)]
+    #[case::aws_control_other_than_true_leaves_aws_endpoints_dropped(
+        AWS_NOT_TRUE,
+        "AWS_ENDPOINT_URL",
+        false
+    )]
+    #[case::both_controls_take_both(BOTH_ALLOWED, "HOME", true)]
+    fn stored_environment_policy_takes_names(
+        #[case] controls: &'static [(&'static str, &'static str)],
+        #[case] name: &str,
+        #[case] taken: bool,
+    ) {
+        assert_eq!(policy(controls).takes(name), taken);
+    }
+
+    #[rstest]
+    #[case::default_policy_keeps_stored_endpoints_out_and_file_ones_in(
+        &[],
+        "environment_variables: {AWS_ENDPOINT_URL_S3: file}",
+        "environment_variables: {AWS_ENDPOINT_URL_S3: file, NO_PROXY: internal, no_proxy: internal, OTHER: v}"
+    )]
+    #[case::aws_control_takes_stored_endpoints_and_the_file_still_wins(
+        AWS_ALLOWED,
+        "environment_variables: {AWS_ENDPOINT_URL_S3: file}",
+        "environment_variables: {AWS_ENDPOINT_URL_S3: file, AWS_BEDROCK_RUNTIME_ENDPOINT: stored, aws_endpoint_url_bedrock_runtime: stored, AWS_ENDPOINT_URL_BEDROCK_RUNTIME: stored, NO_PROXY: internal, no_proxy: internal, OTHER: v}"
+    )]
+    #[case::host_runtime_control_takes_only_listed_names(
+        HOST_ALLOWED,
+        "environment_variables: {}",
+        "environment_variables: {HOME: /stored, NO_PROXY: internal, no_proxy: internal, OTHER: v}"
+    )]
+    fn overlay_layers_only_the_stored_variables_the_policy_takes(
+        #[case] controls: &'static [(&'static str, &'static str)],
+        #[case] file: &str,
+        #[case] expected: &str,
+    ) {
+        let rows = SettingsRows {
+            environment_policy: policy(controls),
+            ..rows(
+                r#"{"environment_variables": {
+                    "AWS_BEDROCK_RUNTIME_ENDPOINT": "stored",
+                    "aws_endpoint_url_bedrock_runtime": "stored",
+                    "AWS_ENDPOINT_URL_S3": "stored",
+                    "HOME": "/stored",
+                    "LD_PRELOAD": "stored",
+                    "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES": "true",
+                    "LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS": "LD_PRELOAD",
+                    "no_proxy": "internal",
+                    "OTHER": "v"
+                }}"#,
+            )
+        };
+
+        let overlaid = overlay(yaml(file), &rows);
+
+        assert_eq!(overlaid.document, yaml(expected));
     }
 
     #[rstest]
