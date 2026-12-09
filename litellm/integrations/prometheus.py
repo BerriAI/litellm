@@ -1075,7 +1075,7 @@ class PrometheusLogger(CustomLogger):
 
             self.litellm_overhead_latency_metric = self._histogram_factory(
                 "litellm_overhead_latency_metric",
-                "Latency overhead (milliseconds) added by LiteLLM processing",
+                "Latency overhead (seconds) added by LiteLLM processing",
                 labelnames=self.get_labels_for_metric("litellm_overhead_latency_metric"),
                 buckets=self.latency_buckets,
             )
