@@ -135,7 +135,6 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
     from litellm.proxy import proxy_server
 
     sentinel_router: Final = object()
-    received_routers: Final[list[object]] = []
 
     class _RouterBackedTestGuardrail(CustomGuardrail):
         def __init__(self, guardrail_name: str, threshold: float, llm_router: object) -> None:
@@ -154,7 +153,6 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
         threshold: Final = 0.75 if raw_threshold is None else float(raw_threshold)
         if threshold < 0:
             raise ValueError("invalid threshold")
-        received_routers.append(llm_router)
         callback: Final = _RouterBackedTestGuardrail(
             guardrail_name=guardrail["guardrail_name"],
             threshold=threshold,
@@ -171,7 +169,6 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
     guardrail_id: Final = "gr-router-backed-1"
 
     try:
-        # 1. Reload from DB without passing llm_router explicitly
         initial_row: Final = cast(
             Guardrail,
             {
@@ -185,12 +182,11 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
             },
         )
         handler.sync_guardrail_from_db(guardrail=initial_row)
-        assert received_routers == [sentinel_router]
         initial_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
         assert isinstance(initial_cb, _RouterBackedTestGuardrail)
         assert initial_cb.threshold == 0.5
+        assert initial_cb.llm_router is sentinel_router
 
-        # 2. Edit with valid updated params without passing llm_router explicitly
         updated_row: Final = cast(
             Guardrail,
             {
@@ -204,12 +200,11 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
             },
         )
         handler.sync_guardrail_from_db(guardrail=updated_row)
-        assert received_routers == [sentinel_router, sentinel_router]
         updated_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
         assert isinstance(updated_cb, _RouterBackedTestGuardrail)
         assert updated_cb.threshold == 0.8
+        assert updated_cb.llm_router is sentinel_router
 
-        # 3. Failed edit restores the previous live instance using proxy_server.llm_router
         invalid_row: Final = cast(
             Guardrail,
             {
@@ -225,9 +220,9 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
         with pytest.raises(ValueError, match="invalid threshold"):
             handler.sync_guardrail_from_db(guardrail=invalid_row)
 
-        assert received_routers == [sentinel_router, sentinel_router, sentinel_router]
         restored_cb: Final = handler.guardrail_id_to_custom_guardrail[guardrail_id]
         assert isinstance(restored_cb, _RouterBackedTestGuardrail)
+        assert restored_cb is not updated_cb
         assert restored_cb.threshold == 0.8
         assert restored_cb.llm_router is sentinel_router
     finally:
