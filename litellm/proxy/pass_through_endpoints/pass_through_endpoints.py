@@ -797,6 +797,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: dict[str, object] | None = None,
         litellm_call_id: str | None = None,
         customer_usage: ResolvedCustomerUsage | None = None,
+        request_headers_for_logging: Mapping[str, str] | None = None,
     ) -> dict:
         """
         Filter out litellm params from the request body
@@ -935,7 +936,9 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                     "url": str(request.url),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
-                    "headers": redact_credential_headers(request.headers),
+                    "headers": redact_credential_headers(
+                        request.headers if request_headers_for_logging is None else request_headers_for_logging
+                    ),
                 },
             },
             "call_type": "pass_through_endpoint",
@@ -1625,7 +1628,7 @@ class _ResponseHeadersParser(Protocol):
 
 async def _opaque_passthrough_response(
     response: httpx.Response,
-    request: Request,
+    callback_request_headers: Mapping[str, str],
     user: UserAPIKeyAuth,
     logging_obj: LiteLLMLoggingObj,
     owner: AsyncExitStack | None,
@@ -1656,7 +1659,7 @@ async def _opaque_passthrough_response(
         data=dict(body or {}),
         user_api_key_dict=user,
         response=response,
-        request_headers=dict(redact_credential_headers(request.headers)),
+        request_headers=dict(callback_request_headers),
     )
     parser: Final = require_attributes(HttpPassThroughEndpointHelpers, _ResponseHeadersParser, "get_response_headers")
     headers: Final = _RELAY_HEADERS.validate_python(
@@ -1711,6 +1714,7 @@ async def pass_through_request(
     *,
     preserve_trace_context: bool = False,
     follow_redirects: bool | None = None,
+    request_headers_for_logging: Mapping[str, str] | None = None,
 ) -> Response:
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1740,6 +1744,7 @@ async def pass_through_request(
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
         follow_redirects: Override the HTTP client's redirect behavior
+        request_headers_for_logging: Override caller headers for logging and response hooks before name redaction
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1754,6 +1759,9 @@ async def pass_through_request(
     #########################################################
     litellm_call_id: Final = str(uuid.uuid4())
     builtin_provider_route: Final = not request_dispatched_to_pass_through_endpoint(request)
+    callback_request_headers: Final = redact_credential_headers(
+        request.headers if request_headers_for_logging is None else request_headers_for_logging
+    )
     url: httpx.URL | None = None
 
     # parsed request body
@@ -1931,6 +1939,7 @@ async def pass_through_request(
             request=request,
             logging_obj=logging_obj,
             customer_usage=customer_request.usage,
+            request_headers_for_logging=request_headers_for_logging,
         )
 
         # Store custom_llm_provider in kwargs and logging object if provided
@@ -2194,7 +2203,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=relay_response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(callback_request_headers),
             )
             if callback_headers:
                 _response_headers.update(callback_headers)
@@ -2263,7 +2272,7 @@ async def pass_through_request(
         if raw_response:
             return await _opaque_passthrough_response(
                 response,
-                request,
+                callback_request_headers,
                 user_api_key_dict,
                 logging_obj,
                 response_owner,
@@ -2314,7 +2323,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=detected_relay_response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(callback_request_headers),
             )
             if callback_headers:
                 _response_headers.update(callback_headers)
@@ -2366,7 +2375,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(callback_request_headers),
             )
             if relay_callback_headers:
                 relay_custom_headers.update(relay_callback_headers)
@@ -2545,7 +2554,7 @@ async def pass_through_request(
             data=_parsed_body or {},
             user_api_key_dict=user_api_key_dict,
             response=response,
-            request_headers=dict(redact_credential_headers(request.headers)),
+            request_headers=dict(callback_request_headers),
         )
         if callback_headers:
             custom_headers.update(callback_headers)
