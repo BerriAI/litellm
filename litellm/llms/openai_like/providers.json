@@ -416,5 +416,23 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "waveformer": {
+    "base_url": "https://api.waveformer.ai/v1",
+    "api_key_env": "WAVEFORMER_API_KEY",
+    "api_base_env": "WAVEFORMER_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/messages"
+    ],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_parallel_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "supports_response_schema": true,
+      "supports_tool_choice": true,
+      "supports_vision": true
+    }
   }
 }
