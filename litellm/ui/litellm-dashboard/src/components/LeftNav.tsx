@@ -388,7 +388,6 @@ const menuGroups: MenuGroup[] = [
       {
         key: "lens",
         page: "lens",
-        route: "lens-settings",
         label: (
           <span className="flex items-center gap-2">
             {productNames.lens} <BetaBadge />
@@ -525,6 +524,13 @@ const menuGroups: MenuGroup[] = [
             page: "admin-panel",
             label: "shell.nav.items.adminSettings",
             icon: <SettingsIcon {...ICON} />,
+            roles: all_admin_roles,
+          },
+          {
+            key: "lens-settings",
+            page: "lens-settings",
+            label: "shell.nav.items.lensSettings",
+            icon: <Aperture {...ICON} />,
             roles: all_admin_roles,
           },
           {

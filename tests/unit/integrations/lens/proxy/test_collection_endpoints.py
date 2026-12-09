@@ -96,19 +96,17 @@ def test_message_capture_and_rules_wait_until_an_administrator_chooses_a_default
 
 
 @pytest.mark.parametrize(
-    ("callbacks", "callback_settings", "captures"),
-    (([], {}, False), (["lens"], {}, True), (["lens"], {"lens": {"message_logging": False}}, False)),
-    ids=("no-callback", "callback-sending-messages", "callback-without-messages"),
+    ("callback_settings", "captures"),
+    (({}, True), ({"lens": {"message_logging": True}}, True), ({"lens": {"message_logging": False}}, False)),
+    ids=("no-callback-settings", "callback-sending-messages", "callback-with-message-logging-off"),
 )
-def test_the_first_saved_default_keeps_what_a_configured_lens_callback_already_captured(
-    callbacks: list[str],
+def test_the_first_saved_default_includes_prompts_and_responses_unless_the_deployment_turned_them_off(
     callback_settings: dict[str, dict[str, object]],
     captures: bool,
     lens_collection: Callable[..., CollectionState],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
-    monkeypatch.setattr(litellm, "callbacks", callbacks)
     monkeypatch.setattr(litellm, "callback_settings", callback_settings)
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
     state: Final = lens_collection(store=_gateway())
