@@ -1291,7 +1291,9 @@ def _with_signed_item_id(item: object, signed_tool_ids: Mapping[str, str]) -> ob
     key: Final = _tool_call_key(item)
     signed_tool_id: Final = signed_tool_ids.get(key) if key is not None else None
     item_type: Final = fields.get("type") if fields is not None else None
-    if fields is None or signed_tool_id is None or not isinstance(item_type, str) or fields.get("id") is not None:
+    if fields is None or signed_tool_id is None or fields.get("id") is not None:
+        return item
+    if not isinstance(item_type, str):
         return item
     return {**fields, "id": openai_shaped_tool_call_item_id(item_type, signed_tool_id)}
 
