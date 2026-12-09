@@ -1314,6 +1314,25 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         return filtered_results
 
+    def _exclude_restored_request_values(
+        self,
+        text: str,
+        analyze_results: list[PresidioAnalyzeResponseItem],
+        request_data: dict[str, object],
+    ) -> list[PresidioAnalyzeResponseItem]:
+        metadata: Final = request_data.get("metadata")
+        pii_tokens: Final = metadata.get("pii_tokens") if isinstance(metadata, dict) else None
+        restored_values: Final = set(pii_tokens.values()) if isinstance(pii_tokens, dict) else set()
+        if not restored_values:
+            return analyze_results
+
+        def _span_is_restored(item: PresidioAnalyzeResponseItem) -> bool:
+            start: Final = item.get("start")
+            end: Final = item.get("end")
+            return start is not None and end is not None and text[start:end] in restored_values
+
+        return [item for item in analyze_results if not _span_is_restored(item)]
+
     def raise_exception_if_blocked_entities_detected(
         self, analyze_results: list[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
     ) -> None:
@@ -1387,9 +1406,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 redacted_text: Final = self.mock_redacted_text
             else:
                 # First get analysis results
+                joined_text: Final = "".join(part.before + part.text for part in parts)
                 analyze_results = await _with_cut_keys_detected(
-                    parts, await detections("".join(part.before + part.text for part in parts)), detections
+                    parts, await detections(joined_text), detections
                 )
+
+                if output_parse_pii is False and isinstance(analyze_results, list):
+                    analyze_results = self._exclude_restored_request_values(
+                        text=joined_text,
+                        analyze_results=analyze_results,
+                        request_data=request_data,
+                    )
 
                 # Then anonymize the text using the analysis results
                 return await _anonymized_parts(parts, analyze_results, anonymized)
