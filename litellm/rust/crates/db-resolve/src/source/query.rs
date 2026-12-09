@@ -13,8 +13,8 @@ pub(crate) enum SslModeText {
     Unknown,
 }
 
-/// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
-/// or an ignored setting names it the way the url does.
+/// Every query key the pool, quaint or libpq reads, spelled in snake case. A key is named through its variant, so an
+/// error or an ignored setting names it the way the url does.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
 )]
@@ -27,6 +27,8 @@ pub(crate) enum Key {
     LibpqSslmode,
     Sslcert,
     Sslrootcert,
+    Sslkey,
+    Sslpassword,
     Sslidentity,
     ConnectionLimit,
     PoolTimeout,
@@ -37,6 +39,74 @@ pub(crate) enum Key {
     StatementCacheSize,
     ApplicationName,
     Options,
+    ClientEncoding,
+    Service,
+    Gssencmode,
+    Krbsrvname,
+    TargetSessionAttrs,
+    ChannelBinding,
+}
+
+/// Which client a TLS key belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TlsDialect {
+    /// Read by libpq and by quaint, each its own way.
+    Shared,
+    Libpq,
+    Quaint,
+}
+
+/// What a key configures. Every filter over a url's keys is derived from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Where the client connects.
+    Server,
+    Tls(TlsDialect),
+    /// The client's own connection pool, which no server sees.
+    Pool,
+    /// Sent to the server or read by libpq for the connection itself.
+    Session,
+}
+
+impl Key {
+    pub(crate) const fn class(self) -> Class {
+        match self {
+            Self::Host => Class::Server,
+            Self::Sslmode | Self::Sslcert => Class::Tls(TlsDialect::Shared),
+            Self::Sslrootcert
+            | Self::Sslkey
+            | Self::Sslpassword
+            | Self::Gssencmode
+            | Self::ChannelBinding => Class::Tls(TlsDialect::Libpq),
+            Self::Sslaccept | Self::LibpqSslmode | Self::Sslidentity => {
+                Class::Tls(TlsDialect::Quaint)
+            }
+            Self::Schema
+            | Self::ConnectionLimit
+            | Self::PoolTimeout
+            | Self::SocketTimeout
+            | Self::MaxIdleConnectionLifetime
+            | Self::StatementCacheSize
+            | Self::Pgbouncer => Class::Pool,
+            Self::ConnectTimeout
+            | Self::ApplicationName
+            | Self::Options
+            | Self::ClientEncoding
+            | Self::Service
+            | Self::Krbsrvname
+            | Self::TargetSessionAttrs => Class::Session,
+        }
+    }
+}
+
+impl Class {
+    /// libpq refuses a url with a key it does not know, so its url keeps only these.
+    pub(crate) const fn read_by_libpq(self) -> bool {
+        matches!(
+            self,
+            Self::Server | Self::Tls(TlsDialect::Shared | TlsDialect::Libpq) | Self::Session
+        )
+    }
 }
 
 /// The pairs of a url's query, as written. A value may be a secret such as `sslpassword`.

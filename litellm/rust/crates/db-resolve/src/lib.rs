@@ -1,5 +1,6 @@
 mod endpoint;
 mod error;
+pub mod libpq;
 mod location;
 mod probe;
 pub mod quaint;
