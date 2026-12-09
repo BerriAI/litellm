@@ -26,6 +26,61 @@ class GatewayTestStore(InMemoryChatStore):
         return f"user:{user_id}"
 
 
+def test_chat_mcp_lists_only_granted_registered_servers(monkeypatch) -> None:
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server = MCPServer(server_id="granted", name="Lookup", transport="http")
+    manager = mcp.global_mcp_server_manager
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["granted"]))
+    monkeypatch.setattr(manager, "get_mcp_server_by_id", {"granted": server}.get)
+    auth = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    app = FastAPI()
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
+    app.include_router(chat_endpoints.router)
+    with TestClient(app) as client:
+        assert client.get("/mcp-servers").json() == [{"id": "granted", "name": "Lookup"}]
+
+
+@pytest.mark.asyncio
+async def test_chat_mcp_rejects_ungranted_server_selection(monkeypatch) -> None:
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+
+    monkeypatch.setattr(mcp.global_mcp_server_manager, "get_allowed_mcp_servers", AsyncMock(return_value=[]))
+    auth = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    request = Request({"type": "http", "method": "POST", "path": "/vercel-ai/chat", "headers": []})
+    with pytest.raises(HTTPException) as denied:
+        await chat_endpoints._registered_toolsets(request, auth, ("ungranted",))
+    assert denied.value.status_code == 403
+
+
+def test_a2a_chat_rejects_even_empty_mcp_selection(monkeypatch) -> None:
+    auth = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    store = InMemoryChatStore()
+    monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
+    monkeypatch.setattr(chat_endpoints.AgentRequestHandler, "is_agent_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        chat_endpoints, "accessible_agents", AsyncMock(return_value=[type("Agent", (), {"agent_id": "renewal"})()])
+    )
+    app = FastAPI()
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
+    app.include_router(chat_endpoints.router)
+    with TestClient(app) as client:
+        record = client.post("/conversations", json={"a2a_agent_id": "renewal"})
+        assert record.status_code == 201, record.text
+        response = client.post(
+            "/vercel-ai/chat",
+            json={
+                "id": record.json()["id"],
+                "mcp_server_ids": [],
+                "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]},
+            },
+        )
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "MCP server selection is not supported for this conversation"}
+
+
 @pytest.mark.asyncio
 async def test_chat_owner_fingerprints_opaque_credentials() -> None:
     credential = "opaque custom auth credential"

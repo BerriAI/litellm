@@ -25,6 +25,7 @@ it.each([
   const fetchGateway = vi.fn(async (input: string | Request | URL, init?: RequestInit) => {
     const path = new URL(input instanceof Request ? input.url : input).pathname;
     if (path === "/v1/models") return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+    if (path === `${prefix}/mcp-servers`) return Response.json([{ id: "lookup", name: "Lookup" }]);
     if (path === `${prefix}/a2a-agents`) {
       return model.model
         ? Response.json({ detail: "Agents disabled" }, { status: 403 })
@@ -42,6 +43,19 @@ it.each([
     requests.push(JSON.parse(String(init?.body)));
     const events = [
       { type: "start", messageId: `reply-${requests.length}` },
+      ...(model.model
+        ? [
+            {
+              type: "tool-input-available",
+              toolCallId: "tool-one",
+              toolName: "lookup__search",
+              input: {},
+              dynamic: true,
+              providerExecuted: true,
+            },
+            { type: "tool-output-available", toolCallId: "tool-one", output: { status: "complete" }, dynamic: true },
+          ]
+        : []),
       { type: "text-start", id: "text" },
       { type: "text-delta", id: "text", delta: "Next steps:\n-" },
       {
@@ -71,6 +85,13 @@ it.each([
   const option = await screen.findByRole("menuitemradio", { name: new RegExp(backend) });
   if (model.model) expect(within(option).getByRole("img")).toHaveAttribute("src", expect.stringContaining("openai"));
   fireEvent.click(option);
+  if (model.model) {
+    fireEvent.click(screen.getByRole("button", { name: "Tools" }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Lookup" }));
+    fireEvent.keyDown(screen.getByRole("menuitemcheckbox", { name: "Lookup" }), { key: "Escape" });
+  } else {
+    expect(screen.queryByRole("button", { name: "Tools" })).not.toBeInTheDocument();
+  }
   const draft = screen.getByRole("textbox", { name: "Draft message" });
   fireEvent.change(draft, { target: { value: "What comes next?" } });
   expect(fireEvent.keyDown(draft, { key: "Enter", shiftKey: true })).toBe(true);
@@ -81,6 +102,9 @@ it.each([
   const transcript = screen.getByLabelText("Conversation messages");
   if ("a2a_agent_id" in binding) {
     expect(screen.queryByRole("button", { name: "Model for this turn" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Tools" })).not.toBeInTheDocument();
+  } else {
+    expect(within(transcript).getByRole("status")).toHaveTextContent("lookup__searchDone");
   }
   const [bullets, numbered] = within(transcript).getAllByRole("list");
   expect(bullets.tagName).toBe("UL");
@@ -99,6 +123,7 @@ it.each([
       trigger: "submit-message",
       messages: [{ id: expect.any(String), role: "user", parts: [{ type: "text", text: "What comes next?" }] }],
       ...model,
+      ...(model.model && { mcp_server_ids: ["lookup"] }),
     },
   ]);
   expect(await screen.findByRole("heading", { name: "What comes next?" })).toBeVisible();
@@ -111,6 +136,7 @@ it.each([
   fireEvent.keyDown(composer, { key: "Enter" });
   await waitFor(() => expect(requests).toHaveLength(3));
   expect(requests[2]).toMatchObject({
+    ...(model.model && { mcp_server_ids: ["lookup"] }),
     messages: expect.arrayContaining([
       expect.objectContaining({ role: "user", parts: [{ type: "text", text: "Another\nquestion" }] }),
     ]),

@@ -22938,6 +22938,23 @@ export interface paths {
         patch: operations["patch_v1_litellm_chat_conversations__chat_id__patch"];
         trace?: never;
     };
+    "/v1/litellm-chat/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Chat Mcp Servers */
+        get: operations["list_chat_mcp_servers_v1_litellm_chat_mcp_servers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/litellm-chat/vercel-ai/chat": {
         parameters: {
             query?: never;
@@ -57363,6 +57380,8 @@ export interface components {
         _Send: {
             /** Id */
             id: string;
+            /** Mcp Server Ids */
+            mcp_server_ids?: string[] | null;
             message?: components["schemas"]["_IncomingMessage"] | null;
             /** Messageid */
             messageId?: string | null;
@@ -91965,6 +91984,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_chat_mcp_servers_v1_litellm_chat_mcp_servers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    }[];
                 };
             };
         };

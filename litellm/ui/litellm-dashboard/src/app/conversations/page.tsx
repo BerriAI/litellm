@@ -2,7 +2,19 @@
 
 import { useChat, type UseChatOptions } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ArrowLeft, ArrowUp, Bot, ChevronDown, Cpu, Menu, MessageSquare, Plus, Sparkles, Square } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  Bot,
+  ChevronDown,
+  Cpu,
+  Menu,
+  MessageSquare,
+  Plug,
+  Plus,
+  Sparkles,
+  Square,
+} from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -25,6 +37,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuLabel,
@@ -44,7 +57,7 @@ type Summary = { id: string; title: string; default_model: string | null; a2a_ag
 type Conversation = Summary & { messages: UIMessage[] };
 type Choice = { id: string; name: string };
 type ModelChoice = Choice & { provider?: string };
-type Catalog = { models: ModelChoice[]; agents: Choice[] };
+type Catalog = { models: ModelChoice[]; agents: Choice[]; mcpServers: Choice[] };
 type LoadState = { items: Summary[]; next_cursor: string | null };
 
 const excludedMarkdownElements = ["pre", "code", "img"];
@@ -148,22 +161,64 @@ function BackendPicker({
   );
 }
 
+function ToolsPicker({
+  servers,
+  selected,
+  onChange,
+  disabled,
+}: {
+  servers: Choice[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  if (!servers.length) return null;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger className="chat-picker-trigger" aria-label={t("conversationChat.tools")} disabled={disabled}>
+        <Plug size={16} />
+        {t("conversationChat.tools")}
+        {selected.length > 0 && ` (${selected.length})`}
+        <ChevronDown size={14} />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent className="chat-picker-popup" side="top">
+        {servers.map(({ id, name }) => (
+          <DropdownMenuCheckboxItem
+            key={id}
+            checked={selected.includes(id)}
+            disabled={!selected.includes(id) && selected.length >= 16}
+            onCheckedChange={(checked) =>
+              onChange(checked ? [...selected, id] : selected.filter((item) => item !== id))
+            }
+          >
+            {name}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 function Thread({
   conversation,
   catalog,
   transport,
   takeFirstPrompt,
   refreshTitle,
+  initialTools,
 }: {
   conversation: Conversation;
   catalog: Catalog;
   transport: DefaultChatTransport<UIMessage>;
   takeFirstPrompt: (conversationId: string) => string | undefined;
   refreshTitle: (conversationId: string) => void;
+  initialTools: string[];
 }) {
   const { t } = useTranslation();
   const [model, setModel] = useState(conversation.default_model ?? "");
   const [draft, setDraft] = useState("");
+  const [tools, setTools] = useState(initialTools);
   const chatOptions: UseChatOptions<UIMessage> = {
     id: conversation.id,
     messages: conversation.messages,
@@ -183,14 +238,20 @@ function Thread({
     if (readOnly || !hasBackend) return;
     const text = takeFirstPrompt(conversation.id);
     if (text) {
-      void sendMessage({ text }, conversation.a2a_agent_id ? undefined : { body: { model } });
+      void sendMessage(
+        { text },
+        conversation.a2a_agent_id ? undefined : { body: { model, ...(tools.length && { mcp_server_ids: tools }) } },
+      );
     }
-  }, [conversation.id, conversation.a2a_agent_id, hasBackend, model, readOnly, sendMessage, takeFirstPrompt]);
+  }, [conversation.id, conversation.a2a_agent_id, hasBackend, model, readOnly, sendMessage, takeFirstPrompt, tools]);
 
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !canSend) return;
-    void sendMessage({ text: draft }, conversation.a2a_agent_id ? undefined : { body: { model } });
+    void sendMessage(
+      { text: draft },
+      conversation.a2a_agent_id ? undefined : { body: { model, ...(tools.length && { mcp_server_ids: tools }) } },
+    );
     setDraft("");
   }
 
@@ -232,6 +293,20 @@ function Thread({
                         {part.text.replace(/^( {0,3})•[ \t]+/gm, "$1- ")}
                       </ReactMarkdown>
                     </div>
+                  ) : part.type === "dynamic-tool" ? (
+                    <div key={part.toolCallId} className="chat-picker-trigger w-fit max-w-full text-xs" role="status">
+                      <Plug size={14} />
+                      <span className="truncate">{part.toolName}</span>
+                      <span>
+                        {t(
+                          part.state === "output-available"
+                            ? "conversationChat.toolDone"
+                            : part.state === "output-error"
+                              ? "conversationChat.toolFailed"
+                              : "conversationChat.toolRunning",
+                        )}
+                      </span>
+                    </div>
                   ) : null,
                 )}
               </div>
@@ -264,17 +339,20 @@ function Thread({
                 <span className="truncate">{boundAgent?.name ?? t("conversationChat.agent")}</span>
               </span>
             ) : (
-              <BackendPicker
-                label={t("conversationChat.turnModel")}
-                value={model}
-                models={
-                  catalog.models.some((item) => item.id === model)
-                    ? catalog.models
-                    : [{ id: model, name: model }, ...catalog.models]
-                }
-                onChange={setModel}
-                disabled={busy}
-              />
+              <div className="flex min-w-0 flex-wrap gap-2">
+                <BackendPicker
+                  label={t("conversationChat.turnModel")}
+                  value={model}
+                  models={
+                    catalog.models.some((item) => item.id === model)
+                      ? catalog.models
+                      : [{ id: model, name: model }, ...catalog.models]
+                  }
+                  onChange={setModel}
+                  disabled={busy}
+                />
+                <ToolsPicker servers={catalog.mcpServers} selected={tools} onChange={setTools} disabled={busy} />
+              </div>
             )}
             {busy ? (
               <Button
@@ -319,6 +397,8 @@ function Conversations() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [choice, setChoice] = useState("");
+  const [tools, setTools] = useState<string[]>([]);
+  const [initialTools, setInitialTools] = useState<{ id: string; servers: string[] } | null>(null);
   const [prompt, setPrompt] = useState("");
   const firstPrompt = useRef<{ conversationId: string; text: string }>(null);
   const [rename, setRename] = useState<string | null>(null);
@@ -344,12 +424,13 @@ function Conversations() {
         if (cause instanceof ApiError && cause.status === 403) return [];
         throw cause;
       }),
+      gateway.request<Choice[]>(`${prefix}/mcp-servers`).catch(() => []),
     ])
-      .then(([conversations, modelList, agents]) => {
+      .then(([conversations, modelList, agents, mcpServers]) => {
         if (!active) return;
         const models = modelList.data.map(({ id }) => ({ id, name: id, provider: modelProvider(id) }));
         setPage(conversations);
-        setCatalog({ models, agents });
+        setCatalog({ models, agents, mcpServers });
         if (models.length) setChoice(`model:${models[0].id}`);
         else setChoice(agents.length ? `agent:${agents[0].id}` : "");
       })
@@ -397,6 +478,7 @@ function Conversations() {
     firstPrompt.current = null;
     setRename(null);
     setPrompt("");
+    setTools([]);
     setError("");
     void setId(next);
   }
@@ -411,6 +493,7 @@ function Conversations() {
       const record = await gateway.request<Summary>(`${prefix}/conversations`, "POST", binding);
       setPage((current) => (current ? { ...current, items: [record, ...current.items] } : current));
       firstPrompt.current = prompt.trim() ? { conversationId: record.id, text: prompt } : null;
+      setInitialTools({ id: record.id, servers: record.a2a_agent_id ? [] : tools });
       setPrompt("");
       setConversation({ ...record, messages: [] });
       await setId(record.id);
@@ -599,6 +682,7 @@ function Conversations() {
                 transport={gateway.transport}
                 takeFirstPrompt={takeFirstPrompt}
                 refreshTitle={refreshTitle}
+                initialTools={initialTools?.id === view.conversation.id ? initialTools.servers : []}
               />
             </>
           )}
@@ -621,14 +705,24 @@ function Conversations() {
                 />
                 <div className="flex items-center justify-between gap-3 px-1 pb-1">
                   {catalog ? (
-                    <BackendPicker
-                      label={t("conversationChat.backend")}
-                      value={choice}
-                      models={catalog.models.map((item) => ({ ...item, id: `model:${item.id}` }))}
-                      agents={catalog.agents.map(({ id, name }) => ({ id: `agent:${id}`, name }))}
-                      onChange={setChoice}
-                      disabled={saving}
-                    />
+                    <div className="flex min-w-0 flex-wrap gap-2">
+                      <BackendPicker
+                        label={t("conversationChat.backend")}
+                        value={choice}
+                        models={catalog.models.map((item) => ({ ...item, id: `model:${item.id}` }))}
+                        agents={catalog.agents.map(({ id, name }) => ({ id: `agent:${id}`, name }))}
+                        onChange={setChoice}
+                        disabled={saving}
+                      />
+                      {choice.startsWith("model:") && (
+                        <ToolsPicker
+                          servers={catalog.mcpServers}
+                          selected={tools}
+                          onChange={setTools}
+                          disabled={saving}
+                        />
+                      )}
+                    </div>
                   ) : (
                     !error && <Skeleton className="h-9 w-48" />
                   )}

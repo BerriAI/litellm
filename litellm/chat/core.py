@@ -26,7 +26,7 @@ from .models import (
     TurnStatus,
 )
 from .stores import ChatNotFound, ChatStore, create_conversation, persist_turn, reserve_turn
-from .tools import ChatCompletionToolParam, ChatTool
+from .tools import ChatCompletionToolParam, ChatTool, ChatToolset
 
 Completion: TypeAlias = Callable[
     [str, str, Sequence[Mapping[str, object]], Sequence[ChatCompletionToolParam]],
@@ -162,12 +162,18 @@ class Chat:
         message_id: str,
         text: str,
         model: str | None = None,
+        toolsets: Sequence[ChatToolset] = (),
     ) -> AsyncGenerator[ChatEvent, None]:
         request: Final = TurnRequest(message_id=message_id, text=text, model=model)
         parts: Final[list[MessagePart]] = []  # mutable-ok: parts collected during streaming
         current: Final = await self.history(owner, conversation_id)
         if current is None:
             raise ChatNotFound("Model conversation not found")
+        discovered: Final = tuple([tool async for tool in _discover_tools(toolsets)])
+        tools: Final = {**self._tools, **{tool.name: tool for tool in discovered}}
+        if len(tools) != len(self._tools) + len(discovered):
+            raise ValueError("Tool names must be unique")
+        definitions: Final = (*self._definitions, *(tool.definition() for tool in discovered))
         reservation: Final = await self._reserve(owner, current, request)
         requested: Final = reservation.requested_model
         assert requested is not None
@@ -182,7 +188,9 @@ class Chat:
             for index in range(self._max_tool_rounds + 1):
                 yield ChatEvent(type="start-step")
                 round_state = _Round()
-                async with aclosing(self._complete(conversation_id, requested, messages, round_state)) as completion:
+                async with aclosing(
+                    self._complete(conversation_id, requested, messages, round_state, definitions)
+                ) as completion:
                     async for event in completion:
                         yield event
                 resolved = round_state.model or resolved
@@ -200,7 +208,7 @@ class Chat:
                 if round_state.calls:
                     if reason != "tool_calls" or index == self._max_tool_rounds:
                         raise RuntimeError("Tool call did not finish within the configured limit")
-                    async with aclosing(self._run_tools(round_state, messages, parts, index)) as tool_events:
+                    async with aclosing(self._run_tools(round_state, messages, parts, index, tools)) as tool_events:
                         async for tool_event in tool_events:
                             yield tool_event
                 elif reason in {"tool_calls", "error"}:
@@ -260,9 +268,10 @@ class Chat:
         model: str,
         messages: Sequence[Mapping[str, object]],
         state: _Round,
+        definitions: Sequence[ChatCompletionToolParam],
     ) -> AsyncGenerator[ChatEvent, None]:
         if self._completion is not None:
-            async with aclosing(self._completion(conversation_id, model, messages, self._definitions)) as chunks:
+            async with aclosing(self._completion(conversation_id, model, messages, definitions)) as chunks:
                 async for chunk in chunks:
                     for event in state.consume(chunk):
                         yield event
@@ -271,7 +280,7 @@ class Chat:
             model=model,
             messages=deepcopy(list(messages)),
             stream=True,
-            tools=deepcopy(list(self._definitions)) or None,
+            tools=deepcopy(list(definitions)) or None,
             fallbacks=[],
             cache={"no-cache": True, "no-store": True},
         )
@@ -291,6 +300,7 @@ class Chat:
         messages: list[Mapping[str, object]],  # mutable-ok: per-turn provider transcript
         parts: list[MessagePart],  # mutable-ok: per-turn neutral transcript
         step: int,
+        tools: Mapping[str, ChatTool],
     ) -> AsyncGenerator[ChatEvent, None]:
         calls: Final = tuple(round_state.calls[index] for index in sorted(round_state.calls))
         if any(not call.id or not call.name for call in calls) or len({call.id for call in calls}) != len(calls):
@@ -311,7 +321,7 @@ class Chat:
         for call in calls:
             yield ChatEvent(type="tool-input-start", id=call.id, tool_name=call.name)
             yield ChatEvent(type="tool-input-available", id=call.id, tool_name=call.name)
-            tool = self._tools.get(call.name)
+            tool = tools.get(call.name)
             arguments = "".join(call.arguments)
             output, failed = await _execute(tool, arguments)
             parts.append(
@@ -321,6 +331,12 @@ class Chat:
             yield ChatEvent(
                 type="tool-output-error" if failed else "tool-output-available", id=call.id, tool_name=call.name
             )
+
+
+async def _discover_tools(toolsets: Sequence[ChatToolset]) -> AsyncGenerator[ChatTool, None]:
+    for toolset in toolsets:
+        for tool in await toolset.tools():
+            yield tool
 
 
 async def _execute(tool: ChatTool | None, arguments: str) -> tuple[str, bool]:

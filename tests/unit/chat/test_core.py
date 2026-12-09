@@ -1,13 +1,46 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 import litellm
-from litellm.chat import Chat, PythonTool
+from litellm.chat import Chat, MCPToolset, PythonTool
 from litellm.chat.stores import InMemoryChatStore, TurnConflict
 from litellm.types.utils import ModelResponseStream
 
 from .conftest import ProviderStream
+
+
+@pytest.mark.asyncio
+async def test_mcp_session_tool_definitions_and_execution() -> None:
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    session = Mock(
+        list_tools=AsyncMock(return_value=ListToolsResult(tools=[Tool(name="lookup", input_schema=schema)])),
+        call_tool=AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="Sunny")])),
+    )
+    (tool,) = await MCPToolset("weather", session).tools()
+    assert tool.definition() == {
+        "type": "function",
+        "function": {"name": "weather__lookup", "description": "", "parameters": schema},
+    }
+    assert await tool.execute('{"city":"Boston"}') == "Sunny"
+    session.call_tool.assert_awaited_once_with("lookup", {"city": "Boston"})
+
+
+@pytest.mark.asyncio
+async def test_model_turn_rejects_discovered_tool_name_collisions() -> None:
+    def lookup(city: str) -> str:
+        return city
+
+    tool = PythonTool.from_callable(lookup)
+    toolset = Mock(tools=AsyncMock(return_value=[tool]))
+    chat = Chat(default_model="default", store=InMemoryChatStore(), tools=[tool])
+    record = await chat.create_conversation(owner="owner")
+    turn = chat.stream_turn(
+        owner="owner", conversation_id=record.id, message_id="first", text="Look up Boston", toolsets=[toolset]
+    )
+    with pytest.raises(ValueError, match="Tool names must be unique"):
+        await anext(turn)
 
 
 @pytest.mark.asyncio

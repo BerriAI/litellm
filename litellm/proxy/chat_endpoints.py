@@ -1,14 +1,15 @@
 import json
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import Annotated, Final, TypeAlias
 
 import anyio
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
-from litellm.chat import A2AChat, Chat
+from litellm.chat import A2AChat, Chat, ChatTool, ChatToolset, MCPTool
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
 from litellm.chat.tools import ChatCompletionToolParam
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
@@ -20,6 +21,7 @@ from litellm.proxy.auth.auth_checks import (
     _is_api_route_allowed,  # pyright: ignore[reportPrivateUsage]  # Same role admission as native A2A requests.
     can_key_call_resolved_model,
     get_user_object,
+    is_zero_cost_mcp_tool_call,
 )
 from litellm.proxy.auth.auth_utils import get_request_route, require_proxy_allowed_route
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -33,6 +35,8 @@ from litellm.types.utils import ModelResponseStream
 CHAT_PREFIX: Final = "/v1/litellm-chat"
 _Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]  # pyright: ignore[reportArgumentType]  # The proxy exposes its decorated auth dependency here.
 _OBJECT: Final = TypeAdapter(dict[str, object])
+_MCP_LIST_ROUTE: Final = "/mcp-rest/tools/list"
+_MCP_CALL_ROUTE: Final = "/mcp-rest/tools/call"
 
 
 async def _principal(auth: _Auth) -> str:
@@ -61,12 +65,18 @@ async def _principal(auth: _Auth) -> str:
     raise HTTPException(401, "Authentication required")
 
 
-def _request_with_body(request: Request, payload: Mapping[str, object], *, session_id: str | None = None) -> Request:
+def _request_with_body(
+    request: Request, payload: Mapping[str, object], *, session_id: str | None = None, route: str | None = None
+) -> Request:
     raw: Final = json.dumps(payload).encode()
     ignored: Final = {b"content-length", b"content-type", b"x-litellm-session-id", b"x-litellm-trace-id"}
     headers: Final = [(key, value) for key, value in request.headers.raw if key.lower() not in ignored]
     session_headers: Final = [(b"x-litellm-session-id", session_id.encode())] if session_id is not None else []
-    scope: Final = {**request.scope, "headers": [*headers, (b"content-type", b"application/json"), *session_headers]}
+    scope: Final = {
+        **request.scope,
+        "headers": [*headers, (b"content-type", b"application/json"), *session_headers],
+        **({"path": route, "route": None, "query_string": b""} if route is not None else {}),
+    }
 
     async def receive() -> Mapping[str, object]:
         nonlocal body_sent
@@ -105,7 +115,7 @@ async def _events(response: object) -> AsyncGenerator[Mapping[str, object], None
             await iterator.aclose()
 
 
-async def _authorize_a2a_turn(route: str, request: Request, auth: UserAPIKeyAuth) -> None:
+async def _authorize_native_role(route: str, request: Request, auth: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server as proxy
 
     require_proxy_allowed_route(route)
@@ -128,7 +138,7 @@ async def _authorize_a2a(
     route: Final = _a2a_stream_route(agent_id)
     RouteChecks.should_call_route(route, auth, request)
     if is_turn:
-        await _authorize_a2a_turn(route, request, auth)
+        await _authorize_native_role(route, request, auth)
     if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
         raise HTTPException(403, "A2A agent unavailable")
     if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
@@ -139,6 +149,82 @@ async def _authorize_a2a(
 
 def _a2a_stream_route(agent_id: str) -> str:
     return f"/a2a/{agent_id}/message/stream"
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredToolset:
+    load: Callable[[], Awaitable[Sequence[ChatTool]]]
+
+    async def tools(self) -> Sequence[ChatTool]:
+        return await self.load()
+
+
+async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[str, str]:
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+
+    if not mcp.MCP_AVAILABLE:
+        return {}
+    native_request: Final = Request(
+        {**request.scope, "method": "GET", "path": _MCP_LIST_ROUTE, "route": None, "query_string": b""}
+    )
+    RouteChecks.should_call_route(_MCP_LIST_ROUTE, auth, native_request)
+    await _authorize_native_role(_MCP_LIST_ROUTE, native_request, auth)
+    mcp.reject_disallowed_mcp_client(request.headers, auth)
+    async with mcp.global_mcp_server_manager.catalog.operation():
+        ids, _ = await mcp.permitted_mcp_server_ids(request, await mcp.acting_user_auth(auth))
+        return {
+            server.server_id: server.alias or server.server_name or server.name
+            for server_id in ids
+            if (server := mcp.global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
+        }
+
+
+async def _registered_toolsets(
+    request: Request, auth: UserAPIKeyAuth, server_ids: tuple[str, ...]
+) -> tuple[ChatToolset, ...]:
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
+
+    servers: Final = await _chat_mcp_servers(request, auth)
+    if any(server_id not in servers for server_id in server_ids):
+        raise HTTPException(403, "MCP server unavailable")
+    RouteChecks.should_call_route(_MCP_CALL_ROUTE, auth, request)
+    await _authorize_native_role(_MCP_CALL_ROUTE, request, auth)
+
+    def toolset(server_id: str) -> ChatToolset:
+        async def call(name: str, arguments: Mapping[str, JsonValue]) -> object:
+            payload: Final = {"name": name, "server_id": server_id, "arguments": dict(arguments)}
+            # Paid calls need separate native budget admission before they can run inside a model turn.
+            if not is_zero_cost_mcp_tool_call(_MCP_CALL_ROUTE, payload):
+                raise HTTPException(403, "Metered MCP tools are not supported in Chat")
+            native_auth: Final = auth.model_copy(update={"request_route": _MCP_CALL_ROUTE, "budget_reservation": None})
+            return await mcp.call_tool_rest_api(
+                _request_with_body(request, payload, route=_MCP_CALL_ROUTE), native_auth
+            )
+
+        async def load() -> Sequence[ChatTool]:
+            from mcp.types import Tool
+
+            listed: Final = await mcp.list_tool_rest_api(
+                request,
+                server_id=server_id,
+                mcp_server_name=None,
+                toolset_name=None,
+                include_disabled_tools=False,
+                user_api_key_dict=auth,
+            )
+            if listed.get("error") is not None:
+                raise RuntimeError("MCP catalog unavailable")
+            definitions: Final = TypeAdapter(tuple[Tool, ...]).validate_python(listed.get("tools"))
+            return tuple(
+                MCPTool(servers[server_id], tool.name, tool.description or "", tool.input_schema, call)
+                for tool in definitions
+                if tool.name not in VIRTUAL_TOOL_NAMES
+            )
+
+        return _RegisteredToolset(load)
+
+    return tuple(toolset(server_id) for server_id in server_ids)
 
 
 def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
@@ -170,6 +256,9 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
 
     async def authorize_a2a(agent_id: str) -> None:
         await _authorize_a2a(agent_id, request, auth, agent_store, is_turn)
+
+    async def resolve_mcp(server_ids: tuple[str, ...]) -> tuple[ChatToolset, ...]:
+        return await _registered_toolsets(request, auth, server_ids)
 
     async def complete(
         conversation_id: str,
@@ -232,6 +321,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         authorize_model,
         a2a_chat=A2AChat(store=store, stream=stream_a2a),
         authorize_a2a=authorize_a2a,
+        resolve_mcp=resolve_mcp,
     )
 
 
@@ -242,3 +332,10 @@ router: Final = create_chat_router(principal=_principal, backend=_backend)
 async def list_chat_agents(auth: _Auth) -> Sequence[Mapping[str, str]]:
     await check_feature_access_for_user(auth, "agents")
     return tuple({"id": agent.agent_id, "name": agent.agent_name} for agent in await accessible_agents(auth))
+
+
+@router.get("/mcp-servers")
+async def list_chat_mcp_servers(request: Request, auth: _Auth) -> Sequence[Mapping[str, str]]:
+    return tuple(
+        {"id": server_id, "name": name} for server_id, name in (await _chat_mcp_servers(request, auth)).items()
+    )

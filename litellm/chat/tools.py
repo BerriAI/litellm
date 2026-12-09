@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -16,6 +16,10 @@ class ChatTool(Protocol):
     def name(self) -> str: ...
     def definition(self) -> ChatCompletionToolParam: ...
     async def execute(self, arguments: str) -> str: ...
+
+
+class ChatToolset(Protocol):
+    async def tools(self) -> Sequence[ChatTool]: ...
 
 
 @dataclass(frozen=True)

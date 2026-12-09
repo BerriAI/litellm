@@ -23,6 +23,7 @@ from ..models import (
     ToolPart,
 )
 from ..stores import ChatNotFound, ConversationStore, TurnConflict
+from ..tools import ChatToolset
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
@@ -150,6 +151,7 @@ class _IncomingMessage(Record):
 class _Send(Record):
     id: Identifier
     model: Identifier | None = Field(default=None, description="Required for model-backed turns. Omit for A2A turns.")
+    mcp_server_ids: tuple[Identifier, ...] | None = Field(default=None, max_length=16)
     message: _IncomingMessage | None = None
     messages: tuple[Mapping[str, object], ...] = ()
     trigger: Literal["submit-message", "regenerate-message"] = "submit-message"
@@ -184,8 +186,15 @@ async def _chat_events(
     message_id: str,
     text: str,
     model: str | None,
+    toolsets: tuple[ChatToolset, ...] = (),
 ) -> AsyncGenerator[ChatEvent, None]:
-    turn: Final = chat.stream_turn(owner=owner, conversation_id=chat_id, message_id=message_id, text=text, model=model)
+    turn: Final = (
+        chat.stream_turn(
+            owner=owner, conversation_id=chat_id, message_id=message_id, text=text, model=model, toolsets=toolsets
+        )
+        if toolsets and isinstance(chat, Chat)
+        else chat.stream_turn(owner=owner, conversation_id=chat_id, message_id=message_id, text=text, model=model)
+    )
     async with aclosing(turn):
         try:
             async for event in turn:
@@ -245,6 +254,7 @@ class ChatRouterBackend:
     default_model: str | None = None
     a2a_chat: ChatBackend | None = None
     authorize_a2a: Callable[[str], Awaitable[None]] | None = None
+    resolve_mcp: Callable[[tuple[str, ...]], Awaitable[tuple[ChatToolset, ...]]] | None = None
 
     async def create(self, body: _NewChat, owner: str) -> ChatRecord:
         from fastapi import HTTPException
@@ -394,9 +404,20 @@ def create_chat_router(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         record: Final = await _owned_chat(runtime.store, owner, body.id)
+        if "mcp_server_ids" in body.model_fields_set and (
+            record.a2a_agent_id is not None or runtime.resolve_mcp is None
+        ):
+            raise HTTPException(422, "MCP server selection is not supported for this conversation")
         selected_backend, model = await runtime.resolve(owner, record, body.model)
+        toolsets: Final = (
+            await runtime.resolve_mcp(tuple(dict.fromkeys(body.mcp_server_ids)))
+            if body.mcp_server_ids and runtime.resolve_mcp is not None
+            else ()
+        )
         return _response(
-            stream_ui_messages(_chat_events(selected_backend, owner, body.id, message_id, text, model), version=version)
+            stream_ui_messages(
+                _chat_events(selected_backend, owner, body.id, message_id, text, model, toolsets), version=version
+            )
         )
 
     router.add_api_route("/conversations", create, methods=["POST"], status_code=201)
