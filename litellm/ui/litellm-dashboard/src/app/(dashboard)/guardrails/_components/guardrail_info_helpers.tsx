@@ -28,6 +28,7 @@ import pillarLogo from "../../../../../public/assets/logos/pillar.jpeg";
 import promptSecurityLogo from "../../../../../public/assets/logos/prompt_security.png";
 import promptguardLogo from "../../../../../public/assets/logos/promptguard.svg";
 import qohashLogo from "../../../../../public/assets/logos/qohash.jpg";
+import realmlabsLogo from "../../../../../public/assets/logos/realmlabs.svg";
 import recoLogo from "../../../../../public/assets/logos/reco.png";
 import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
@@ -337,6 +338,7 @@ export const guardrailLogoMap = {
   "Airia Guardrail": airiaLogo.src,
   CollieAi: collieaiLogo.src,
   Reco: recoLogo.src,
+  "Realm Labs": realmlabsLogo.src,
   "Decision Model": litellmLogo.src,
 } satisfies Record<string, string>;
 
