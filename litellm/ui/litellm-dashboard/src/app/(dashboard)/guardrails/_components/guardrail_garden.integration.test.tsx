@@ -93,14 +93,14 @@ describe("GuardrailGarden generated card flow", () => {
     });
   });
 
-  it("opens a backend-generated CrowdStrike AIDR card and submits crowdstrike_aidr", async () => {
+  it("opens the CrowdStrike AIDR override card and submits crowdstrike_aidr", async () => {
     const user = userEvent.setup();
     const onGuardrailCreated = vi.fn();
 
     render(<GuardrailGarden accessToken="test-token" onGuardrailCreated={onGuardrailCreated} />);
 
-    const generatedCard = await screen.findByText("CrowdStrike AIDR Guardrail");
-    await user.click(generatedCard);
+    const crowdstrikeCard = await screen.findByText("CrowdStrike AIDR");
+    await user.click(crowdstrikeCard);
 
     await user.click(await screen.findByRole("button", { name: "Create Guardrail" }));
 
@@ -122,7 +122,7 @@ describe("GuardrailGarden generated card flow", () => {
     const [, payload] = vi.mocked(networking.createGuardrailCall).mock.calls[0];
     expect(payload.guardrail_name).toBe("my-crowdstrike-guardrail");
     expect(payload.litellm_params.guardrail).toBe("crowdstrike_aidr");
-    expect(payload.litellm_params.mode).toBe("pre_call");
+    expect(payload.litellm_params.mode).toEqual(["pre_call", "post_call"]);
   });
 
   it("opens a dynamically generated backend card with no frontend override and submits its provider ID", async () => {

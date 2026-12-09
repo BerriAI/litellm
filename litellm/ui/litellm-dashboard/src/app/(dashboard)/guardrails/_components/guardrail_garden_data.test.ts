@@ -50,7 +50,27 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   airia: "airia.svg",
   collieai: "collieai.svg",
   reco: "reco.png",
+  crowdstrike_aidr: "crowdstrike.png",
 };
+
+describe("CrowdStrike AIDR preset", () => {
+  it("configures the partner card with the registered provider and scans both prompts and responses when enabled", () => {
+    const providerId = "crowdstrike_aidr";
+    const displayName = "CrowdStrike AIDR Guardrail";
+    const providerParams = { [providerId]: { ui_friendly_name: displayName } };
+    populateGuardrailProviders(providerParams);
+    populateGuardrailProviderMap(providerParams);
+    const card = PARTNER_GUARDRAIL_CARDS.find(({ id }) => id === providerId);
+    const preset = GUARDRAIL_PRESETS[providerId];
+
+    expect(card?.providerKey).toBe(preset.provider);
+    expect(guardrail_provider_map[preset.provider]).toBe(providerId);
+    expect(preset.guardrailNameSuggestion).toBe(displayName);
+    expect(preset.mode).toEqual(["pre_call", "post_call"]);
+    expect(preset.defaultOn).toBe(false);
+    expect(getGuardrailLogoAndName(providerId)).toEqual({ displayName, logo: card?.logo });
+  });
+});
 
 describe("guardrail_garden_data logos", () => {
   it("points every partner card at its own provider's bundled logo file", () => {
@@ -152,6 +172,19 @@ describe("backend UI catalog generation and preset alignment", () => {
         tags: ["AI Security"],
       },
       {
+        provider_id: "dynamoai",
+        display_name: "DynamoAI Guardrails",
+        description: "Enterprise AI guardrails and policy enforcement.",
+        category: "partner",
+        show_in_garden: true,
+        show_in_dropdown: true,
+        default_mode: "pre_call",
+        default_on: false,
+        supported_modes: ["pre_call", "post_call"],
+        logo_key: "DynamoAI Guardrails",
+        tags: ["Policy"],
+      },
+      {
         provider_id: "lakera_v2",
         display_name: "Lakera AI",
         description: "Backend description",
@@ -195,12 +228,21 @@ describe("backend UI catalog generation and preset alignment", () => {
     ];
 
     const cards = buildGardenCardsFromCatalog(catalog);
-    const crowdstrike = cards.find((c) => c.id === "crowdstrike_aidr");
-    expect(crowdstrike).toBeDefined();
-    expect(crowdstrike?.name).toBe("CrowdStrike AIDR Guardrail");
-    expect(crowdstrike?.logo).toContain("crowdstrike.png");
-    expect(crowdstrike?.providerId).toBe("crowdstrike_aidr");
-    expect(crowdstrike?.providerKey).toBe("CrowdstrikeAidr");
+    const crowdstrikeCards = cards.filter((c) => c.id === "crowdstrike_aidr");
+    expect(crowdstrikeCards).toHaveLength(1);
+    const crowdstrike = crowdstrikeCards[0];
+    expect(crowdstrike.name).toBe("CrowdStrike AIDR");
+    expect(crowdstrike.descriptionKey).toBe("guardrails.gardenCatalog.partner.crowdstrikeAidr.description");
+    expect(crowdstrike.logo).toContain("crowdstrike.png");
+    expect(crowdstrike.providerId).toBe("crowdstrike_aidr");
+    expect(crowdstrike.providerKey).toBe("CrowdstrikeAidr");
+
+    const dynamoai = cards.find((c) => c.id === "dynamoai");
+    expect(dynamoai).toBeDefined();
+    expect(dynamoai?.name).toBe("DynamoAI Guardrails");
+    expect(dynamoai?.logo).toContain("dynamoai.png");
+    expect(dynamoai?.providerId).toBe("dynamoai");
+    expect(dynamoai?.providerKey).toBe("Dynamoai");
 
     const lakeraCards = cards.filter((c) => c.id === "lakera" || c.id === "lakera_v2");
     expect(lakeraCards).toHaveLength(1);
@@ -242,20 +284,20 @@ describe("backend UI catalog generation and preset alignment", () => {
 
   it("builds a preset dynamically for generated cards without a hardcoded preset", () => {
     const generatedCard = {
-      id: "crowdstrike_aidr",
-      providerId: "crowdstrike_aidr",
-      providerKey: "CrowdstrikeAidr",
-      name: "CrowdStrike AIDR Guardrail",
-      description: "AI detection and response.",
+      id: "dynamoai",
+      providerId: "dynamoai",
+      providerKey: "Dynamoai",
+      name: "DynamoAI Guardrails",
+      description: "Enterprise AI guardrails and policy enforcement.",
       category: "partner" as const,
       logo: "",
-      tags: ["AI Security"],
+      tags: ["Policy"],
       defaultMode: "pre_call",
       defaultOn: false,
     };
     const expectedPreset = {
-      provider: "CrowdstrikeAidr",
-      guardrailNameSuggestion: "CrowdStrike AIDR Guardrail",
+      provider: "Dynamoai",
+      guardrailNameSuggestion: "DynamoAI Guardrails",
       mode: "pre_call",
       defaultOn: false,
     };
