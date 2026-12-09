@@ -23,6 +23,7 @@ pub struct ConnectOptions {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
+    pub schema: Option<String>,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
@@ -182,6 +183,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
+            schema: None,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -242,9 +244,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_session_settings(None)]
+    #[case::custom_schema(Some("tenant"))]
     #[tokio::test]
-    async fn sends_only_startup_parameters_pgbouncer_accepts() -> Result<(), Box<dyn StdError>> {
+    async fn sends_only_startup_parameters_pgbouncer_accepts(
+        #[case] search_path: Option<&str>,
+    ) -> Result<(), Box<dyn StdError>> {
         let names = startup_parameter_names(ConnectOptions {
+            schema: search_path.map(str::to_owned),
             options: Vec::new(),
             ..endpoint()
         })
@@ -359,12 +366,10 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = ConnectOptions {
+            schema: Some("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
-                (
-                    "search_path".to_owned(),
-                    "\"Other Schema\", public".to_owned(),
-                ),
+                ("search_path".to_owned(), "overridden".to_owned()),
             ],
             application_name: Some("litellm-native".to_owned()),
             ..database_connect_options()?
@@ -384,7 +389,7 @@ mod tests {
             .await?;
 
         assert_eq!(statement_timeout, "1234ms");
-        assert_eq!(search_path, "\"Other Schema\", public");
+        assert_eq!(search_path, "overridden");
         assert_eq!(application_name, "litellm-native");
         Ok(())
     }
