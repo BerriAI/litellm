@@ -2855,3 +2855,186 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é"}}'
+
+
+def _streamed_error_transport(body: str = STREAMED_ERROR_BODY) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        await handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        await handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def _echoing_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": f"quota exceeded calling {request.url} with {request.headers['x-goog-api-key']} today",
+                }
+            },
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_hides_the_credentials_it_was_sent_and_keeps_the_rest():
+    query_key: Final = "query" + '"key\\with quotes'
+    header_key: Final = "header" + "key"
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": query_key, "alt": "sse"})
+    headers: Final = {"x-goog-api-key": header_key}
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), headers=headers, stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), headers=headers, stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text == sync_streamed.value.message
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "quota exceeded calling https://upstream.test/v1?key=[REDACTED_API_KEY]&alt=sse"
+        " with [REDACTED_API_KEY] today",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_key_parameter_like_the_unstreamed_one_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    body: Final = json.dumps(
+        {"error": {"code": 429, "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10"}}
+    )
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        sync_handler.post("https://upstream.test/v1")
+    assert sync_streamed.value.text == async_streamed.value.text == unstreamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "relay failed calling https://up.test/v1?key=[REDACTED_API_KEY]&alt=sse, limit: 10",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_message_and_keeps_the_error_code():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "1"})
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_url_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_url_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "limit: 10, retry in 31s, called https://upstream.test/v1?key=[REDACTED_API_KEY]",
+    }
+
+
+async def _streamed_error_messages(body: str) -> tuple[str, str]:
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    return (
+        json.loads(sync_streamed.value.text)["error"]["message"],
+        json.loads(async_streamed.value.text)["error"]["message"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    message: Final = f"denied key=\"{other_key}\" and key='{other_key}' for model x, limit: 10"
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' for model x, limit: 10"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
+        message,
+        message,
+    )
+
+
+def _echoing_url_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={"error": {"code": 429, "message": f"limit: 10, retry in 31s, called {request.url}"}},
+        )
+    )
+
+
+def _echoing_every_api_key_header_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={"error": {"code": 429, "message": " and ".join(request.headers.get_list("x-goog-api-key"))}},
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_hides_every_value_of_a_repeated_credential_header():
+    headers: Final = httpx.Headers(
+        [("x-goog-api-key", "first" + "-header-key"), ("x-goog-api-key", "second" + "-header-key")]
+    )
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_every_api_key_header_transport()))
+    async_handler: Final = AsyncHTTPHandler(
+        client=httpx.AsyncClient(transport=_echoing_every_api_key_header_transport())
+    )
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", headers=headers, stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", headers=headers, stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "[REDACTED_API_KEY] and [REDACTED_API_KEY]",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_is_left_whole_when_the_sent_key_is_too_short_to_be_a_secret():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "e"})
+    headers: Final = {"x-goog-api-key": "1"}
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), headers=headers, stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), headers=headers, stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text == STREAMED_ERROR_BODY
