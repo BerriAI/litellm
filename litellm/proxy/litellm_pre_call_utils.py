@@ -3724,9 +3724,8 @@ async def add_litellm_data_to_request(
             prompt_cache_key_from_user_id(provider_metadata.get("user_id")) if provider_metadata is not None else None
         )
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
-        request.state.litellm_messages_key_hash_stamp = MessagesKeyHashStamp(
-            stampable_hash, cache_key_hint
-        )  # rebind-ok: per-request proxy state
+        messages_stamp: Final = MessagesKeyHashStamp(stampable_hash, cache_key_hint)
+        request.state.litellm_messages_key_hash_stamp = messages_stamp  # rebind-ok: per-request proxy state
 
     end_time: Final = time.time()
     asyncio.create_task(
