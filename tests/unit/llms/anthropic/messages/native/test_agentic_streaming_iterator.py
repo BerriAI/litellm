@@ -425,6 +425,74 @@ def _follow_up_stream() -> List[bytes]:
     ]
 
 
+def _thinking_block_frames(index: int, thinking: str, compact: bool = False) -> list[bytes]:
+    frame = _compact_sse_event if compact else _sse_event
+    return [
+        frame(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            },
+        ),
+        frame(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+        ),
+        frame(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "signature_delta", "signature": f"signed {thinking}"},
+            },
+        ),
+        frame("content_block_stop", {"type": "content_block_stop", "index": index}),
+    ]
+
+
+def _reindexed(frame: bytes, index: int) -> bytes:
+    event, data = _sse_frames(frame.decode())[0]
+    return _compact_sse_event(event, {**json.loads(data), "index": index})
+
+
+def _thinking_then_text_then_tool_use_stream() -> list[bytes]:
+    message_start, *blocks = _text_then_tool_use_stream()
+    ending = blocks[-2:]
+    return [
+        message_start,
+        *_thinking_block_frames(0, "live thought"),
+        *(_reindexed(frame, _wire_events([frame])[0][1]["index"] + 1) for frame in blocks[:-2]),
+        *ending,
+    ]
+
+
+def _thinking_follow_up_stream() -> list[bytes]:
+    message_start, *text_block, message_delta, message_stop = _follow_up_stream()
+    return [
+        message_start,
+        *_thinking_block_frames(0, "follow-up thought", compact=True),
+        *_thinking_block_frames(1, "second follow-up thought", compact=True),
+        *(_reindexed(frame, 2) for frame in text_block),
+        message_delta,
+        message_stop,
+    ]
+
+
+def _client_message_content(events: list[tuple[str, dict]]) -> list[dict]:
+    """The assistant content an Anthropic SDK client assembles from the stream and replays on the next turn."""
+    blocks = {data["index"]: dict(data["content_block"]) for event, data in events if event == "content_block_start"}
+    for event, data in events:
+        if event != "content_block_delta":
+            continue
+        delta = {key: value for key, value in data["delta"].items() if key != "type"}
+        for key, value in delta.items():
+            blocks[data["index"]][key] = blocks[data["index"]].get(key, "") + value
+    assert sorted(blocks) == list(range(len(blocks)))
+    return [blocks[index] for index in sorted(blocks)]
+
+
 class GatedStream:
     """Yields `before`, then waits for `gate` before yielding `after`; `closed` records that it ended or was closed."""
 
@@ -1134,6 +1202,56 @@ class TestAgenticStreamingIteratorHoldBack:
         assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
         assert received[-2:] == follow_up[-2:]
         assert b"tool_use" not in b"".join(received)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("non_streaming_follow_up", [False, True])
+    async def test_a_follow_up_adds_no_second_response_thinking_to_a_message_that_already_streamed_thinking(
+        self, non_streaming_follow_up: bool
+    ):
+        follow_up: object = MockAsyncStream(_thinking_follow_up_stream())
+        if non_streaming_follow_up:
+            follow_up = {
+                "id": "msg_follow_up",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": _client_message_content(_wire_events(_thinking_follow_up_stream())),
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 7},
+            }
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(_thinking_then_text_then_tool_use_stream()), _hooks_returning(follow_up)
+        )
+
+        events = _wire_events(await _drain_without_pings(iterator))
+
+        assert _client_message_content(events) == [
+            {"type": "thinking", "thinking": "live thought", "signature": "signed live thought"},
+            {"type": "text", "text": "Let me look that up."},
+            {"type": "text", "text": "Section 1 says hi."},
+        ]
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1, 2]
+        assert [event for event, _ in events][-2:] == ["message_delta", "message_stop"]
+
+    @pytest.mark.asyncio
+    async def test_a_follow_up_keeps_its_thinking_when_the_client_has_not_received_any(self):
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(_text_then_tool_use_stream()), _hooks_returning(MockAsyncStream(_thinking_follow_up_stream()))
+        )
+
+        events = _wire_events(await _drain_without_pings(iterator))
+
+        assert _client_message_content(events) == [
+            {"type": "text", "text": "Let me look that up."},
+            {"type": "thinking", "thinking": "follow-up thought", "signature": "signed follow-up thought"},
+            {
+                "type": "thinking",
+                "thinking": "second follow-up thought",
+                "signature": "signed second follow-up thought",
+            },
+            {"type": "text", "text": "Section 1 says hi."},
+        ]
 
     @pytest.mark.asyncio
     async def test_a_follow_up_after_a_leading_tool_use_passes_through_unchanged_without_its_message_start(self):

@@ -9,9 +9,9 @@ follow-up response is chained as Phase 2 of the same iterator.
 
 In hold-back mode (``hold_back=True``) frames stream live until the first tool_use
 block or the frames that end the message, which are held behind keepalive pings while
-the hooks run. A follow-up then continues the same message, a server-fulfilled tool_use
-the hooks did not replace fails the turn with an error frame, and otherwise the held
-frames replay.
+the hooks run. A follow-up then continues the same message, without its thinking blocks
+when the client already holds thinking, a server-fulfilled tool_use the hooks did not
+replace fails the turn with an error frame, and otherwise the held frames replay.
 """
 
 import asyncio
@@ -57,6 +57,7 @@ _AGENTIC_HOOK_RESULT: Final = TypeAdapter(object)
 _CONTENT_BLOCKS: Final = TypeAdapter(list[object])
 _HOLD_START_EVENTS: Final = frozenset(("message_delta", "message_stop"))
 _CONTENT_BLOCK_EVENTS: Final = frozenset(("content_block_start", "content_block_delta", "content_block_stop"))
+_THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 
 
 class _KeepAlive(Enum):
@@ -111,14 +112,35 @@ def _block_shifted(frame: bytes, event: Mapping[str, object], block_offset: int)
     return anthropic_sse_frame({**event, "index": index + block_offset})
 
 
-async def _continuing_message(follow_up: AsyncIterator[bytes], block_offset: int) -> AsyncGenerator[bytes, None]:
+def _starts_thinking_block(event: Mapping[str, object]) -> bool:
+    block: Final = object_mapping(event.get("content_block"))
+    return (
+        event.get("type") == "content_block_start" and block is not None and block.get("type") in _THINKING_BLOCK_TYPES
+    )
+
+
+async def _continuing_message(
+    follow_up: AsyncIterator[bytes], block_offset: int, client_has_thinking: bool
+) -> AsyncGenerator[bytes, None]:
+    """Anthropic rejects a replayed assistant message holding thinking blocks from two responses, so a
+    follow-up's thinking is left out once the client holds thinking from the first one."""
+    dropped_count = 0
+    dropping_index: object = None
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
         async for frame in frames:
             event = _frame_event(frame)
             if event is None:
                 yield frame
-            elif event.get("type") != "message_start":
-                yield _block_shifted(frame, event, block_offset)
+                continue
+            if event.get("type") == "message_start":
+                continue
+            if client_has_thinking and _starts_thinking_block(event):
+                dropping_index = event.get("index")
+            if dropping_index is None or event.get("index") != dropping_index:
+                yield _block_shifted(frame, event, block_offset - dropped_count)
+            elif event.get("type") == "content_block_stop":
+                dropped_count += 1
+                dropping_index = None
 
 
 def _without_blocks_the_client_has(
@@ -382,7 +404,7 @@ class AgenticAnthropicStreamingIterator:
 
     def _ending_frames(self) -> AsyncIterator[bytes]:
         if self._follow_up_iterator is not None:
-            return _continuing_message(self._follow_up_iterator, self._live_block_count())
+            return _continuing_message(self._follow_up_iterator, self._live_block_count(), self._client_has_thinking())
         if self._buffer_holds_server_fulfilled_tool_use():
             verbose_logger.error(
                 "AgenticStreamingIterator: hooks did not replace a message containing a server-fulfilled "
@@ -396,6 +418,12 @@ class AgenticAnthropicStreamingIterator:
 
     def _live_block_count(self) -> int:
         return sum(1 for frame in self._collected_bytes[: self._live_frame_count] if _is_content_block_start(frame))
+
+    def _client_has_thinking(self) -> bool:
+        return any(
+            (event := _frame_event(frame)) is not None and _starts_thinking_block(event)
+            for frame in self._collected_bytes[: self._live_frame_count]
+        )
 
     def _buffer_holds_server_fulfilled_tool_use(self) -> bool:
         if not self._server_fulfilled_tool_names:
