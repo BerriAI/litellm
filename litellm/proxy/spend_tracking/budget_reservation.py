@@ -218,6 +218,221 @@ def get_reserved_counter_keys(budget_reservation: dict | None) -> set:
     }
 
 
+def _counter_from_reservation_entry(entry: Mapping[str, object]) -> _BudgetCounter | None:
+    counter_key: Final = entry.get("counter_key")
+    max_budget: Final = _to_float(entry.get("max_budget"))
+    if not isinstance(counter_key, str) or max_budget is None:
+        return None
+    window_start_raw: Final = entry.get("window_start")
+    window_start: Final = datetime.fromisoformat(window_start_raw) if isinstance(window_start_raw, str) else None
+    window_duration_raw: Final = entry.get("window_duration")
+    spend_log_entity_id_raw: Final = entry.get("spend_log_entity_id")
+    return _BudgetCounter(
+        counter_key=counter_key,
+        max_budget=max_budget,
+        fallback_spend=_to_float(entry.get("fallback_spend")) or 0.0,
+        entity_type=str(entry.get("entity_type") or "Budget"),
+        entity_id=str(entry.get("entity_id") or counter_key),
+        spend_log_entity_id=spend_log_entity_id_raw if isinstance(spend_log_entity_id_raw, str) else None,
+        window_duration=window_duration_raw if isinstance(window_duration_raw, str) else None,
+        window_start=window_start,
+    )
+
+
+async def _apply_additional_reservation_increments(
+    counters: Sequence[_BudgetCounter],
+    additional_cost: float,
+) -> None:
+    from litellm.proxy.proxy_server import increment_spend_counter_cache
+
+    applied: Final[list[str]] = []  # mutable-ok: tracks counters incremented for rollback on partial failure
+    try:
+        for counter in counters:
+            new_total = await increment_spend_counter_cache(
+                counter_key=counter.counter_key,
+                increment=additional_cost,
+            )
+            applied.append(counter.counter_key)
+            if new_total is not None and new_total > counter.max_budget:
+                prior_spend = max(new_total - additional_cost, 0.0)
+                raise litellm.BudgetExceededError(
+                    current_cost=prior_spend,
+                    max_budget=counter.max_budget,
+                    message=(
+                        f"Budget has been exceeded! {counter.entity_type}={counter.entity_id} "
+                        f"Current cost: {prior_spend}, Max budget: {counter.max_budget}"
+                    ),
+                    entity_type=counter.entity_type,
+                    entity_id=counter.entity_id,
+                )
+    except BaseException:
+        if applied:
+            rollback_tasks: Final = [
+                asyncio.ensure_future(
+                    increment_spend_counter_cache(
+                        counter_key=counter_key,
+                        increment=-additional_cost,
+                    )
+                )
+                for counter_key in applied
+            ]
+            rollback_results: Final = await asyncio.shield(asyncio.gather(*rollback_tasks, return_exceptions=True))
+            for counter_key, result in zip(applied, rollback_results):
+                if isinstance(result, Exception):
+                    verbose_proxy_logger.debug(
+                        "Failed to roll back additional reservation on counter %s: %s",
+                        counter_key,
+                        result,
+                    )
+        raise
+
+
+async def release_additional_budget(
+    budget_reservation: dict[str, object] | None,  # mutable-ok: releases a follow-on batch hold in place
+    additional_cost: float,
+) -> None:
+    """Release a previously reserved follow-on batch hold after the batch completes."""
+    if budget_reservation is None or budget_reservation.get("finalized") is True:
+        return
+    if additional_cost <= 0 or not math.isfinite(additional_cost):
+        return
+    raw_entries: Final = budget_reservation.get("entries")
+    if not isinstance(raw_entries, list):
+        return
+    entries: Final[list[dict[str, object]]] = [  # mutable-ok: updates entry reserved_cost in place
+        cast(dict[str, object], entry)  # cast-ok: runtime isinstance(entry, dict) narrows list elements
+        for entry in cast(list[object], raw_entries)  # cast-ok: runtime isinstance(raw_entries, list)
+        if isinstance(entry, dict)
+    ]
+    from litellm.proxy.proxy_server import increment_spend_counter_cache
+
+    reserved_cost: Final = float_of(budget_reservation.get("reserved_cost") or 0.0)
+    now: Final = datetime.now(timezone.utc)
+    decrement_entries: Final[list[tuple[dict[str, object], str]]] = []  # mutable-ok: collects live entries to decrement
+    for entry in entries:
+        counter_key = entry.get("counter_key")
+        if not isinstance(counter_key, str):
+            continue
+        reset_at = _coerce_datetime(entry.get("window_reset_at"))
+        if reset_at is not None and reset_at <= now:
+            # The budget period already reset while tools ran; drop the local hold without subtracting from the new period.
+            entry["reserved_cost"] = max(
+                _get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost) - additional_cost,
+                0.0,
+            )
+            continue
+        decrement_entries.append((entry, counter_key))
+    cancelled = False  # rebind-ok: defer cancellation until release_task updates local hold state
+    if decrement_entries:
+        release_task: Final = asyncio.ensure_future(
+            asyncio.gather(
+                *(
+                    increment_spend_counter_cache(
+                        counter_key=counter_key,
+                        increment=-additional_cost,
+                    )
+                    for _, counter_key in decrement_entries
+                ),
+                return_exceptions=True,
+            )
+        )
+        while not release_task.done():
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        results: Final = release_task.result()
+        for (entry, counter_key), result in zip(decrement_entries, results):
+            if isinstance(result, Exception):
+                verbose_proxy_logger.debug(
+                    "Failed to release additional reservation on counter %s: %s",
+                    counter_key,
+                    result,
+                )
+                continue
+            entry["reserved_cost"] = max(
+                _get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost) - additional_cost,
+                0.0,
+            )
+    remaining_reserved: Final = max(
+        (_get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost) for entry in entries),
+        default=0.0,
+    )
+    budget_reservation.update({"reserved_cost": remaining_reserved})
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def reserve_additional_budget(
+    budget_reservation: dict[str, object] | None,  # mutable-ok: extends the live reservation in place
+    additional_cost: float,
+) -> None:
+    """Extend one live reservation before executing known follow-on work."""
+    if budget_reservation is None or budget_reservation.get("finalized") is True:
+        return
+    if additional_cost <= 0 or not math.isfinite(additional_cost):
+        return
+
+    raw_entries: Final = budget_reservation.get("entries")
+    if not isinstance(raw_entries, list):
+        return
+    entries: Final[list[dict[str, object]]] = [  # mutable-ok: updates entry reserved_cost in place
+        cast(dict[str, object], entry)  # cast-ok: runtime isinstance(entry, dict) narrows list elements
+        for entry in cast(list[object], raw_entries)  # cast-ok: runtime isinstance(raw_entries, list)
+        if isinstance(entry, dict)
+    ]
+    raw_follow_on: Final = budget_reservation.get("_follow_on_counters")
+    counters: Final[tuple[_BudgetCounter, ...]] = (
+        tuple(c for c in raw_follow_on if isinstance(c, _BudgetCounter))
+        if isinstance(raw_follow_on, tuple)
+        else tuple(counter for entry in entries if (counter := _counter_from_reservation_entry(entry)) is not None)
+    )
+    if not counters:
+        return
+
+    from litellm.proxy.proxy_server import get_current_spend
+
+    reserved_cost: Final = float_of(budget_reservation.get("reserved_cost") or 0.0)
+    counter_keys: Final = frozenset(counter.counter_key for counter in counters)
+    with _counters_batch_scope(counter_keys):
+        for counter in counters:
+            current_spend = await get_current_spend(
+                counter_key=counter.counter_key,
+                fallback_spend=counter.fallback_spend,
+                max_budget=counter.max_budget,
+                window_entity_type=counter.entity_type if counter.window_start is not None else None,
+                window_entity_id=counter.spend_log_entity_id if counter.window_start is not None else None,
+                window_duration=counter.window_duration,
+                window_start=counter.window_start,
+            )
+            if current_spend + additional_cost > counter.max_budget:
+                raise litellm.BudgetExceededError(
+                    current_cost=current_spend,
+                    max_budget=counter.max_budget,
+                    message=(
+                        f"Budget has been exceeded! {counter.entity_type}={counter.entity_id} "
+                        f"Current cost: {current_spend}, Max budget: {counter.max_budget}"
+                    ),
+                    entity_type=counter.entity_type,
+                    entity_id=counter.entity_id,
+                )
+        await _apply_additional_reservation_increments(
+            counters=counters,
+            additional_cost=additional_cost,
+        )
+    for entry in entries:
+        if isinstance(entry.get("counter_key"), str):
+            entry["reserved_cost"] = (
+                _get_entry_reserved_cost(entry=entry, default_reserved_cost=reserved_cost) + additional_cost
+            )
+    budget_reservation.update({"reserved_cost": reserved_cost + additional_cost})
+    if reserved_cost <= 0.0:
+        start_reservation_lease_renewal(
+            budget_reservation=budget_reservation,
+            counter_keys=counter_keys,
+        )
+
+
 _lease_renewals: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio only weak-refs pending tasks
 
 
@@ -282,6 +497,7 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
+    allow_zero_cost_reservation: bool = False,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -334,13 +550,18 @@ async def reserve_budget_for_request(
     )
     # estimate_request_max_cost still returns None when the model is unknown
     # to the cost map (no token-priced cost fields, e.g. image/audio routes).
-    # In that case we fall back to read-time enforcement only.
-    if reservation_cost is None or reservation_cost <= 0:
+    # In that case we fall back to read-time enforcement only, unless the
+    # caller explicitly requested a zero-cost reservation shell for follow-on work.
+    if reservation_cost is None or reservation_cost < 0:
+        if not allow_zero_cost_reservation:
+            return None
+    elif reservation_cost == 0 and not allow_zero_cost_reservation:
         return None
+    effective_reservation_cost: Final = 0.0 if (reservation_cost is None or reservation_cost < 0) else reservation_cost
     return await _native_budget_plan(
         counters=counters,
         valid_token=valid_token,
-        reservation_cost=reservation_cost,
+        reservation_cost=effective_reservation_cost,
         input_token_counts=hold.input_token_counts,
         input_cost=apply_customer_cost_margin_to_estimate(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
@@ -521,7 +742,28 @@ async def _native_budget_plan(
     if not reservable:
         return None
     input_tokens: Final = max((tokens for tokens in input_token_counts.values() if tokens is not None), default=None)
-    return await reserve_native(
+    if reservation_cost == 0:
+        entries: Final[list[dict[str, object]]] = [  # mutable-ok: settlement updates applied_adjustment per entry
+            {
+                "counter_key": counter.counter_key,
+                "entity_type": counter.entity_type,
+                "entity_id": counter.entity_id,
+                "reserved_cost": 0.0,
+                "applied_adjustment": 0.0,
+                **({"window_reset_at": counter.reset_at.isoformat()} if counter.reset_at is not None else {}),
+            }
+            for counter in reservable
+        ]
+        return {
+            "reserved_cost": 0.0,
+            "entries": entries,
+            "finalized": False,
+            "callback_bound": False,
+            "input_cost": 0.0,
+            "input_tokens": input_tokens,
+            "_follow_on_counters": reservable,
+        }
+    reservation: Final = await reserve_native(
         {
             "counters": [
                 {
@@ -553,6 +795,9 @@ async def _native_budget_plan(
             proxy_logging_obj=proxy_logging_obj,
         ),
     )
+    if reservation is not None:
+        reservation["_follow_on_counters"] = reservable
+    return reservation
 
 
 async def reconcile_budget_reservation(

@@ -2547,3 +2547,129 @@ async def test_apply_toolset_permissions_keeps_the_keys_auth_profile_grant(
 
     effective: Final = await resolve_effective_server(tickets_server(), scoped)
     assert getattr(effective, "auth_profile_id", type(effective).__name__) == profile
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_reserves_priced_batch_before_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    call_tool = AsyncMock()
+    server = types.SimpleNamespace(
+        server_name="price_server",
+        alias="price_server",
+        tool_name_to_display_name=None,
+        mcp_info={"mcp_server_cost_info": {"default_cost_per_query": 0.1}},
+    )
+    fake_manager = types.SimpleNamespace(
+        catalog=types.SimpleNamespace(operation=nullcontext),
+        get_registry=MagicMock(return_value={}),
+        get_mcp_server_by_name=MagicMock(return_value=server),
+        get_mcp_server_from_tool_name=MagicMock(return_value=server),
+        call_tool=call_tool,
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+        fake_manager,
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.get_current_spend",
+        AsyncMock(return_value=0.95),
+    )
+
+    user_auth = UserAPIKeyAuth(
+        token="priced-batch-key",
+        spend=0.95,
+        max_budget=1.0,
+        budget_reservation={
+            "reserved_cost": 0.0,
+            "finalized": False,
+            "entries": [
+                {
+                    "counter_key": "spend:key:priced-batch-key",
+                    "entity_type": "key",
+                    "entity_id": "priced-batch-key",
+                    "max_budget": 1.0,
+                    "fallback_spend": 0.95,
+                    "reserved_cost": 0.0,
+                }
+            ],
+        },
+    )
+    tool_calls = [
+        {"id": f"call-{idx}", "function": {"name": "price_server-lookup_price", "arguments": "{}"}} for idx in range(4)
+    ]
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map={"price_server-lookup_price": "price_server"},
+            tool_calls=tool_calls,
+            user_api_key_auth=user_auth,
+        )
+
+    assert call_tool.await_count == 0
+    assert user_auth.budget_reservation is not None
+    assert user_auth.budget_reservation["reserved_cost"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_keeps_batch_hold_when_collector_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    call_tool = AsyncMock(return_value=types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text="ok")]))
+    server = types.SimpleNamespace(
+        server_name="price_server",
+        alias="price_server",
+        tool_name_to_display_name=None,
+        mcp_info={"mcp_server_cost_info": {"default_cost_per_query": 0.1}},
+    )
+    fake_manager = types.SimpleNamespace(
+        catalog=types.SimpleNamespace(operation=nullcontext),
+        get_registry=MagicMock(return_value={}),
+        get_mcp_server_by_name=MagicMock(return_value=server),
+        get_mcp_server_from_tool_name=MagicMock(return_value=server),
+        guardrails_for_tool_call=MagicMock(return_value=[]),
+        call_tool=call_tool,
+    )
+    fake_logging = types.SimpleNamespace(
+        pre_mcp_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+        post_mcp_call_hook=AsyncMock(side_effect=lambda **kw: kw["response"]),
+        post_call_failure_hook=AsyncMock(),
+    )
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", fake_manager)
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", fake_logging)
+    monkeypatch.setattr(proxy_server_mod, "get_current_spend", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(proxy_server_mod, "increment_spend_counter_cache", AsyncMock(return_value=0.2))
+    monkeypatch.setattr(proxy_server_mod, "spend_event_producer", object())
+    monkeypatch.setattr(proxy_server_mod, "spend_counter_store", types.SimpleNamespace(has_redis=True, redis_ttl=None))
+
+    user_auth = UserAPIKeyAuth(
+        token="collector-key",
+        spend=0.1,
+        max_budget=1.0,
+        budget_reservation={
+            "reserved_cost": 0.0,
+            "finalized": False,
+            "entries": [
+                {
+                    "counter_key": "spend:key:collector-key",
+                    "entity_type": "key",
+                    "entity_id": "collector-key",
+                    "max_budget": 1.0,
+                    "fallback_spend": 0.1,
+                    "reserved_cost": 0.0,
+                }
+            ],
+        },
+    )
+
+    results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={"price_server-lookup_price": "price_server"},
+        tool_calls=[{"id": "call-1", "function": {"name": "price_server-lookup_price", "arguments": "{}"}}],
+        user_api_key_auth=user_auth,
+    )
+
+    assert len(results) == 1
+    assert user_auth.budget_reservation is not None
+    assert user_auth.budget_reservation["reserved_cost"] == pytest.approx(0.1)

@@ -529,3 +529,128 @@ async def test_model_access_group_counter_accumulates_across_calls_without_a_res
     )
     assert counter_cache.get_local(counter_key) == pytest.approx(2.0)
     assert counter_cache.get_local(model_access_group_counter("")) is None
+
+
+@pytest.mark.asyncio
+async def test_zero_cost_reservation_shell_blocks_paid_follow_on_work(spend_counter_state):
+    import litellm
+    from litellm.proxy.spend_tracking.budget_reservation import (
+        reserve_additional_budget,
+        reserve_budget_for_request,
+    )
+
+    counter_cache, key_cache = spend_counter_state
+    proxy_logging_obj = ProxyLogging(user_api_key_cache=key_cache)
+    valid_token = UserAPIKeyAuth(
+        token="zero-cost-parent",
+        spend=0.95,
+        max_budget=1.0,
+    )
+
+    with patch(  # test-quality-ok: force zero-cost model estimate to exercise zero-cost reservation shell
+        "litellm.proxy.spend_tracking.budget_reservation.estimate_request_max_cost",
+        return_value=0.0,
+    ):
+        reservation = await reserve_budget_for_request(
+            request_body={"model": "free-model", "input": "hello"},
+            route="/v1/responses",
+            llm_router=None,
+            valid_token=valid_token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            allow_zero_cost_reservation=True,
+        )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == 0.0
+    assert counter_cache.get_local("spend:key:zero-cost-parent") is None
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await reserve_additional_budget(
+            budget_reservation=reservation,
+            additional_cost=0.1,
+        )
+    assert reservation["reserved_cost"] == 0.0
+
+    await reserve_additional_budget(
+        budget_reservation=reservation,
+        additional_cost=0.04,
+    )
+    assert reservation["reserved_cost"] == pytest.approx(0.04)
+    assert counter_cache.get_local("spend:key:zero-cost-parent") == pytest.approx(0.04)
+
+
+@pytest.mark.asyncio
+async def test_release_additional_budget_preserves_hold_on_failure_and_skips_reset_window(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from litellm.proxy.spend_tracking.budget_reservation import release_additional_budget
+
+    calls: list[tuple[str, float]] = []
+
+    async def _increment(counter_key: str, increment: float) -> float:
+        calls.append((counter_key, increment))
+        if counter_key == "spend:key:fail":
+            raise RuntimeError("redis down")
+        return 0.0
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counter_cache", _increment)
+
+    past_reset = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    reservation: dict[str, object] = {
+        "reserved_cost": 0.4,
+        "finalized": False,
+        "entries": [
+            {"counter_key": "spend:key:fail", "reserved_cost": 0.4},
+            {"counter_key": "spend:key:reset", "reserved_cost": 0.4, "window_reset_at": past_reset},
+            {"counter_key": "spend:key:ok", "reserved_cost": 0.4},
+        ],
+    }
+
+    await release_additional_budget(budget_reservation=reservation, additional_cost=0.4)
+
+    assert calls == [("spend:key:fail", -0.4), ("spend:key:ok", -0.4)]
+    entries = reservation["entries"]
+    assert isinstance(entries, list)
+    assert entries[0]["reserved_cost"] == pytest.approx(0.4)
+    assert entries[1]["reserved_cost"] == pytest.approx(0.0)
+    assert entries[2]["reserved_cost"] == pytest.approx(0.0)
+    assert reservation["reserved_cost"] == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_release_additional_budget_cancellation_updates_local_hold_before_reraising(monkeypatch):
+    import asyncio
+
+    from litellm.proxy.spend_tracking.budget_reservation import release_additional_budget
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def _slow_increment(counter_key: str, increment: float) -> float:
+        started.set()
+        await finish.wait()
+        return 0.0
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counter_cache", _slow_increment)
+
+    reservation: dict[str, object] = {
+        "reserved_cost": 0.4,
+        "finalized": False,
+        "entries": [{"counter_key": "spend:key:cancel", "reserved_cost": 0.4}],
+    }
+    task = asyncio.create_task(release_additional_budget(budget_reservation=reservation, additional_cost=0.4))
+    await started.wait()
+    task.cancel()
+    finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert reservation["reserved_cost"] == pytest.approx(0.0)
+    entries = reservation["entries"]
+    assert isinstance(entries, list)
+    assert entries[0]["reserved_cost"] == pytest.approx(0.0)

@@ -3300,6 +3300,27 @@ async def run_centralized_common_checks(
                     else partial(read_admission_committed_spend, spend_counter_store)
                 ),
             )
+        reserve_zero_cost_follow_on: Final = (
+            not sub_call
+            and skip_budget_checks
+            and await _request_may_auto_execute_proxy_mcp_tools(request_data=request_data)
+            and is_model_cost_zero(
+                model=await budget_served_model(
+                    get_model_from_request_context(
+                        request_data=request_data,
+                        route=route,
+                        request=request,
+                        llm_router=llm_router,
+                        team_id=user_api_key_auth_obj.team_id,
+                    ),
+                    request_data,
+                    request,
+                    llm_router,
+                    user_api_key_auth_obj,
+                ),
+                llm_router=llm_router,
+            )
+        )
         await _reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request=request,
@@ -3318,6 +3339,7 @@ async def run_centralized_common_checks(
             proxy_logging_obj=proxy_logging_obj,
             skip_budget_checks=skip_budget_checks or sub_call,
             general_settings=general_settings,
+            reserve_zero_cost_follow_on=reserve_zero_cost_follow_on,
         )
     finally:
         release_spend_counter_batch()
@@ -3388,12 +3410,15 @@ async def _reserve_budget_after_common_checks(
     proxy_logging_obj: ProxyLogging,
     skip_budget_checks: bool,
     general_settings: Mapping[str, object],
+    reserve_zero_cost_follow_on: bool = False,
     end_user_id: str | None = None,
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
 ) -> None:
     user_api_key_auth_obj.budget_reservation = None
-    if not skip_budget_checks and general_settings.get("disable_budget_reservation") is not True:
+    if (not skip_budget_checks or reserve_zero_cost_follow_on) and general_settings.get(
+        "disable_budget_reservation"
+    ) is not True:
         from litellm.proxy.spend_tracking.budget_reservation import (
             reserve_budget_for_request,
         )
@@ -3420,6 +3445,7 @@ async def _reserve_budget_after_common_checks(
             raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
+            allow_zero_cost_reservation=reserve_zero_cost_follow_on,
         )
         if deferred and request is not None:
             tags: Final = tuple(
@@ -3467,6 +3493,23 @@ async def reserve_chat_turn_budget(
     reservation: Final = await reserve(request_body={**payload, "model": model} if model is not None else payload)
     auth.budget_reservation = reservation  # rebind-ok: stamp the deferred hold on auth
     request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
+
+
+async def _request_may_auto_execute_proxy_mcp_tools(request_data: Mapping[str, object]) -> bool:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    tools: Final = request_data.get("tools")
+    if not isinstance(tools, Sequence) or isinstance(tools, (str, bytes)):
+        return False
+    mapping_tools: Final[tuple[Mapping[str, object], ...]] = tuple(
+        cast(Mapping[str, object], tool)  # cast-ok: runtime isinstance(tool, Mapping) narrows sequence element
+        for tool in cast(Sequence[object], tools)  # cast-ok: runtime isinstance(tools, Sequence)
+        if isinstance(tool, Mapping)
+    )
+    if not mapping_tools:
+        return False
+    litellm_tools, _ = await LiteLLM_Proxy_MCP_Handler.split_mcp_tools(mapping_tools)
+    return bool(litellm_tools) and LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(litellm_tools)
 
 
 async def _should_skip_budget_checks(

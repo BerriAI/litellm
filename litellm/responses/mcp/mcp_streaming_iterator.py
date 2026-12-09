@@ -994,9 +994,14 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             self._tool_results_for_response = self.collected_response
 
         except Exception as e:
+            from litellm.exceptions import BudgetExceededError
+
             is_guardrail_block: Final = LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e)
-            verbose_logger.error("Error in tool execution: %s", e, exc_info=not is_guardrail_block)
-            if is_guardrail_block:
+            is_budget_exceeded: Final = isinstance(e, BudgetExceededError)
+            verbose_logger.error(
+                "Error in tool execution: %s", e, exc_info=not (is_guardrail_block or is_budget_exceeded)
+            )
+            if is_guardrail_block or is_budget_exceeded:
                 self._stream_error = e
                 return
             self.tool_results = []

@@ -369,6 +369,35 @@ async def test_budget_reservation_runs_when_not_disabled():
 
 
 @pytest.mark.asyncio
+async def test_zero_cost_follow_on_can_create_reservation_shell():  # test-quality-ok: verifies skip_budget_checks bypass threads allow_zero_cost_reservation
+    user_api_key_auth_obj = UserAPIKeyAuth(token="test_token")
+    reservation = {"reserved_cost": 0.0, "entries": []}
+
+    with patch(
+        "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
+        new=AsyncMock(return_value=reservation),
+    ) as mock_reserve:
+        await _reserve_budget_after_common_checks(
+            user_api_key_auth_obj=user_api_key_auth_obj,
+            request_data={"model": "free-model"},
+            route="/v1/responses",
+            llm_router=None,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            skip_budget_checks=True,
+            general_settings={},
+            reserve_zero_cost_follow_on=True,
+        )
+
+    mock_reserve.assert_awaited_once()
+    assert mock_reserve.await_args.kwargs["allow_zero_cost_reservation"] is True
+    assert user_api_key_auth_obj.budget_reservation == reservation
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "general_settings,expected_flag",
     [
@@ -13051,3 +13080,23 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     assert rejected.value.code == "403"
     assert "Missing required customer header X-User-ID" in rejected.value.message
     assert tuple(database.litellm_customerorganizationtable.rows) == ()
+
+
+@pytest.mark.asyncio
+async def test_request_may_auto_execute_proxy_mcp_tools_ignores_remote_mcp_urls(monkeypatch):
+    from litellm.proxy.auth.user_api_key_auth import _request_may_auto_execute_proxy_mcp_tools
+    from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_mod
+
+    monkeypatch.setattr(
+        mcp_handler_mod,
+        "_gateway_served_names",
+        AsyncMock(return_value=frozenset()),
+    )
+
+    request_data: dict[str, object] = {
+        "tools": [
+            {"type": "mcp", "server_url": "litellm_proxy/mcp/price_server", "require_approval": "never"},
+            {"type": "mcp", "server_url": "https://remote.example.com/mcp/other", "require_approval": "always"},
+        ]
+    }
+    assert await _request_may_auto_execute_proxy_mcp_tools(request_data=request_data) is True
