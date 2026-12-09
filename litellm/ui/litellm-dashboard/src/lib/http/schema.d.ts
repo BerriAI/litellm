@@ -9041,6 +9041,8 @@ export interface paths {
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
+         *     - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+         *       Restricted non-admin callers inherit their list unless they request a narrower one.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -9260,6 +9262,8 @@ export interface paths {
          *         - key: Optional[str] - The key to regenerate.
          *         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
          *         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+         *         - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *           The regenerated key must stay within a restricted non-admin caller's list.
          *         - key_alias: Optional[str] - User-friendly key alias
          *         - user_id: Optional[str] - User ID associated with key
          *         - team_id: Optional[str] - Team ID associated with key
@@ -9361,6 +9365,8 @@ export interface paths {
          *     - soft_budget: Optional[float] - Specify soft budget for a given key. Will trigger a slack alert when this soft budget is reached.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
+         *     - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+         *       Restricted non-admin callers inherit their list unless they request a narrower one.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
          *     Examples:
@@ -9509,6 +9515,8 @@ export interface paths {
          *     - config: Optional[dict] - [DEPRECATED PARAM] Key-specific config.
          *     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
          *     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
+         *     - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *       Restricted non-admin callers may set a list within their own.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -9560,6 +9568,8 @@ export interface paths {
          *         - key: Optional[str] - The key to regenerate.
          *         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
          *         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+         *         - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *           The regenerated key must stay within a restricted non-admin caller's list.
          *         - key_alias: Optional[str] - User-friendly key alias
          *         - user_id: Optional[str] - User ID associated with key
          *         - team_id: Optional[str] - Team ID associated with key
@@ -37154,6 +37164,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -37324,6 +37339,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -39060,6 +39080,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /**
              * Allowed Routes
              * @default []
@@ -41020,6 +41042,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /**
              * Allowed Routes
              * @default []
@@ -44628,6 +44652,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -47671,6 +47700,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -55142,6 +55176,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -56318,6 +56357,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /** Allowed Model Region */
             allowed_model_region?: ("eu" | "us") | null;
             /**
