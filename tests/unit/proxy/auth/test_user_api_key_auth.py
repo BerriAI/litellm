@@ -1963,6 +1963,39 @@ async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_m
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "allowed"),
+    [
+        ("/engines/org/model/chat/completions", True),
+        ("/openai/deployments/org/model/chat/completions", True),
+        ("/openai/deployments/org/model/images/generations", True),
+        ("/openai/deployments/org/model/images/edits", True),
+        ("/engines/org/model/unknown", False),
+    ],
+)
+async def test_jwt_admin_openai_routes_allowlist_matches_multi_segment_model_paths(
+    monkeypatch: pytest.MonkeyPatch, route: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["openai_routes"]),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    if allowed:
+        result: Final = await proxy_jwt.authorize(core.proxy_settings(), token, route, "POST", provisioning=True)
+        assert result["is_proxy_admin"] is True
+    else:
+        with pytest.raises(Exception, match="Admin not allowed to access this route"):
+            await proxy_jwt.authorize(core.proxy_settings(), token, route, "POST", provisioning=True)
+
+
 def test_user_api_key_auth_end_user_str():
     from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 

@@ -15,7 +15,7 @@ from fastapi import Request
 from starlette.datastructures import URL, Headers, QueryParams
 
 import litellm
-from litellm.proxy._types import LiteLLMRoutes
+from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.proxy_server import app
@@ -79,7 +79,7 @@ def test_routes_on_litellm_proxy():
                 base_path in _all_routes
             ), f"Wildcard pattern {route} requires base path {base_path} to exist"
         else:
-            assert route in _all_routes
+            assert route.replace(":path", "") in _all_routes
 
 
 @pytest.mark.parametrize(
@@ -125,7 +125,7 @@ def test_is_llm_api_route(route: str, expected: bool):
         "/v1/threads/thread_id/invalid",
         "/threads/thread_id/invalid",
         "/v1/batches/123/invalid",
-        "/engines/model/invalid/completions",
+        "/engines/model/invalid/unknown",
     ],
 )
 def test_is_llm_api_route_similar_but_false(route: str):
@@ -135,6 +135,21 @@ def test_is_llm_api_route_similar_but_false(route: str):
 def test_anthropic_api_routes():
     # allow non proxy admins to call anthropic api routes
     assert RouteChecks.is_llm_api_route(route="/v1/messages") is True
+
+
+@pytest.mark.parametrize("route_group", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/engines/org/model/chat/completions",
+        "/openai/deployments/org/model/chat/completions",
+        "/openai/deployments/org/model/images/generations",
+        "/openai/deployments/org/model/images/edits",
+    ],
+)
+def test_multi_segment_engine_and_deployment_routes_match_route_group_allowlists(route_group: str, route: str) -> None:
+    token: Final = UserAPIKeyAuth(api_key="test-fake-key", allowed_routes=[route_group])
+    assert RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=token) is True
 
 
 def create_request(path: str, base_url: str = "http://testserver") -> Request:

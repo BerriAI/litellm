@@ -258,29 +258,31 @@ class LiteLLMRoutes(enum.Enum):
     ]
     openai_routes = [
         # chat completions
-        "/engines/{model}/chat/completions",
-        "/openai/deployments/{model}/chat/completions",
+        "/engines/{model:path}/chat/completions",
+        "/openai/deployments/{model:path}/chat/completions",
         "/chat/completions",
         "/v1/chat/completions",
         "/cursor/chat/completions",
         "/cursor/models",
         "/cursor/v1/models",
         # completions
-        "/engines/{model}/completions",
-        "/openai/deployments/{model}/completions",
+        "/engines/{model:path}/completions",
+        "/openai/deployments/{model:path}/completions",
         "/completions",
         "/v1/completions",
         # embeddings
-        "/engines/{model}/embeddings",
-        "/openai/deployments/{model}/embeddings",
+        "/engines/{model:path}/embeddings",
+        "/openai/deployments/{model:path}/embeddings",
         "/embeddings",
         "/v1/embeddings",
         # image generation
         "/images/generations",
         "/v1/images/generations",
+        "/openai/deployments/{model:path}/images/generations",
         # image edit
         "/images/edits",
         "/v1/images/edits",
+        "/openai/deployments/{model:path}/images/edits",
         # video generation
         "/videos",
         "/v1/videos",
