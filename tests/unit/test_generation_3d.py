@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.batch_utils import ChargeOnceJob, charged_3d_gen
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.volcengine import generation_3d
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.generation_3d_endpoints import dispatch_3d, get_generation_content
 from litellm.proxy.route_llm_request import request_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
@@ -783,8 +783,8 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
             raise HTTPException(status_code=400, detail="response rejected")
 
     monkeypatch.setattr(litellm, "callbacks", [_RejectsResponses()])
-    with pytest.raises(Exception) as rejected:
+    with pytest.raises(ProxyException) as rejected:
         await download()
-    assert getattr(rejected.value, "code", None) in {400, "400"}
+    assert rejected.value.code == "400"
     monkeypatch.setattr(litellm, "callbacks", [])
     assert (await download()).body == b"model bytes"
