@@ -745,6 +745,15 @@ describe("Sidebar (leftnav)", () => {
     expect(screen.getByRole("link", { name: "Virtual Keys" })).not.toHaveAttribute("data-active");
   });
 
+  it("exposes the full enterprise version on its release notes link", () => {
+    health.version = "1.108.23+enterprise.12";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+
+    const releaseNotes = screen.getByRole("link", { name: "v1.108.23+enterprise.12" });
+    expect(releaseNotes).toHaveAttribute("title", "v1.108.23+enterprise.12");
+    expect(releaseNotes).toHaveAttribute("href", "https://docs.litellm.ai/release_notes");
+  });
+
   it("closes the mobile drawer after following any link in it, including the page already open", async () => {
     vi.stubGlobal("innerWidth", 390);
     navState.pathname = "/ui/api-keys";
