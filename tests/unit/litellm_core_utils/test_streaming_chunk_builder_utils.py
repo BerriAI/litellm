@@ -1,12 +1,14 @@
 import base64
 import json
 from collections.abc import Callable, Mapping, Sequence
+from itertools import chain
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 import respx
+from openai.types.responses import ResponseOutputMessage
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
@@ -3140,3 +3142,67 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+def _annotated_message(item_id: str, text: str, phase: str) -> ResponseOutputMessage:
+    annotation: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 4,
+        "url": "https://example.com",
+        "title": "Forecast",
+    }
+    return ResponseOutputMessage.model_validate(
+        {
+            "id": item_id,
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": [annotation]}],
+        }
+    )
+
+
+def _message_stream_events(index: int, item: ResponseOutputMessage) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "response.output_item.added", "output_index": index, "item": item.model_dump()},
+        {"type": "response.output_text.delta", "output_index": index, "delta": item.content[0].text},
+        {"type": "response.output_item.done", "output_index": index, "item": item.model_dump()},
+    )
+
+
+@pytest.mark.parametrize("replays_openai_history", [False, True])
+def test_stream_chunk_builder_keeps_every_streamed_note_like_the_non_stream_reply(
+    replays_openai_history: bool,
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    items: Final = (
+        _annotated_message("note_a", "Checking the forecast.", "commentary"),
+        _annotated_message("answer", "It is sunny.", "final_answer"),
+        _annotated_message("note_b", "Forecast checked.", "commentary"),
+    )
+    events: Final = (
+        *chain.from_iterable(_message_stream_events(index, item) for index, item in enumerate(items)),
+        {"type": "response.completed", "response": {"output": [item.model_dump() for item in items]}},
+    )
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=iter(()), sync_stream=True, replays_openai_history=replays_openai_history
+    )
+
+    rebuilt: Final = stream_chunk_builder([iterator.chunk_parser(event) for event in events])
+    non_stream: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+        items, replay_openai_history=replays_openai_history, completed=True
+    )[0].message
+
+    note_fields: Final = ("commentary", "commentary_annotations")
+    rebuilt_fields: Final = rebuilt.choices[0].message.provider_specific_fields or {}
+    non_stream_fields: Final = non_stream.provider_specific_fields or {}
+    assert rebuilt_fields.get("commentary") == "Checking the forecast.\n\nForecast checked."
+    assert {key: rebuilt_fields.get(key) for key in note_fields} == {
+        key: non_stream_fields.get(key) for key in note_fields
+    }

@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -908,6 +909,9 @@ class GoogleGenAIAdapter:
         """Transform OpenAI message to Google GenAI parts format"""
         parts: Final = list[_GenAIPart]()
 
+        if commentary := message_commentary(message):
+            parts.append({"text": commentary})
+
         # Add text content if present
         if hasattr(message, "content") and message.content:
             parts.append({"text": message.content})
@@ -947,6 +951,9 @@ class GoogleGenAIAdapter:
             wrapper.accumulated_tool_calls = {}
 
         parts: Final = list[_GenAIPart]()
+
+        if commentary := message_commentary(delta):
+            parts.append({"text": commentary})
 
         if hasattr(delta, "content") and delta.content:
             parts.append({"text": delta.content})

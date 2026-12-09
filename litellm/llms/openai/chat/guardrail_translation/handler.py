@@ -1037,7 +1037,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
                 if (commentary := message_commentary(choice_payload(choice))) is not None:
                     commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
-                    combined_texts[commentary_key] = combined_texts.get(commentary_key, "") + commentary
+                    combined_texts[commentary_key] = "\n\n".join(
+                        filter(None, (combined_texts.get(commentary_key), commentary))
+                    )
 
                 if (refusal := choice_refusal(choice)) is not None:
                     refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)

@@ -23,12 +23,18 @@ use crate::py::{Dict, entries, get, get_or_none, has, text, truthy};
 const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
 const SERVED_OUTPUT_KEYS: [&str; 2] = ["served_output_texts", "served_output_commentary"];
-const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
+const REDACTED_TEXT_FIELDS: [&str; 4] = [
+    "commentary",
+    "reasoning_content",
+    "reasoning",
+    "reasoning_text",
+];
+const DROPPED_PROVIDER_FIELDS: [&str; 22] = [
     "thinking_blocks",
     "reasoningContentBlocks",
     "reasoningContent",
     "annotations",
+    "commentary_annotations",
     "citations",
     "citation",
     "citationsContent",
@@ -171,11 +177,11 @@ fn redacted_web_search_calls(calls: &Value) -> Value {
     }
 }
 
-/// `_redacted_provider_specific_fields(fields)`: reasoning text redacted the way the message's own
-/// is, and the provider blocks that echo prompt or completion content dropped.
+/// `_redacted_provider_specific_fields(fields)`: progress notes and reasoning text redacted the way
+/// the message's own text is, and the provider blocks that echo prompt or completion content dropped.
 fn redacted_provider_specific_fields(fields: &Value) -> Value {
     edit_dict(fields, |source, copy| {
-        for key in REDACTED_REASONING_FIELDS {
+        for key in REDACTED_TEXT_FIELDS {
             if is_set(source, key) {
                 copy.set(key, redaction_marker());
             }
@@ -708,6 +714,23 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed("[1]"))).unwrap(),
             r#"{"text":"redacted-by-litellm"}"#
+        );
+    }
+
+    // Expected values are perform_redaction({}, response) on CPython
+    #[rstest]
+    #[case::message(
+        r#"{"id":"x","choices":[{"message":{"content":"hi","provider_specific_fields":{"commentary":"Let me check.","commentary_annotations":[{"type":"url_citation","url":"u"}],"phase":"final_answer"}}}]}"#,
+        r#"{"id":"x","choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"commentary":"redacted-by-litellm","commentary_annotations":null,"phase":"final_answer"}}}]}"#
+    )]
+    #[case::stream_delta(
+        r#"{"id":"x","choices":[{"delta":{"content":"hi","provider_specific_fields":{"commentary":"Let me check."}}}]}"#,
+        r#"{"id":"x","choices":[{"delta":{"content":"redacted-by-litellm","provider_specific_fields":{"commentary":"redacted-by-litellm"}}}]}"#
+    )]
+    fn progress_notes_lose_their_text(#[case] response: &str, #[case] expected: &str) {
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
         );
     }
 

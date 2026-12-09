@@ -423,6 +423,16 @@ def _last_choice_texts(request_data: Mapping[str, object]) -> tuple[str, ...]:
     return _streamed_last_choice_texts(stream_item_items(request_data, "responses"))
 
 
+def _last_unclaimed_positions(texts: Sequence[str], wanted: Sequence[str]) -> tuple[int, ...]:
+    def claim(claimed: frozenset[int], text: str) -> frozenset[int]:
+        position: Final = next(
+            (index for index in reversed(range(len(texts))) if texts[index] == text and index not in claimed), None
+        )
+        return claimed if position is None else claimed | {position}
+
+    return tuple(sorted(functools.reduce(claim, wanted, frozenset[int]())))
+
+
 def _text_content_part(item: object) -> str | Mapping[str, object] | None:
     if isinstance(item, str):
         return item
@@ -1027,10 +1037,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
     def _select_last_choice_texts(
         self, texts: Sequence[str], request_data: Mapping[str, object]
     ) -> ApplyGuardrailMessageSelection:
-        last_position_of: Final = {text: position for position, text in enumerate(texts)}
-        last_choice_positions: Final = tuple(
-            sorted(last_position_of[text] for text in _last_choice_texts(request_data) if text in last_position_of)
-        )
+        last_choice_positions: Final = _last_unclaimed_positions(texts, _last_choice_texts(request_data))
         positions: Final = last_choice_positions or tuple(range(len(texts)))[-1:]
         return ApplyGuardrailMessageSelection(
             filtered_messages=[

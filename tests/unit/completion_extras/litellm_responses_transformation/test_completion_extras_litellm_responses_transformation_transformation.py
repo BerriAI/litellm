@@ -8520,6 +8520,95 @@ def test_commentary_annotations_follow_only_kept_content(raw: bool, has_answer: 
     )
 
 
+class _UpstreamStreamFailure(Exception):
+    pass
+
+
+_HELD_NOTE: Final = "Let me check the weather."
+_STREAMED_ANSWER: Final = "It is sunny."
+
+
+def _note_stream_events(answer_first: bool) -> tuple[dict[str, object], ...]:
+    note: Final = _final_answer_message("note", _HELD_NOTE).model_copy(update={"phase": "commentary"})
+    items: Final = ((_final_answer_message("answer", _STREAMED_ANSWER),) if answer_first else ()) + (note,)
+    return tuple(chain.from_iterable(_commentary_message_events(index, item) for index, item in enumerate(items)))
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("sync_stream", [True, False])
+async def test_held_note_reaches_the_client_when_the_stream_fails_or_stops_early(
+    sync_stream: bool, fails: bool, answer_first: bool
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    failure: Final = _UpstreamStreamFailure("provider stream failed")
+    lines: Final = tuple(f"data: {json.dumps(event)}" for event in _note_stream_events(answer_first))
+
+    def upstream():
+        yield from lines
+        if fails:
+            raise failure
+
+    async def async_upstream():
+        for line in lines:
+            yield line
+        if fails:
+            raise failure
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=upstream() if sync_stream else async_upstream(),
+        sync_stream=sync_stream,
+        replays_openai_history=True,
+    )
+    chunks: Final = []
+    raised: BaseException | None = None
+    try:
+        if sync_stream:
+            for chunk in iterator:
+                chunks.append(chunk)
+        else:
+            async for chunk in iterator:
+                chunks.append(chunk)
+    except _UpstreamStreamFailure as error:
+        raised = error
+
+    assert raised is (failure if fails else None)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == (
+        _STREAMED_ANSWER if answer_first else _HELD_NOTE
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+    assert (rebuilt.choices[0].message.provider_specific_fields or {}).get("commentary") == (
+        _HELD_NOTE if answer_first else None
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_event",
+    [
+        {"type": "response.failed", "response": {"status": "failed", "output": []}},
+        {"type": "error", "code": "server_error", "message": "boom", "param": None},
+    ],
+    ids=["response.failed", "error"],
+)
+def test_held_note_goes_out_with_a_failure_event(failure_event: dict[str, object]) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=iter(()), sync_stream=True)
+
+    contents: Final = tuple(
+        iterator.chunk_parser(event).choices[0].delta.content or ""
+        for event in (*_note_stream_events(answer_first=False), failure_event)
+    )
+
+    assert contents[-1] == _HELD_NOTE
+    assert "".join(contents) == _HELD_NOTE
+
+
 _REFUSAL_TEXT: Final = "I can't help with that."
 _REFUSAL_MESSAGE: Final = MappingProxyType({"type": "message", "role": "assistant", "content": []})
 

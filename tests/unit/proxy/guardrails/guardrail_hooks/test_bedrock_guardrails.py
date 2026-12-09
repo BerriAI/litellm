@@ -9180,7 +9180,11 @@ async def test_buffered_stream_scan_masks_the_progress_note_the_client_reads() -
         )
     ]
 
-    notes: Final = [note for chunk in yielded for choice in chunk.choices if (note := message_commentary(choice.delta))]
+    notes: Final = [
+        note
+        for choice in chain.from_iterable(chunk.choices for chunk in yielded)
+        if (note := message_commentary(choice.delta))
+    ]
     assert notes == ["Mail me at {EMAIL}."]
     assert _NOTE_EMAIL not in "".join(chunk.model_dump_json() for chunk in yielded)
 
@@ -9219,6 +9223,30 @@ async def test_latest_message_only_output_scan_covers_only_the_last_choice_and_i
         (f"choice 0 answer for {_NOTE_EMAIL}", f"choice 0 note for {_NOTE_EMAIL}"),
         ("choice 1 answer for {EMAIL}", "choice 1 note for {EMAIL}"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_latest_message_only_output_scan_masks_a_note_identical_to_its_answer() -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(
+        bedrock, GuardrailEventHooks.post_call, experimental_use_latest_role_message_only=True
+    )
+    text: Final = f"write to {_NOTE_EMAIL}"
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text, "provider_specific_fields": {"commentary": text}},
+            }
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert (response.choices[0].message.content, message_commentary(response.choices[0].message)) == (
+        "write to {EMAIL}",
+        "write to {EMAIL}",
+    )
 
 
 @pytest.mark.asyncio

@@ -2579,6 +2579,30 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._notes_released_as_content: bool = False
         self._answer_streamed: bool = False
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._stream_end: Exception | None = None
+
+    def __next__(self) -> Union["GenericStreamingChunk", "ModelResponseStream"]:
+        if self._stream_end is not None:
+            raise self._stream_end
+        try:
+            return super().__next__()
+        except Exception as stream_end:  # noqa: BLE001  # any upstream failure re-raises after held notes go out
+            return self._held_notes_before(stream_end)
+
+    async def __anext__(self) -> Union["GenericStreamingChunk", "ModelResponseStream"]:
+        if self._stream_end is not None:
+            raise self._stream_end
+        try:
+            return await super().__anext__()
+        except Exception as stream_end:  # noqa: BLE001  # any upstream failure re-raises after held notes go out
+            return self._held_notes_before(stream_end)
+
+    def _held_notes_before(self, stream_end: Exception) -> "ModelResponseStream":
+        if not self._held_notes():
+            raise stream_end
+        self._stream_end = stream_end
+        released: Final = self._with_held_notes(self._empty_content_chunk(), terminal_event=None)
+        return self._with_served_service_tier(self._with_stream_scoped_id(released))
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2996,10 +3020,21 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         then is it known whether they are ``commentary`` or content, and go out in front of what follows."""
         choice: Final = translated.choices[0]
         terminal: Final = _responses_event_type(chunk) in ("response.completed", "response.incomplete")
+        failed: Final = _responses_event_type(chunk) in ("response.failed", "error")
         starts_tool_call: Final = bool(choice.delta.tool_calls) and not self._answer_streamed
-        if not (terminal or choice.delta.content or starts_tool_call):
+        if not (terminal or failed or choice.delta.content or starts_tool_call):
             return translated
-        text: Final = "\n\n".join(text for _, text in self._commentary_texts[self._released_note_count :] if text)
+        return self._with_held_notes(translated, terminal_event=chunk if terminal else None)
+
+    def _held_notes(self) -> str:
+        return "\n\n".join(text for _, text in self._commentary_texts[self._released_note_count :] if text)
+
+    def _with_held_notes(
+        self, translated: "ModelResponseStream", terminal_event: _StreamEvent | None
+    ) -> "ModelResponseStream":
+        choice: Final = translated.choices[0]
+        terminal: Final = terminal_event is not None
+        text: Final = self._held_notes()
         self._released_note_count = len(self._commentary_texts)
         notes_in_content: Final = self._notes_released_as_content
         if text and not self._answer_streamed:
@@ -3022,8 +3057,12 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         dropped: Final[frozenset[str]] = (
             COMMENTARY_FIELDS if notes_in_content else frozenset({"commentary"}) if released_before else frozenset()
         )
-        annotations: Final = _completed_commentary_annotations(chunk) if terminal and not notes_in_content else ()
-        carried: Final = choice.delta.provider_specific_fields or {}
+        annotations: Final = (
+            _completed_commentary_annotations(terminal_event)
+            if terminal_event is not None and not notes_in_content
+            else ()
+        )
+        carried: Final[Mapping[str, object]] = choice.delta.provider_specific_fields or {}
         fields: Final = {
             **{key: value for key, value in carried.items() if key not in dropped},
             **({"commentary": text} if text else {}),

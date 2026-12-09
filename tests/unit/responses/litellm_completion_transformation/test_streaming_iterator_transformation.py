@@ -2710,3 +2710,93 @@ async def test_streamed_refusal_deltas_become_one_refusal_part_of_the_message(sy
     assert [event.refusal for event in refusal_done] == [expected_content[0]["refusal"]]
     assert [item.model_dump()["content"] for item in message_done] == [expected_content]
     assert [item.model_dump()["content"] for item in finished.response.output] == [expected_content]
+
+
+def _with_provider_fields(chunk: ModelResponseStream, fields: dict[str, object]) -> ModelResponseStream:
+    choice: Final = chunk.choices[0]
+    delta: Final = Delta(**{**choice.delta.model_dump(), "provider_specific_fields": fields})
+    return chunk.model_copy(
+        update={"choices": [StreamingChoices(index=0, delta=delta, finish_reason=choice.finish_reason)]}
+    )
+
+
+@pytest.mark.parametrize(
+    "leading_chunks, leading_items",
+    [((), []), ((_reasoning_chunk("let me think"),), [("reasoning", None)])],
+    ids=["answer_first", "reasoning_first"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_progress_note_streams_as_its_own_commentary_message_ahead_of_the_answer(
+    leading_chunks: tuple[ModelResponseStream, ...], leading_items: list[tuple[str, str | None]], sync_mode: bool
+) -> None:
+    citation: Final = {
+        "type": "url_citation",
+        "start_index": 13,
+        "end_index": 24,
+        "url": "https://weather.example/paris",
+        "title": "Paris weather",
+    }
+    iterator: Final = _build_iterator(
+        [
+            *leading_chunks,
+            _with_provider_fields(_chunk("It is "), {"commentary": "Let me check the weather."}),
+            _with_provider_fields(_chunk("sunny.", finish_reason="stop"), {"commentary_annotations": [citation]}),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    added: Final = [
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    ]
+    done_messages: Final = [
+        event.item
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    ]
+    streamed_text: Final = {
+        item.id: _event_text(
+            [event for event in events if getattr(event, "item_id", None) == item.id],
+            ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+        )
+        for item in done_messages
+    }
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    annotations_added: Final = [
+        (event.item_id, event.output_index, event.annotation)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED
+    ]
+    parts_done: Final = [
+        event.model_dump(mode="json")["part"]["annotations"]
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.CONTENT_PART_DONE
+    ]
+    assert [(event.item.type, getattr(event.item, "phase", None)) for event in added] == [
+        *leading_items,
+        ("message", "commentary"),
+        ("message", None),
+    ]
+    assert [event.output_index for event in added] == list(range(len(added)))
+    assert annotations_added == [(added[-2].item.id, added[-2].output_index, citation)]
+    assert parts_done == [[citation], []]
+    assert [
+        (getattr(item, "phase", None), [(part["text"], part["annotations"]) for part in item.content])
+        for item in done_messages
+    ] == [
+        ("commentary", [("Let me check the weather.", [citation])]),
+        (None, [("It is sunny.", [])]),
+    ]
+    assert [
+        [part["annotations"] for part in item.model_dump()["content"]]
+        for item in completed.response.output
+        if item.type == "message"
+    ] == [[[citation]], [[]]]
+    assert list(streamed_text.values()) == ["Let me check the weather.", "It is sunny."]
+    assert [(item.id, item.phase) for item in completed.response.output if item.type == "message"] == [
+        (item.id, getattr(item, "phase", None)) for item in done_messages
+    ]
+    assert [item.id for item in completed.response.output] == [event.item.id for event in added]

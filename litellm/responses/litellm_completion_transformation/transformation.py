@@ -104,6 +104,7 @@ from litellm.llms.anthropic.common_utils import (
     validated_object_mapping,
 )
 from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, stream_item_field
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import bedrock_declared_cache_point_support
 from litellm.llms.openrouter.chat.transformation import openrouter_model_supports_cache_control
@@ -127,6 +128,7 @@ from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
 from litellm.types.llms.openai import (
     AllMessageValues,
+    ChatCompletionAnnotationURLCitation,
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
     ChatCompletionAudioObject,
@@ -341,6 +343,7 @@ TOOL_CALLS_CACHE: Final = InMemoryCache()
 _ANY_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[object, object])
 _STR_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+_URL_CITATION_ADAPTER: Final = TypeAdapter(ChatCompletionAnnotationURLCitation)
 
 
 _CONTENT_TYPE_ADAPTER: Final[TypeAdapter[ValidChatCompletionMessageContentTypesLiteral]] = TypeAdapter(
@@ -4463,6 +4466,7 @@ class LiteLLMCompletionResponsesConfig:
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
+            message_output_items.extend(LiteLLMCompletionResponsesConfig._commentary_output_items(choice))
             # Check if message has images (image generation)
             if hasattr(choice.message, "images") and choice.message.images:
                 # Extract image generation output
@@ -4481,6 +4485,55 @@ class LiteLLMCompletionResponsesConfig:
                     )
                 )
         return message_output_items
+
+    @staticmethod
+    def _commentary_output_items(choice: Choices) -> tuple[GenericResponseOutputItem, ...]:
+        commentary: Final = message_commentary(choice.message)
+        if commentary is None:
+            return ()
+        return (
+            GenericResponseOutputItem(
+                type="message",
+                id=f"msg_{uuid.uuid4()}",
+                status="completed",
+                role=choice.message.role,
+                phase="commentary",
+                content=[
+                    OutputText(
+                        type="output_text",
+                        text=commentary,
+                        annotations=list(
+                            LiteLLMCompletionResponsesConfig.commentary_output_annotations(
+                                choice.message.provider_specific_fields
+                            )
+                        ),
+                    )
+                ],
+            ),
+        )
+
+    @staticmethod
+    def commentary_output_annotations(
+        provider_specific_fields: object,
+    ) -> tuple[GenericResponseOutputItemContentAnnotation, ...]:
+        annotations: Final = map(
+            as_str_mapping, as_object_list(stream_item_field(provider_specific_fields, "commentary_annotations")) or ()
+        )
+        citations: Final = (
+            _URL_CITATION_ADAPTER.validate_python(annotation)
+            for annotation in annotations
+            if annotation is not None and annotation.get("type") == "url_citation"
+        )
+        return tuple(
+            GenericResponseOutputItemContentAnnotation(
+                type="url_citation",
+                start_index=citation.get("start_index"),
+                end_index=citation.get("end_index"),
+                url=citation.get("url"),
+                title=citation.get("title"),
+            )
+            for citation in citations
+        )
 
     @staticmethod
     def _message_output_content(message: Message) -> tuple[OutputText | ResponseOutputRefusal, ...]:

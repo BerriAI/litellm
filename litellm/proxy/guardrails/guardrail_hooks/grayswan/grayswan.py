@@ -624,7 +624,7 @@ class GraySwanGuardrail(CustomGuardrail):
                 )
 
             # For post-call (response), replace texts and let unified system apply them
-            inputs["texts"] = [violation_message]
+            inputs["texts"] = [violation_message] * max(len(inputs.get("texts") or ()), 1)
             return inputs
 
         return inputs

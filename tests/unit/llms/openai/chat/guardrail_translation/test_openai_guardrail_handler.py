@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionWebSearch
 
+from litellm import stream_chunk_builder
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
@@ -2148,6 +2149,37 @@ async def test_returned_commentary_masked_without_changing_final_answer(streamin
         assert guarded.choices[0].message.content == answer
         returned_fields = guarded.choices[0].message.provider_specific_fields
     assert returned_fields == {"commentary": "Checking [MASKED]", "phase": "final_answer"}
+
+
+@pytest.mark.asyncio
+async def test_streamed_notes_reach_the_guardrail_joined_like_a_non_stream_reply() -> None:
+    chunks: Final = [
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(content="It is ", provider_specific_fields={"commentary": "Checking world"})
+                )
+            ]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="sunny."))]),
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(provider_specific_fields={"commentary": "Done"}), finish_reason="stop"
+                )
+            ]
+        ),
+    ]
+    guardrail: Final = MockGuardrail()
+
+    await OpenAIChatCompletionsHandler().process_output_streaming_response(
+        chunks, guardrail, deliver_ended_stream_rewrites=True
+    )
+
+    assert guardrail.last_inputs is not None
+    assert "Checking world\n\nDone" in guardrail.last_inputs["texts"]
+    rebuilt: Final = stream_chunk_builder(chunks)
+    assert rebuilt.choices[0].message.provider_specific_fields["commentary"] == "CHECKING WORLD\n\nDONE"
 
 
 class ToolSynthesizingGuardrail(CustomGuardrail):

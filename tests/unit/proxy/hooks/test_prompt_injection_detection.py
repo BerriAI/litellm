@@ -117,7 +117,7 @@ async def test_prompt_injection_in_a_replayed_progress_note_is_rejected():
 
     with pytest.raises(HTTPException) as exc_info:
         await OPTIONAL_PromptInjectionDetection().async_pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=UserAPIKeyAuth(),
             cache=DualCache(),
             data=data,
             call_type="acompletion",

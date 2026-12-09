@@ -1823,3 +1823,50 @@ async def test_generate_content_sends_response_schema_and_tool_parameters_to_the
     }
     assert response["candidates"][0]["content"]["parts"] == [{"text": '{"park_name": "EPCOT"}'}]
     assert "text" not in response
+
+
+def test_progress_note_is_its_own_text_part_ahead_of_the_answer():
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    response = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    content="It is sunny in Paris.",
+                    provider_specific_fields={"commentary": "Let me check the weather."},
+                ),
+            )
+        ]
+    )
+
+    generate_content_response = GoogleGenAIAdapter().translate_completion_to_generate_content(response)
+
+    assert generate_content_response["candidates"][0]["content"]["parts"] == [
+        {"text": "Let me check the weather."},
+        {"text": "It is sunny in Paris."},
+    ]
+
+
+def test_streamed_progress_note_is_its_own_text_part_ahead_of_the_answer():
+    from litellm.google_genai.adapters.transformation import GoogleGenAIStreamWrapper
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    chunk = ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(content="It is ", provider_specific_fields={"commentary": "Let me check the weather."}),
+            )
+        ]
+    )
+
+    streaming_chunk = GoogleGenAIAdapter().translate_streaming_completion_to_generate_content(
+        chunk, GoogleGenAIStreamWrapper(completion_stream=None)
+    )
+
+    assert streaming_chunk["candidates"][0]["content"]["parts"] == [
+        {"text": "Let me check the weather."},
+        {"text": "It is "},
+    ]

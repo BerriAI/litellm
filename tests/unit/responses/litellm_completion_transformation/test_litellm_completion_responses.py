@@ -5158,6 +5158,8 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._ambiguous_tool_call_indexes = set()
         iterator._next_output_index = 0
         iterator._message_output_index = None
+        iterator._commentary_output_index = None
+        iterator._accumulated_provider_specific_fields = {}
         iterator._reasoning_output_index = None
         iterator._final_tool_events_queued = False
         iterator._custom_tool_names = set()
@@ -9805,3 +9807,42 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+def test_progress_note_is_its_own_commentary_message_ahead_of_the_answer() -> None:
+    citation: Final = {
+        "type": "url_citation",
+        "start_index": 13,
+        "end_index": 24,
+        "url": "https://weather.example/paris",
+        "title": "Paris weather",
+    }
+    chat_completion_response: Final = ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(
+                    content="It is sunny in Paris.",
+                    provider_specific_fields={
+                        "commentary": "Let me check the weather.",
+                        "commentary_annotations": [citation],
+                    },
+                ),
+            )
+        ]
+    )
+
+    responses_api_response: Final = (
+        LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+            request_input="weather?", responses_api_request={}, chat_completion_response=chat_completion_response
+        )
+    )
+
+    assert [
+        (item.type, item.phase, [(part.text, [note.model_dump() for note in part.annotations or ()]) for part in item.content])
+        for item in responses_api_response.output
+    ] == [
+        ("message", "commentary", [("Let me check the weather.", [citation])]),
+        ("message", None, [("It is sunny in Paris.", [])]),
+    ]

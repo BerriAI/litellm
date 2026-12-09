@@ -214,8 +214,8 @@ def test_messages_bridge_preserves_separated_progress_notes(commentary_gateway: 
             texts: Final = tuple(event for event in events if event["type"] == "content_block_delta")
             assert len(starts) == 2, events
             assert tuple(_JSON_OBJECT.validate_python(event["delta"])["text"] for event in texts) == (
-                "Confirmed.",
                 "Checking the source.",
+                "Confirmed.",
             )
             assert texts[0]["index"] != texts[1]["index"]
             assert sum(event["type"] == "message_stop" for event in events) == 1
