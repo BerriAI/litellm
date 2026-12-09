@@ -238,6 +238,34 @@ model LiteLLM_CustomerBudgetIncreaseRequest {
   @@index([customer_member_id])
 }
 
+model LiteLLM_KeyBudgetIncreaseRequest {
+  request_id String @id @default(uuid())
+  token String
+  key_alias String?
+  team_id String?
+  team_alias String?
+  user_id String?
+  current_spend Float
+  current_max_budget Float
+  requested_max_budget Float
+  approved_max_budget Float?
+  threshold_pct Int @default(90)
+  status String @default("pending_review")
+  approver_slack_target String?
+  slack_channel String?
+  slack_message_ts String?
+  chart_png_base64 String?
+  requested_by String
+  requested_at DateTime @default(now())
+  reviewed_by String?
+  reviewed_by_source String?
+  reviewed_at DateTime?
+  review_notes String?
+  @@index([status])
+  @@index([token])
+  @@index([team_id])
+}
+
 // Models on proxy
 model LiteLLM_CredentialsTable {
   credential_id String @id @default(uuid())

@@ -552,6 +552,9 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # lega
     user_api_key_auth_websocket,
 )
 from litellm.proxy.batches_endpoints.endpoints import router as batches_router
+from litellm.proxy.budget_approval.endpoints import (
+    router as budget_approval_router,
+)
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
@@ -23811,6 +23814,7 @@ app.include_router(wrapped_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
 app.include_router(team_callback_router)
 app.include_router(budget_management_router)
+app.include_router(budget_approval_router)
 app.include_router(model_management_router)
 app.include_router(model_access_group_management_router)
 app.include_router(auto_router_management_router)

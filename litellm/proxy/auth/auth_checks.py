@@ -7137,11 +7137,13 @@ async def virtual_key_max_budget_check(
             max_budget=valid_token.max_budget,
         )
 
+        token_with_spend: Final = valid_token.model_copy(update={"spend": spend})
         percentage_alert: Final = await virtual_key_max_budget_alert_check(
-            valid_token=valid_token.model_copy(update={"spend": spend}),
+            valid_token=token_with_spend,
             proxy_logging_obj=proxy_logging_obj,
             user_obj=user_obj,
         )
+        _schedule_key_budget_approval_check(valid_token=token_with_spend)
         if percentage_alert is None:
             call_info: Final = CallInfo(
                 token=valid_token.token,
@@ -7386,6 +7388,27 @@ async def virtual_key_max_budget_alert_check(
 
 
 _virtual_key_max_budget_alert_check: Final = virtual_key_max_budget_alert_check
+
+
+def _schedule_key_budget_approval_check(*, valid_token: UserAPIKeyAuth) -> asyncio.Task[object] | None:
+    if valid_token.max_budget is None or valid_token.max_budget <= 0 or valid_token.spend is None:
+        return None
+    from litellm.proxy.budget_approval.service import KeyBudgetApprovalService
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        return None
+    service: Final = KeyBudgetApprovalService(
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
+    config: Final = service.resolve_config(
+        key_metadata=valid_token.metadata if isinstance(valid_token.metadata, Mapping) else None,
+        team_metadata=valid_token.team_metadata if isinstance(valid_token.team_metadata, Mapping) else None,
+    )
+    if not config.enabled or valid_token.spend < valid_token.max_budget * (config.threshold_pct / 100.0):
+        return None
+    return asyncio.create_task(service.maybe_trigger_for_key(valid_token))
 
 
 TEAM_MEMBER_MAX_BUDGET_ALERT_EMAILS_KEY: Final = "team_member_max_budget_alert_emails"
