@@ -15,6 +15,7 @@ from typing import Final
 
 from litellm._logging import print_startup_message, verbose_proxy_logger
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
+from litellm.integrations.prometheus_helpers.metrics_export_mode import settings_export_mode
 
 _LIVE_GAUGE_PID: Final = re.compile(r"gauge_live[a-z]*_(\d+)\.db$")
 
@@ -32,6 +33,12 @@ def prometheus_callback_configured(litellm_settings: Mapping[str, object] | None
         else isinstance(setting, Sequence) and "prometheus" in setting
         for setting in configured
     )
+
+
+def prometheus_scrape_configured(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml asks for metrics a Prometheus scrape reads: the prometheus callback, unless
+    ``prometheus_metrics_export_mode: otlp`` has each worker push them over OTLP instead."""
+    return prometheus_callback_configured(litellm_settings) and settings_export_mode(litellm_settings) != "otlp"
 
 
 def configured_directory(environ: Mapping[str, str]) -> str | None:

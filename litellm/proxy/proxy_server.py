@@ -6911,9 +6911,9 @@ class ProxyConfig:
             # setting before processing callbacks so YAML key order cannot construct
             # the collectors with the default caller-identity mode, and so an invalid
             # value fails the boot instead of being swallowed by callback init.
-            from litellm.types.integrations.prometheus import validate_caller_identity_settings
+            from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
 
-            validate_caller_identity_settings(litellm_settings)
+            store_prometheus_startup_settings(litellm_settings)
             if STARTUP_OUTPUT_SETTINGS.validate_python(litellm_settings).get("suppress_startup_output") is True:
                 litellm.suppress_startup_output = True
 

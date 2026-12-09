@@ -1,0 +1,224 @@
+"""PrometheusLogger with ``prometheus_metrics_export_mode`` set to push over OTLP."""
+
+import json
+from typing import Final
+
+import pytest
+from fastapi import FastAPI
+from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+from prometheus_client import REGISTRY, generate_latest
+
+import litellm
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers.metrics_export_mode import store_export_mode_setting
+from litellm.proxy import proxy_server
+from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
+from litellm.proxy.proxy_cli import ProxyInitializationHelpers
+from litellm.proxy.rust_forward.supervisor.prometheus import shared_multiproc_dir
+
+SETTINGS: Final = (
+    "prometheus_metrics_export_mode",
+    "prometheus_metrics_max_series_per_metric",
+    "prometheus_metrics_ttl_seconds",
+    "prometheus_exclude_labels",
+    "prometheus_metrics_config",
+)
+
+
+class RecordingExporter:
+    def __init__(self) -> None:
+        self.pushes: Final[list[dict]] = []
+
+    def export(self, metrics_data: MetricsData) -> MetricExportResult:
+        self.pushes.append(json.loads(metrics_data.to_json()))
+        return MetricExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        pass
+
+
+def _unregister_everything() -> None:
+    for collector in list(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+
+
+@pytest.fixture(autouse=True)
+def isolated_registry_and_settings(monkeypatch):
+    collectors_before: Final = tuple(REGISTRY._collector_to_names)
+    _unregister_everything()
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    for setting in SETTINGS:
+        monkeypatch.setattr(litellm, setting, getattr(litellm, setting))
+    yield
+    _unregister_everything()
+    for collector in collectors_before:
+        REGISTRY.register(collector)
+
+
+@pytest.fixture
+def pushing_logger(monkeypatch):
+    loggers: Final[list[PrometheusLogger]] = []
+
+    def build(mode: str) -> tuple[PrometheusLogger, RecordingExporter]:
+        monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", mode)
+        exporter: Final = RecordingExporter()
+        loggers.append(PrometheusLogger(otlp_metric_exporter=exporter))
+        return loggers[-1], exporter
+
+    yield build
+    for logger in loggers:
+        if logger.otlp_metrics_pusher is not None:
+            logger.otlp_metrics_pusher.stop()
+
+
+def _points(push: dict, name: str) -> list[tuple[dict, float]]:
+    metrics: Final = {m["name"]: m["data"] for m in push["resource_metrics"][0]["scope_metrics"][0]["metrics"]}
+    return [(point["attributes"], point["value"]) for point in metrics.get(name, {"data_points": []})["data_points"]]
+
+
+def _label_values(logger: PrometheusLogger, metric_name: str, **overrides: str) -> dict[str, str]:
+    return {name: overrides.get(name, f"{name}-value") for name in logger.get_labels_for_metric(metric_name)}
+
+
+def test_default_mode_creates_no_pusher_and_serves_the_scrape():
+    logger: Final = PrometheusLogger()
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
+
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
+
+    assert logger.otlp_metrics_pusher is None
+    assert REGISTRY.get_sample_value("litellm_proxy_total_requests_metric_total", labels) == 1.0
+
+
+def test_otlp_mode_pushes_the_operational_metrics_with_every_label_and_leaves_the_scrape_empty(pushing_logger):
+    logger, exporter = pushing_logger("otlp")
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric", user="alice", hashed_api_key="key-a")
+    budget_labels: Final = _label_values(logger, "litellm_remaining_api_key_budget_metric")
+
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc(3)
+    logger.litellm_remaining_api_key_budget_metric.labels(**budget_labels).set(41.5)
+    logger.otlp_metrics_pusher.push()
+    logger.otlp_metrics_pusher.push()
+
+    assert {"user", "hashed_api_key", "team", "api_key_alias"} <= labels.keys(), "identity labels are in scope"
+    assert _points(exporter.pushes[0], "litellm_proxy_total_requests_metric") == [(labels, 3.0)]
+    assert _points(exporter.pushes[1], "litellm_proxy_total_requests_metric") == [], "counters are deltas"
+    assert _points(exporter.pushes[1], "litellm_remaining_api_key_budget_metric") == [(budget_labels, 41.5)]
+    assert b"litellm_proxy_total_requests_metric" not in generate_latest(REGISTRY)
+    assert b"litellm_remaining_api_key_budget_metric" not in generate_latest(REGISTRY)
+
+
+def test_both_mode_pushes_and_serves_the_same_count(pushing_logger):
+    logger, exporter = pushing_logger("both")
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
+
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc(2)
+    logger.otlp_metrics_pusher.push()
+
+    assert _points(exporter.pushes[0], "litellm_proxy_total_requests_metric") == [(labels, 2.0)]
+    assert REGISTRY.get_sample_value("litellm_proxy_total_requests_metric_total", labels) == 2.0
+
+
+def test_otlp_mode_series_cap_counts_one_push_window_and_overflow_keeps_totals_exact(monkeypatch, pushing_logger):
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
+    logger, exporter = pushing_logger("otlp")
+    name: Final = "litellm_proxy_total_requests_metric"
+
+    def request(user: str) -> None:
+        logger.litellm_proxy_total_requests_metric.labels(**_label_values(logger, name, user=user)).inc()
+
+    for user in ("a", "b", "c", "d"):
+        request(user)
+    logger.otlp_metrics_pusher.push()
+    request("e")
+    logger.otlp_metrics_pusher.push()
+
+    first: Final = _points(exporter.pushes[0], name)
+    assert sorted(attributes["user"] for attributes, _ in first) == ["a", "b", "other"]
+    assert sum(value for _, value in first) == 4.0
+    assert [attributes["user"] for attributes, _ in _points(exporter.pushes[1], name)] == ["e"], (
+        "series pushed and emptied in an earlier window must not use up the cap"
+    )
+
+
+def test_otlp_mode_series_cap_bounds_gauges_which_are_held_between_pushes(monkeypatch, pushing_logger):
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
+    logger, exporter = pushing_logger("otlp")
+    name: Final = "litellm_remaining_api_key_budget_metric"
+
+    for key in ("a", "b", "c"):
+        logger.litellm_remaining_api_key_budget_metric.labels(**_label_values(logger, name, hashed_api_key=key)).set(1)
+        logger.otlp_metrics_pusher.push()
+
+    assert sorted(attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name)) == ["a", "b"]
+
+
+def test_otlp_mode_honors_excluded_labels(monkeypatch, pushing_logger):
+    monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["user"])
+    logger, exporter = pushing_logger("otlp")
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
+
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
+    logger.otlp_metrics_pusher.push()
+
+    ((attributes, value),) = _points(exporter.pushes[0], "litellm_proxy_total_requests_metric")
+    assert "user" not in attributes and "hashed_api_key" in attributes
+    assert (attributes, value) == (labels, 1.0)
+
+
+def test_unknown_export_mode_fails_logger_startup_naming_the_setting(monkeypatch):
+    monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", "push")
+    with pytest.raises(ValueError, match="prometheus_metrics_export_mode"):
+        PrometheusLogger()
+
+
+@pytest.mark.parametrize(("mode", "is_mounted"), [("prometheus", True), ("both", True), ("otlp", False)])
+def test_metrics_endpoint_is_mounted_unless_metrics_are_only_pushed(monkeypatch, mode, is_mounted):
+    app: Final = FastAPI()
+    monkeypatch.setattr(proxy_server, "app", app)
+    monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", mode)
+
+    PrometheusLogger._mount_metrics_endpoint()
+
+    assert any(getattr(route, "path", None) == "/metrics" for route in app.routes) is is_mounted
+
+
+@pytest.mark.parametrize(
+    ("litellm_settings", "is_scraped"),
+    [
+        ({"callbacks": ["prometheus"]}, True),
+        ({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "both"}, True),
+        ({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "otlp"}, False),
+        ({"callbacks": ["langfuse"], "prometheus_metrics_export_mode": "both"}, False),
+    ],
+)
+def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
+    monkeypatch, tmp_path, litellm_settings, is_scraped
+):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    config: Final = tmp_path / "config.yaml"
+    config.write_text(json.dumps({"litellm_settings": litellm_settings}))
+    supervisor_environ: Final[dict[str, str]] = {}
+
+    assert prometheus_scrape_configured(litellm_settings) is is_scraped
+    cli_directory: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+        num_workers=2, litellm_settings=litellm_settings
+    )
+    supervisor_directory: Final = shared_multiproc_dir(str(config), supervisor_environ)
+
+    assert (cli_directory is not None) is is_scraped
+    assert (supervisor_directory is not None) is is_scraped
+    assert ("PROMETHEUS_MULTIPROC_DIR" in supervisor_environ) is is_scraped
+
+
+def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monkeypatch):
+    monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", "prometheus")
+
+    store_export_mode_setting({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "otlp"})
+    assert litellm.prometheus_metrics_export_mode == "otlp"
+
+    store_export_mode_setting({"callbacks": ["prometheus"]})
+    assert litellm.prometheus_metrics_export_mode == "otlp"
+
+    with pytest.raises(ValueError, match="prometheus_metrics_export_mode"):
+        store_export_mode_setting({"prometheus_metrics_export_mode": "push"})

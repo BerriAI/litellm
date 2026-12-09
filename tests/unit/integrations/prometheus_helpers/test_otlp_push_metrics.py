@@ -1,0 +1,257 @@
+import json
+from typing import Final
+
+import pytest
+from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+from prometheus_client import REGISTRY, generate_latest
+
+from litellm.integrations.prometheus_helpers.metrics_export_mode import metrics_export_mode, settings_export_mode
+from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
+    DEFAULT_PUSH_INTERVAL_SECONDS,
+    OtlpMetricsPusher,
+    PushedCounter,
+    PushedGauge,
+    PushedHistogram,
+    PushedSeriesStore,
+    push_interval_seconds,
+)
+
+
+class RecordingExporter:
+    def __init__(self, result: MetricExportResult = MetricExportResult.SUCCESS, error: Exception | None = None):
+        self.pushes: Final[list[dict]] = []
+        self.result: Final = result
+        self.error: Final = error
+        self.shutdowns = 0
+
+    def export(self, metrics_data: MetricsData) -> MetricExportResult:
+        if self.error is not None:
+            raise self.error
+        self.pushes.append(json.loads(metrics_data.to_json()))
+        return self.result
+
+    def shutdown(self) -> None:
+        self.shutdowns += 1
+
+
+def _metrics(push: dict) -> dict[str, dict]:
+    (resource,) = push["resource_metrics"]
+    (scope,) = resource["scope_metrics"]
+    return {metric["name"]: metric["data"] for metric in scope["metrics"]}
+
+
+def _pusher(store: PushedSeriesStore, exporter: RecordingExporter) -> OtlpMetricsPusher:
+    return OtlpMetricsPusher(store=store, exporter=exporter, interval_seconds=3600, instance_id="host:7")
+
+
+@pytest.fixture(autouse=True)
+def _unregister_test_metrics():
+    before: Final = set(REGISTRY._collector_to_names)
+    yield
+    for collector in set(REGISTRY._collector_to_names) - before:
+        REGISTRY.unregister(collector)
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, "prometheus"), ("otlp", "otlp"), ("both", "both")])
+def test_export_mode_defaults_to_the_prometheus_scrape(configured, expected):
+    assert metrics_export_mode(configured) == expected
+    assert settings_export_mode({"prometheus_metrics_export_mode": configured}) == expected
+
+
+@pytest.mark.parametrize("configured", ["OTLP", "push", True, 1])
+def test_unknown_export_mode_is_refused_with_the_allowed_values(configured):
+    with pytest.raises(ValueError, match="prometheus, otlp, both"):
+        metrics_export_mode(configured)
+
+
+def test_counter_is_pushed_as_a_delta_and_the_next_push_holds_only_new_increments():
+    store: Final = PushedSeriesStore()
+    exporter: Final = RecordingExporter()
+    pusher: Final = _pusher(store, exporter)
+    requests: Final = PushedCounter(
+        "t_requests", "requests", labelnames=["user", "hashed_api_key"], push_store=store, keeps_prometheus=False
+    )
+
+    requests.labels("alice", "key-a").inc()
+    requests.labels("alice", "key-a").inc(2)
+    requests.labels(user="bob", hashed_api_key="key-b").inc(5)
+    assert pusher.push() is True
+    requests.labels("alice", "key-a").inc(4)
+    assert pusher.push() is True
+    assert pusher.push() is True, "an empty window is not an export failure"
+
+    first, second = (_metrics(push)["t_requests"] for push in exporter.pushes)
+    assert len(exporter.pushes) == 2, "a window with no series sends nothing"
+    assert first["aggregation_temporality"] == second["aggregation_temporality"] == 1, "1 is DELTA"
+    assert first["is_monotonic"] is True
+    assert sorted(((point["attributes"], point["value"]) for point in first["data_points"]), key=str) == [
+        ({"user": "alice", "hashed_api_key": "key-a"}, 3.0),
+        ({"user": "bob", "hashed_api_key": "key-b"}, 5.0),
+    ]
+    assert [(point["attributes"], point["value"]) for point in second["data_points"]] == [
+        ({"user": "alice", "hashed_api_key": "key-a"}, 4.0)
+    ]
+    assert second["data_points"][0]["start_time_unix_nano"] == first["data_points"][0]["time_unix_nano"]
+
+
+def test_pushed_only_counter_keeps_no_series_after_a_push_and_is_absent_from_the_scrape():
+    store: Final = PushedSeriesStore()
+    requests: Final = PushedCounter("t_drained", "d", labelnames=["user"], push_store=store, keeps_prometheus=False)
+    latency: Final = PushedHistogram("t_drained_s", "d", labelnames=["user"], push_store=store, keeps_prometheus=False)
+    for user in range(500):
+        requests.labels(f"user-{user}").inc()
+        latency.labels(f"user-{user}").observe(0.1)
+
+    assert store.drain().series_count == 1000
+    assert len(requests._metrics) == 0 and len(latency._metrics) == 0, "label children must not outlive the push"
+    assert store.drain().series_count == 0
+    assert b"t_drained" not in generate_latest(REGISTRY)
+
+
+def test_histogram_is_pushed_as_delta_buckets_matching_prometheus_boundaries():
+    store: Final = PushedSeriesStore()
+    exporter: Final = RecordingExporter()
+    latency: Final = PushedHistogram(
+        "t_latency", "latency", labelnames=["model"], buckets=(0.1, 1.0, float("inf")), push_store=store,
+        keeps_prometheus=False,
+    )  # fmt: skip
+
+    for seconds in (0.05, 0.1, 0.5, 7.0):
+        latency.labels("gpt").observe(seconds)
+    _pusher(store, exporter).push()
+
+    data: Final = _metrics(exporter.pushes[0])["t_latency"]
+    (point,) = data["data_points"]
+    assert data["aggregation_temporality"] == 1
+    assert point["explicit_bounds"] == [0.1, 1.0]
+    assert point["bucket_counts"] == [2, 1, 1], "0.1 lands in the le=0.1 bucket, as in Prometheus"
+    assert (point["count"], point["sum"], point["min"], point["max"]) == (4, pytest.approx(7.65), 0.05, 7.0)
+    assert point["attributes"] == {"model": "gpt"}
+
+
+def test_gauge_is_pushed_as_its_current_value_on_every_push_until_removed():
+    store: Final = PushedSeriesStore()
+    exporter: Final = RecordingExporter()
+    pusher: Final = _pusher(store, exporter)
+    budget: Final = PushedGauge("t_budget", "budget", labelnames=["team"], push_store=store, keeps_prometheus=False)
+    in_flight: Final = PushedGauge("t_in_flight", "in flight", push_store=store, keeps_prometheus=False)
+
+    budget.labels("red").set(100)
+    budget.labels("red").set(40)
+    budget.labels("blue").set(9)
+    in_flight.inc(3)
+    in_flight.dec()
+    pusher.push()
+    pusher.push()
+    budget.remove("blue")
+    pusher.push()
+
+    def values(push: dict, name: str) -> dict[str, float]:
+        return {json.dumps(point["attributes"]): point["value"] for point in _metrics(push)[name]["data_points"]}
+
+    assert "aggregation_temporality" not in _metrics(exporter.pushes[0])["t_budget"], "gauges are not sums"
+    for push in exporter.pushes[:2]:
+        assert values(push, "t_budget") == {'{"team": "red"}': 40.0, '{"team": "blue"}': 9.0}
+        assert values(push, "t_in_flight") == {"{}": 2.0}
+    assert values(exporter.pushes[2], "t_budget") == {'{"team": "red"}': 40.0}
+
+
+def test_gauge_idle_past_the_ttl_stops_being_pushed_and_frees_its_series():
+    now: Final = [1_000.0]
+    store: Final = PushedSeriesStore(gauge_ttl_seconds=60, clock=lambda: now[0])
+    budget: Final = PushedGauge("t_ttl", "budget", labelnames=["key"], push_store=store, keeps_prometheus=False)
+
+    budget.labels("idle").set(1)
+    budget.labels("active").set(2)
+    now[0] += 59
+    budget.labels("active").set(3)
+    assert store.drain().gauges == {"t_ttl": {("idle",): 1.0, ("active",): 3.0}}
+    now[0] += 2
+    assert store.drain().gauges == {"t_ttl": {("active",): 3.0}}
+    assert set(budget._metrics) == {("active",)}, "the expired label child is released too"
+    now[0] += 61
+    assert store.drain().gauges == {}
+
+
+def test_both_mode_writes_the_same_values_to_the_scrape_and_the_push():
+    store: Final = PushedSeriesStore()
+    requests: Final = PushedCounter("t_both", "b", labelnames=["user"], push_store=store, keeps_prometheus=True)
+    latency: Final = PushedHistogram(
+        "t_both_seconds", "b", labelnames=["user"], buckets=(1.0,), push_store=store, keeps_prometheus=True
+    )
+    budget: Final = PushedGauge("t_both_budget", "b", labelnames=["user"], push_store=store, keeps_prometheus=True)
+
+    requests.labels("alice").inc(3)
+    latency.labels("alice").observe(0.5)
+    budget.labels("alice").set(12)
+    first: Final = store.drain()
+    requests.labels("alice").inc(2)
+    second: Final = store.drain()
+
+    assert first.counters == {"t_both": {("alice",): 3.0}}
+    assert second.counters == {"t_both": {("alice",): 2.0}}
+    assert first.histograms["t_both_seconds"][("alice",)].bucket_counts == (1, 0)
+    assert REGISTRY.get_sample_value("t_both_total", {"user": "alice"}) == 5.0, "the scrape stays cumulative"
+    assert REGISTRY.get_sample_value("t_both_seconds_bucket", {"user": "alice", "le": "1.0"}) == 1.0
+    assert REGISTRY.get_sample_value("t_both_budget", {"user": "alice"}) == 12.0
+    assert second.gauges == {"t_both_budget": {("alice",): 12.0}}
+
+
+def test_each_push_names_the_worker_and_service_on_the_resource(monkeypatch):
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "gateway")
+    store: Final = PushedSeriesStore()
+    exporter: Final = RecordingExporter()
+    PushedCounter("t_identity", "i", push_store=store, keeps_prometheus=False).inc()
+
+    _pusher(store, exporter).push()
+
+    attributes: Final = exporter.pushes[0]["resource_metrics"][0]["resource"]["attributes"]
+    assert attributes["service.instance.id"] == "host:7"
+    assert attributes["service.name"] == "gateway"
+
+
+@pytest.mark.parametrize(
+    "exporter",
+    [RecordingExporter(result=MetricExportResult.FAILURE), RecordingExporter(error=ConnectionError("refused"))],
+)
+def test_failed_push_is_reported_and_its_window_is_dropped_instead_of_kept_in_memory(exporter):
+    store: Final = PushedSeriesStore()
+    counter: Final = PushedCounter("t_failed", "f", labelnames=["user"], push_store=store, keeps_prometheus=False)
+    counter.labels("alice").inc()
+
+    assert _pusher(store, exporter).push() is False
+    assert store.drain().series_count == 0
+
+
+def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down():
+    store: Final = PushedSeriesStore()
+    exporter: Final = RecordingExporter()
+    pusher: Final = _pusher(store, exporter)
+    PushedCounter("t_stop", "s", push_store=store, keeps_prometheus=False).inc(2)
+
+    pusher.stop()
+    pusher.stop()
+
+    assert [_metrics(push)["t_stop"]["data_points"][0]["value"] for push in exporter.pushes] == [2.0]
+    assert exporter.shutdowns == 1
+
+
+def test_negative_counter_increment_is_refused_like_prometheus():
+    store: Final = PushedSeriesStore()
+    counter: Final = PushedCounter("t_negative", "n", push_store=store, keeps_prometheus=False)
+    with pytest.raises(ValueError, match="non-negative"):
+        counter.inc(-1)
+    assert store.drain().series_count == 0
+
+
+@pytest.mark.parametrize(
+    ("environ", "seconds"),
+    [
+        ({}, DEFAULT_PUSH_INTERVAL_SECONDS),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "5000"}, 5.0),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "0"}, DEFAULT_PUSH_INTERVAL_SECONDS),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "soon"}, DEFAULT_PUSH_INTERVAL_SECONDS),
+    ],
+)
+def test_push_interval_reads_the_standard_variable_in_milliseconds(environ, seconds):
+    assert push_interval_seconds(environ) == seconds

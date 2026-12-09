@@ -46,6 +46,15 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.metrics_export_mode import metrics_export_mode
+from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
+    MetricsExporter,
+    OtlpMetricsPusher,
+    PushedSeriesStore,
+    build_otlp_metric_exporter,
+    push_interval_seconds,
+    pushed_metric_classes,
+)
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
@@ -725,6 +734,7 @@ class PrometheusLogger(CustomLogger):
 
     def __init__(
         self,
+        otlp_metric_exporter: MetricsExporter | None = None,
         **kwargs: object,
     ):
         try:
@@ -758,7 +768,9 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
-            _multiproc_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+            _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
+            # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
+            _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
             self._series_cap_tracker = (
                 BoundedPrometheusSeriesTracker()
                 if _multiproc_dir is None
@@ -766,10 +778,34 @@ class PrometheusLogger(CustomLogger):
             )
             self._series_limits = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
 
-            # Create metric factory functions
-            self._counter_factory = self._create_metric_factory(Counter)
-            self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
-            self._histogram_factory = self._create_metric_factory(Histogram)
+            if _export_mode == "prometheus":
+                self._counter_factory = self._create_metric_factory(Counter)
+                self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(Histogram)
+                self.otlp_metrics_pusher: OtlpMetricsPusher | None = None
+            else:
+                _push_store: Final = PushedSeriesStore(
+                    gauge_ttl_seconds=_positive_or_ignored(
+                        "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
+                    )
+                )
+                _keeps_prometheus: Final = _export_mode == "both"
+                _pushed: Final = pushed_metric_classes(_push_store, keeps_prometheus=_keeps_prometheus)
+                self._counter_factory = self._create_metric_factory(_pushed.counter)
+                self._gauge_factory = self._create_metric_factory(_pushed.gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(_pushed.histogram)
+                if not _keeps_prometheus and isinstance(self._series_cap_tracker, BoundedPrometheusSeriesTracker):
+                    # Every push empties the counters and histograms, so the series cap counts one push window
+                    _windowed_tracker: Final = self._series_cap_tracker
+                    _push_store.call_after_drain(
+                        lambda: _windowed_tracker.forget_metrics(_push_store.windowed_metric_names())
+                    )
+                self.otlp_metrics_pusher = OtlpMetricsPusher(
+                    store=_push_store,
+                    exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
+                    interval_seconds=push_interval_seconds(os.environ),
+                )
+                self.otlp_metrics_pusher.start()
 
             self.litellm_proxy_failed_requests_metric = self._counter_factory(
                 name="litellm_proxy_failed_requests_metric",
@@ -1685,6 +1721,10 @@ class PrometheusLogger(CustomLogger):
             return True
 
         return metric_name in self.enabled_metrics
+
+    async def async_close_proxy(self) -> None:
+        if self.otlp_metrics_pusher is not None:
+            await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 
     def _create_metric_factory(
         self, metric_class: Callable[..., _MetricT], shares_overflow_series: bool = True
@@ -5532,6 +5572,11 @@ class PrometheusLogger(CustomLogger):
         from prometheus_client import REGISTRY
 
         from litellm._logging import verbose_proxy_logger
+
+        if metrics_export_mode(litellm.prometheus_metrics_export_mode) == "otlp":
+            verbose_proxy_logger.debug("Operational metrics are pushed over OTLP, /metrics is not mounted")
+            return
+
         from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
         from litellm.proxy.proxy_server import app
 

@@ -102,6 +102,12 @@ class BoundedPrometheusSeriesTracker:
         with self.lock:
             self._series.get(metric_name, OrderedDict()).pop(label_values, None)
 
+    def forget_metrics(self, metric_names: frozenset[str]) -> None:
+        """Start these metrics' series counts over, for metrics whose series are emptied on every OTLP push."""
+        with self.lock:
+            for metric_name in metric_names:
+                self._series.pop(metric_name, None)
+
     def remove_series(self, metric: _RemovableMetric, label_values: tuple[str | None, ...]) -> bool:
         """Drop one child series, True when it is gone (removed or never existed)."""
         return self._remove_metric_child(metric, label_values)
