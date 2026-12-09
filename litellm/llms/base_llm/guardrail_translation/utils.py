@@ -66,15 +66,21 @@ def _equal_beyond_patch_depth(original: object, rewritten: object) -> bool:
         ((original, rewritten),)
     )
     seen: Final[set[tuple[int, int]]] = set()  # mutable-ok: local memo terminates comparisons of cyclic values
-    while pending:
-        before, after = pending.pop()
-        pair = (id(before), id(after))
+
+    def visit(before: object, after: object) -> bool:
+        pair: Final = (id(before), id(after))
         if before is after or pair in seen:
-            continue
+            return True
         seen.add(pair)
-        if (children := _strict_payload_children(before, after)) is None:
+        children: Final = _strict_payload_children(before, after)
+        if children is None:
             return False
         pending.extend(children)
+        return True
+
+    while pending:
+        if not visit(*pending.pop()):
+            return False
     return True
 
 
