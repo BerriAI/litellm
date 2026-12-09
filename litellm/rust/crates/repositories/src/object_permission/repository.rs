@@ -32,10 +32,9 @@ impl ObjectPermissionRepository {
     ) -> Result<Option<ObjectPermission>, litellm_db::Error> {
         self.database
             .run(FIND_OBJECT_PERMISSION, || {
-                self.database
-                    .query(side, DefaultSchema::Public, async |db| {
-                        queries::find_object_permission(db, object_permission_id).await
-                    })
+                self.database.query(side, DefaultSchema::Auth, async |db| {
+                    queries::find_object_permission(db, object_permission_id).await
+                })
             })
             .await
     }

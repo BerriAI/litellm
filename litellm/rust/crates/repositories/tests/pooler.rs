@@ -12,6 +12,7 @@ use litellm_db_resolve::{
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
 use litellm_repositories::{
     ConfigRepository, Database, GatewayRequestCount, GatewayRequestRepository, KeyRepository, Side,
+    SignIn, UserRepository,
 };
 use rstest::rstest;
 
@@ -174,6 +175,25 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         ConfigRepository::new(repositories(&format!("{}?pgbouncer=true", pooler.url())).await);
     let rows = config.find_many(&["scope".into()]).await.unwrap();
     assert_eq!(rows.first().map(|row| row.reload_revision), Some(11));
+    let sign_in = SignIn::by_id("unknown-user");
+    let users =
+        UserRepository::new(repositories(&format!("{}?pgbouncer=true", pooler.url())).await);
+    let error = users
+        .resolve(&sign_in, Side::Writer)
+        .await
+        .expect_err("auth requires an explicit schema on this role");
+    assert!(error.to_string().contains("explicit schema"));
+    assert!(!error.is_unavailable());
+    let users = UserRepository::new(
+        repositories(&format!("{}?pgbouncer=true&schema=public", pooler.url())).await,
+    );
+    assert!(
+        users
+            .resolve(&sign_in, Side::Writer)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let run = async |params: &str, revision: i64, successes: i64| {
         let db = repositories(&format!("{}?pgbouncer=true{params}", pooler.url())).await;
         let config = ConfigRepository::new(db.clone());

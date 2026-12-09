@@ -289,6 +289,34 @@ async def test_stamp_does_not_break_auth_when_the_access_group_lookup_fails(monk
     assert valid_token.matched_model_access_groups is None
 
 
+def _ambiguous_schema_access_group_lookup(*args: object, **kwargs: object) -> NoReturn:
+    from litellm.rust_bridge._rust import RustAmbiguousAuthSchema
+
+    raise RustAmbiguousAuthSchema("explicit schema required")
+
+
+@pytest.mark.asyncio
+async def test_stamp_refuses_auth_when_the_schema_is_ambiguous(monkeypatch: pytest.MonkeyPatch):
+    from litellm.rust_bridge._rust import RustAmbiguousAuthSchema
+
+    cache = await _cache()
+    valid_token = UserAPIKeyAuth(api_key="hashed", models=["tier-a"], team_id=TEAM_ID, user_id=USER_ID)
+    router = Router(model_list=MODEL_LIST)
+    monkeypatch.setattr(type(router.registry()), "access_groups", _ambiguous_schema_access_group_lookup)
+
+    with pytest.raises(RustAmbiguousAuthSchema):
+        await stamp_matched_model_access_groups(
+            model="gpt-4o",
+            valid_token=valid_token,
+            team_object=None,
+            project_object=None,
+            llm_router=router,
+            prisma_client=_ExplodingPrismaClient(),
+            user_api_key_cache=cache,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
+        )
+
+
 @pytest.mark.asyncio
 async def test_stamp_leaves_the_auth_object_untouched_when_nothing_matched():
     cache = await _cache()

@@ -39,7 +39,7 @@ impl OrganizationRepository {
         self.database
             .run(FIND_ORGANIZATION, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_organization(db, organization_id, include_budget_table).await
                     })
             })
@@ -55,7 +55,7 @@ impl OrganizationRepository {
         self.database
             .run(FIND_ORGANIZATIONS_BY_ALIAS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_organizations_by_alias(db, alias).await
                     })
             })

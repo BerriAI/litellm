@@ -110,7 +110,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
-from litellm.rust_bridge._rust import RustDatabaseFailure
+from litellm.rust_bridge._rust import RustAmbiguousAuthSchema, RustDatabaseFailure
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import NO_PERSON, AgentIdentityFailure, ManagedAgentContext
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -289,7 +289,7 @@ class PythonAuthHost:
     async def _load_end_user(self, end_user_id: str) -> EndUserRow:
         try:
             end_user, budget = await self._end_user_and_budget(end_user_id)
-        except litellm.BudgetExceededError:
+        except (litellm.BudgetExceededError, RustAmbiguousAuthSchema):
             raise
         except Exception as e:  # noqa: BLE001  # an unreadable end user leaves the request without end-user limits
             verbose_proxy_logger.debug("Unable to find user in db. Error - %s", e)

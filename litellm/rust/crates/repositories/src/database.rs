@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
-use sqlx::{PgConnection, Postgres};
+use sqlx::{Executor, PgConnection, Postgres, Row};
 
 /// Which side of the database a read goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +84,11 @@ impl Database {
     /// fail or the operation is dropped, so the second attempt `run` makes on a stale plan starts from nothing.
     pub(crate) async fn transaction<T>(
         &self,
+        default: DefaultSchema,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
         let mut session = self.open_session(Side::Writer).await?;
-        session.transaction(DefaultSchema::Public, steps).await
+        session.transaction(default, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
@@ -117,6 +118,7 @@ pub(crate) struct Session<'a> {
 
 #[derive(Clone, Copy, strum::VariantArray)]
 pub(crate) enum DefaultSchema {
+    Auth,
     Public,
     SearchPath,
 }
@@ -140,11 +142,14 @@ impl<'a> Session<'a> {
         default: DefaultSchema,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let schema = self.checkout.schema.or(match default {
-            DefaultSchema::Public => Some("public"),
-            DefaultSchema::SearchPath => None,
-        });
-        in_transaction(&mut self.checkout.connection, self.named, schema, steps).await
+        in_transaction(
+            &mut self.checkout.connection,
+            self.named,
+            self.checkout.schema,
+            default,
+            steps,
+        )
+        .await
     }
 }
 
@@ -164,7 +169,7 @@ impl Connections for &Database {
         side: Side,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        self.query(side, DefaultSchema::Public, step).await
+        self.query(side, DefaultSchema::Auth, step).await
     }
 }
 
@@ -195,23 +200,43 @@ async fn in_transaction<T>(
     connection: &mut PgConnection,
     named: bool,
     schema: Option<&str>,
+    default: DefaultSchema,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
     let mut transaction = Transaction {
         inner: sqlx::Connection::begin(connection).await?,
         named,
     };
-    if let Some(schema) = schema {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "A session setting is independent of the migrated tables"
-        )]
-        sqlx::query(
-            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
-        )
-        .bind(schema)
-        .execute(transaction.executor())
-        .await?;
+    match (schema, default) {
+        (None, DefaultSchema::Auth) => {
+            let paths = transaction
+                .inner
+                .fetch_all(
+                    "SELECT pg_catalog.current_schemas(false) = ARRAY['public']::pg_catalog.name[];
+                 SET LOCAL search_path TO DEFAULT;
+                 SELECT pg_catalog.current_schemas(false) = ARRAY['public']::pg_catalog.name[];
+                 SET LOCAL search_path TO public",
+                )
+                .await?;
+            for path in paths {
+                if !path.try_get::<bool, _>(0)? {
+                    return Err(litellm_db::Error::AmbiguousAuthSchema);
+                }
+            }
+        }
+        (None, DefaultSchema::SearchPath) => {}
+        (schema, _) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "A session setting is independent of the migrated tables"
+            )]
+            sqlx::query(
+                "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
+            )
+            .bind(schema.unwrap_or("public"))
+            .execute(transaction.executor())
+            .await?;
+        }
     }
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;
@@ -226,8 +251,43 @@ mod tests {
     use rstest::rstest;
     use sqlx::{PgConnection, PgPool};
 
-    use super::{Connections, Side, in_transaction};
+    use super::{Connections, DefaultSchema, Side, in_transaction};
     use crate::test_support::database_pool;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn auth_checks_the_active_backend_path_before_overriding_it(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::Executor;
+        let pool = database_pool?;
+        let mut connection = pool.acquire().await?;
+        connection
+            .execute("SET search_path TO pg_catalog, public")
+            .await?;
+        let result = in_transaction(
+            &mut connection,
+            false,
+            None,
+            DefaultSchema::Auth,
+            async |_| Ok(()),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(litellm_db::Error::AmbiguousAuthSchema)
+        ));
+        in_transaction(
+            &mut connection,
+            false,
+            Some("public"),
+            DefaultSchema::Auth,
+            async |_| Ok(()),
+        )
+        .await?;
+        Ok(())
+    }
 
     #[rstest]
     #[tokio::test]
@@ -241,13 +301,19 @@ mod tests {
         connection
             .execute("SET search_path TO pg_catalog, public")
             .await?;
-        let path = in_transaction(&mut connection, false, None, async |transaction| {
-            Ok(transaction
-                .inner
-                .fetch_one("SHOW search_path")
-                .await?
-                .try_get::<String, _>(0)?)
-        })
+        let path = in_transaction(
+            &mut connection,
+            false,
+            None,
+            DefaultSchema::SearchPath,
+            async |transaction| {
+                Ok(transaction
+                    .inner
+                    .fetch_one("SHOW search_path")
+                    .await?
+                    .try_get::<String, _>(0)?)
+            },
+        )
         .await?;
         assert_eq!(path, "pg_catalog, public");
         Ok(())
@@ -279,22 +345,34 @@ mod tests {
         let pool = database_pool?;
         let mut outer = pool.begin().await?;
 
-        in_transaction(&mut outer, false, None, async |transaction| {
-            transaction
-                .with(Side::Writer, async |db| {
-                    insert_marker(db, "transaction-kept").await
-                })
-                .await
-        })
+        in_transaction(
+            &mut outer,
+            false,
+            None,
+            DefaultSchema::Public,
+            async |transaction| {
+                transaction
+                    .with(Side::Writer, async |db| {
+                        insert_marker(db, "transaction-kept").await
+                    })
+                    .await
+            },
+        )
         .await?;
-        let failed = in_transaction(&mut outer, false, None, async |transaction| {
-            transaction
-                .with(Side::Writer, async |db| {
-                    insert_marker(db, "transaction-dropped").await
-                })
-                .await?;
-            Err::<(), _>(sqlx::Error::RowNotFound.into())
-        })
+        let failed = in_transaction(
+            &mut outer,
+            false,
+            None,
+            DefaultSchema::Public,
+            async |transaction| {
+                transaction
+                    .with(Side::Writer, async |db| {
+                        insert_marker(db, "transaction-dropped").await
+                    })
+                    .await?;
+                Err::<(), _>(sqlx::Error::RowNotFound.into())
+            },
+        )
         .await;
 
         #[expect(

@@ -45,7 +45,7 @@ impl ModelAccessGroupRepository {
         self.database
             .run(GROUP_NAMES, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::model_access_group_names(db, limit).await
                     })
             })
@@ -64,7 +64,7 @@ impl ModelAccessGroupRepository {
             .database
             .run(GROUP_BUDGETS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_model_access_group_budgets(db, names).await
                     })
             })

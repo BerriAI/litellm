@@ -87,7 +87,7 @@ mod _rust {
         AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
     #[pymodule_export]
-    use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
+    use crate::db::{DatabaseEndpoint, RustAmbiguousAuthSchema, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
@@ -293,6 +293,7 @@ mod tests {
                 "DatabaseEndpoint",
                 "RustDatabase",
                 "RustDatabaseFailure",
+                "RustAmbiguousAuthSchema",
                 "RustKeyRepository",
                 "RustKeyOwnersRepository",
                 "RustJwtKeyMappingRepository",

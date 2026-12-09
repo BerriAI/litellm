@@ -66,6 +66,8 @@ class RustDatabaseFailure(Exception):
     requeue_safe: bool
     tls_rejected: bool
 
+class RustAmbiguousAuthSchema(RustDatabaseFailure): ...
+
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
 def redis_breaker_states() -> list[str]: ...
@@ -2894,6 +2896,7 @@ __all__ = [
     "RustAccessGroupRepository",
     "RustAdmission",
     "RustAgentIdentityRepository",
+    "RustAmbiguousAuthSchema",
     "RustAuditLogRepository",
     "RustAuth",
     "RustAuthOutcome",

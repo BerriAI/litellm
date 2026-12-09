@@ -4,6 +4,10 @@ use rustls::CertificateError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "native authorization requires an explicit schema in the database URL unless the effective and default search paths both resolve to public alone"
+    )]
+    AmbiguousAuthSchema,
     #[error("database query failed")]
     Query(#[from] sqlx::Error),
     #[error("database query failed during connection acquisition")]
@@ -71,7 +75,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::AmbiguousAuthSchema => false,
         }
     }
 
@@ -81,7 +86,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::AmbiguousAuthSchema => false,
         }
     }
 

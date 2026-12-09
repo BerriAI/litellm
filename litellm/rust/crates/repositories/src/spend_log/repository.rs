@@ -68,7 +68,7 @@ impl SpendLogRepository {
         self.database
             .run(WINDOW_SPEND, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::window_spend(db, owner, owner_id, since).await
                     })
             })
@@ -334,7 +334,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn spend_logs_are_written_and_summed_in_the_schema_the_role_selects()
+    async fn spend_logs_follow_the_role_schema_and_their_window_needs_an_explicit_one()
     -> Result<(), Box<dyn StdError>> {
         use sqlx::{Executor, Row};
         let postgres = litellm_db_testing::MigratedPostgres::start().await?;
@@ -389,7 +389,7 @@ mod tests {
                 "hashed",
                 chrono::DateTime::UNIX_EPOCH,
             )
-            .await?;
+            .await;
         let counts = postgres
             .pool()
             .fetch_one(
@@ -401,12 +401,12 @@ mod tests {
         assert_eq!(
             (
                 written,
-                window,
                 counts.try_get::<i64, _>(0)?,
                 counts.try_get::<i64, _>(1)?
             ),
-            (2, 1.0, 2, 0)
+            (2, 2, 0)
         );
+        assert!(matches!(window, Err(Error::AmbiguousAuthSchema)));
         Ok(())
     }
 

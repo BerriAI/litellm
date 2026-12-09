@@ -57,10 +57,9 @@ impl BudgetRepository {
     ) -> Result<Option<Budget>, litellm_db::Error> {
         self.database
             .run(call, || {
-                self.database
-                    .query(side, DefaultSchema::Public, async |db| {
-                        queries::find_budget(db, budget_id).await
-                    })
+                self.database.query(side, DefaultSchema::Auth, async |db| {
+                    queries::find_budget(db, budget_id).await
+                })
             })
             .await
     }

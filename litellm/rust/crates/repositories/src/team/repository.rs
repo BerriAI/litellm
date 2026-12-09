@@ -68,10 +68,9 @@ impl TeamRepository {
     ) -> Result<Option<Team>, litellm_db::Error> {
         self.database
             .run(FIND_TEAM, || {
-                self.database
-                    .query(side, DefaultSchema::Public, async |db| {
-                        queries::find_team(db, team_id).await
-                    })
+                self.database.query(side, DefaultSchema::Auth, async |db| {
+                    queries::find_team(db, team_id).await
+                })
             })
             .await
     }
@@ -84,7 +83,7 @@ impl TeamRepository {
         self.database
             .run(FIND_TEAMS_BY_ALIAS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_teams_by_alias(db, alias).await
                     })
             })
@@ -99,7 +98,9 @@ impl TeamRepository {
         self.database
             .run(CREATE_TEAM, || async {
                 self.database
-                    .transaction(async |transaction| insert_once(transaction, team).await)
+                    .transaction(DefaultSchema::Auth, async |transaction| {
+                        insert_once(transaction, team).await
+                    })
                     .await
             })
             .await

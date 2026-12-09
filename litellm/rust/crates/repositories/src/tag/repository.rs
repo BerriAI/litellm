@@ -34,7 +34,7 @@ impl TagRepository {
         self.database
             .run(TAG_NAMES, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_tag_names(db, limit).await
                     })
             })
@@ -52,7 +52,7 @@ impl TagRepository {
         self.database
             .run(FIND_TAGS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_tags(db, names).await
                     })
             })

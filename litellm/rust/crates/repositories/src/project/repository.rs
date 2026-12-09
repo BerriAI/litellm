@@ -31,7 +31,7 @@ impl ProjectRepository {
         self.database
             .run(FIND_PROJECT, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_project(db, project_id).await
                     })
             })

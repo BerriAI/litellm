@@ -59,7 +59,7 @@ impl KeyRepository {
     ) -> Result<Option<FetchedKey>, litellm_db::Error> {
         let mut session = self.database.open_session(side).await?;
         if let Some(row) = session
-            .query(DefaultSchema::SearchPath, async |db| {
+            .query(DefaultSchema::Auth, async |db| {
                 queries::find_key_view(db, token).await
             })
             .await?
@@ -75,7 +75,7 @@ impl KeyRepository {
             None => {
                 let at = DateTime::<Utc>::from(now).naive_utc();
                 match session
-                    .query(DefaultSchema::Public, async |db| {
+                    .query(DefaultSchema::Auth, async |db| {
                         queries::find_deprecated_key(db, token, at).await
                     })
                     .await
@@ -98,7 +98,7 @@ impl KeyRepository {
             }
         };
         Ok(session
-            .query(DefaultSchema::SearchPath, async |db| {
+            .query(DefaultSchema::Auth, async |db| {
                 queries::find_key_view(db, &active_token).await
             })
             .await?

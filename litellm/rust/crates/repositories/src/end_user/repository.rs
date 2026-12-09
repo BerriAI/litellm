@@ -37,7 +37,7 @@ impl EndUserRepository {
         self.database
             .run(GET_END_USER_OBJECT, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_end_user_record(db, end_user_id).await
                     })
             })
@@ -49,7 +49,7 @@ impl EndUserRepository {
         self.database
             .run(FIND_RESTRICTED_END_USER_IDS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_restricted_end_user_ids(db, limit).await
                     })
             })

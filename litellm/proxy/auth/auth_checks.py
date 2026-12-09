@@ -186,7 +186,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader
-from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
+from litellm.rust_bridge._rust import RateCard, RustAmbiguousAuthSchema, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.agent_identity import AgentStamp
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -2327,6 +2327,8 @@ async def _fetch_and_cache_registry(
     """The registry as the database has it, cached whole, or ``None`` when it is unusable."""
     try:
         registry_ids: Final = await fetch_ids()
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception as e:  # noqa: BLE001  # fail-safe: any registry load error must degrade to per-id lookups, never break auth
         verbose_proxy_logger.warning(
             "Registry %s could not be loaded from the database, so per-id lookups will run and the "
@@ -2547,6 +2549,8 @@ async def get_end_user_object(
             key_end_user_budget_id=key_end_user_budget_id,
         )
 
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception:
         return None
 
@@ -2639,6 +2643,8 @@ async def _end_user_id_exists_in_db(
         )
         if end_user_obj is not None:
             return True
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception as e:
         verbose_proxy_logger.debug("end_user validation: get_end_user_object lookup failed: %s", e)
 
@@ -2655,6 +2661,8 @@ async def _end_user_id_exists_in_db(
         )
         if user_obj is not None:
             return True
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception as e:
         verbose_proxy_logger.debug("end_user validation: get_user_object lookup failed: %s", e)
 
@@ -2729,7 +2737,7 @@ async def _fetch_uncached_model_access_group_budgets(
                 model_type=ModelAccessGroupBudget,
                 ttl=get_management_object_ttl(user_api_key_cache),
             )
-    except HTTPException:
+    except (HTTPException, RustAmbiguousAuthSchema):
         raise
     except Exception as e:  # noqa: BLE001  # fail-safe: a budget fetch error must yield "no budget rows", never break auth
         verbose_proxy_logger.debug("Error batch fetching model access group budgets from database: %s", e)
@@ -2816,6 +2824,8 @@ async def _fetch_uncached_tags(
                 model_type=LiteLLM_TagTable,
                 ttl=get_management_object_ttl(user_api_key_cache),
             )
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception as e:  # noqa: BLE001  # returned as a value: budget checks fail open, the baggage mapper fails closed
         return e
     else:
@@ -5691,6 +5701,8 @@ async def stamp_matched_model_access_groups(
             team_membership=team_membership,
             team_membership_loaded=team_membership_loaded,
         )
+    except RustAmbiguousAuthSchema:
+        raise
     except Exception as e:  # noqa: BLE001  # fail-safe: attribution is spend telemetry, it must never break auth
         verbose_proxy_logger.debug("model access group attribution failed: %s", e)
         return ()

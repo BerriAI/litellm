@@ -59,7 +59,7 @@ impl JwtKeyMappingRepository {
         self.database
             .run(MAPPED_TOKEN, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_mapped_token(db, jwt_claim_name, jwt_claim_value, issuer)
                             .await
                     })
@@ -78,7 +78,7 @@ impl JwtKeyMappingRepository {
         self.database
             .run(MAPPED_CLAIMS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::mapped_claims_for_tokens(db, tokens).await
                     })
             })

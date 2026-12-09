@@ -238,7 +238,7 @@ from litellm.router_api import (
     references_provider_scoped_resource,
     request_fallback_chain,
 )
-from litellm.rust_bridge._rust import RustAuth, RustDenial, RustIdentity, RustPlan
+from litellm.rust_bridge._rust import RustAmbiguousAuthSchema, RustAuth, RustDenial, RustIdentity, RustPlan
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.semantic_cache import semantic_cache_params
 from litellm.types.services import ServiceTypes
@@ -2602,7 +2602,7 @@ async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT 
     """
     try:
         return await awaitable
-    except (HTTPException, ProxyException, litellm.BudgetExceededError) as e:
+    except (HTTPException, ProxyException, litellm.BudgetExceededError, RustAmbiguousAuthSchema) as e:
         verbose_proxy_logger.debug(
             "centralized auth: %s fetch failed (%s: %s)",
             label,
@@ -3021,7 +3021,7 @@ async def run_centralized_common_checks(
         end_user_result,
         global_spend_result,
     ):
-        if isinstance(r, (ProxyException, litellm.BudgetExceededError)):
+        if isinstance(r, (ProxyException, litellm.BudgetExceededError, RustAmbiguousAuthSchema)):
             raise r
 
     # Use BaseException (not HTTPException) in the narrowing checks so
@@ -4132,8 +4132,8 @@ async def _lookup_end_user_and_apply_budget(
                 if valid_token.end_user_max_budget is None:
                     valid_token.end_user_max_budget = default_budget.max_budget
     except Exception as e:
-        if isinstance(e, litellm.BudgetExceededError):
-            raise e
+        if isinstance(e, (litellm.BudgetExceededError, RustAmbiguousAuthSchema)):
+            raise
         verbose_proxy_logger.debug("Unable to find user in db. Error - %s", e)
     return valid_token, end_user_object
 

@@ -32,10 +32,9 @@ impl AccessGroupRepository {
     ) -> Result<Option<AccessGroup>, litellm_db::Error> {
         self.database
             .run(FIND_ACCESS_GROUP, || {
-                self.database
-                    .query(side, DefaultSchema::Public, async |db| {
-                        queries::find_access_group(db, access_group_id).await
-                    })
+                self.database.query(side, DefaultSchema::Auth, async |db| {
+                    queries::find_access_group(db, access_group_id).await
+                })
             })
             .await
     }

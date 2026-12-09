@@ -145,9 +145,20 @@ fn failure_message(error: &litellm_db::Error) -> String {
     }
 }
 
+pyo3::create_exception!(
+    _rust,
+    RustAmbiguousAuthSchema,
+    RustDatabaseFailure,
+    "The database schema for this authorization lookup must be explicit."
+);
+
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = RustDatabaseFailure::new_err(failure_message(&error));
+    let message = failure_message(&error);
+    let failure = match &error {
+        litellm_db::Error::AmbiguousAuthSchema => RustAmbiguousAuthSchema::new_err(message),
+        _ => RustDatabaseFailure::new_err(message),
+    };
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;

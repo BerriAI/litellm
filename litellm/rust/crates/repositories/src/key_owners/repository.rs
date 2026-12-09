@@ -39,7 +39,7 @@ impl KeyOwnersRepository {
         self.database
             .run(PREFETCH_AUTH_OBJECTS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::find_key_owners(
                             db,
                             ids.user_id,

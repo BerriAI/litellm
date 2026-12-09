@@ -180,7 +180,7 @@ impl UserRepository {
         self.database
             .run(FIND_FIRST_USER, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::email_belongs_to_another_user(db, user_email, user_id).await
                     })
             })
@@ -198,7 +198,7 @@ impl UserRepository {
         self.database
             .run(UPDATE_MANY_USERS, || {
                 self.database
-                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                    .query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::backfill_user_email(db, user_id, user_email, links_any_user).await
                     })
             })
@@ -229,7 +229,7 @@ impl UserRepository {
         self.database
             .run(UPDATE_USER, || {
                 self.database
-                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                    .query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::set_user_role(db, user_id, user_role).await
                     })
             })
@@ -258,7 +258,7 @@ impl UserRepository {
         litellm_call_scope::spawn_in_call(async move {
             let outcome = database
                 .run(UPDATE_USER, || {
-                    database.query(Side::Writer, DefaultSchema::Public, async |db| {
+                    database.query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::set_sso_user_id(db, &user_id, &sso_user_id).await
                     })
                 })

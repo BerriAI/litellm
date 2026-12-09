@@ -137,10 +137,9 @@ impl TeamMembershipRepository {
     ) -> Result<Option<TeamMembership>, litellm_db::Error> {
         self.database
             .run(FIND_TEAM_MEMBERSHIP, || {
-                self.database
-                    .query(side, DefaultSchema::Public, async |db| {
-                        queries::find_team_membership(db, user_id, team_id).await
-                    })
+                self.database.query(side, DefaultSchema::Auth, async |db| {
+                    queries::find_team_membership(db, user_id, team_id).await
+                })
             })
             .await
     }
@@ -157,7 +156,7 @@ impl TeamMembershipRepository {
         self.database
             .run(UPSERT_TEAM_MEMBERSHIP, || async {
                 self.database
-                    .transaction(async |transaction| {
+                    .transaction(DefaultSchema::Auth, async |transaction| {
                         add_member_once(transaction, user_id, team_id, budget).await
                     })
                     .await
@@ -180,7 +179,7 @@ impl TeamMembershipRepository {
         self.database
             .run(UPSERT_TEAM_MEMBERSHIP, || async {
                 self.database
-                    .transaction(async |transaction| {
+                    .transaction(DefaultSchema::Auth, async |transaction| {
                         add_member_as_once(transaction, user_id, team_id, role, budget, accepts)
                             .await
                     })
@@ -202,7 +201,7 @@ impl TeamMembershipRepository {
         self.database
             .run(DELETE_TEAM_MEMBER, || async {
                 self.database
-                    .transaction(async |transaction| {
+                    .transaction(DefaultSchema::Auth, async |transaction| {
                         remove_member_once(transaction, user_id, team_id, accepts).await
                     })
                     .await

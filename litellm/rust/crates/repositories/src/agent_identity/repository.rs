@@ -32,7 +32,7 @@ impl AgentIdentityRepository {
         self.database
             .run(UPDATE_MANY_AGENT_IDENTITIES, || {
                 self.database
-                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                    .query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::record_authentication(db, agent_id, revision).await
                     })
             })

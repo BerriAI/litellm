@@ -74,7 +74,7 @@ impl BudgetScopeRepository {
         self.database
             .run(FIND_SCOPES, || {
                 self.database
-                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                    .query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::scopes_of_team(db, team_id, org_id).await
                     })
             })
@@ -134,7 +134,7 @@ impl BudgetScopeRepository {
         self.database
             .run(CREATE_SCOPE, || async {
                 self.database
-                    .transaction(async |transaction| {
+                    .transaction(DefaultSchema::Public, async |transaction| {
                         if let Some(limit) = new_budget {
                             transaction
                                 .with(Side::Writer, async |db| {
@@ -166,7 +166,7 @@ impl BudgetScopeRepository {
         self.database
             .run(REPLACE_SCOPE, || async {
                 self.database
-                    .transaction(async |transaction| {
+                    .transaction(DefaultSchema::Public, async |transaction| {
                         if let Some(limit) = limit {
                             transaction
                                 .with(Side::Writer, async |db| {
@@ -203,7 +203,7 @@ impl BudgetScopeRepository {
         self.database
             .run(SCOPE_SPEND, || {
                 self.database
-                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                    .query(Side::Writer, DefaultSchema::Auth, async |db| {
                         queries::scope_spend(db, filter).await
                     })
             })
