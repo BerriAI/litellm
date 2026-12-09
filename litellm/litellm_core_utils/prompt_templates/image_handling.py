@@ -566,7 +566,7 @@ def content_bytes(content: object, depth: int = 0) -> int:
     match content:
         case str():
             return len(content.encode())
-        case {"type": "base64", "data": str(data)}:
+        case {"type": "base64", "data": str(data)} | {"type": "input_audio", "input_audio": {"data": str(data)}}:
             return _base64_bytes(data)
         case Mapping():
             return sum(_field_bytes(field, value, depth + 1) for field, value in content.items())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one

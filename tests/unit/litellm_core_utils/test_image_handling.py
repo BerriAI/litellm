@@ -736,6 +736,14 @@ def test_content_bytes_counts_text_shaped_like_a_data_url_by_its_utf8_length(tex
     )
 
 
+def test_content_bytes_counts_raw_base64_audio_by_its_decoded_size():
+    def measured(decoded: bytes) -> int:
+        audio: Final = {"data": base64.b64encode(decoded).decode(), "format": "wav"}
+        return content_bytes([{"role": "user", "content": [{"type": "input_audio", "input_audio": audio}]}])
+
+    assert measured(bytes(3000)) - measured(b"") == 3000
+
+
 def test_content_bytes_measures_a_value_nested_past_the_recursion_limit_without_failing():
     nested: Final = reduce(lambda inner, _: [inner], range(sys.getrecursionlimit() + 1), "deep")
 
