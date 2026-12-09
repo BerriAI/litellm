@@ -7640,9 +7640,14 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(dynamic_rate_limiter_obj)
         return dynamic_rate_limiter_obj
     elif logging_integration == "dynamic_rate_limiter_v3":
-        from litellm.proxy.hooks.model_capacity_native import native_dynamic_rate_limiter
+        from litellm.proxy.hooks.model_capacity_native import (
+            native_dynamic_rate_limiter,
+            registered_native_dynamic_rate_limiter,
+        )
 
         if internal_usage_cache is None:
+            if (registered_limiter := registered_native_dynamic_rate_limiter()) is not None:
+                return registered_limiter  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
             raise Exception(f"Internal Error: Cache cannot be empty - internal_usage_cache={internal_usage_cache}")
 
         return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place

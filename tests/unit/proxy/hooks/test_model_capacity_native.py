@@ -36,7 +36,10 @@ from litellm.integrations.custom_logger_v2.legacy import (
 )
 from litellm.integrations.custom_logger_v2.rust import ABORT_ERRORS
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS
+from litellm.litellm_core_utils.litellm_logging import (
+    LOGGING_KEYS,
+    _init_custom_logger_compatible_class,  # pyright: ignore[reportPrivateUsage]  # the registry's own builder
+)
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
@@ -2622,3 +2625,17 @@ async def test_a_touch_that_fails_tells_rust_whether_the_registry_was_unavailabl
     answered: Final = await host.touched(pending["ok"])  # pyright: ignore[reportArgumentType]  # the pending answer of a deferred touch
     raised: Final = answered["raised"]
     assert (raised["kind"], raised["message"]) == (kind, message), answered  # pyright: ignore[reportIndexIssue]  # the raised answer of a host call
+
+
+def test_a_per_request_lookup_without_a_cache_reuses_the_limiter_registered_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.hooks.model_capacity_native._REGISTERED.logger", None)
+    at_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=DualCache(), llm_router=None
+    )
+    per_request: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=None, llm_router=None
+    )
+    assert at_startup is not None
+    assert per_request is at_startup
