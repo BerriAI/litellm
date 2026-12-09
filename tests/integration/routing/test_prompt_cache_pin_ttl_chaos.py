@@ -216,7 +216,9 @@ def _workers_writing_pins(gateway: Gateway, redis: Redis, groups: Iterator[str])
         )
         with ThreadPoolExecutor(max_workers=len(clients)) as pool:
             connected: Final = dict(zip(pool.map(_worker_pid, clients), clients))
-        probes: Final = tuple(_probe(replace(gateway, client=client), next(groups)) for client in connected.values())
+        probes: Final = tuple(
+            _probe(replace(gateway, client=client), group) for client, group in zip(connected.values(), groups)
+        )
     served: Final = {deployment: worker for worker, deployment in filter(None, probes)}
     pinned: Final = eventually(
         lambda: frozenset(pin.model_id for pin in read_pins(redis).values()) & served.keys(),
