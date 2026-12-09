@@ -246,6 +246,40 @@ def test_a_reload_adds_the_models_it_serves_to_the_provider_sets():
     assert "lit-reloaded-chat" in litellm.models_by_provider["openai"]
 
 
+class _CountedModelList(list[str]):
+    scans: int = 0
+
+    def __iter__(self) -> Iterator[str]:
+        self.scans += 1
+        return super().__iter__()
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_reload_refreshes_the_public_model_list_once_for_known_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rates: Final = (("lit-reload-one", 1e-6), ("lit-reload-two", 2e-6), ("lit-reload-three", 3e-6))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": deployment,
+                "model_info": {"id": deployment},
+                "litellm_params": {"model": "openai/gpt-4o", "input_cost_per_token": rate},
+            }
+            for deployment, rate in rates
+        ]
+    )
+    model_list: Final = _CountedModelList(litellm.model_list)
+    monkeypatch.setattr(litellm, "model_list", model_list)
+
+    assert isinstance(install_model_cost_map(_BUNDLED), ModelCostMapReloaded)
+
+    assert len(router.registry().all()) == len(rates)
+    assert tuple((name, litellm.model_cost[name]["input_cost_per_token"]) for name, _ in rates) == rates
+    assert "gpt-4o" in litellm.models_by_provider["openai"]
+    assert model_list.scans == 1
+
+
 def _known_as_openai(model: str) -> tuple[bool, bool, bool, str]:
     return (
         model in litellm.open_ai_chat_completion_models,

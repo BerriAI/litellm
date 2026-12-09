@@ -1077,13 +1077,6 @@ def _install_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, objec
         sets[listing].update(names & added[listing])
 
 
-def _add_provider_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
-    lists: Final = _provider_model_lists(model_cost_map)
-    for listing, names in lists.listed.items():
-        _ProviderModelSources.added[listing].update(names)
-    _write_provider_model_sets(lists)
-
-
 def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: frozenset[str]) -> None:
     models_by_provider.update(_build_models_by_provider())
     known: Final = _known_models()
@@ -1097,15 +1090,29 @@ def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: 
     all_embedding_models.update(embeddings)
 
 
-def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None):
+def add_known_models(
+    model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None,
+    *,
+    skip_unchanged: bool = False,
+) -> None:
     """Fold `model_cost_map` (defaults to `litellm.model_cost`) into the per-provider model sets,
     then refresh `models_by_provider`, `model_list`, `model_list_set` and `all_embedding_models` from those
     sets so the additions and retirements reach wildcard expansion and provider inference. Each is updated in
     place, so references captured before a reload stay live. A later cost map install never retires what this adds.
+    During router replay, `skip_unchanged` records additions without rebuilding lists whose memberships stayed the same.
     """
+    lists: Final = _provider_model_lists(model_cost_map if model_cost_map is not None else model_cost)
+    for listing, names in lists.listed.items():
+        _ProviderModelSources.added[listing].update(names)
+    if skip_unchanged:
+        sets: Final = _provider_model_sets()
+        if all(names <= sets[listing] for listing, names in lists.listed.items()) and all(
+            sets[listing].isdisjoint(names) for listing, names in lists.retired.items()
+        ):
+            return
     known_before: Final = _known_models()
     embeddings_before: Final = _known_embedding_models()
-    _add_provider_models(model_cost_map if model_cost_map is not None else model_cost)
+    _write_provider_model_sets(lists)
     _refresh_known_model_lists(known_before, embeddings_before)
 
 
