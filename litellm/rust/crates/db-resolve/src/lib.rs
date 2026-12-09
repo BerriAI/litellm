@@ -1,8 +1,8 @@
 mod endpoint;
 mod error;
 mod location;
-mod params;
 mod probe;
+mod query;
 mod settings;
 
 use litellm_config::GeneralSettings;
