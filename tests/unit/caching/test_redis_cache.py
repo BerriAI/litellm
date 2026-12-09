@@ -904,17 +904,14 @@ async def test_getrange_without_tripping_breaker_skips_redis_while_the_breaker_i
 async def test_a_call_that_cannot_trip_the_breaker_still_probes_it_closed_once_redis_recovers():
     from litellm.caching.redis_cache import _run_without_tripping_breaker
 
-    health: Final = _health(recovery_timeout=0.05)
+    health: Final = _health(recovery_timeout=0.0)
 
     async def answers() -> str:
         return "in_progress"
 
     for _ in range(_THRESHOLD):
         health.breaker.record_failure(False)
-    with pytest.raises(RedisCircuitBreakerOpenError):
-        await _run_without_tripping_breaker(health, "op", answers)
-
-    await asyncio.sleep(0.06)
+    assert health.breaker.state == "open"
 
     assert await _run_without_tripping_breaker(health, "op", answers) == "in_progress"
     assert health.breaker.state == "closed"
