@@ -1,5 +1,7 @@
 use super::public::PublicError;
-use super::rules::{Rule, contains_any, is_context_window_exceeded, is_rate_limit};
+use super::rules::{
+    Rule, body_has_error_code, contains_any, is_context_window_exceeded, is_rate_limit,
+};
 
 const ENCRYPTED_CONTENT_HELP: &str = "\n\n This error occurs when load balancing Responses API across deployments with different API keys.\n   Encrypted content is tied to the organization that created it and cannot be decrypted by other organizations.\n\n   Solution: Enable 'encrypted_content_affinity' to route follow-up requests to the correct deployment:\n\n   router_settings:\n     enable_pre_call_checks: true\n     optional_pre_call_checks:\n       - encrypted_content_affinity\n\n   Learn more: https://docs.litellm.ai/docs/response_api#encrypted-content-affinity-multi-region-load-balancing";
 
@@ -12,6 +14,13 @@ pub(super) const RULES: &[Rule] = &[
     Rule::new(
         |mapping| is_context_window_exceeded(&mapping.error_str),
         PublicError::ContextWindowExceeded,
+    ),
+    Rule::new(
+        |mapping| {
+            mapping.status == Some(422)
+                && body_has_error_code(&mapping.error_str, "content_policy_violation")
+        },
+        PublicError::ContentPolicyViolation,
     ),
     Rule::new(
         |mapping| mapping.status == Some(422),
@@ -145,6 +154,22 @@ mod tests {
     #[case::unknown_server_error("Web server is returning an unknown error")]
     fn a_422_is_a_bad_request_whatever_text_it_echoes(#[case] text: &str) {
         assert_eq!(classified(Some(422), text), Some(PublicError::BadRequest));
+    }
+
+    #[rstest::rstest]
+    #[case::policy_code(
+        r#"{"error":{"code":"content_policy_violation","message":"Rejected"}}"#,
+        PublicError::ContentPolicyViolation
+    )]
+    #[case::policy_wording_only(
+        r#"{"error":{"code":"invalid_tool","message":"invalid_request_error content_policy_violation"}}"#,
+        PublicError::BadRequest
+    )]
+    fn a_422_is_a_content_policy_violation_only_by_its_error_code(
+        #[case] body: &str,
+        #[case] expected: PublicError,
+    ) {
+        assert_eq!(classified(Some(422), body), Some(expected));
     }
 
     #[rstest::rstest]

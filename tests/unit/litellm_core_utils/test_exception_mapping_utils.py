@@ -841,6 +841,32 @@ def test_openai_compatible_422_is_a_bad_request_whatever_text_it_echoes(echoed_t
     assert excinfo.value.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("content_policy_violation", litellm.ContentPolicyViolationError),
+        ("invalid_tool", litellm.BadRequestError),
+    ],
+)
+def test_openai_compatible_422_is_a_content_policy_violation_only_by_its_error_code(code, expected):
+    original_exception = OpenAIError(
+        status_code=422,
+        message="Rejected the prompt: invalid_request_error content_policy_violation",
+        headers={},
+        body={"error": {"code": code, "type": "invalid_request_error", "message": "Rejected the prompt"}},
+    )
+
+    with pytest.raises(litellm.BadRequestError) as excinfo:
+        exception_type(
+            model="mistral-small-latest",
+            original_exception=original_exception,
+            custom_llm_provider="litellm_proxy",
+        )
+
+    assert type(excinfo.value) is expected
+    assert excinfo.value.status_code == 422
+
+
 def test_openai_compatible_400_with_bare_429_in_body_maps_to_bad_request():
     """A provider 400 whose echoed body contains a 429 must stay a 400.
 

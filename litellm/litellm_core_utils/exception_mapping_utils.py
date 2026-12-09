@@ -311,7 +311,7 @@ class _ProviderHTTPException(Protocol):
 _ERROR_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
-def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
+def _openai_error_body(original_exception: object) -> Mapping[str, object] | None:
     raw_body: Final[object] = getattr(original_exception, "body", None)
     try:
         body: Final = (
@@ -319,10 +319,14 @@ def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object
             if raw_body is not None
             else _ERROR_BODY_ADAPTER.validate_json(getattr(original_exception, "message", ""))
         )
-        error: Final = _ERROR_BODY_ADAPTER.validate_python(body.get("error", body))
+        return _ERROR_BODY_ADAPTER.validate_python(body.get("error", body))
     except ValidationError:
         return None
-    return error if error.get("code") == "cyber_policy" else None
+
+
+def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
+    error: Final = _openai_error_body(original_exception)
+    return error if error is not None and error.get("code") == "cyber_policy" else None
 
 
 def _litellm_proxy_response(
@@ -506,6 +510,16 @@ def _map_openai_exception(
             litellm_debug_info=extra_information,
         )
     elif getattr(original_exception, "status_code", None) == 422:
+        error_body: Final = _openai_error_body(original_exception)
+        if error_body is not None and error_body.get("code") == "content_policy_violation":
+            raise ContentPolicyViolationError(
+                message=f"ContentPolicyViolationError: {exception_provider} - {message}",
+                llm_provider=custom_llm_provider,
+                model=model,
+                response=response,
+                litellm_debug_info=extra_information,
+                body=body,
+            )
         raise BadRequestError(
             message=f"{exception_provider} - {message}",
             model=model,

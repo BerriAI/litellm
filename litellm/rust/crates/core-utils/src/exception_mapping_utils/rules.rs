@@ -93,6 +93,19 @@ pub(super) fn body_error_code(error_str: &str) -> Option<i64> {
     }
 }
 
+/// Whether a JSON error body names `code` as its own `error.code`, or as a top-level `code`
+/// when it has no `error` object. Text the provider echoes from the request never counts.
+pub(super) fn body_has_error_code(error_str: &str, code: &str) -> bool {
+    let Ok(Value::Object(body)) = serde_json::from_str::<Value>(error_str) else {
+        return false;
+    };
+    let error = match body.get("error") {
+        Some(Value::Object(error)) => error,
+        _ => &body,
+    };
+    error.get("code").and_then(Value::as_str) == Some(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::mapping;
@@ -117,6 +130,19 @@ mod tests {
     #[test]
     fn no_applicable_rule_leaves_the_failure_to_the_caller() {
         assert!(first_match(&ORDERED[..1], &mapping(Some(400), "second")).is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::nested(r#"{"error":{"code":"content_policy_violation"}}"#, true)]
+    #[case::top_level(r#"{"code":"content_policy_violation"}"#, true)]
+    #[case::another_code(r#"{"error":{"code":"invalid_tool"}}"#, false)]
+    #[case::echoed_in_the_message(r#"{"error":{"message":"content_policy_violation"}}"#, false)]
+    #[case::not_json("content_policy_violation", false)]
+    fn error_code_is_read_from_the_body_structure(#[case] body: &str, #[case] expected: bool) {
+        assert_eq!(
+            body_has_error_code(body, "content_policy_violation"),
+            expected
+        );
     }
 
     #[rstest::rstest]
