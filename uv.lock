@@ -5627,12 +5627,14 @@ name = "litellm-proxy-extras"
 version = "0.4.125"
 source = { editable = "litellm/proxy-extras" }
 dependencies = [
+    { name = "cryptography" },
     { name = "psycopg" },
     { name = "psycopg-binary" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=49.0.0,<51.0" },
     { name = "psycopg", specifier = ">=3.2,<4.0" },
     { name = "psycopg-binary", specifier = ">=3.2,<4.0" },
 ]

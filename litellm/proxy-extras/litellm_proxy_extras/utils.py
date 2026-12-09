@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
+from litellm_proxy_extras.client_identity import with_client_identity
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
@@ -761,7 +762,8 @@ class ProxyExtrasDBManager:
         """Rewrite a Prisma-dialect URL for libpq: drop the Prisma-only params
         (connection_limit, pool_timeout, schema, pgbouncer, sslaccept, ...) and
         translate Prisma's TLS params back, since libpq reads ``sslcert`` as a
-        client certificate where Prisma reads it as the CA."""
+        client certificate where Prisma reads it as the CA, and Prisma's PKCS#12
+        ``sslidentity`` becomes the PEM ``sslcert``/``sslkey`` pair libpq reads."""
         from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
         parsed: Final = urlparse(url)
@@ -777,7 +779,7 @@ class ProxyExtrasDBManager:
         pairs: Final = tuple(parse_qsl(parsed.query))
         kept: Final = tuple((k, v) for k, v in pairs if k in LIBPQ_URL_PARAMS)
         sslaccept: Final = next((v for k, v in pairs if k == "sslaccept"), None)
-        libpq_pairs: Final = ProxyExtrasDBManager._libpq_tls_params(kept, sslaccept)
+        libpq_pairs: Final = with_client_identity(pairs, ProxyExtrasDBManager._libpq_tls_params(kept, sslaccept))
         return urlunparse(parsed._replace(netloc=canonical_netloc, query=urlencode(libpq_pairs, quote_via=quote)))
 
     @staticmethod

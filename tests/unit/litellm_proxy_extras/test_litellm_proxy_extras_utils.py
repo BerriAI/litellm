@@ -7,10 +7,23 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, NoReturn, Optional
+from urllib.parse import parse_qsl, quote, urlparse
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import (
+    BestAvailableEncryption,
+    Encoding,
+    NoEncryption,
+    load_pem_private_key,
+    pkcs12,
+)
+from cryptography.x509.oid import NameOID
 from psycopg.conninfo import conninfo_to_dict
 
 sys.path.insert(
@@ -1853,6 +1866,180 @@ class TestStripPrismaQueryParams:
         assert (
             ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u:p@writer/db")
             == "postgresql://u:p@writer/db"
+        )
+
+
+def _certificate(
+    subject: str, issuer: str, public_key: ec.EllipticCurvePublicKey, signer: ec.EllipticCurvePrivateKey
+) -> x509.Certificate:
+    return (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime(2026, 1, 1, tzinfo=timezone.utc))
+        .not_valid_after(datetime(2036, 1, 1, tzinfo=timezone.utc))
+        .sign(signer, hashes.SHA256())
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientIdentity:
+    p12: Path
+    ca_pem: Path
+    ca_cert: x509.Certificate
+    client_cert: x509.Certificate
+    client_public_key: ec.EllipticCurvePublicKey
+
+
+def _client_identity(directory: Path, password: str | None) -> _ClientIdentity:
+    ca_key: Final = ec.generate_private_key(ec.SECP256R1())
+    client_key: Final = ec.generate_private_key(ec.SECP256R1())
+    ca_cert: Final = _certificate("test-ca", "test-ca", ca_key.public_key(), ca_key)
+    client_cert: Final = _certificate("llm", "test-ca", client_key.public_key(), ca_key)
+    encryption: Final = NoEncryption() if password is None else BestAvailableEncryption(password.encode())
+    p12: Final = directory / "client.p12"
+    p12.write_bytes(pkcs12.serialize_key_and_certificates(b"llm", client_key, client_cert, [ca_cert], encryption))
+    ca_pem: Final = directory / "ca.pem"
+    ca_pem.write_bytes(ca_cert.public_bytes(Encoding.PEM))
+    return _ClientIdentity(p12, ca_pem, ca_cert, client_cert, client_key.public_key())
+
+
+def _missing_identity(directory: Path) -> tuple[Path, str]:
+    return directory / "missing.p12", "right-pass-3f9a"
+
+
+def _identity_opened_with_the_wrong_password(directory: Path) -> tuple[Path, str]:
+    return _client_identity(directory, "right-pass-3f9a").p12, "wrong-pass-7c1e"
+
+
+def _identity_without_a_private_key(directory: Path) -> tuple[Path, str]:
+    ca_key: Final = ec.generate_private_key(ec.SECP256R1())
+    ca_cert: Final = _certificate("test-ca", "test-ca", ca_key.public_key(), ca_key)
+    p12: Final = directory / "ca-only.p12"
+    p12.write_bytes(
+        pkcs12.serialize_key_and_certificates(b"ca", None, None, [ca_cert], BestAvailableEncryption(b"ca-pass-5d2b"))
+    )
+    return p12, "ca-pass-5d2b"
+
+
+class TestStripPrismaQueryParamsClientIdentity:
+    """libpq cannot read Prisma's PKCS#12 ``sslidentity``, so psycopg gets the same client
+    certificate and key as PEM files, or today's URL when the identity cannot be used."""
+
+    @staticmethod
+    def _query(url: str) -> dict[str, str]:
+        return dict(parse_qsl(urlparse(url).query))
+
+    @pytest.mark.parametrize("password", ["p12 pass&word", None])
+    def test_libpq_presents_the_certificate_and_key_prisma_presents(
+        self, tmp_path: Path, password: str | None
+    ) -> None:
+        identity: Final = _client_identity(tmp_path, password)
+        password_param: Final = "" if password is None else f"&sslpassword={quote(password, safe='')}"
+        url: Final = f"postgresql://u:p@writer/db?sslmode=require&sslidentity={identity.p12}{password_param}"
+
+        query: Final = self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert "sslidentity" not in query
+        assert x509.load_pem_x509_certificates(Path(query["sslcert"]).read_bytes()) == [
+            identity.client_cert,
+            identity.ca_cert,
+        ]
+        key_file: Final = Path(query["sslkey"])
+        assert key_file.stat().st_mode & 0o777 == 0o600
+        url_password: Final = query.get("sslpassword")
+        key: Final = load_pem_private_key(key_file.read_bytes(), None if url_password is None else url_password.encode())
+        assert key.public_key() == identity.client_public_key
+
+    def test_a_password_protected_identity_never_lands_on_disk_as_a_plaintext_key(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}&sslpassword=p12-pass"
+
+        key_file: Final = Path(self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))["sslkey"])
+
+        with pytest.raises(TypeError):
+            load_pem_private_key(key_file.read_bytes(), None)
+
+    def test_tls_turned_off_presents_no_client_certificate(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        url: Final = f"postgresql://writer/db?sslmode=disable&sslidentity={identity.p12}&sslpassword=p12-pass"
+
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(url)
+
+        assert cleaned == "postgresql://writer/db?sslmode=disable&sslpassword=p12-pass"
+
+    def test_a_strict_prisma_ca_and_the_identity_both_reach_libpq(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        url: Final = (
+            f"postgresql://writer/db?sslmode=require&sslcert={identity.ca_pem}&sslaccept=strict"
+            f"&sslidentity={identity.p12}&sslpassword=p12-pass"
+        )
+
+        query: Final = self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert query["sslrootcert"] == str(identity.ca_pem)
+        assert query["sslmode"] == "verify-full"
+        assert x509.load_pem_x509_certificates(Path(query["sslcert"]).read_bytes())[0] == identity.client_cert
+        key: Final = load_pem_private_key(Path(query["sslkey"]).read_bytes(), b"p12-pass")
+        assert key.public_key() == identity.client_public_key
+
+    def test_the_identity_replaces_a_libpq_client_certificate_pair(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, None)
+        url: Final = (
+            f"postgresql://writer/db?sslmode=require&sslcert=/other/client.crt&sslkey=/other/client.key"
+            f"&sslidentity={identity.p12}"
+        )
+
+        pairs: Final = parse_qsl(urlparse(ProxyExtrasDBManager._strip_prisma_query_params(url)).query)
+
+        assert sorted(k for k, _ in pairs) == ["sslcert", "sslkey", "sslmode"]
+        assert x509.load_pem_x509_certificates(Path(dict(pairs)["sslcert"]).read_bytes())[0] == identity.client_cert
+
+    @pytest.mark.parametrize(
+        "unusable_identity",
+        [_missing_identity, _identity_opened_with_the_wrong_password, _identity_without_a_private_key],
+    )
+    def test_an_unusable_identity_keeps_todays_url_and_warns_without_the_password(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        unusable_identity: Callable[[Path], tuple[Path, str]],
+    ) -> None:
+        p12, password = unusable_identity(tmp_path)
+        url: Final = f"postgresql://u:p@writer/db?sslmode=require&sslidentity={p12}&sslpassword={password}"
+
+        with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+            cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(url)
+
+        assert cleaned == f"postgresql://u:p@writer/db?sslmode=require&sslpassword={password}"
+        warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+        assert any(str(p12) in message for message in warnings)
+        assert not any(password in message for message in warnings)
+
+    def test_without_cryptography_the_url_is_todays_and_a_warning_says_why(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        identity: Final = _client_identity(tmp_path, None)
+        monkeypatch.setitem(sys.modules, "cryptography.exceptions", None)
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}"
+
+        with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+            cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(url)
+
+        assert cleaned == "postgresql://writer/db?sslmode=require"
+        assert any(
+            str(identity.p12) in record.getMessage() and "cryptography could not be imported" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_every_caller_gets_the_same_url_for_the_same_identity(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}&sslpassword=p12-pass"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == ProxyExtrasDBManager._strip_prisma_query_params(
+            url
         )
 
 
