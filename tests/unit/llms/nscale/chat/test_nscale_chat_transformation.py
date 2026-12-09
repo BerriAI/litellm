@@ -49,7 +49,7 @@ class TestNscaleConfig:
             assert self.config.get_api_base() == NscaleConfig.API_BASE_URL
 
 
-def test_nscale_forwards_documented_tool_and_sampling_params():
+def test_nscale_forwards_documented_tool_and_sampling_params() -> None:
     tools: Final = [
         {
             "type": "function",
@@ -76,7 +76,7 @@ def test_nscale_forwards_documented_tool_and_sampling_params():
     assert forwarded == requested, f"nscale dropped or rewrote documented params: {optional_params}"
 
 
-def test_nscale_still_rejects_params_missing_from_its_request_schema():
+def test_nscale_still_rejects_params_missing_from_its_request_schema() -> None:
     with pytest.raises(litellm.UnsupportedParamsError):
         litellm.get_optional_params(
             model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", web_search_options={"search_context_size": "low"}
@@ -97,7 +97,9 @@ _FUNCTION_TOOL: Final = {
         ([{"type": "web_search_preview"}, _FUNCTION_TOOL], [_FUNCTION_TOOL]),
     ],
 )
-def test_nscale_drop_params_keeps_only_function_tools(tools, expected_tools):
+def test_nscale_drop_params_keeps_only_function_tools(
+    tools: list[dict[str, object]], expected_tools: list[dict[str, object]] | None
+) -> None:
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
         custom_llm_provider="nscale",
@@ -123,12 +125,14 @@ def test_nscale_drop_params_keeps_only_function_tools(tools, expected_tools):
         [_FUNCTION_TOOL, {"type": "web_search_preview"}],
     ],
 )
-def test_nscale_rejects_tools_that_are_not_explicit_function_tools_without_drop_params(tools):
+def test_nscale_rejects_tools_that_are_not_explicit_function_tools_without_drop_params(
+    tools: list[dict[str, object]],
+) -> None:
     with pytest.raises(litellm.UnsupportedParamsError):
         litellm.get_optional_params(model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", tools=tools)
 
 
-def test_nscale_drop_params_drops_a_tool_with_no_type():
+def test_nscale_drop_params_drops_a_tool_with_no_type() -> None:
     untyped_tool: Final = {"function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}
 
     optional_params: Final = litellm.get_optional_params(
@@ -142,7 +146,7 @@ def test_nscale_drop_params_drops_a_tool_with_no_type():
 
 
 @pytest.mark.parametrize("tool_choice", [{"type": "function", "function": {"name": "get_weather"}}, "required"])
-def test_nscale_drop_params_keeps_a_choice_the_kept_tools_can_honor(tool_choice):
+def test_nscale_drop_params_keeps_a_choice_the_kept_tools_can_honor(tool_choice: str | dict[str, object]) -> None:
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
         custom_llm_provider="nscale",
@@ -159,7 +163,7 @@ def test_nscale_drop_params_keeps_a_choice_the_kept_tools_can_honor(tool_choice)
     "tool_choice",
     [{"type": "custom", "custom": {"name": "shell"}}, {"type": "function", "function": {"name": "shell"}}],
 )
-def test_nscale_drop_params_sends_no_tools_when_the_forced_tool_was_dropped(tool_choice):
+def test_nscale_drop_params_sends_no_tools_when_the_forced_tool_was_dropped(tool_choice: dict[str, object]) -> None:
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
         custom_llm_provider="nscale",
@@ -172,7 +176,7 @@ def test_nscale_drop_params_sends_no_tools_when_the_forced_tool_was_dropped(tool
     assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
 
 
-def test_nscale_drop_params_sends_no_tools_when_the_forced_function_is_not_among_the_tools():
+def test_nscale_drop_params_sends_no_tools_when_the_forced_function_is_not_among_the_tools() -> None:
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
         custom_llm_provider="nscale",
@@ -185,7 +189,7 @@ def test_nscale_drop_params_sends_no_tools_when_the_forced_function_is_not_among
     assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
 
 
-def test_nscale_forwards_a_forced_function_that_is_not_among_the_tools_without_drop_params():
+def test_nscale_forwards_a_forced_function_that_is_not_among_the_tools_without_drop_params() -> None:
     tool_choice: Final = {"type": "function", "function": {"name": "not_a_tool"}}
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
