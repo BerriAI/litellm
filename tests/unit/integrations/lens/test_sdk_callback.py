@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.arize.arize import ArizeLogger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
@@ -535,6 +536,17 @@ async def test_proxy_failure_span_respects_the_gateway_capture_switch(
     assert (b"private prompt excerpt" in endpoint.last_request.body) is captures
 
 
+class _RequestsSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_params: Final[list[object]] = []  # mutable-ok: records what a callback is handed
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.litellm_params.append(kwargs.get("litellm_params"))
+
+
 @pytest.mark.asyncio
 async def test_the_moderator_respects_the_callers_collection_rule(
     lens_collection: Callable[..., CollectionState],
@@ -565,8 +577,9 @@ async def test_the_moderator_respects_the_callers_collection_rule(
             ]
         )
     )
-    monkeypatch.setattr(litellm, "callbacks", [detector, logger])
-    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+    other_callbacks: Final = _RequestsSeen()
+    monkeypatch.setattr(litellm, "callbacks", [detector, logger, other_callbacks])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger, other_callbacks])
     proxy: Final = ProxyLogging(user_api_key_cache=DualCache())
 
     for org, prompt in (("public-org", "public moderator input"), ("private-org", "private moderator input")):
@@ -580,6 +593,9 @@ async def test_the_moderator_respects_the_callers_collection_rule(
     exported: Final = tuple(request.body for request in endpoint.request_history)
     assert any(b"public moderator input" in body for body in exported)
     assert not any(b"private moderator input" in body for body in exported)
+    assert len(other_callbacks.litellm_params) == 2
+    for params in other_callbacks.litellm_params:
+        assert "LensLoggingPolicy" not in repr(params)
 
 
 @pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))

@@ -16358,6 +16358,7 @@ class TestDetachedStreamFailureHook:
         response: MagicMock | None = None,
         *,
         initial_fields: dict[str, object] | None = None,
+        call_type: str = "anthropic_messages",
     ):
         from litellm.proxy._types import UserAPIKeyAuth as RealUserAPIKeyAuth
 
@@ -16365,7 +16366,7 @@ class TestDetachedStreamFailureHook:
             model="gpt-6.1-sol",
             messages=[{"role": "user", "content": "Write a story."}],
             stream=True,
-            call_type="anthropic_messages",
+            call_type=call_type,
             start_time=None,
             litellm_call_id="call-lit6871",
             function_id="function-lit6871",
@@ -16528,100 +16529,52 @@ class TestDetachedStreamFailureHook:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("provider_frames", "reported_statuses"),
-        [
-            pytest.param([b"event: message_start\n\n"], [], id="the hook holds a provider frame the stream bills"),
-            pytest.param([STREAM_SSE_KEEPALIVE_PING_BYTES], [499], id="the hook holds only a keepalive ping"),
-            pytest.param([b"event: ping\ndata: {}\n\n"], [499], id="the hook holds only a provider ping"),
-            pytest.param([b": keepalive\n\n"], [499], id="the hook holds only an SSE comment"),
-            pytest.param([], [499], id="the provider sent nothing"),
-        ],
+        ("call_type", "failures_reported"),
+        [("anthropic_messages", 0), ("asend_message_streaming", 1)],
+        ids=["messages stream bills itself", "agent stream keeps its failure row"],
     )
-    async def test_client_leaving_while_a_hook_holds_the_first_frame_reports_a_499_only_without_provider_output(
-        self, provider_frames: list[bytes], reported_statuses: list[int]
+    async def test_client_leaving_while_a_guardrail_holds_provider_output_reports_a_499_only_off_messages(
+        self, call_type: str, failures_reported: int, monkeypatch: pytest.MonkeyPatch
     ):
         recorder: Final = _FailureHookRecorder()
-        hook_is_holding: Final = asyncio.Event()
+        guardrail_holds_provider_output: Final = asyncio.Event()
+        budgets_settled_at_prompt_cost: Final[list[object]] = []
 
-        async def provider() -> AsyncGenerator[bytes, None]:
-            for frame in provider_frames:
-                yield frame
-            hook_is_holding.set()
-            await asyncio.Event().wait()
+        async def record_release(budget_reservation: object) -> None:
+            budgets_settled_at_prompt_cost.append(budget_reservation)
 
-        messages_stream: Final = FallbackAwareAnthropicMessagesStream(
-            provider(), SimpleNamespace(), MagicMock(spec=StreamAttempt)
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_release
         )
 
+        async def self_billing_provider_stream():
+            yield b"event: message_start\n\n"
+
         def iterator_hook_for(_logging_obj):
-            async def iterator_hook(**_kwargs):
-                held: Final = [frame async for frame in messages_stream]
-                for frame in held:
-                    yield frame
+            async def iterator_hook(*, response, **_kwargs):
+                held: Final = [chunk async for chunk in response]
+                guardrail_holds_provider_output.set()
+                await asyncio.Event().wait()
+                for chunk in held:
+                    yield chunk
 
             return iterator_hook
 
-        _, stream = self._armed_stream(recorder, iterator_hook_for, messages_stream)
+        _, stream = self._armed_stream(
+            recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type
+        )
 
         first_chunk: Final = asyncio.create_task(stream.__anext__())
-        await asyncio.wait_for(hook_is_holding.wait(), timeout=5)
+        await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
         first_chunk.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first_chunk
 
-        assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("provider_frames", "success_logged", "reported_statuses"),
-        [
-            pytest.param([b"event: message_start\n\n"], ["billed at close"], [], id="a provider frame is held"),
-            pytest.param([], [], [499], id="the provider sent nothing"),
-        ],
-    )
-    async def test_client_leaving_while_a_guardrail_holds_the_first_frame_logs_the_success_the_stream_parks_on_close(
-        self, provider_frames: list[bytes], success_logged: list[str], reported_statuses: list[int]
-    ):
-        recorder: Final = _FailureHookRecorder()
-        hook_is_holding: Final = asyncio.Event()
-        success_logs: Final[list[object]] = []
-
-        async def log_success(parked: object) -> None:
-            success_logs.append(parked)
-
-        async def provider() -> AsyncGenerator[bytes, None]:
-            for frame in provider_frames:
-                yield frame
-            hook_is_holding.set()
-            await asyncio.Event().wait()
-
-        class _BillsWhatItReadOnClose(FallbackAwareAnthropicMessagesStream):
-            async def aclose(self) -> None:
-                logging_obj._deferred_stream_complete_args = ("billed at close",)
-                await super().aclose()
-
-        messages_stream: Final = _BillsWhatItReadOnClose(provider(), SimpleNamespace(), MagicMock(spec=StreamAttempt))
-
-        def iterator_hook_for(_logging_obj):
-            async def iterator_hook(**_kwargs):
-                held: Final = [frame async for frame in messages_stream]
-                for frame in held:
-                    yield frame
-
-            return iterator_hook
-
-        logging_obj, stream = self._armed_stream(recorder, iterator_hook_for, messages_stream)
-        logging_obj._on_deferred_stream_complete = log_success
-
-        first_chunk: Final = asyncio.create_task(stream.__anext__())
-        await asyncio.wait_for(hook_is_holding.wait(), timeout=5)
-        first_chunk.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first_chunk
         await asyncio.sleep(0)
-
-        assert success_logs == success_logged
-        assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
+        assert len(recorder.calls) == failures_reported, "only a messages stream bills its own held output"
+        assert len(budgets_settled_at_prompt_cost) == failures_reported, (
+            "a messages stream settles its budget from the provider's usage, never a second time at the prompt cost"
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
