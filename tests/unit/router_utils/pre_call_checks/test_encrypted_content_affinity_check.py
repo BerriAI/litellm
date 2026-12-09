@@ -3715,7 +3715,7 @@ async def test_order_fallback_keeps_reasoning_only_on_a_declared_boundary_peer(b
     assert await _forwarded_reasoning_after_order_fallback(boundary) == ("region-3", expected_reasoning)
 
 
-def _recorded_reasoning(origin: str, text: str) -> dict:
+def _recorded_reasoning(origin: str, text: str) -> dict[str, object]:
     return {
         "type": "reasoning",
         "summary": [{"type": "summary_text", "text": text}],
@@ -3738,7 +3738,12 @@ def _recorded_reasoning(origin: str, text: str) -> dict:
     ],
     ids=["newest-at-same-priority", "highest-priority-before-affinity", "unmarked-on-older-pinned-origin"],
 )
-async def test_replay_pins_the_newest_origin_in_the_serving_priority(priorities, first_turn, served_by, expected_blobs):
+async def test_replay_pins_the_newest_origin_in_the_serving_priority(
+    priorities: dict[str, int],
+    first_turn: list[dict[str, object]],
+    served_by: str,
+    expected_blobs: tuple[str | None, ...],
+) -> None:
     router = litellm.Router(
         model_list=[_regional_deployment("older", "a", "first"), _regional_deployment("newer", "b", "second")],
         routing_groups=[
