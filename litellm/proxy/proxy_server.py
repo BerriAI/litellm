@@ -19609,21 +19609,15 @@ async def model_info_v1(
         )
         return _model_info_json_response(_deployment_info_dict)
 
-    if llm_model_list is None:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "LLM Model List not loaded in. Make sure you passed models in your config.yaml or on the LiteLLM Admin UI. - https://docs.litellm.ai/docs/proxy/configs"
-            },
-        )
-
-    if llm_router is None:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "LLM Router is not loaded in. Make sure you passed models in your config.yaml or on the LiteLLM Admin UI. - https://docs.litellm.ai/docs/proxy/configs"
-            },
-        )
+    # Fresh install (no models yet): answer like /v2/model/info and
+    # /model_group/info do, instead of a 500 that clients read as an outage.
+    if llm_model_list is None or llm_router is None:
+        if litellm_model_id is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
+            )
+        return _model_info_json_response([])
 
     if prisma_client is None and (include_team_models or (teamId is not None and teamId.strip())):
         raise HTTPException(

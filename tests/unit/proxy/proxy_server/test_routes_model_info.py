@@ -430,12 +430,22 @@ def test_v1_model_info_specific_id_happy(client, auth_as, configured_router, pat
 
 
 @pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
-def test_v1_model_info_no_model_list_error(client, auth_as, null_router, path):
-    """Pins ``GET /v1/model/info`` and ``GET /model/info`` (error: no model list)."""
+def test_v1_model_info_no_models_returns_empty_list(client, auth_as, null_router, path):
+    """Pins ``GET /v1/model/info`` and ``GET /model/info`` on a fresh install (no models yet):
+    an empty list, as ``/v2/model/info`` and ``/model_group/info`` answer, not a 500."""
     with auth_as():
-        response = client.get(path)
-    assert response.status_code == 500
-    assert "LLM Model List not loaded" in response.text
+        response = client.get(path, params={"model_name": "gpt-4o-mini"})
+    assert response.status_code == 200
+    assert response.json() == {"data": []}
+
+
+def test_v1_model_info_no_models_unknown_id_is_not_found(client, auth_as, null_router):
+    """Pins ``GET /v1/model/info?litellm_model_id=`` on a fresh install: the same 400
+    not-found answer as an unknown id on a proxy that has models."""
+    with auth_as():
+        response = client.get("/v1/model/info", params={"litellm_model_id": "missing-id"})
+    assert response.status_code == 400
+    assert "Model id = missing-id not found" in response.text
 
 
 def test_get_proxy_model_info_surfaces_supports_parallel_function_calling(local_model_cost_map):
