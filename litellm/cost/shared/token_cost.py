@@ -64,7 +64,7 @@ def generic_cost_per_character(
         prompt_cost = prompt_characters * custom_prompt_cost
     except Exception as e:
         verbose_logger.exception(
-            "litellm.cost.shared.token_cost.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
+            "litellm.cost.shared.utils.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
             e,
         )
 
@@ -80,7 +80,7 @@ def generic_cost_per_character(
         completion_cost = completion_characters * custom_completion_cost
     except Exception as e:
         verbose_logger.exception(
-            "litellm.cost.shared.token_cost.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
+            "litellm.cost.shared.utils.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
             e,
         )
 

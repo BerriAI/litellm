@@ -235,7 +235,7 @@ def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float
             return float(cost_per_unit)
         except ValueError:
             verbose_logger.exception(
-                "litellm.cost.shared.rate_keys.py::calculate_cost_per_component(): Exception occured - %s\nDefaulting to 0.0",
+                "litellm.cost.shared.utils.py::calculate_cost_per_component(): Exception occured - %s\nDefaulting to 0.0",
                 cost_per_unit,
             )
 
@@ -256,7 +256,7 @@ def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float
                         return float(fallback_cost)
                     except ValueError:
                         verbose_logger.exception(
-                            "litellm.cost.shared.rate_keys.py::get_cost_per_unit(): Exception occured - %s\nDefaulting to 0.0",
+                            "litellm.cost.shared.utils.py::get_cost_per_unit(): Exception occured - %s\nDefaulting to 0.0",
                             fallback_cost,
                         )
                 break  # Only try the first matching suffix
