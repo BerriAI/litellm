@@ -1435,10 +1435,10 @@ def _resolve_exact_count(
         tokenizer: Final[HuggingFace] = tokenizer_json["tokenizer"]
 
         def count_tokens(text: str) -> int:
-            text = repair_surrogates(text)
+            repaired_text: Final = repair_surrogates(text)
             if isinstance(tokenizer, HuggingFaceTokenizer):
-                return tokenizer.count(text)
-            return len(tokenizer.encode_batch_fast([text])[0])
+                return tokenizer.count(repaired_text)
+            return len(tokenizer.encode_batch_fast([repaired_text])[0])
 
         return _ExactCount(tokenizer, count_tokens)
     if tokenizer_json["type"] == "openai_tokenizer":
