@@ -1249,7 +1249,8 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
         )
-    _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
+    if not mirrored:
+        _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
@@ -1697,10 +1698,6 @@ def _start_generic_silent_experiments(
         return
     # Caller credentials and destination overrides belong to the primary deployment.
     if any(kwargs.get(key) is not None for key in _GENERIC_MIRROR_UPSTREAM_OVERRIDES):
-        return
-    if as_dict(kwargs.get("metadata")).get("is_silent_experiment") or as_dict(kwargs.get("litellm_metadata")).get(
-        "is_silent_experiment"
-    ):
         return
     ran_guardrails: Final = (
         *_guardrail_names(deployment_params.get("guardrails")),
