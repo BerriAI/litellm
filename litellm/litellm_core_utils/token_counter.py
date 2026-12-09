@@ -8,7 +8,7 @@ import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
@@ -2572,16 +2572,15 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     properties: Final = parameters.get("properties")
     if not isinstance(properties, Mapping) or not properties:
         return ""
-    required_keys: Final = frozenset(
-        item for item in as_object_list(parameters.get("required")) or () if isinstance(item, Hashable)
-    )
+    required: Final = parameters.get("required")
+    required_params: Final = frozenset(item for item in as_object_list(required) or () if isinstance(item, str))
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None
         if description:
             lines.append(f"// {description}")
         question = "?"
-        if key in required_keys:
+        if required_params and key in required_params:
             question = ""
         lines.append(f"{key}{question}: {_format_type(props, indent)},")
     return "\n".join([" " * max(0, indent) + line for line in lines])

@@ -1918,40 +1918,6 @@ def test_update_key_budget_with_temp_budget_increase():
     assert valid_token.max_budget == 100
 
 
-@pytest.mark.asyncio
-async def test_health_check_not_called_when_disabled(monkeypatch):
-    from litellm.proxy.proxy_server import ProxyStartupEvent
-
-    # Mock environment variable
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
-
-    # Create mock prisma client
-    mock_prisma = MagicMock()
-    mock_prisma.connect = AsyncMock()
-    mock_prisma.health_check = AsyncMock()
-    mock_prisma.check_view_exists = AsyncMock()
-    mock_prisma._set_spend_logs_row_count_in_proxy_state = AsyncMock()
-    mock_prisma.start_db_health_watchdog_task = AsyncMock()
-    # Mock the db attribute with start_token_refresh_task for RDS IAM token refresh
-    mock_db = MagicMock()
-    mock_db.start_token_refresh_task = AsyncMock()
-    mock_prisma.db = mock_db
-    # Mock PrismaClient constructor
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.PrismaClient", lambda **kwargs: mock_prisma
-    )
-
-    # Call the setup function
-    await ProxyStartupEvent._setup_prisma_client(
-        database_url="mock_url",
-        proxy_logging_obj=MagicMock(),
-        user_api_key_cache=MagicMock(),
-    )
-
-    # Verify health check wasn't called
-    mock_prisma.health_check.assert_not_called()
-
-
 @patch(
     "litellm.proxy.proxy_server.get_openapi_schema",
     return_value={

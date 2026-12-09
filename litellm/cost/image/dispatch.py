@@ -6,20 +6,10 @@ from typing import Final, Protocol
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing
-from litellm.types.utils import CallTypes, ImageResponse, ModelInfo, PassthroughCallTypes
-
-# Pre-resolved CallTypes enum values for fast membership checks
-_IMAGE_RESPONSE_CALL_TYPES: Final = frozenset(
-    {
-        CallTypes.image_generation.value,
-        CallTypes.aimage_generation.value,
-        PassthroughCallTypes.passthrough_image_generation.value,
-        CallTypes.image_edit.value,
-        CallTypes.aimage_edit.value,
-    }
-)
+from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
@@ -125,7 +115,7 @@ class CostCalculatorUtils:
         - Image Edit
         - Passthrough Image Generation
         """
-        return call_type in _IMAGE_RESPONSE_CALL_TYPES
+        return call_type in IMAGE_CALL_TYPES
 
     _call_type_has_image_response = call_type_has_image_response
 

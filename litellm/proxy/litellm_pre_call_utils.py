@@ -101,7 +101,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -1664,10 +1664,11 @@ def _dynamically_disabled_backends(
     """The callbacks this request turned off, read the way dispatch reads them.
 
     Same sources, precedence, and premium gate ``EnterpriseCallbackControls`` applies
-    before it skips a callback: the ``x-litellm-disable-callbacks`` header wins over the
-    key's stored list, team settings are not a source, and a non-premium proxy honours
-    neither. A destination has to agree with that decision, or a backend the key turned
-    off would still be exported to, now through the fan-out instead of the callback.
+    before it skips a callback: the ``x-litellm-disable-callbacks`` header adds to the
+    key's stored list and can never re-enable what the key turned off, team settings are
+    not a source, and a non-premium proxy honours neither. A destination has to agree with
+    that decision, or a backend the key turned off would still be exported to, now through
+    the fan-out instead of the callback.
     """
     from litellm.proxy.proxy_server import premium_user
 
@@ -1676,13 +1677,14 @@ def _dynamically_disabled_backends(
     header: Final = (request_headers if request_headers is not None else _NO_REQUEST_HEADERS).get(
         X_LITELLM_DISABLE_CALLBACKS
     )
-    if header is not None:
-        return frozenset(name.strip().lower() for name in header.split(","))
+    from_header: Final = (
+        frozenset(name.strip().lower() for name in header.split(",")) if header is not None else frozenset[str]()
+    )
     metadata: Final = user_api_key_dict.metadata
     disabled: Final = metadata.get("litellm_disabled_callbacks") if metadata else None
     if not isinstance(disabled, list):
-        return frozenset()
-    return frozenset(name.lower() for name in disabled if isinstance(name, str))
+        return from_header
+    return from_header | frozenset(name.strip().lower() for name in disabled if isinstance(name, str))
 
 
 def bind_v2_request_scope(
@@ -2426,7 +2428,7 @@ class LiteLLMProxyRequestSetup:
             user_api_key_user_max_budget=user_api_key_dict.user_max_budget,
             user_api_key_team_spend=user_api_key_dict.team_spend,
             user_api_key_team_max_budget=user_api_key_dict.team_max_budget,
-            user_api_key_team_id=user_api_key_dict.team_id,
+            user_api_key_team_id=user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id,
             user_api_key_project_id=user_api_key_dict.project_id,
             user_api_key_project_alias=user_api_key_dict.project_alias,
             user_api_key_user_id=user_api_key_dict.user_id,
@@ -2878,8 +2880,8 @@ class LiteLLMProxyRequestSetup:
             raise
         if not mapped:
             return
-        client_metadata: Final[object] = request_data.get("metadata")
         _detach_auth_metadata_from_client_body(request, request_data)
+        client_metadata: Final[object] = request_data.get("metadata")
         budgeted_tags: Final = tuple(tag for tag, require_budget in mapped if require_budget)
         unbudgeted_tag: Final = (
             await _unbudgeted_mapped_tag(budgeted_tags, prisma_client, user_api_key_cache) if budgeted_tags else None
@@ -3638,13 +3640,6 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
-    tool: Final = ai_tool_id(user_agent)
-    current_tags: Final = trusted_metadata.get("tags")
-    if tool is not None:
-        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
-            tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
-        )
 
     data.update(
         {

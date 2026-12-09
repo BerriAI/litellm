@@ -7,10 +7,11 @@ use std::{
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_circuit_breaker::{Admission, Breaker, Failure};
 use redis::{Cmd, ErrorKind, RedisError, ServerErrorKind, Value};
+use tokio::sync::OnceCell;
 
 use crate::{
     CallEvent, Command, ConnectError, Error, FailureKind, Namespace, Operation, Outcome, Pipeline,
-    RedisBatch, RedisConfig, RedisEvents,
+    RedisBatch, RedisConfig, RedisEvents, ServerVersion,
     commands::{self, Op, Plan, Trips},
     connection::Connection,
     pubsub::{self, Subscriber, Subscription},
@@ -38,6 +39,8 @@ struct Shared {
     events: Option<Arc<dyn RedisEvents>>,
     health_check: Option<Duration>,
     last_used: Mutex<Instant>,
+    server_version: OnceCell<Option<ServerVersion>>,
+    startup_connection: Mutex<Option<Connection>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,12 +66,19 @@ impl RedisClient {
                 config.keepalive,
                 &connection,
             )?,
+            startup_connection: Mutex::new(Some(Connection::new(
+                &config.target,
+                &config.credentials,
+                config.timeouts,
+                config.keepalive,
+            )?)),
             connection,
             namespace: config.namespace,
             breaker: config.breaker,
             events: config.events,
             health_check: config.health_check,
             last_used: Mutex::new(Instant::now()),
+            server_version: OnceCell::new(),
         })))
     }
 
@@ -83,6 +93,56 @@ impl RedisClient {
                 .await
         })
         .await
+    }
+
+    /// The version the server runs, asked for with `INFO server` once and kept for every clone.
+    /// None for a server that refuses `INFO` or reports no version in it, which is kept too. A
+    /// transport failure keeps nothing, so the next call asks again.
+    pub async fn server_version(&self) -> Result<Option<&ServerVersion>, Error> {
+        self.0
+            .server_version
+            .get_or_try_init(|| async {
+                let asked = self
+                    .run_guarded(Operation::Command("INFO"), self.info_server())
+                    .await;
+                reported(asked)
+            })
+            .await
+            .map(Option::as_ref)
+    }
+
+    /// [`Self::server_version`] for the host that builds the client, which is the read
+    /// `RedisCache.__init__` makes through its sync client. Like that read it goes over a
+    /// connection of its own, closed once it answers, so it never queues beside a caller's
+    /// commands. It is not a call of a caller's and never reaches the breaker or the events. Only
+    /// the first startup read has that connection, and a later one is a [`Self::server_version`].
+    pub async fn server_version_at_startup(&self) -> Result<Option<&ServerVersion>, Error> {
+        let Some(mut own) = self
+            .0
+            .startup_connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return self.server_version().await;
+        };
+        self.0
+            .server_version
+            .get_or_try_init(|| async move {
+                let asked = commands::info_server()
+                    .query_async(&mut own)
+                    .await
+                    .map_err(|error| Error::classify(error, self.0.connection.deployment()));
+                reported(asked)
+            })
+            .await
+            .map(Option::as_ref)
+    }
+
+    async fn info_server(&self) -> Result<Value, RedisError> {
+        commands::info_server()
+            .query_async(&mut self.0.connection.clone())
+            .await
     }
 
     /// Sends one command on its own, the way the `RedisCache` method behind it sends it.
@@ -318,6 +378,23 @@ impl RedisClient {
                     .map_err(|_| Error::BreakerOpen)
             })
             .transpose()
+    }
+}
+
+fn reported(asked: Result<Value, Error>) -> Result<Option<ServerVersion>, Error> {
+    match asked {
+        Ok(reply) => {
+            let version = ServerVersion::min_reported(&reply);
+            if version.is_none() {
+                tracing::warn!("Redis reported no version in INFO server");
+            }
+            Ok(version)
+        }
+        Err(Error::Server(error)) => {
+            tracing::warn!(%error, "Redis refused INFO server, so its version is unknown");
+            Ok(None)
+        }
+        Err(error @ (Error::Transport(_) | Error::Decode(_) | Error::BreakerOpen)) => Err(error),
     }
 }
 
