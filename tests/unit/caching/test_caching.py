@@ -409,6 +409,14 @@ def test_only_litellms_exact_hash_derives_the_cache_key_from_the_request(
     assert make_cache().derives_key_from_request(request) is derived
 
 
+def test_a_preset_key_litellm_hashed_from_the_same_request_still_derives_the_key_from_the_request() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "a"}], "litellm_params": {}}
+    cache.get_cache_key(**request)
+    assert cache.derives_key_from_request(request) is True
+    assert cache.derives_key_from_request({**request, "messages": [{"role": "user", "content": "b"}]}) is False
+
+
 def test_exact_cache_key_still_includes_prompt():
     cache = Cache(type=LiteLLMCacheType.LOCAL)
     key_a = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "a"}])

@@ -729,9 +729,12 @@ class Cache:
         return (
             not self.is_semantic_cache()
             and "cache_key" not in request_kwargs
-            and self.get_preset_cache_key_from_kwargs(**request_kwargs) is None
             and "get_cache_key" not in vars(self)
             and type(self).get_cache_key is Cache.get_cache_key
+            and (
+                (preset_cache_key := self.get_preset_cache_key_from_kwargs(**request_kwargs)) is None
+                or preset_cache_key == self._hashed_request_cache_key(request_kwargs)
+            )
         )
 
     def _semantic_cache_scope_fields(self) -> tuple[str, ...]:
@@ -769,15 +772,18 @@ class Cache:
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
             return preset_cache_key
 
-        hashed_cache_key: Final = self._add_namespace_to_cache_key(
-            _hash_cache_key_fragments(self._cache_key_fragments(kwargs)), **kwargs
-        )
+        hashed_cache_key: Final = self._hashed_request_cache_key(kwargs)
         verbose_logger.debug("\nCreated cache key: %s", hashed_cache_key)
         # Remove preset_cache_key from kwargs to avoid "got multiple values" TypeError
         # when kwargs already contains preset_cache_key from upstream callers
         kwargs_for_preset: Final = {k: v for k, v in kwargs.items() if k != "preset_cache_key"}
         self._set_preset_cache_key_in_kwargs(preset_cache_key=hashed_cache_key, **kwargs_for_preset)
         return hashed_cache_key
+
+    def _hashed_request_cache_key(self, kwargs: Mapping[str, object]) -> str:
+        return self._add_namespace_to_cache_key(
+            _hash_cache_key_fragments(self._cache_key_fragments(dict(kwargs))), **kwargs
+        )
 
     def _keyed_param_values(self, kwargs: dict[str, object], is_semantic_cache: bool) -> Iterator[tuple[str, object]]:
         combined_kwargs: Final = ModelParamHelper.get_all_llm_api_params()

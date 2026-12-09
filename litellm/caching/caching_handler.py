@@ -38,6 +38,7 @@ from litellm.caching.caching import (
     serialized_response,
 )
 from litellm.constants import (
+    CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
@@ -49,6 +50,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
 )
+from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
@@ -134,6 +136,8 @@ _REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 def _prompt_is_filled_after_the_cache_lookup(
     logging_obj: "LiteLLMLoggingObj", model: str, request_kwargs: Mapping[str, object]
 ) -> bool:
+    if request_kwargs.get("litellm_system_prompt"):
+        return True
     if prompt_management_applied(request_kwargs):
         return False
     raw_tools: Final = request_kwargs.get("tools")
@@ -1764,9 +1768,11 @@ class LLMCachingHandler:
             litellm_params["preset_cache_key"] = (
                 self.preset_cache_key or litellm.cache.get_preset_cache_key_from_kwargs(**request_kwargs)
             )
-            litellm_params["cache_key_derived_from_request"] = litellm.cache.derives_key_from_request(
-                request_kwargs
-            ) and not _prompt_is_filled_after_the_cache_lookup(logging_obj, model, request_kwargs)
+            litellm_params[CACHE_HIT_MAY_KEEP_PROMPT_FIELDS] = (
+                asks_for_prompt_derived_fields(request_kwargs)
+                and litellm.cache.derives_key_from_request(request_kwargs)
+                and not _prompt_is_filled_after_the_cache_lookup(logging_obj, model, request_kwargs)
+            )
         else:
             litellm_params["preset_cache_key"] = None
 
