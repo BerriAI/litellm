@@ -23,6 +23,7 @@ dashboard already querying that histogram.
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -46,6 +47,8 @@ from litellm.integrations.otel.model.semconv import (  # noqa: E402
     GenAIOperation,
 )
 from litellm.integrations.otel.plumbing.metrics import (  # noqa: E402
+    METRIC_METADATA_COMBINATION_LIMIT,
+    METRIC_METADATA_VALUE_MAX_LENGTH,
     GenAIMetricRecorder,
     create_genai_metrics,
 )
@@ -865,3 +868,181 @@ def test_proxy_gate_rejection_records_no_duration():
     points = _metrics_by_name(reader)[OPERATION_DURATION]
     assert [dp.attributes[ERROR_TYPE] for dp in points] == [ERROR_CLASS]
     assert points[0].count == 1
+
+
+# --- operator-listed caller metadata ------------------------------------------ #
+
+LISTED_TIER = "litellm.metadata.tier"
+
+
+def _metadata_logger(reader, metric_metadata_keys):
+    return OpenTelemetryV2(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory", enable_metrics=True, metric_metadata_keys=metric_metadata_keys
+        ),
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+
+
+def _drive_listed_success(reader, metric_metadata_keys):
+    kwargs, response_obj, start, end = _build_call()
+    logger = _metadata_logger(reader, metric_metadata_keys)
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+    return _metrics_by_name(reader)
+
+
+def test_listed_caller_metadata_key_labels_every_success_metric():
+    """A requester_metadata key the operator lists in metric_metadata_keys lands on
+    every success datapoint as litellm.metadata.<key>. The caller's other keys
+    (``team`` here) stay off, so the operator chooses every label a caller can set."""
+    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.tier"])
+
+    for name in ALL_METRICS:
+        assert metrics[name], f"{name} was not recorded"
+        for dp in metrics[name]:
+            assert dp.attributes[LISTED_TIER] == "gold"
+            assert set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE} == {LISTED_TIER}
+
+
+def test_listed_key_absent_from_the_request_adds_no_label():
+    """A request that does not carry the listed key gets no attribute for it, not an
+    empty-string label that would split the series in two."""
+    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.component"])
+
+    for dp in metrics[OPERATION_DURATION]:
+        assert not [key for key in dp.attributes if key.startswith("litellm.metadata.")]
+
+
+def test_listed_caller_metadata_key_labels_the_failure_duration():
+    """The failure duration carries the listed key too, beside error.type, so a
+    dashboard grouping by it sees failures in the same group as successes."""
+    reader = InMemoryMetricReader()
+    kwargs, start, end = _build_failure(error_information={"error_class": ERROR_CLASS})
+    logger = _metadata_logger(reader, ["requester_metadata.trace"])
+    asyncio.run(logger.async_log_failure_event(kwargs, None, start, end))
+
+    attributes = _metrics_by_name(reader)[OPERATION_DURATION][0].attributes
+    assert attributes["litellm.metadata.trace"] == "caller-supplied-unique-value"
+    assert attributes[ERROR_TYPE] == ERROR_CLASS
+    assert "metadata.spend_logs_metadata" not in attributes
+
+
+def test_include_list_does_not_strip_a_listed_metadata_key(monkeypatch):
+    """metric_metadata_keys is its own opt-in: it is stamped after the include and
+    exclude filter, so narrowing the ceiling neither strips it nor fails on its name."""
+    monkeypatch.setattr(
+        litellm,
+        "callback_settings",
+        {"otel": {"attributes": {"include_list": [MODEL_KEY]}}},
+        raising=False,
+    )
+    metrics = _drive_listed_success(InMemoryMetricReader(), ["requester_metadata.tier"])
+
+    assert [dict(dp.attributes) for dp in metrics[OPERATION_DURATION]] == [
+        {MODEL_KEY: "gpt-4o-mini", LISTED_TIER: "gold"}
+    ]
+
+
+def _record_requester_metadata(recorder, requester_metadata):
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+    recorder.record(kwargs, response_obj, start, end)
+
+
+def _listed_recorder(reader, metadata_keys):
+    meter = MeterProvider(metric_readers=[reader]).get_meter("test")
+    return GenAIMetricRecorder(create_genai_metrics(meter), callback_name=None, metadata_keys=metadata_keys)
+
+
+def _listed_labels(reader, name):
+    return sorted(dp.attributes.get(name, "<absent>") for dp in _metrics_by_name(reader)[OPERATION_DURATION])
+
+
+@pytest.mark.parametrize(
+    "requester_metadata,key,expected",
+    [
+        ({"component": 123}, "requester_metadata.component", "123"),
+        ({"component": True}, "requester_metadata.component", "True"),
+        ({"component": [1, 2]}, "requester_metadata.component", "<absent>"),
+        ({"component": {"x": 1}}, "requester_metadata.component", "<absent>"),
+        ({"component": ""}, "requester_metadata.component", "<absent>"),
+        ({"service": {"name": "checkout"}}, "requester_metadata.service.name", "checkout"),
+        ("not-a-mapping", "requester_metadata.component", "<absent>"),
+    ],
+)
+def test_listed_key_value_shapes(requester_metadata, key, expected):
+    """A scalar value is recorded as its string form and a nested key is read by its
+    dotted path. A list, an object, an empty string, or caller metadata that is not a
+    mapping adds no label."""
+    reader = InMemoryMetricReader()
+    _record_requester_metadata(_listed_recorder(reader, (key,)), requester_metadata)
+
+    assert _listed_labels(reader, f"litellm.metadata.{key.removeprefix('requester_metadata.')}") == [expected]
+
+
+def test_listed_key_keeps_a_bounded_number_of_values(caplog):
+    """Callers choose the values, so a worker keeps the first
+    METRIC_METADATA_COMBINATION_LIMIT distinct values and records every later new value
+    as _OTHER. A value it already keeps is still recorded as itself after the limit is
+    reached, and the limit is logged once."""
+    reader = InMemoryMetricReader()
+    recorder = _listed_recorder(reader, ("requester_metadata.component",))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for index in range(METRIC_METADATA_COMBINATION_LIMIT + 5):
+            _record_requester_metadata(recorder, {"component": f"c{index}"})
+        _record_requester_metadata(recorder, {"component": "c0"})
+
+    counts = {
+        dp.attributes["litellm.metadata.component"]: dp.count for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+    assert counts["_OTHER"] == 5
+    assert counts["c0"] == 2
+    assert len(counts) == METRIC_METADATA_COMBINATION_LIMIT + 1
+    assert [record.message for record in caplog.records if "distinct value combinations" in record.message] == [
+        f"OTel metrics: metric_metadata_keys reached {METRIC_METADATA_COMBINATION_LIMIT} distinct value combinations "
+        "in this worker; new combinations are recorded as _OTHER"
+    ]
+
+
+def test_the_limit_counts_combinations_across_listed_keys():
+    """Two listed keys with 11 values each make 121 combinations, more than the limit
+    although neither key alone reaches it. Every combination past the limit records
+    both keys as _OTHER, so the keys cannot multiply past the limit together."""
+    reader = InMemoryMetricReader()
+    recorder = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    for first in range(11):
+        for second in range(11):
+            _record_requester_metadata(recorder, {"a": f"a{first}", "b": f"b{second}"})
+
+    pairs = {
+        (dp.attributes["litellm.metadata.a"], dp.attributes["litellm.metadata.b"]): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+    assert pairs[("_OTHER", "_OTHER")] == 11 * 11 - METRIC_METADATA_COMBINATION_LIMIT
+    assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
+
+
+def test_listed_key_value_over_the_length_limit_is_other():
+    reader = InMemoryMetricReader()
+    recorder = _listed_recorder(reader, ("requester_metadata.component",))
+    _record_requester_metadata(recorder, {"component": "x" * METRIC_METADATA_VALUE_MAX_LENGTH})
+    _record_requester_metadata(recorder, {"component": "x" * (METRIC_METADATA_VALUE_MAX_LENGTH + 1)})
+
+    assert _listed_labels(reader, "litellm.metadata.component") == sorted(
+        ["x" * METRIC_METADATA_VALUE_MAX_LENGTH, "_OTHER"]
+    )
+
+
+def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(monkeypatch, caplog):
+    """v1 reads a caller metadata key from include_list; v2 ignores that name, and its
+    warning names the setting that does add the key."""
+    recorder = _recorder(monkeypatch, {"include_list": [MODEL_KEY, "metadata.requester_metadata.component"]})
+    kwargs, response_obj, start, end = _build_call()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        recorder.record(kwargs, response_obj, start, end)
+
+    assert any(
+        "metadata.requester_metadata.component cannot be a metric attribute" in record.message
+        and "list it in metric_metadata_keys" in record.message
+        for record in caplog.records
+    )

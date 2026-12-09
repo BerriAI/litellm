@@ -14,10 +14,11 @@ never promoted whole.
 """
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Final
 
+from litellm._logging import verbose_logger
 from litellm.integrations.otel.model.metadata import (
     REQUESTER_METADATA_PATH,
     RequestIdentity,
@@ -77,6 +78,7 @@ DEFAULT_BAGGAGE_TEAM_METADATA_KEYS: Final[tuple[str, ...]] = ()
 # masked but anything a gateway in front of it added left as sent, so exporting a
 # header stays an operator decision made in the global list.
 MAX_DESTINATION_METADATA_KEYS: Final = 20
+MAX_METRIC_METADATA_KEYS: Final = 20
 _RESERVED_METADATA_PREFIX: Final = "user_api_key_"
 _REQUEST_HEADERS_KEY: Final = "headers"
 
@@ -108,6 +110,38 @@ def parse_destination_metadata_keys(value: object) -> tuple[str, ...] | None:
     if not isinstance(value, str) or destination_metadata_keys_error(value) is not None:
         return None
     return tuple(dict.fromkeys(_listed_keys(value)))
+
+
+def usable_metric_metadata_keys(keys: Iterable[str]) -> tuple[str, ...]:
+    """The ``metric_metadata_keys`` entries a metric may carry, in order and without repeats.
+
+    Each one names a key of the caller's request metadata (``requester_metadata.<key>``), is
+    not named like a proxy identity attribute, and is among the first
+    ``MAX_METRIC_METADATA_KEYS``. Every other entry is logged and dropped.
+    """
+    usable: Final = tuple(
+        key for key in dict.fromkeys(entry.strip() for entry in keys) if _is_usable_metric_metadata_key(key)
+    )
+    if len(usable) > MAX_METRIC_METADATA_KEYS:
+        verbose_logger.error(
+            "metric_metadata_keys takes at most %d keys; %s ignored",
+            MAX_METRIC_METADATA_KEYS,
+            ", ".join(usable[MAX_METRIC_METADATA_KEYS:]),
+        )
+    return usable[:MAX_METRIC_METADATA_KEYS]
+
+
+def _is_usable_metric_metadata_key(key: str) -> bool:
+    name: Final = key.removeprefix(REQUESTER_METADATA_PATH)
+    if name == key or not name:
+        verbose_logger.error("metric_metadata_keys entry %r ignored: use %s<key>", key, REQUESTER_METADATA_PATH)
+        return False
+    if _is_reserved_metadata_name(name):
+        verbose_logger.error(
+            "metric_metadata_keys entry %r ignored: it would look like a proxy identity attribute", key
+        )
+        return False
+    return True
 
 
 def _listed_keys(value: str) -> tuple[str, ...]:

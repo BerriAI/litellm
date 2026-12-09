@@ -14,6 +14,7 @@ from litellm.integrations.otel.model.baggage import (
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
+    usable_metric_metadata_keys,
 )
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
 from litellm.integrations.otel.model.utils import as_str_mapping
@@ -323,6 +324,19 @@ class OpenTelemetryV2Config(BaseSettings):
             "``callback_settings.otel.baggage_metadata_keys`` in config.yaml."
         ),
     )
+    metric_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices("metric_metadata_keys", "LITELLM_OTEL_METRIC_METADATA_KEYS"),
+        description=(
+            "Keys of the caller's request metadata, written ``requester_metadata.<key>``, "
+            "added to every GenAI metric datapoint as ``litellm.metadata.<key>``. Empty by "
+            "default. Each distinct value starts a new time series: a worker keeps the first "
+            "100 combinations of listed values, and records later combinations and values "
+            "over 128 characters as ``_OTHER``. Configure via the "
+            "``LITELLM_OTEL_METRIC_METADATA_KEYS`` env var (comma-separated) or "
+            "``callback_settings.otel.metric_metadata_keys`` in config.yaml."
+        ),
+    )
     baggage_team_metadata_keys: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_BAGGAGE_TEAM_METADATA_KEYS),
         validation_alias=AliasChoices("baggage_team_metadata_keys", "LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS"),
@@ -357,6 +371,7 @@ class OpenTelemetryV2Config(BaseSettings):
         "baggage_promoted_keys",
         "baggage_metadata_keys",
         "baggage_team_metadata_keys",
+        "metric_metadata_keys",
         "mapper_names",
         mode="before",
     )
@@ -373,6 +388,11 @@ class OpenTelemetryV2Config(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("metric_metadata_keys", mode="after")
+    @classmethod
+    def _read_metric_metadata_keys(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return usable_metric_metadata_keys(value)
 
     @field_validator("excluded_services", mode="before")
     @classmethod

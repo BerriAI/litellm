@@ -8,6 +8,7 @@ identical metrics. The attribute cardinality filter is reused from v1 by import
 (no duplication of the valid-name set or its validation).
 """
 
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,7 +26,12 @@ from litellm.integrations.opentelemetry import (
     build_metric_attribute_filter,
     resolve_metric_attribute_filter,
 )
-from litellm.integrations.otel.model.metadata import time_to_first_chunk_seconds
+from litellm.integrations.otel.model.baggage import promoted_metadata
+from litellm.integrations.otel.model.metadata import (
+    REQUESTER_METADATA_KEY,
+    flatten_metadata,
+    time_to_first_chunk_seconds,
+)
 from litellm.integrations.otel.model.semconv import (
     PASSTHROUGH_OPERATION_KEY,
     Error,
@@ -108,6 +114,15 @@ MetricAttributes: TypeAlias = Mapping[str, "str | None"]
 
 ERROR_TYPE_FALLBACK: Final = "_OTHER"
 
+# The callers choose the values of the keys an operator lists in ``metric_metadata_keys``.
+# A worker keeps at most METRIC_METADATA_COMBINATION_LIMIT distinct combinations of those
+# values and records every listed key of a later new combination as
+# METRIC_METADATA_OTHER_VALUE. A value longer than METRIC_METADATA_VALUE_MAX_LENGTH is
+# recorded as METRIC_METADATA_OTHER_VALUE too.
+METRIC_METADATA_COMBINATION_LIMIT: Final = 100
+METRIC_METADATA_VALUE_MAX_LENGTH: Final = 128
+METRIC_METADATA_OTHER_VALUE: Final = "_OTHER"
+
 # Every attribute a metric datapoint may carry, on either path. A label value that
 # is unique per request is a new time series that will never be written to again, so
 # this set is what keeps the series count bounded by the deployment's own
@@ -123,7 +138,9 @@ ERROR_TYPE_FALLBACK: Final = "_OTHER"
 # duplicating the user id already here.
 #
 # This is a CEILING, applied before the operator's own include/exclude filter, so an
-# operator can narrow it but never widen it back to an unbounded attribute.
+# operator can narrow it but never widen it back to an unbounded attribute. The keys an
+# operator lists in ``metric_metadata_keys`` are added on top of it as
+# ``litellm.metadata.<key>``, capped at METRIC_METADATA_COMBINATION_LIMIT value combinations.
 METRIC_ATTRIBUTE_CEILING: Final[frozenset[str]] = frozenset(
     (
         "gen_ai.operation.name",
@@ -187,6 +204,17 @@ class _SupportsGet(Protocol):
 
 
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_LABELS: Final[Mapping[str, str]] = MappingProxyType({})
+_REQUESTER_ATTRIBUTE: Final = f"metadata.{REQUESTER_METADATA_KEY}"
+_METADATA_KEYS_HINT: Final = ". To add a key of the caller's request metadata, list it in metric_metadata_keys"
+
+
+def _logged_metadata(kwargs: _MetricKwargs) -> object:
+    """The ``metadata`` of the call's standard logging payload."""
+    std_log: Final = kwargs.get("standard_logging_object")
+    return attribute_or_none(std_log, "metadata") or require_attributes(std_log or _NO_FIELDS, _SupportsGet, "get").get(
+        "metadata", {}
+    )
 
 
 def resolve_error_type(kwargs: Mapping[str, object]) -> str:
@@ -224,11 +252,21 @@ class GenAIMetricRecorder:
     reading it at construction time would miss it. ``gen_ai.token.type`` is added
     to the token-usage attributes after filtering so the input/output split always
     survives.
+
+    ``metadata_keys`` are the operator's ``metric_metadata_keys``: the caller metadata
+    keys added as ``litellm.metadata.<key>`` after the ceiling and the filter, so
+    neither removes them. Their value combinations are capped, see
+    :data:`METRIC_METADATA_COMBINATION_LIMIT`.
     """
 
-    def __init__(self, metrics: GenAIMetrics, callback_name: str | None = None) -> None:
+    def __init__(
+        self, metrics: GenAIMetrics, callback_name: str | None = None, metadata_keys: tuple[str, ...] = ()
+    ) -> None:
         self._metrics = metrics
         self._callback_name = callback_name
+        self._metadata_keys = metadata_keys
+        self._metadata_combinations: Final[set[tuple[tuple[str, str], ...]]] = set()  # mutable-ok: grows per request
+        self._metadata_lock: Final = threading.Lock()
         self._include: frozenset[str] | None = None
         self._exclude: frozenset[str] | None = None
         self._filter_resolved = False
@@ -240,7 +278,10 @@ class GenAIMetricRecorder:
         start_time: datetime,
         end_time: datetime,
     ) -> None:
-        common_attrs: Final = self._filter_attributes(self._bounded_attributes(kwargs))
+        common_attrs: Final = {
+            **self._filter_attributes(self._bounded_attributes(kwargs)),
+            **self._listed_metadata(kwargs),
+        }
         duration_s: Final = (end_time - start_time).total_seconds()
         usage_is_replayed: Final = is_unbilled_non_inference_call_from_params(
             kwargs.get("call_type"), kwargs.get("litellm_params"), response_obj
@@ -279,7 +320,8 @@ class GenAIMetricRecorder:
         success path uses. A failure needs no provider spend, so a caller who can put
         a unique value into a client-supplied attribute could mint one histogram
         series per request for free; the cap is what makes that impossible on either
-        path.
+        path. The one exception is a key the operator lists in ``metric_metadata_keys``,
+        which both paths add on top of the cap.
 
         ``error.type`` is stamped after both filters, exactly like
         ``gen_ai.token.type``, so an operator's include/exclude list cannot strip
@@ -287,6 +329,7 @@ class GenAIMetricRecorder:
         """
         attributes: Final = {
             **self._filter_attributes(self._bounded_attributes(kwargs)),
+            **self._listed_metadata(kwargs),
             Error.TYPE: resolve_error_type(kwargs),
         }
         self._metrics.operation_duration.record((end_time - start_time).total_seconds(), attributes=attributes)
@@ -307,9 +350,7 @@ class GenAIMetricRecorder:
         }
 
         std_log: Final = kwargs.get("standard_logging_object")
-        md: Final = attribute_or_none(std_log, "metadata") or require_attributes(
-            std_log or _NO_FIELDS, _SupportsGet, "get"
-        ).get("metadata", {})
+        md: Final = _logged_metadata(kwargs)
         for key in METRIC_METADATA_KEYS:
             value = require_attributes(md, _SupportsGet, "get").get(key)
             if value is None:
@@ -332,6 +373,45 @@ class GenAIMetricRecorder:
             common_attrs["hidden_params"] = safe_dumps(bounded_hidden_params)
 
         return common_attrs
+
+    def _listed_metadata(self, kwargs: _MetricKwargs) -> Mapping[str, str]:
+        """The caller metadata values named in ``metric_metadata_keys``, as ``litellm.metadata.<key>``."""
+        if not self._metadata_keys:
+            return _NO_LABELS
+        metadata: Final = as_str_mapping(_logged_metadata(kwargs))
+        requester: Final = as_str_mapping(metadata.get(REQUESTER_METADATA_KEY)) if metadata is not None else None
+        if requester is None:
+            return _NO_LABELS
+        flattened: Final = dict(flatten_metadata({REQUESTER_METADATA_KEY: requester}))
+        listed: Final = promoted_metadata(flattened, self._metadata_keys)
+        return self._kept_metadata(listed) if listed else _NO_LABELS
+
+    def _kept_metadata(self, listed: Mapping[str, str]) -> Mapping[str, str]:
+        """``listed``, or every listed key as ``_OTHER`` once the worker keeps its limit of other combinations.
+
+        A value over :data:`METRIC_METADATA_VALUE_MAX_LENGTH` characters is ``_OTHER`` either way.
+        """
+        values: Final = {
+            name: value if len(value) <= METRIC_METADATA_VALUE_MAX_LENGTH else METRIC_METADATA_OTHER_VALUE
+            for name, value in listed.items()
+        }
+        combination: Final = tuple(sorted(values.items()))
+        with self._metadata_lock:
+            kept: Final = combination in self._metadata_combinations
+            room: Final = len(self._metadata_combinations) < METRIC_METADATA_COMBINATION_LIMIT
+            if not kept and room:
+                self._metadata_combinations.add(combination)
+            filled: Final = not kept and room and len(self._metadata_combinations) == METRIC_METADATA_COMBINATION_LIMIT
+        if filled:
+            verbose_logger.warning(
+                "OTel metrics: metric_metadata_keys reached %d distinct value combinations in this worker; "
+                "new combinations are recorded as %s",
+                METRIC_METADATA_COMBINATION_LIMIT,
+                METRIC_METADATA_OTHER_VALUE,
+            )
+        if kept or room:
+            return values
+        return dict.fromkeys(values, METRIC_METADATA_OTHER_VALUE)
 
     def _bounded_attributes(self, kwargs: _MetricKwargs) -> MetricAttributes:
         """The datapoint attributes, capped at :data:`METRIC_ATTRIBUTE_CEILING`.
@@ -375,9 +455,10 @@ class GenAIMetricRecorder:
             verbose_logger.warning(
                 "OTel metrics: %s cannot be a metric attribute and is being ignored; it varies "
                 "per request or is client-supplied, so it would make one time series per request. "
-                "It is still on the span. Metric attributes are limited to: %s",
+                "It is still on the span. Metric attributes are limited to: %s%s",
                 ", ".join(ineligible),
                 ", ".join(sorted(METRIC_ATTRIBUTE_CEILING)),
+                _METADATA_KEYS_HINT if any(name.startswith(_REQUESTER_ATTRIBUTE) for name in ineligible) else "",
             )
 
     def _filter_attributes(self, attrs: MetricAttributes) -> MetricAttributes:
