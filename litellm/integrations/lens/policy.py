@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Iterator, Mapping
+from collections.abc import Awaitable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -118,7 +118,7 @@ _INTERNAL_CALL_OWNER: Final[ContextVar[UserAPIKeyAuth | None]] = ContextVar("len
 
 
 @contextmanager
-def lens_calls_owned_by(auth: UserAPIKeyAuth) -> Iterator[None]:
+def lens_calls_owned_by(auth: UserAPIKeyAuth) -> Generator[None]:
     """Model calls the gateway makes on a caller's behalf inside this block follow that caller's Lens policy.
     The owner travels in the task context, which logging callbacks inherit, so no callback sees it in the request."""
     token: Final = _INTERNAL_CALL_OWNER.set(auth)
