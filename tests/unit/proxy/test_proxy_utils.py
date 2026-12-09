@@ -4802,7 +4802,7 @@ async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_lo
 
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.rows[0][3] > 0
-    assert set(masked_by) == {"log-masking"}
+    assert masked_by == ["log-masking"]
 
 
 @pytest.mark.asyncio
@@ -5064,6 +5064,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     model: str,
     failure_hook_answer: HTTPException | None = None,
     upstream_error: Exception | None = None,
+    request_messages: list[dict[str, str]] | None = None,
 ) -> _BridgedMessagesStreamRefusal:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -5177,7 +5178,11 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=ProviderStreamClosedOnceItFinishes(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
-        request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
+        request_data={
+            "model": "litellm-qa-msgstream",
+            "litellm_logging_obj": logging_obj,
+            **({} if request_messages is None else {"messages": request_messages}),
+        },
         proxy_logging_obj=SlotRecordingProxyLogging(user_api_key_cache=DualCache()),
     )
     return _BridgedMessagesStreamRefusal(
@@ -5301,12 +5306,22 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_befor
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     masked_messages: Final = [{"role": "user", "content": "Repeat my <PHONE_NUMBER>"}]
+    masking_runs: Final[list[str]] = []
+    failure_logged_messages: Final[list[object]] = []
 
     class PhoneNumberLogMasking(CustomGuardrail):
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
         ) -> tuple[dict[str, object], object]:
+            masking_runs.append(call_type)
             return {**kwargs, "messages": masked_messages}, result
+
+    class FailureLogRecorder(CustomLogger):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged: Final = kwargs.get("standard_logging_object")
+            failure_logged_messages.append(logged.get("messages") if isinstance(logged, dict) else None)
 
     GracefulShutdownManager.reset()
     worker: Final = logging_worker.LoggingWorker()
@@ -5319,6 +5334,7 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_befor
         provider_finished=provider_finished,
         custom_llm_provider="bedrock",
         model=_BEDROCK_SONNET,
+        request_messages=[{"role": "user", "content": "Repeat my 415-555-0100"}],
     )
     monkeypatch.setattr(
         litellm,
@@ -5326,7 +5342,8 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_befor
         [
             PhoneNumberLogMasking(
                 guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
-            )
+            ),
+            FailureLogRecorder(),
         ],
     )
 
@@ -5338,6 +5355,8 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_masked_befor
 
     assert refused.failure_hooks == [("BlockedPiiEntityError", False)]
     assert refused.failure_hook_logged_messages == [masked_messages]
+    assert failure_logged_messages == [masked_messages]
+    assert len(masking_runs) == 1
 
 
 @pytest.mark.asyncio
