@@ -2916,7 +2916,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     cancel_on_disconnect: bool | None = Field(
         None,
-        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure",
+        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says",
     )
     infer_model_from_keys: bool | None = Field(
         None,
@@ -4185,7 +4185,6 @@ class SpendLogsMetadata(TypedDict):
 
 
 class SpendLogsPayload(TypedDict):
-    ai_tool: NotRequired[ReadOnly[str | None]]
     accounting_payload: NotRequired[Mapping[str, object]]  # writable-ok: capture before buffering
     accounting_log_disabled: NotRequired[bool]  # writable-ok: capture logging mode before buffering
     accounting_delivery_id: NotRequired[str]  # writable-ok: assigned once before buffering
@@ -5721,8 +5720,6 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
-    user_id: NotRequired[ReadOnly[str]]
-    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

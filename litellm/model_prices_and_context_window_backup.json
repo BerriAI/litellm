@@ -25920,6 +25920,9 @@
         "output_cost_per_token_priority": 6.75003e-06,
         "cache_read_input_token_cost_priority": 1.3503e-07,
         "cache_creation_input_token_cost_priority": 1.35002e-06,
+        "deprecation_date": "2027-01-14",
+        "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
+        "successor_model": "databricks/system.ai.gemini-4-hydrogen",
         "supports_audio_input": true,
         "supports_video_input": true
     },
@@ -26126,7 +26129,7 @@
         "cache_creation_input_token_cost_priority": 2.45e-06
     },
     "databricks/glm-latest": {
-        "alias_of": "databricks/databricks-glm-5-3"
+        "alias_of": "databricks/databricks-glm-5-4"
     },
     "databricks/databricks-glm-5-3-flash": {
         "cache_creation_input_token_cost": 1.5001e-07,
@@ -54515,6 +54518,10 @@
         ],
         "supports_function_calling": true,
         "supports_tool_choice": true
+    },
+    "nvidia_nim/thinkingmachines/inkling-2-mini": {
+        "litellm_provider": "nvidia_nim",
+        "source": "https://integrate.api.nvidia.com/v1/models"
     },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
@@ -134497,5 +134504,54 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "databricks/databricks-glm-5-4": {
+        "cache_creation_input_token_cost": 1.4e-06,
+        "cache_creation_input_token_cost_priority": 2.45e-06,
+        "cache_read_input_token_cost": 2.5998e-07,
+        "cache_read_input_token_cost_priority": 4.55e-07,
+        "input_cost_per_token": 1.4e-06,
+        "input_cost_per_token_priority": 2.45e-06,
+        "input_dbu_cost_per_token": 2e-05,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 262144,
+        "metadata": {"notes":"Databricks has not published a rate for GLM 5.4 yet. Costs per token are inherited from databricks/databricks-glm-5-3 (the published 'GLM-5.2, 5.3' Global DBU rates times $0.070 per DBU) until the pricing page lists GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
+        "mode": "chat",
+        "output_cost_per_token": 4.39999e-06,
+        "output_cost_per_token_priority": 7.7e-06,
+        "output_dbu_cost_per_token": 6.2857e-05,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex-spot": {
+        "cache_read_input_token_cost": 6.5e-08,
+        "input_cost_per_token": 3.5e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.1e-06,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
     }
 }

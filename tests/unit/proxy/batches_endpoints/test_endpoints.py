@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, Dict, Final, Optional
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
@@ -51,7 +52,6 @@ import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
-    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
 )
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -3644,18 +3644,18 @@ async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_record
     retrieve_harness.litellm_aretrieve.return_value = make_batch(
         id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
     )
+    logging_obj: Final = SimpleNamespace(recorded_batch_cost=None)
+    retrieve_harness.pre_call.side_effect = lambda **_: (retrieve_harness.data["data"], logging_obj)
     with (
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
         patch.object(proxy_server, "prisma_client", prisma_client),
     ):
         await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) == (
-        None if priced_again else recorded_cost.model_dump()
+    assert logging_obj.recorded_batch_cost == (None if priced_again else recorded_cost)
+    assert retrieve_harness.aretrieve_kwargs().get("litellm_metadata") is None, (
+        "callbacks receive the request metadata, so the recorded cost must not travel in it"
     )
-    assert metadata.get("batch_ignore_default_logging") is not True
-    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is None
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

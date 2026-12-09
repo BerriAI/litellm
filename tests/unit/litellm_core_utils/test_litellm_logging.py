@@ -11572,22 +11572,22 @@ def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.Mo
 def test_resolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
-    from litellm.litellm_core_utils.litellm_logging import _resolve_mantle_region_for_cost
+    from litellm.litellm_core_utils.litellm_logging import resolve_mantle_region_for_cost
 
     for var in ("BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE", "AWS_REGION_NAME", "AWS_REGION"):
         monkeypatch.delenv(var, raising=False)
 
-    assert _resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
+    assert resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
     assert (
-        _resolve_mantle_region_for_cost(
+        resolve_mantle_region_for_cost(
             "bedrock_mantle",
             {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws/openai/v1/chat/completions"},
         )
         == "us-gov-west-1"
     )
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
+    assert resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
 
 
 @pytest.mark.parametrize(
@@ -17032,14 +17032,13 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("recorded_prompt_tokens", "priced"),
-    [(20, False), (None, True), ("many", True)],
-    ids=["recorded_charge", "no_recorded_charge", "unreadable_recorded_charge"],
+    [(20, False), (None, True)],
+    ids=["recorded_charge", "no_recorded_charge"],
 )
 async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_without_pricing_it_again(
-    monkeypatch: pytest.MonkeyPatch, recorded_prompt_tokens: object, priced: bool
+    monkeypatch: pytest.MonkeyPatch, recorded_prompt_tokens: int | None, priced: bool
 ) -> None:
-    from litellm.batches.batch_utils import BatchCostUsageResult
-    from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
+    from litellm.batches.batch_utils import BatchCostUsageResult, RecordedBatchCost
     from litellm.litellm_core_utils import litellm_logging as logging_module
     from litellm.types.utils import LiteLLMBatch, Usage
 
@@ -17047,6 +17046,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
         def __init__(self) -> None:
             super().__init__()
             self.costs: tuple[object, ...] = ()
+            self.metadata: tuple[object, ...] = ()
             self.models: tuple[object, ...] = ()
             self.total_tokens: tuple[object, ...] = ()
             self.request_counts: tuple[object, ...] = ()
@@ -17056,6 +17056,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             self.costs = (*self.costs, kwargs.get("response_cost"))
+            self.metadata = (*self.metadata, kwargs["litellm_params"]["litellm_metadata"])
             self.models = (*self.models, kwargs.get("model"))
             self.total_tokens = (
                 *self.total_tokens,
@@ -17095,29 +17096,22 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
         dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.update_environment_variables(
-        litellm_params={
-            "metadata": {},
-            "litellm_metadata": (
-                {
-                    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {
-                        "cost": 0.42,
-                        "model": "gpt-4o-mini",
-                        "prompt_tokens": recorded_prompt_tokens,
-                        "completion_tokens": 18,
-                        "total_tokens": 38,
-                        "successful_requests": 1,
-                        "failed_requests": 0,
-                        "prompt_cost": 0.1,
-                        "completion_cost": 0.32,
-                    }
-                }
-                if recorded_prompt_tokens is not None
-                else {}
-            ),
-        },
+        litellm_params={"metadata": {}, "litellm_metadata": {}},
         optional_params={},
         custom_llm_provider="openai",
     )
+    if recorded_prompt_tokens is not None:
+        logging_obj.recorded_batch_cost = RecordedBatchCost(
+            cost=0.42,
+            model="gpt-4o-mini",
+            prompt_tokens=recorded_prompt_tokens,
+            completion_tokens=18,
+            total_tokens=38,
+            successful_requests=1,
+            failed_requests=0,
+            prompt_cost=0.1,
+            completion_cost=0.32,
+        )
 
     batch_sent_to_the_client: Final = LiteLLMBatch(
         id="batch_abc",
@@ -17135,6 +17129,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
     assert priced or batch_sent_to_the_client.usage is None
     assert priced or "response_cost" not in batch_sent_to_the_client._hidden_params
     assert recorder.costs == (0.42,)
+    assert recorder.metadata == ({},), "the recorded cost must stay out of the metadata callbacks receive"
     assert recorder.models == ("gpt-4o-mini",)
     assert recorder.total_tokens == (38,)
     assert recorder.request_counts == ((1, 0),)
