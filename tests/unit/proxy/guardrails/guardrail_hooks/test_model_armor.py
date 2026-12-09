@@ -545,8 +545,7 @@ async def test_model_armor_streaming_response():
 
 
 @pytest.mark.asyncio
-async def test_model_armor_streaming_block_yields_sse_error():
-    """Test that streaming content block yields SSE error event instead of raising HTTPException."""
+async def test_model_armor_streaming_block_raises_before_releasing_content():
     mock_user_api_key_dict = UserAPIKeyAuth()
 
     guardrail = ModelArmorGuardrail(
@@ -617,18 +616,21 @@ async def test_model_armor_streaming_block_yields_sse_error():
         }
 
         result_chunks = []
-        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
-            user_api_key_dict=mock_user_api_key_dict,
-            response=mock_stream(),
-            request_data=request_data,
-        ):
-            result_chunks.append(chunk)
 
-        # Should yield exactly one SSE error event (not raise HTTPException)
-        assert len(result_chunks) == 1
-        error_data = json.loads(result_chunks[0].removeprefix("data: "))
-        assert "error" in error_data
-        assert int(error_data["error"]["code"]) == 400
+        async def collect():
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=mock_user_api_key_dict,
+                response=mock_stream(),
+                request_data=request_data,
+            ):
+                result_chunks.append(chunk)
+
+        with pytest.raises(HTTPException) as blocked:
+            await collect()
+
+        assert result_chunks == []
+        assert blocked.value.status_code == 400
+        assert "Streaming response blocked by Model Armor" in str(blocked.value.detail)
 
 
 @pytest.mark.asyncio
@@ -4010,6 +4012,14 @@ async def _drain_surface_hook(guardrail, chunks, request_data=None):
     ]
 
 
+async def _assert_stream_blocked(guardrail, chunks, request_data=None):
+    with pytest.raises(HTTPException) as blocked:
+        await _drain_surface_hook(guardrail, chunks, request_data=request_data)
+    assert blocked.value.status_code == 400
+    assert "Streaming response blocked by Model Armor" in str(blocked.value.detail)
+    assert "4111" not in str(blocked.value.detail)
+
+
 _ANTHROPIC_SSE_CARD_ON_A_DATA_LINE_NO_SCAN_READS: Final = (
     b'event: content_block_delta\n data: {"type":"content_block_delta","index":0,'
     b'"delta":{"type":"text_delta","text":" and 5500-0000-0000-0004"}}\n\n'
@@ -4078,11 +4088,7 @@ async def test_streaming_hook_scans_anthropic_sse_text_split_over_data_lines():
         access_token_provider=_async_token_provider,
     )
 
-    delivered: Final = await _drain_surface_hook(guardrail, chunks)
-
-    sent: Final = b"".join(item for item in delivered if isinstance(item, bytes))
-    assert b"Streaming response blocked by Model Armor" in sent
-    assert b"4111" not in sent
+    await _assert_stream_blocked(guardrail, chunks)
 
 
 @pytest.mark.asyncio
@@ -4114,14 +4120,11 @@ async def test_streaming_hook_scans_an_anthropic_sse_tool_call_cut_by_the_output
         access_token_provider=_async_token_provider,
     )
 
-    delivered: Final = await _drain_surface_hook(guardrail, chunks)
-
-    sent: Final = b"".join(item for item in delivered if isinstance(item, bytes))
     if card == "none":
+        delivered: Final = await _drain_surface_hook(guardrail, chunks)
         assert tuple(delivered) == chunks
     else:
-        assert b"Streaming response blocked by Model Armor" in sent
-        assert b"4111" not in sent
+        await _assert_stream_blocked(guardrail, chunks)
 
 
 @pytest.mark.asyncio
@@ -4164,13 +4167,10 @@ async def test_streaming_hook_scans_every_tool_call_of_an_anthropic_sse_stream_w
         access_token_provider=_async_token_provider,
     )
 
-    delivered: Final = await _drain_surface_hook(guardrail, chunks)
-
-    sent: Final = b"".join(item for item in delivered if isinstance(item, bytes))
     if "4111" in cards:
-        assert b"Streaming response blocked by Model Armor" in sent
-        assert b"4111" not in sent
+        await _assert_stream_blocked(guardrail, chunks)
     else:
+        delivered: Final = await _drain_surface_hook(guardrail, chunks)
         assert tuple(delivered) == chunks
 
 
@@ -4192,45 +4192,23 @@ async def test_streaming_hook_scans_responses_api_events_instead_of_crashing():
 
 
 @pytest.mark.asyncio
-async def test_streaming_block_emits_anthropic_error_frame():
-    """A block on /v1/messages must terminate the stream in Anthropic's error format.
-
-    The OpenAI-shaped `data: {"error": ...}` frame the chat surface uses is rejected by
-    Anthropic clients.
-    """
+async def test_streaming_anthropic_block_reaches_the_proxy_error_boundary():
     guardrail = _surface_guardrail()
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)
     ):
-        delivered = await _drain_surface_hook(guardrail, _ANTHROPIC_SSE_CHUNKS)
-
-    body = b"".join(delivered)
-    assert b"event: error" in body
-    assert b'"type": "error"' in body
-    assert b"guardrail_error" in body
-    assert b"Streaming response blocked by Model Armor" in body
-    assert b"4111-1111-1111-1111" not in body
+        await _assert_stream_blocked(guardrail, _ANTHROPIC_SSE_CHUNKS)
 
 
 @pytest.mark.asyncio
-async def test_streaming_block_emits_responses_api_error_event():
-    """A block on /v1/responses must terminate the stream with a Responses ErrorEvent."""
-    from litellm.types.llms.openai import ErrorEvent
-
+async def test_streaming_responses_block_reaches_the_proxy_error_boundary():
     guardrail = _surface_guardrail()
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)
     ):
-        delivered = await _drain_surface_hook(guardrail, _responses_api_events())
-
-    assert len(delivered) == 1
-    error_event = delivered[0]
-    assert isinstance(error_event, ErrorEvent)
-    assert error_event.error.type == "guardrail_error"
-    assert error_event.error.code == "400"
-    assert error_event.error.message == "Streaming response blocked by Model Armor"
+        await _assert_stream_blocked(guardrail, _responses_api_events())
 
 
 @pytest.mark.asyncio
@@ -4252,18 +4230,12 @@ async def test_streaming_masking_re_emits_anthropic_sse_with_sanitized_text():
 async def test_streaming_masking_blocks_a_responses_stream_whose_scan_includes_a_tool_call():
     """Tool-call arguments are scanned on a stream but one sanitized string has no way back into
     them, so releasing the stream would ship the content the guardrail just rewrote."""
-    from litellm.types.llms.openai import ErrorEvent
-
     guardrail = _surface_guardrail(mask_response_content=True)
 
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_SANITIZED)
     ):
-        delivered: Final = await _drain_surface_hook(guardrail, _responses_api_events(extra_items=(_TOOL_CALL_ITEM,)))
-
-    assert len(delivered) == 1
-    assert isinstance(delivered[0], ErrorEvent)
-    assert delivered[0].error.code == "400"
+        await _assert_stream_blocked(guardrail, _responses_api_events(extra_items=(_TOOL_CALL_ITEM,)))
 
 
 @pytest.mark.asyncio
@@ -4572,11 +4544,7 @@ async def test_streaming_hook_failing_open_still_blocks_what_it_can_read(chunks:
         access_token_provider=_async_token_provider,
     )
 
-    delivered: Final = await _drain_surface_hook(guardrail, chunks)
-
-    sent: Final = b"".join(item for item in delivered if isinstance(item, bytes))
-    assert b"Streaming response blocked by Model Armor" in sent
-    assert b"4111" not in sent
+    await _assert_stream_blocked(guardrail, chunks)
 
 
 @pytest.mark.asyncio
@@ -4766,13 +4734,9 @@ async def test_streaming_deidentify_match_still_blocks_when_masking_is_disabled(
     post = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(
+        await _assert_stream_blocked(
             guardrail, _chat_completion_chunks() if chunks is None else chunks
         )
-
-    body = _delivered_bytes(delivered)
-    assert b"Streaming response blocked by Model Armor" in body, case
-    assert b"4111-1111-1111-1111" not in body, case
 
 
 @pytest.mark.asyncio
@@ -4814,13 +4778,9 @@ async def test_streaming_deidentify_match_without_a_rewrite_fails_closed(chunks,
     post = _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED_NO_TEXT)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(
+        await _assert_stream_blocked(
             guardrail, _chat_completion_chunks() if chunks is None else chunks
         )
-
-    body = _delivered_bytes(delivered)
-    assert b"4111-1111-1111-1111" not in body, case
-    assert b"Streaming response blocked by Model Armor" in body, case
 
 
 @pytest.mark.asyncio
@@ -4836,13 +4796,9 @@ async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_
     }
 
     with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
-        delivered = await _drain_surface_hook(
+        await _assert_stream_blocked(
             guardrail, _responses_api_events(extra_items=(_TOOL_CALL_ITEM,)), request_data=request_data
         )
-
-    body = _delivered_bytes(delivered)
-    assert b"4111-1111-1111-1111" not in body
-    assert b"Streaming response blocked by Model Armor" in body
     assert request_data["metadata"]["_model_armor_status"] == "blocked"
 
 
@@ -4900,13 +4856,10 @@ async def test_streaming_responses_terminal_event_without_a_body_still_scans_the
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(guardrail, _responses_api_events_truncated(terminal))
+        await _assert_stream_blocked(guardrail, _responses_api_events_truncated(terminal))
 
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
-    rendered = "".join(str(item) for item in delivered)
-    assert "4111-1111-1111-1111" not in rendered
-    assert "Streaming response blocked by Model Armor" in rendered
 
 
 @pytest.mark.asyncio
@@ -4949,13 +4902,10 @@ async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(guardrail, chunks)
+        await _assert_stream_blocked(guardrail, chunks)
 
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
-    rendered = "".join(str(item) for item in delivered)
-    assert "4111-1111-1111-1111" not in rendered
-    assert "Streaming response blocked by Model Armor" in rendered
 
 
 @pytest.mark.asyncio
@@ -5023,16 +4973,13 @@ async def test_streaming_responses_reasoning_summary_deltas_are_scanned_alongsid
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(guardrail, (summary_delta, *text_deltas, completed))
+        await _assert_stream_blocked(guardrail, (summary_delta, *text_deltas, completed))
 
     post.assert_called_once()
     scanned = post.call_args.kwargs["json"]["modelResponseData"]["text"]
     assert "4111-1111-1111-1111" in scanned
     assert answer in scanned
     assert scanned.count(answer) == 1
-    rendered = "".join(str(item) for item in delivered)
-    assert "4111-1111-1111-1111" not in rendered
-    assert "Streaming response blocked by Model Armor" in rendered
 
 
 @pytest.mark.asyncio
@@ -5138,13 +5085,10 @@ async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_fi
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(guardrail, (*text_deltas, completed))
+        await _assert_stream_blocked(guardrail, (*text_deltas, completed))
 
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
-    rendered = "".join(str(item) for item in delivered)
-    assert "4111-1111-1111-1111" not in rendered
-    assert "Streaming response blocked by Model Armor" in rendered
 
 
 @pytest.mark.asyncio
@@ -6742,9 +6686,8 @@ async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cann
     }
 
     with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
-        delivered: Final = await _drain_surface_hook(guardrail, (first_delta, stray, terminal), request_data)
+        await _assert_stream_blocked(guardrail, (first_delta, stray, terminal), request_data)
 
-    assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert request_data["metadata"]["_model_armor_status"] == "blocked"
 
 

@@ -1234,20 +1234,18 @@ class UnifiedLLMGuardrails(CustomLogger):
         sampling_rate: Final = _streaming_setting("streaming_sampling_rate", 1 if moderate_each_chunk_default else 5)
         # Only apply the guardrail at end of stream (not per chunk).
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
-        # "block_only" (default) drops guardrail text rewrites on the streaming
-        # path; "incremental_diff" emits them as synthetic deltas (see
-        # _run_incremental_transform_stream).
         streaming_transform_mode: Final = _streaming_setting("streaming_transform_mode", "block_only")
-        # Withhold every chunk until end-of-stream moderation passes, then
-        # release the original chunks (clean) or only the block message
-        # (blocked) -- moderating the whole response *before* any content
-        # reaches the client. Only safe for allow/block guardrails: on
-        # release the original chunks are replayed as-is, so a
-        # content-rewriting guardrail (e.g. PII masking) would leak
-        # unredacted content. Guarded below via mask_response_content.
+        background_requested: Final = bool(_streaming_setting("streaming_scan_in_background", False))
         configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
         holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
-        buffer_until_moderated: object = buffer_until_moderated_default if holds_by_default else configured_hold
+        buffer_until_moderated: object = (
+            buffer_until_moderated_default
+            and not end_of_stream_only
+            and not background_requested
+            and streaming_transform_mode != "incremental_diff"
+            if holds_by_default
+            else configured_hold
+        )
         release_on_scan: Final = _streaming_setting(
             "streaming_buffer_release_on_scan",
             moderate_each_chunk_default and buffer_until_moderated_default and holds_by_default,
@@ -1276,9 +1274,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         # Run each sampled scan as a background task so the stream keeps flowing; a failed scan ends
         # the stream before the next chunk, and the terminal frames wait for the final verdict.
         # Buffered and end-only streams already scan before releasing.
-        scan_in_background: Final = bool(_streaming_setting("streaming_scan_in_background", False)) and not (
-            buffer_until_moderated or end_of_stream_only
-        )
+        scan_in_background: Final = background_requested and not (buffer_until_moderated or end_of_stream_only)
 
         if guardrail_to_apply is None:
             async for item in response:
@@ -1395,42 +1391,25 @@ class UnifiedLLMGuardrails(CustomLogger):
                 item = whole_frames  # the rest of this round reads the item in whole frames
                 chunk_counter += 1
 
-                # If end_of_stream_only mode, yield chunks without processing.
-                # When buffering, withhold them instead -- they are released (or
-                # replaced by the block message) only after end-of-stream
-                # moderation runs below.
+                if (
+                    not buffer_until_moderated
+                    and (end_of_stream_only or scan_in_background or holds_tool_calls)
+                    and (
+                        pending_end_of_stream_items
+                        or _ends_stream(framing_translation, item)
+                        or (holds_tool_calls and framing_translation.starts_client_tool_call(item))
+                    )
+                ):
+                    pending_end_of_stream_items.append(item)
+                    continue
+
                 if end_of_stream_only:
-                    if not buffer_until_moderated:
-                        endpoint_translation = stream_translation(call_type)
-                        stream_has_ended = hasattr(
-                            endpoint_translation, "_check_streaming_has_ended"
-                        ) and endpoint_translation._check_streaming_has_ended(responses_so_far)
-                        if (
-                            pending_end_of_stream_items
-                            or stream_has_ended
-                            or (holds_tool_calls and endpoint_translation.starts_client_tool_call(item))
-                        ):
-                            pending_end_of_stream_items.append(item)
-                        else:
-                            chunks_yielded = True
-                            responses_yielded.append(item)
-                            yield item
-                    else:
+                    if buffer_until_moderated:
                         withheld_items.append(item)
-                    continue
-
-                if scan_in_background and (
-                    pending_end_of_stream_items or _ends_stream(stream_translation(call_type), item)
-                ):
-                    pending_end_of_stream_items.append(item)
-                    continue
-
-                if holds_tool_calls and (
-                    pending_end_of_stream_items
-                    or stream_translation(call_type).starts_client_tool_call(item)
-                    or _ends_stream(stream_translation(call_type), item)
-                ):
-                    pending_end_of_stream_items.append(item)
+                    else:
+                        chunks_yielded = True
+                        responses_yielded.append(item)
+                        yield item
                     continue
 
                 if pending_scan is not None and pending_scan.done():
@@ -1599,8 +1578,14 @@ class UnifiedLLMGuardrails(CustomLogger):
                     await asyncio.wait((pending_scan,))
                 background_scan_failed: Final = pending_scan is not None and pending_scan.exception() is not None
 
+                deliver_rewrites: Final = (
+                    bool(buffer_until_moderated and end_of_stream_only)
+                    and endpoint_translation.delivers_ended_stream_rewrites
+                )
                 buffered_items: Final = (
-                    tuple(copy.deepcopy(withheld_items))
+                    responses_so_far
+                    if deliver_rewrites
+                    else tuple(copy.deepcopy(withheld_items))
                     if buffer_until_moderated and release_on_scan and not end_of_stream_only
                     else tuple(withheld_items)
                     if buffer_until_moderated
@@ -1635,7 +1620,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     )
                     for buffered_item in buffered_items or ():
                         yield buffered_item
-                    for pending_item in pending_end_of_stream_items:
+                    for pending_item in () if deliver_rewrites else pending_end_of_stream_items:
                         responses_yielded.append(pending_item)
                         yield pending_item
                     return
@@ -1644,18 +1629,22 @@ class UnifiedLLMGuardrails(CustomLogger):
                     with anyio.CancelScope(shield=chunks_yielded):
                         if pending_scan is not None:
                             pending_scan.result()  # a failed background scan raises into the handlers below
-                        await endpoint_translation.process_output_streaming_response(
+                        process_response: Final = functools.partial(
+                            endpoint_translation.process_output_streaming_response,
                             responses_so_far=ended_responses,
                             guardrail_to_apply=guardrail_to_apply,
                             litellm_logging_obj=request_data.get("litellm_logging_obj"),
                             user_api_key_dict=user_api_key_dict,
                             request_data=request_data,
                         )
-                    # Moderation passed: release the withheld original chunks.
+                        if deliver_rewrites:
+                            await process_response(deliver_ended_stream_rewrites=True)
+                        else:
+                            await process_response()
                     if buffered_items is not None:
                         for buffered_item in buffered_items:
                             yield buffered_item
-                    for pending_item in pending_end_of_stream_items:
+                    for pending_item in () if deliver_rewrites else pending_end_of_stream_items:
                         responses_yielded.append(pending_item)
                         yield pending_item
                 except ModifyResponseException as e:

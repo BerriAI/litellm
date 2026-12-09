@@ -1429,13 +1429,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 ):
                     yield error_item
                 return
-        except HTTPException as e:
-            # Yield the error as a terminal stream item so create_response() detects it and returns
-            # a proper JSON error response with the correct status code. Raising from a generator
-            # instead hits create_response's generic except and becomes a 500.
-            for error_item in self._stream_error_items(e, surface=surface):
-                yield error_item
-            return
+        except HTTPException:
+            raise
         except Exception as e:
             verbose_proxy_logger.error("Model Armor streaming error: %s", str(e), exc_info=True)
             if self.optional_params.get("fail_on_error", True):

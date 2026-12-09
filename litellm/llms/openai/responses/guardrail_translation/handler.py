@@ -60,7 +60,6 @@ from typing_extensions import (
 from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
-    OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
@@ -120,6 +119,7 @@ from litellm.types.llms.openai import (
     ContentPartDonePartOutputText,
     ErrorEvent,
     ErrorEventError,
+    IncompleteDetails,
     OutputItemAddedEvent,
     OutputItemDoneEvent,
     OutputTextDeltaEvent,
@@ -1980,22 +1980,19 @@ class OpenAIResponsesHandler(BaseTranslation):
         if final_chunk.get("type") == "response.output_item.done":
             finished_item: Final = stream_item_field(final_chunk, "item")
             finished_summary: Final = output_compaction_summary(finished_item)
-            model_response_stream: Final = (
-                OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(final_chunk)
+            tool_item: Final = _tool_call_output_item_mapping(finished_item)
+            output_index: Final = stream_item_field(final_chunk, "output_index")
+            tool_call: Final = (
+                _scanned_tool_call(tool_item, output_index if isinstance(output_index, int) else 0)
+                if tool_item is not None
+                else None
             )
-            finished_web_tool_call: Final = _hosted_web_tool_call(finished_item, 0)
-            tool_calls: Final = [
-                *cast(list[ChatCompletionToolCallChunk], model_response_stream.choices[0].delta.tool_calls or []),
-                *(() if finished_web_tool_call is None else (finished_web_tool_call,)),
-            ]
-            if tool_calls or finished_summary is not None:
+            if tool_call is not None or finished_summary is not None:
                 inputs = GenericGuardrailAPIInputs()
                 if finished_summary is not None:
                     inputs["texts"] = [finished_summary]
-                if tool_calls:
-                    inputs["tool_calls"] = tool_calls
-                if hasattr(model_response_stream, "model") and model_response_stream.model:
-                    inputs["model"] = model_response_stream.model
+                if tool_call is not None:
+                    inputs["tool_calls"] = [tool_call]
                 await guardrail_to_apply.apply_guardrail(
                     inputs=inputs,
                     request_data=request_data if request_data is not None else {},
@@ -2935,6 +2932,7 @@ class _BlockedResponsePayload(TypedDict):
     model: ReadOnly[str]
     output: ReadOnly[tuple[GenericResponseOutputItem, ...]]
     status: ReadOnly[str]
+    incomplete_details: ReadOnly[IncompleteDetails]
     usage: ReadOnly[ResponseAPIUsage]
 
 
@@ -2966,6 +2964,7 @@ def _blocked_response(
         "model": model,
         "output": (output_item if output_item is not None else _blocked_output_item(exc),),
         "status": "completed",
+        "incomplete_details": IncompleteDetails(reason="content_filter"),
         "usage": blocked_responses_stream_usage(exc.original_response),
     }
     return ResponsesAPIResponse.model_validate(payload)

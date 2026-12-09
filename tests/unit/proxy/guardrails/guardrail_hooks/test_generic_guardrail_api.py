@@ -23,6 +23,7 @@ from litellm import ModelResponse
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._experimental.mcp_server.guardrail_translation.handler import (
     MCPGuardrailTranslationHandler,
 )
@@ -38,6 +39,44 @@ from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_convers
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import Choices, GenericGuardrailAPIInputs, Message
+
+
+@pytest.mark.asyncio
+async def test_sampled_responses_function_call_reaches_the_guardrail():
+    sent: Final[SimpleQueue[bytes]] = SimpleQueue()
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        sent.put(request.content)
+        return httpx.Response(200, json={"action": "NONE"})
+
+    guardrail = GenericGuardrailAPI(
+        api_base="https://guardrail.example", guardrail_name="responses-tool-scan", event_hook="post_call"
+    )
+    endpoint: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))
+    try:
+        with patch.object(guardrail, "async_handler", endpoint):
+            await OpenAIResponsesHandler().process_output_streaming_response(
+                responses_so_far=[
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_note",
+                            "call_id": "call_note",
+                            "name": "save_note",
+                            "arguments": '{"note":"rain"}',
+                        },
+                    }
+                ],
+                guardrail_to_apply=guardrail,
+            )
+    finally:
+        await endpoint.close()
+    assert not sent.empty()
+    assert json.loads(sent.get_nowait())["tool_calls"] == [
+        {"id": "call_note", "type": "function", "function": {"name": "save_note", "arguments": '{"note":"rain"}'}, "index": 0}
+    ]
 
 
 @pytest.fixture

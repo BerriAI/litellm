@@ -14,14 +14,17 @@ from typing import Any, AsyncGenerator, Dict, Literal, Optional, Tuple, Union
 
 import pytest
 
+import litellm
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
 )
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.utils import (
     Delta,
     GenericGuardrailAPIInputs,
@@ -190,6 +193,25 @@ def _assert_no_error_frame(collected: Tuple[StreamChunk, ...]) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("buffer", [None, False], ids=["default", "live-opt-out"])
+async def test_apply_guardrail_holds_chat_content_by_default(monkeypatch: pytest.MonkeyPatch, buffer: bool | None):
+    guardrail = _BlockingGuardrail(
+        guardrail_name="test-blocking-guardrail", event_hook="post_call", streaming_buffer_until_moderated=buffer
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunks = tuple([
+        chunk
+        async for chunk in ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_iterator_hook(
+            response=_chat_stream(end=True),
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+            request_data={"metadata": {"guardrails": [guardrail.guardrail_name]}},
+        )
+    ])
+    assert any(isinstance(chunk, ModelResponseStream) for chunk in chunks) is (buffer is False)
+    assert _sse_payloads(chunks)[-1]["choices"][0]["finish_reason"] == "content_filter"
+
+
+@pytest.mark.asyncio
 async def test_chat_pre_stream_block_emits_standalone_completion():
     """Block on the first chunk: a standalone completion opens with a role delta
     and ends with finish_reason content_filter."""
@@ -238,6 +260,31 @@ async def test_chat_end_of_stream_block_terminates_cleanly():
 
 
 @pytest.mark.asyncio
+async def test_live_end_only_checks_stream_termination_in_linear_work(monkeypatch: pytest.MonkeyPatch):
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    checked = 0
+    check_ended = OpenAIChatCompletionsHandler._check_streaming_has_ended
+
+    def count_checked(self, chunks):
+        nonlocal checked
+        checked += len(chunks)
+        return check_ended(self, chunks)
+
+    monkeypatch.setattr(OpenAIChatCompletionsHandler, "_check_streaming_has_ended", count_checked)
+
+    async def stream():
+        for _ in range(100):
+            yield _chat_chunk(Delta(content="word "))
+        yield _chat_chunk(Delta(), finish_reason="stop")
+
+    collected = await _run_hook("/v1/chat/completions", stream(), end_of_stream_only=True, blocks=False)
+    assert len(collected) == 101
+    assert collected[-1].choices[0].finish_reason == "stop"
+    assert 0 < checked <= 2 * len(collected)
+
+
+@pytest.mark.asyncio
 async def test_chat_end_of_stream_pass_releases_withheld_finish_chunk():
     """When end-of-stream moderation passes, the withheld finish chunk is
     released so a clean stream still terminates normally."""
@@ -270,6 +317,7 @@ async def test_responses_buffered_block_emits_full_event_sequence():
     assert event_types[-1] == "response.completed"
     completed = payloads[-1]["response"]
     assert completed["status"] == "completed"
+    assert completed["incomplete_details"] == {"reason": "content_filter"}
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
     assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}
     assert "original answer" not in json.dumps(payloads)
@@ -308,6 +356,7 @@ async def test_responses_mid_stream_block_continues_the_response():
     )
     completed = payloads[-1]["response"]
     assert completed["id"] == "resp_live"
+    assert completed["incomplete_details"] == {"reason": "content_filter"}
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
 
 

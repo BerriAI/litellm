@@ -484,6 +484,7 @@ class CustomGuardrail(CustomLogger):
         scan_raw_request: bool = False,
         only_scan_new_messages: bool = False,
         timeout: float | None = None,
+        streaming_buffer_until_moderated: bool | None = None,
         **kwargs,
     ):
         """
@@ -537,6 +538,8 @@ class CustomGuardrail(CustomLogger):
         self.logging_only_continue_on_input_failure = False
         if timeout is not None:
             self.timeout = timeout
+        if streaming_buffer_until_moderated is not None:
+            self.streaming_buffer_until_moderated = streaming_buffer_until_moderated
 
         if supported_event_hooks:
             ## validate event_hook is in supported_event_hooks
