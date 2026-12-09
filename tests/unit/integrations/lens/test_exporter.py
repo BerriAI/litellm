@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
@@ -15,6 +16,7 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -640,3 +642,83 @@ async def test_a_rejecting_store_is_logged_as_an_error_naming_lens(caplog: pytes
     failures: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert len(failures) == 1
     assert "lens" in failures[0] and "HTTP 500" in failures[0]
+
+
+_QUOTED_CONTENT: Final = (
+    b"private-provider-error",
+    b"private-tool-argument",
+    b"private-tool-result",
+    b"private-template-input",
+    b"private-search-query",
+    b"private-search-result",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "keeps_content"),
+    (
+        (CollectionSettings(), True),
+        (CollectionSettings(mode="everyone", message_content=True), True),
+        (CollectionSettings(mode="everyone", message_content=False), False),
+        (CollectionSettings(mode="everyone"), False),
+    ),
+    ids=("no-saved-default", "capture-on", "capture-off", "capture-never-set"),
+)
+async def test_request_records_leave_out_quoted_conversation_content_while_message_capture_is_off(
+    saved: CollectionSettings,
+    keeps_content: bool,
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_failure_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-with-tool-calls",
+                    "call_type": "acompletion",
+                    "status": "failure",
+                    "error_str": "private-provider-error",
+                    "metadata": {
+                        "mcp_tool_call_metadata": {
+                            "name": "ticket-search",
+                            "arguments": {"query": "private-tool-argument"},
+                            "result": "private-tool-result",
+                        },
+                        "prompt_management_metadata": {
+                            "prompt_id": "support-reply",
+                            "prompt_variables": {"customer_message": "private-template-input"},
+                            "prompt_integration": "dotprompt",
+                        },
+                        "vector_store_request_metadata": [
+                            {
+                                "vector_store_id": "handbook-store",
+                                "query": "private-search-query",
+                                "vector_store_search_response": {"data": ["private-search-result"]},
+                            }
+                        ],
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert exporter.rows_written == 1
+    assert b"ticket-search" in body and b"handbook-store" in body and b"support-reply" in body
+    assert tuple(text in body for text in _QUOTED_CONTENT) == (keeps_content,) * len(_QUOTED_CONTENT)
