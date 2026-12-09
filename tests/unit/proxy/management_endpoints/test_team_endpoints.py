@@ -13310,6 +13310,96 @@ async def test_update_team_blocks_non_admin_disable_global_guardrails(mock_db_cl
     assert "disable_global_guardrails" in str(exc.value.message)
 
 
+def _wire_org_admin_dashboard_save(stack: ExitStack, stored: Mapping[str, object]) -> MagicMock:
+    prisma: Final = _wire_update_team(stack, dict(stored))
+    prisma.db.litellm_teamtable.find_unique.return_value.model_dump.return_value = {
+        "team_id": "test_team_id",
+        "team_alias": "test_team",
+        "metadata": dict(stored),
+        "organization_id": "org-1",
+        "members_with_roles": [],
+    }
+    stack.enter_context(_org_admins(("team-admin", "org-1")))
+    return prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "sent", "refused"),
+    [
+        pytest.param({"disable_global_guardrails": True}, ["pii-mask"], True, id="kill-switch-with-new-opt-out"),
+        pytest.param(
+            {"disable_global_guardrails": True, "opted_out_global_guardrails": ["pii-mask"]},
+            ["pii-mask", "toxicity"],
+            True,
+            id="kill-switch-with-added-opt-out",
+        ),
+        pytest.param(
+            {"disable_global_guardrails": True, "opted_out_global_guardrails": ["pii-mask"]},
+            ["pii-mask"],
+            False,
+            id="kill-switch-with-unchanged-opt-out",
+        ),
+    ],
+)
+async def test_org_admin_dashboard_save_of_a_kill_switched_team_enforces_opt_outs(
+    stored: Mapping[str, object], sent: Sequence[str], refused: bool
+) -> None:
+    from litellm.proxy._types import ProxyException, UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, stored)
+        call: Final = update_team(
+            data=UpdateTeamRequest(
+                team_id="test_team_id",
+                team_alias="renamed",
+                metadata={
+                    "guardrails": [],
+                    "disable_global_guardrails": True,
+                    "opted_out_global_guardrails": list(sent),
+                },
+            ),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+        if refused:
+            with pytest.raises((HTTPException, ProxyException)) as exc:
+                await call
+            prisma.db.litellm_teamtable.update.assert_not_awaited()
+            assert "Only proxy admins can set `opted_out_global_guardrails` on a team." in str(
+                exc.value.detail if isinstance(exc.value, HTTPException) else exc.value.message
+            )
+            return
+        await call
+
+    prisma.db.litellm_teamtable.update.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_org_admin_cannot_add_an_opt_out_to_a_team_without_a_stored_kill_switch() -> None:
+    from litellm.proxy._types import ProxyException, UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {})
+        with pytest.raises((HTTPException, ProxyException)) as exc:
+            await update_team(
+                data=UpdateTeamRequest(
+                    team_id="test_team_id",
+                    team_alias="renamed",
+                    metadata={"disable_global_guardrails": False, "opted_out_global_guardrails": ["pii-mask"]},
+                ),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+    assert "Only proxy admins can set `opted_out_global_guardrails` on a team." in str(
+        exc.value.detail if isinstance(exc.value, HTTPException) else exc.value.message
+    )
+
+
 @pytest.mark.asyncio
 async def test_new_team_blocks_org_admin_require_trace_id(mock_db_client: MagicMock) -> None:
     mock_db_client.db.litellm_teamtable.count = AsyncMock(return_value=0)

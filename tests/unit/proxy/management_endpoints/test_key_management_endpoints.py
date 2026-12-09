@@ -1,10 +1,10 @@
 import asyncio
 import inspect
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID, uuid4
@@ -26054,3 +26054,156 @@ async def test_key_team_changes_cannot_remove_inherited_header_policy(
         return
     result: Final = await call
     assert result["team_id"] == new_team
+
+
+
+_OPT_OUT_METADATA: Final = {"opted_out_global_guardrails": ["pii"]}
+_ALLOW_KEY_POLICY: Final = MappingProxyType({"decision": True})
+
+
+async def _allow_key_policy(_policy_request: CustomKeyPolicyRequest) -> Mapping[str, object]:
+    return _ALLOW_KEY_POLICY
+
+
+@pytest.mark.asyncio
+async def test_generate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.litellm.default_key_generate_params",
+        None,
+        raising=False,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+            team_table=None,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_service_account_key_refuses_a_team_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    generate_key_helper: Final = AsyncMock(return_value=_POLICY_GENERATED_KEY)
+    mock_prisma: Final = _policy_generate_prisma()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=MagicMock())
+
+    with (
+        _generate_policy_mocks(mock_prisma, generate_key_helper, _allow_key_policy),
+        patch(  # test-quality-ok: team lookup is outside the opt-out check
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_team_object",
+            new_callable=AsyncMock,
+            return_value=LiteLLM_TeamTableCachedObj(
+                team_id="team-1", members_with_roles=[Member(user_id="alice", role="admin")]
+            ),
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await generate_service_account_key_fn(
+                data=GenerateKeyRequest(team_id="team-1", metadata=dict(_OPT_OUT_METADATA)),
+                user_api_key_dict=_make_alice_internal_user(),
+                litellm_changed_by=None,
+            )
+
+    assert exc_info.value.status_code == 403
+    generate_key_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+            existing_key_row=_make_personal_key_row_for_alice(),
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_update_key_lets_a_non_admin_resend_a_stored_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    existing_key_row: Final = _make_personal_key_row_for_alice()
+    existing_key_row.metadata = dict(_OPT_OUT_METADATA)
+
+    result: Final = await _validate_update_key_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+        existing_key_row=existing_key_row,
+        user_api_key_dict=_make_alice_internal_user(),
+        llm_router=None,
+        premium_user=True,
+        prisma_client=mock_prisma_client,
+        user_api_key_cache=MagicMock(),
+    )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+
+    mock_repo: Final = MagicMock()
+    mock_repo.table.find_unique = AsyncMock(return_value=_make_regenerate_existing_key())
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.VerificationTokenRepository",
+            return_value=mock_repo,
+        ),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await regenerate_key_fn(
+            key=None,
+            data=RegenerateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+        )
+
+    assert int(exc_info.value.code) == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import bulk_update_team_keys
+    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+        BulkUpdateTeamKeysRequest,
+        KeyUpdateFields,
+    )
+
+    mock: Final = _setup_team_keys_mocks(monkeypatch, find_many=[_make_team_key("tok-a")], update_data=AsyncMock())
+
+    response: Final = await bulk_update_team_keys(
+        data=BulkUpdateTeamKeysRequest(
+            team_id="team-abc", key_ids=["tok-a"], update_fields=KeyUpdateFields(metadata=dict(_OPT_OUT_METADATA))
+        ),
+        user_api_key_dict=_internal_user(),
+        litellm_changed_by=None,
+    )
+
+    assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
+    assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
+    mock.update_data.assert_not_called()

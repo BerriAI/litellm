@@ -6673,3 +6673,58 @@ async def test_user_info_v2_user_sees_every_team_of_their_own_record(monkeypatch
     )
 
     assert response.teams == ["team-a", "team-b"]
+
+
+def _prisma_for_user_creation(mocker: MockerFixture) -> None:
+    prisma: Final = mocker.MagicMock()
+    prisma.db.litellm_usertable.count = mocker.AsyncMock(return_value=0)
+    license_check: Final = mocker.MagicMock()
+    license_check.is_over_limit.return_value = False
+    mocker.patch(  # test-quality-ok: same module-global mocking every test in this file already uses
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    )
+    mocker.patch(  # test-quality-ok: same module-global mocking every test in this file already uses
+        "litellm.proxy.proxy_server._license_check", license_check
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_user_refuses_an_org_admin_opting_the_new_key_out_of_default_guardrails(
+    mocker: MockerFixture,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    _prisma_for_user_creation(mocker)
+    generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write must not run
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=mocker.AsyncMock(),
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await new_user(
+            data=NewUserRequest(metadata={"opted_out_global_guardrails": ["pii"]}),
+            user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+        )
+
+    assert str(exc_info.value.code) == "403"
+    generate_key_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocker: MockerFixture) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    _prisma_for_user_creation(mocker)
+    generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write is outside what this test is about
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=mocker.AsyncMock(return_value={"user_id": "new-user", "key": "test-new-user-token", "expires": None}),
+    )
+
+    response: Final = await new_user(
+        data=NewUserRequest(metadata={"disable_global_guardrails": True}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+    )
+
+    assert response.user_id == "new-user"
+    generate_key_helper.assert_awaited_once()
+    assert generate_key_helper.call_args.kwargs["metadata"] == {"disable_global_guardrails": True}
