@@ -14,6 +14,7 @@ from contextvars import Context
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import anyio
 import certifi
 import httpx
 import pytest
@@ -1539,6 +1540,222 @@ class _RetryClientHandler(AsyncHTTPHandler):
         shared_session: ClientSession | None = None,
     ) -> httpx.AsyncClient:
         return self._retry_client
+
+
+class _RetryBody(httpx.AsyncByteStream):
+    def __init__(self, *, block_read: bool = False, block_close: bool = False, fail_read: bool = False) -> None:
+        self.block_read: Final = block_read
+        self.fail_read: Final = fail_read
+        self.read_started: Final = asyncio.Event()
+        self.close_started: Final = asyncio.Event()
+        self.close_allowed: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+        self.close_count = 0
+        if not block_close:
+            self.close_allowed.set()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.read_started.set()
+        if self.block_read:
+            await asyncio.Event().wait()
+        yield b"first\n"
+        if self.fail_read:
+            raise httpx.ReadError("truncated response")
+        yield b"last\n"
+
+    async def aclose(self) -> None:
+        self.close_count += 1
+        self.close_started.set()
+        await self.close_allowed.wait()
+        await anyio.lowlevel.checkpoint()
+        self.closed.set()
+
+
+class _RetryTransport(httpx.MockTransport):
+    def __init__(self, body: _RetryBody, status_code: int = 200) -> None:
+        super().__init__(lambda request: httpx.Response(status_code, stream=body))
+        self.closed: Final = asyncio.Event()
+        self.close_count = 0
+
+    async def aclose(self) -> None:
+        self.close_count += 1
+        await anyio.lowlevel.checkpoint()
+        self.closed.set()
+
+
+async def _reject_retry_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+@asynccontextmanager
+async def _retry_handler(
+    body: _RetryBody, status_code: int = 200
+) -> AsyncIterator[tuple[_RetryClientHandler, _RetryTransport]]:
+    transport: Final = _RetryTransport(body, status_code)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_reject_retry_connection)) as first,
+        httpx.AsyncClient(transport=transport) as retry,
+    ):
+        yield _RetryClientHandler(first, retry), transport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@pytest.mark.parametrize("exit_path", ["eof", "close", "read-error", "buffered"])
+async def test_retry_response_releases_its_transport_at_the_end(method: str, exit_path: str) -> None:
+    body: Final = _RetryBody(fail_read=exit_path == "read-error")
+    async with _retry_handler(body) as (handler, transport):
+        send: Final = {"post": handler.post, "put": handler.put, "patch": handler.patch, "delete": handler.delete}[
+            method
+        ]
+        response: Final = await send("https://upstream.test", stream=exit_path != "buffered")
+        assert transport.closed.is_set() == (exit_path == "buffered")
+        if exit_path == "read-error":
+            with pytest.raises(httpx.ReadError, match="truncated response"):
+                await response.aread()
+            assert transport.closed.is_set()
+        elif exit_path != "close":
+            assert await response.aread() == b"first\nlast\n"
+            assert transport.closed.is_set()
+        await response.aclose()
+        await response.aclose()
+        assert body.closed.is_set()
+        assert body.close_count == 1
+        assert transport.closed.is_set()
+        assert transport.close_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "patch", "delete"])
+@pytest.mark.parametrize("fail_read, error_text", [(False, "first\nlast\n"), (True, "")])
+async def test_streaming_retry_status_error_preserves_status_and_closes_transport(
+    method: str, fail_read: bool, error_text: str
+) -> None:
+    body: Final = _RetryBody(fail_read=fail_read)
+    async with _retry_handler(body, status_code=400) as (handler, transport):
+        send: Final = {"post": handler.post, "patch": handler.patch, "delete": handler.delete}[method]
+        with pytest.raises(MaskedHTTPStatusError) as rejected:
+            await send("https://upstream.test", stream=True)
+        assert (rejected.value.response.status_code, rejected.value.response.text) == (400, error_text)
+        assert body.close_count == transport.close_count == 1
+        assert body.closed.is_set() and transport.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_retry_stream_closes_transport_inside_cancelled_scope() -> None:
+    body: Final = _RetryBody(block_read=True)
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        assert not transport.closed.is_set()
+        async with anyio.create_task_group() as group:
+            group.start_soon(response.aread)
+            await body.read_started.wait()
+            group.cancel_scope.cancel()
+        assert body.closed.is_set()
+        assert transport.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_retry_stream_explicit_close_does_not_race_cancelled_reader() -> None:
+    body: Final = _RetryBody(block_read=True, block_close=True)
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        assert not transport.closed.is_set()
+        reading: Final = asyncio.create_task(response.aread())
+        await body.read_started.wait()
+        reading.cancel()
+        await body.close_started.wait()
+        closing: Final = asyncio.create_task(response.aclose())
+        try:
+            await anyio.lowlevel.checkpoint()
+            reading.cancel()
+        finally:
+            body.close_allowed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        await closing
+        assert body.closed.is_set()
+        assert body.close_count == 1
+        assert transport.closed.is_set()
+        assert transport.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_stream_concurrent_close_waits_for_cleanup() -> None:
+    body: Final = _RetryBody(block_read=True, block_close=True)
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        reading: Final = asyncio.create_task(response.aread())
+        await body.read_started.wait()
+        reading.cancel()
+        await body.close_started.wait()
+        closing: Final = asyncio.create_task(response.aclose())
+        try:
+            await anyio.lowlevel.checkpoint()
+            assert not closing.done(), "response close returned while the upstream stream was still closing"
+        finally:
+            body.close_allowed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+            await closing
+        assert body.closed.is_set()
+        assert transport.closed.is_set()
+        assert body.close_count == transport.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_stream_close_does_not_repeat_cleanup_error() -> None:
+    class FailingCloseBody(_RetryBody):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise RuntimeError("upstream close failed")
+
+    body: Final = FailingCloseBody()
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        with pytest.raises(RuntimeError, match="upstream close failed"):
+            await response.aread()
+        await response.aclose()
+        assert body.closed.is_set()
+        assert transport.closed.is_set()
+        assert body.close_count == transport.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retry_closes_transport_before_propagating_cancellation() -> None:
+    started: Final = asyncio.Event()
+    closed: Final = asyncio.Event()
+
+    async def pending(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the retry should be cancelled")
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self) -> None:
+            await anyio.lowlevel.checkpoint()
+            closed.set()
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_reject_retry_connection)) as first,
+        httpx.AsyncClient(transport=Transport(pending)) as retry,
+    ):
+        handler: Final = _RetryClientHandler(first, retry)
+        async with anyio.create_task_group() as group:
+            group.start_soon(handler.post, "https://upstream.test")
+            await started.wait()
+            group.cancel_scope.cancel()
+        assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_single_connection_request_leaves_caller_client_open() -> None:
+    transport: Final = _RetryTransport(_RetryBody())
+    async with httpx.AsyncClient(transport=transport) as client:
+        handler: Final = AsyncHTTPHandler(client=client)
+        response: Final = await handler.single_connection_request("https://upstream.test", "POST", client, stream=True)
+        assert await response.aread() == b"first\nlast\n"
+        assert not transport.closed.is_set()
 
 
 @pytest.mark.asyncio

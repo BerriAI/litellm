@@ -56,7 +56,7 @@ pub(crate) fn budget_scope_counters(
 ) -> PyResult<Vec<String>> {
     let scopes: Vec<ScopePolicy> = scopes
         .iter()
-        .map(|scope| serde_json::from_str(scope).map_err(invalid))
+        .map(|scope| litellm_host_python::json_parse("a budget scope", scope))
         .collect::<PyResult<_>>()?;
     let request = Request {
         team_id,

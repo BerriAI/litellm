@@ -62,6 +62,8 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
+TURN_SETTINGS_END: Final = ";"
 
 
 def encrypted_reasoning_signature(encrypted_content: str) -> str:
@@ -78,10 +80,18 @@ def _carries_encrypted_reasoning(signature: object) -> bool:
     return isinstance(signature, str) and signature.startswith(ENCRYPTED_REASONING_SIGNATURE_PREFIX)
 
 
+def _without_turn_settings(payload: str) -> str:
+    """A signature may carry `litellm_turn_settings:<settings>;` ahead of the blob. The settings never contain `;`."""
+    if not payload.startswith(TURN_SETTINGS_MARKER):
+        return payload
+    _, separator, blob = payload.partition(TURN_SETTINGS_END)
+    return blob if separator else ""
+
+
 def encrypted_content_from_signature(signature: object) -> str | None:
     if not isinstance(signature, str) or not _carries_encrypted_reasoning(signature):
         return None
-    return signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX) or None
+    return _without_turn_settings(signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX)) or None
 
 
 def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
@@ -163,9 +173,13 @@ def _reasoning_summary_part_text(part: object) -> str:
     return text_attr if isinstance(text_attr, str) else ""
 
 
-def _reasoning_item_summary_text(item: Mapping[str, object]) -> str:
-    parts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(item.get("summary")))
-    return _REASONING_SUMMARY_SEPARATOR.join(part for part in parts if part)
+def _reasoning_parts_text(parts: object) -> str:
+    texts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(parts))
+    return _REASONING_SUMMARY_SEPARATOR.join(text for text in texts if text)
+
+
+def _reasoning_item_text(item: Mapping[str, object]) -> str:
+    return _reasoning_parts_text(item.get("summary")) or _reasoning_parts_text(item.get("content"))
 
 
 def thinking_block_from_reasoning_item(
@@ -174,8 +188,9 @@ def thinking_block_from_reasoning_item(
     """The chat thinking block that carries one Responses `reasoning` item back to an Anthropic client.
 
     `encrypted_content` rides the same `litellm_encrypted_reasoning:` signature the Responses
-    adapter uses. A summary becomes thinking text. Bytes with no summary become `redacted_thinking`,
-    because an empty thinking string is not something the client can replay.
+    adapter uses. A summary becomes thinking text, and so does the raw `reasoning_text` content of an
+    item that has no summary. Bytes with neither become `redacted_thinking`, because an empty thinking
+    string is not something the client can replay.
     """
     mapping: Final = as_str_mapping(item)
     if mapping is None or mapping.get("type") not in (None, "reasoning"):
@@ -184,7 +199,7 @@ def thinking_block_from_reasoning_item(
     if not isinstance(encrypted_content, str) or not encrypted_content:
         return None
     signature: Final = encrypted_reasoning_signature(encrypted_content)
-    text: Final = _reasoning_item_summary_text(mapping)
+    text: Final = _reasoning_item_text(mapping)
     if not text:
         return ChatCompletionRedactedThinkingBlock(type="redacted_thinking", data=signature)
     return ChatCompletionThinkingBlock(type="thinking", thinking=text, signature=signature)

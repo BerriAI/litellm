@@ -67,6 +67,8 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_RATE_BLOCK: Final = TypeAdapter(Mapping[object, object])
+_TIER_ROWS: Final = TypeAdapter(list[object])
 
 
 class _ScheduleCheck:
@@ -117,7 +119,8 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     if not isinstance(schedule, list):
         return {}
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
-    kept: Final = _NOT_A_PRICE if SCHEDULED_PRICING in registered else _NOT_A_PRICE | registered
+    protected: Final = registered if SCHEDULED_PRICING not in registered else frozenset[str]()
+    kept: Final = _NOT_A_PRICE | protected
     entries: Final = _SCHEDULE.validate_python([entry for entry in schedule if isinstance(entry, Mapping)])  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
     dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
     due: Final = sorted(
@@ -125,11 +128,41 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
         key=lambda pair: pair[0],
     )
     prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
-    return {name: value for name, value in prices.items() if name not in kept and _differs(row, name, value)}
+    scheduled_prices: Final = {name: value for name, value in prices.items() if name not in kept}
+    if not protected or not scheduled_prices:
+        return {name: value for name, value in scheduled_prices.items() if _differs(row, name, value)}
+
+    from litellm.utils import without_overridden_price_variants
+
+    overrides: Final = {name: row.get(name) for name in protected}
+    updates: Final = without_overridden_price_variants(scheduled_prices, overrides, preserve_scheduled_precedence=True)
+    # A masked variant may already be live if the flat rate was registered after the switch.
+    return {name: value for name in scheduled_prices if _differs(row, name, value := updates.get(name))}
 
 
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
-    return name in row if value is None else row.get(name) != value
+    if value is None:
+        return name in row
+    current: Final = row.get(name)
+    if current != value:
+        return True
+    if name == "off_peak_pricing":
+        return _rate_block_changes_billability(current, value)
+    if name == "tiered_pricing" and isinstance(current, list) and isinstance(value, list):
+        return any(
+            _rate_block_changes_billability(old, new)
+            for old, new in zip(_TIER_ROWS.validate_python(current), _TIER_ROWS.validate_python(value))
+        )
+    return False
+
+
+def _rate_block_changes_billability(current: object, value: object) -> bool:
+    if not isinstance(current, Mapping) or not isinstance(value, Mapping):
+        return False
+    # Python equates False and True with 0 and 1, but billing rejects boolean rates.
+    old_rates: Final = _RATE_BLOCK.validate_python(current)
+    new_rates: Final = _RATE_BLOCK.validate_python(value)
+    return any(isinstance(rate, bool) != isinstance(new_rates.get(key), bool) for key, rate in old_rates.items())
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:

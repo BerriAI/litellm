@@ -1110,6 +1110,60 @@ export interface paths {
         patch: operations["anthropic_proxy_route_anthropic__endpoint__patch"];
         trace?: never;
     };
+    "/antigravity/code-assist/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Status */
+        get: operations["status_antigravity_code_assist_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal/operations/{operation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Code Assist Operation */
+        get: operations["code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal:{method}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Code Assist Method
+         * @description Forward a Google Code Assist method using the caller's Google subscription.
+         */
+        post: operations["code_assist_method_antigravity_code_assist_v1internal__method__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/event_logging/batch": {
         parameters: {
             query?: never;
@@ -9796,6 +9850,113 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lens/collection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Collection
+         * @description The gateway's Lens collection default and whether message text is captured.
+         */
+        get: operations["read_collection_lens_collection_get"];
+        /**
+         * Set Collection
+         * @description Choose who is collected by default: everyone, only the scopes turned on, or nobody.
+         */
+        put: operations["set_collection_lens_collection_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Message Content
+         * @description Turn the capture of prompts and responses on or off for everything the gateway collects.
+         */
+        put: operations["set_message_content_lens_collection_content_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * My Collection
+         * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
+         *     may change the Lens switch on a key or team. Once a default is saved only an administrator may.
+         */
+        get: operations["my_collection_lens_collection_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Collection Rules
+         * @description An administrator sees every key, team, user, and organization that has its own setting, narrowed to one kind
+         *     when asked, or one of them by kind and id. Anyone else sees their own virtual keys, or one of them by id.
+         */
+        get: operations["collection_rules_lens_collection_rules_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules/{kind}/{entity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Collection Rule
+         * @description Turn collection on or off for one user or organization. A null value removes the rule. A key or team is
+         *     switched with lens_enabled on the key or team itself.
+         */
+        put: operations["set_collection_rule_lens_collection_rules__kind___entity_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lens/login": {
         parameters: {
             query?: never;
@@ -11839,6 +12000,7 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
          *
@@ -18885,11 +19047,9 @@ export interface paths {
         };
         /**
          * Get Team Daily Activity Aggregated
-         * @description Aggregated daily activity for teams without pagination, including per-team breakdown.
+         * @description Aggregated daily activity for teams, including per-team breakdown.
          *
-         *     One SQL GROUPING SETS pass returns every day in the range regardless of row
-         *     volume, so callers never reassemble pages. Same response shape as the
-         *     paginated endpoint with page metadata pinned to a single page.
+         *     Pass page to paginate by calendar day. Totals and top API key ranking cover the whole date range.
          *
          *     Args:
          *         team_ids (Optional[str]): Comma-separated list of team IDs to filter by. If not provided, returns data for all teams.
@@ -18900,7 +19060,7 @@ export interface paths {
          *         exclude_team_ids (Optional[str]): Comma-separated list of team IDs to exclude.
          *         timezone (Optional[int]): Timezone offset in minutes from UTC, matching JavaScript's Date.getTimezoneOffset() convention.
          *     Returns:
-         *         SpendAnalyticsPaginatedResponse: Response containing all daily activity data for the range.
+         *         SpendAnalyticsPaginatedResponse: Daily activity for the requested page or date range.
          */
         get: operations["get_team_daily_activity_aggregated_team_daily_activity_aggregated_get"];
         put?: never;
@@ -20759,8 +20919,8 @@ export interface paths {
         };
         /**
          * Get User Daily Activity Aggregated
-         * @description Aggregated analytics for a user's daily activity without pagination.
-         *     Returns the same response shape as the paginated endpoint with page metadata set to single-page.
+         * @description Aggregated analytics for a user's daily activity. Pass page to paginate by calendar day.
+         *     Totals and top API key ranking cover the whole date range.
          *
          *     Reads daily spend records that only ever accumulate and are never affected by budget
          *     resets. Their total can legitimately exceed the `spend` field returned by
@@ -28192,6 +28352,148 @@ export interface components {
             /** Tools */
             tools: string[];
         };
+        /** AdminNewMCPServerRequest */
+        AdminNewMCPServerRequest: {
+            /** Alias */
+            alias?: string | null;
+            /**
+             * Allow All Keys
+             * @default false
+             */
+            allow_all_keys: boolean;
+            /** Allowed Tools */
+            allowed_tools?: string[] | null;
+            /**
+             * Approval Status
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            approval_status?: string | null;
+            /** Args */
+            args?: string[];
+            /** Audience */
+            audience?: string | null;
+            /** Auth Type */
+            auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /** Authorization Url */
+            authorization_url?: string | null;
+            /**
+             * Available On Public Internet
+             * @default true
+             */
+            available_on_public_internet: boolean;
+            /** Byok Api Key Help Url */
+            byok_api_key_help_url?: string | null;
+            /** Byok Description */
+            byok_description?: string[];
+            /** Command */
+            command?: string | null;
+            credentials?: components["schemas"]["MCPCredentials"] | null;
+            /** Dcr Bridge */
+            dcr_bridge?: boolean | null;
+            /**
+             * Delegate Auth To Upstream
+             * @default false
+             */
+            delegate_auth_to_upstream: boolean;
+            /** Description */
+            description?: string | null;
+            /** Env */
+            env?: {
+                [key: string]: string;
+            };
+            /** Env Vars */
+            env_vars?: components["schemas"]["MCPEnvVar"][] | null;
+            events?: components["schemas"]["MCPServerEventsConfig"] | null;
+            /** Extra Headers */
+            extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
+            /** Instructions */
+            instructions?: string | null;
+            /**
+             * Is Byok
+             * @default false
+             */
+            is_byok: boolean;
+            /** Issuer */
+            issuer?: string | null;
+            /** Max Concurrent Requests */
+            max_concurrent_requests?: number | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[];
+            /** Mcp Info */
+            mcp_info?: {
+                [key: string]: unknown;
+            } | null;
+            /** Oauth2 Flow */
+            oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
+            /**
+             * Oauth Passthrough
+             * @default false
+             */
+            oauth_passthrough: boolean;
+            /**
+             * Per Server Oauth Discovery
+             * @default false
+             */
+            per_server_oauth_discovery: boolean;
+            /** Registration Url */
+            registration_url?: string | null;
+            /** Rpm */
+            rpm?: number | null;
+            /** Server Id */
+            server_id?: string | null;
+            /** Server Name */
+            server_name?: string | null;
+            /** Source Url */
+            source_url?: string | null;
+            /** Spec Path */
+            spec_path?: string | null;
+            /** Static Headers */
+            static_headers?: {
+                [key: string]: string;
+            } | null;
+            /** Subject Token Type */
+            subject_token_type?: string | null;
+            /**
+             * Submitted At
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            submitted_at?: string | null;
+            /**
+             * Submitted By
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            submitted_by?: string | null;
+            /** Timeout */
+            timeout?: number | null;
+            /** Token Exchange Endpoint */
+            token_exchange_endpoint?: string | null;
+            /** Token Exchange Profile */
+            token_exchange_profile?: string | null;
+            /** Token Url */
+            token_url?: string | null;
+            /** Tool Name To Description */
+            tool_name_to_description?: {
+                [key: string]: string;
+            } | null;
+            /** Tool Name To Display Name */
+            tool_name_to_display_name?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Transport
+             * @default sse
+             * @enum {string}
+             */
+            transport: "sse" | "http" | "stdio";
+            /** Url */
+            url?: string | null;
+        };
         /**
          * AgentCapabilities
          * @description Defines optional capabilities supported by an agent.
@@ -28408,6 +28710,8 @@ export interface components {
             service_principal_id?: string | null;
             /** Tenant Id */
             tenant_id: string;
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /**
          * AgentInterface
@@ -32386,6 +32690,10 @@ export interface components {
         };
         /** ChatCompletionAudioObject */
         ChatCompletionAudioObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
@@ -32510,6 +32818,10 @@ export interface components {
         };
         /** ChatCompletionImageUrlObject */
         ChatCompletionImageUrlObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Detail */
             detail?: string;
             /** Format */
@@ -32523,6 +32835,10 @@ export interface components {
         };
         /** ChatCompletionInputAudio */
         ChatCompletionInputAudio: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Data */
             data: string;
             /** Format */
@@ -32551,6 +32867,8 @@ export interface components {
          * @description Represents an OpenAI Responses API reasoning item for round-tripping in conversation history.
          */
         ChatCompletionReasoningItem: {
+            /** Content */
+            content?: components["schemas"]["ChatCompletionReasoningTextBlock"][];
             /** Encrypted Content */
             encrypted_content?: string | null;
             /** Id */
@@ -32577,6 +32895,18 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionReasoningTextBlock */
+        ChatCompletionReasoningTextBlock: {
+            /** Text */
+            text?: string;
+            /**
+             * Type
+             * @constant
+             */
+            type: "reasoning_text";
+        } & {
+            [key: string]: unknown;
+        };
         /** ChatCompletionRedactedThinkingBlock */
         ChatCompletionRedactedThinkingBlock: {
             /** Cache Control */
@@ -32595,6 +32925,13 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionSpeechMetadata */
+        ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
+            /** Style */
+            style?: string;
+        };
         /** ChatCompletionSystemMessage */
         ChatCompletionSystemMessage: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
@@ -32611,6 +32948,7 @@ export interface components {
         /** ChatCompletionTextObject */
         ChatCompletionTextObject: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
+            speech_metadata?: components["schemas"]["ChatCompletionSpeechMetadata"];
             /** Text */
             text: string;
             /**
@@ -34499,6 +34837,11 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ContentChange */
+        ContentChange: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /**
          * ContentFilterAction
          * @description Action to take when content filter detects a match
@@ -36154,6 +36497,13 @@ export interface components {
              */
             type?: "message";
         };
+        /** EffectiveCollection */
+        EffectiveCollection: {
+            /** Enabled */
+            enabled: boolean;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
         /**
          * EmailEvent
          * @enum {string}
@@ -36273,6 +36623,21 @@ export interface components {
             };
             /** Template Id */
             template_id: string;
+        };
+        /** EntityRule */
+        EntityRule: {
+            effective: components["schemas"]["EffectiveCollection"];
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "user" | "team" | "organization";
+            /** Name */
+            name: string;
+            /** Setting */
+            setting: boolean | null;
         };
         /** EntraIdentityConfig */
         EntraIdentityConfig: {
@@ -36822,6 +37187,15 @@ export interface components {
          * @enum {string}
          */
         GUARDRAIL_DEFINITION_LOCATION: "db" | "config";
+        /** GatewayCollection */
+        GatewayCollection: {
+            /** Content Locked */
+            content_locked: boolean;
+            /** Message Content */
+            message_content: boolean;
+            /** Mode */
+            mode: ("selected" | "everyone" | "paused") | null;
+        };
         /**
          * GatewayRequestActivityResponse
          * @description Response for GET /gateway/daily/activity.
@@ -39141,6 +39515,7 @@ export interface components {
             } | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
             /**
              * Oauth Passthrough
              * @default false
@@ -39384,8 +39759,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /** Models */
@@ -39437,8 +39816,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: string | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /**
@@ -39787,6 +40170,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -40141,6 +40526,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -40175,6 +40562,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -42297,6 +42686,47 @@ export interface components {
             worker_pid: number;
         };
         /**
+         * MCPOAuthIdentityBinding
+         * @description Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
+         *
+         *     When enabled for an interactive oauth2 server, the token relay validates the upstream OIDC
+         *     ``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its
+         *     principal claim to the LiteLLM caller's trusted identity before the token is returned, stored,
+         *     or cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with
+         *     403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which
+         *     would otherwise bypass validation with an arbitrary opaque token.
+         */
+        MCPOAuthIdentityBinding: {
+            /** Audiences */
+            audiences: string[];
+            /**
+             * Caller Field
+             * @default user_email
+             * @enum {string}
+             */
+            caller_field: "user_email" | "user_id";
+            /** Issuer */
+            issuer: string;
+            /** Jwks Url */
+            jwks_url?: string | null;
+            /**
+             * Mode
+             * @default disabled
+             * @enum {string}
+             */
+            mode: "disabled" | "audit" | "enforce";
+            /**
+             * Principal Claim
+             * @default email
+             */
+            principal_claim: string;
+            /**
+             * Require Email Verified
+             * @default true
+             */
+            require_email_verified: boolean;
+        };
+        /**
          * MCPOAuthUserCredentialRequest
          * @description Stores a user's OAuth2 token for an OpenAPI MCP server.
          */
@@ -43084,6 +43514,14 @@ export interface components {
                 [key: string]: string | string[];
             };
         };
+        /** ModeChange */
+        ModeChange: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "selected" | "everyone" | "paused";
+        };
         /** ModelAccessWindow */
         ModelAccessWindow: {
             /**
@@ -43501,6 +43939,17 @@ export interface components {
              * @constant
              */
             type: "mutualTLS";
+        };
+        /** MyCollection */
+        MyCollection: {
+            /** Can Change Switches */
+            can_change_switches: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Gateway Default */
+            gateway_default: ("selected" | "everyone" | "paused") | null;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
         /**
          * NamespaceTool
@@ -44598,6 +45047,8 @@ export interface components {
              * @default []
              */
             required_scopes: string[];
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
@@ -49894,6 +50345,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** RuleChange */
+        RuleChange: {
+            /** Enabled */
+            enabled: boolean | null;
+        };
         /**
          * Run
          * @description Represents a run from the OpenAI Evals API
@@ -53708,6 +54164,8 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
             /** Messages */
             messages?: {
                 [key: string]: unknown;
@@ -55069,6 +55527,7 @@ export interface components {
             } | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
             /**
              * Oauth Passthrough
              * @default false
@@ -56011,6 +56470,8 @@ export interface components {
         UserAPIKeyAuth: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Agent Binding Revision */
+            agent_binding_revision?: string | null;
             /** Agent Id */
             agent_id?: string | null;
             /**
@@ -57588,6 +58049,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -57942,6 +58405,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -57976,6 +58441,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -58977,6 +59444,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 agent_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -59624,6 +60095,95 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    status_antigravity_code_assist_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                operation: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    code_assist_method_antigravity_code_assist_v1internal__method__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                method: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -65159,6 +65719,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -66267,6 +66831,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -72105,6 +72673,182 @@ export interface operations {
             };
         };
     };
+    read_collection_lens_collection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+        };
+    };
+    set_collection_lens_collection_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModeChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_message_content_lens_collection_content_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    my_collection_lens_collection_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyCollection"];
+                };
+            };
+        };
+    };
+    collection_rules_lens_collection_rules_get: {
+        parameters: {
+            query?: {
+                kind?: ("key" | "user" | "team" | "organization") | null;
+                entity_id?: string | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_collection_rule_lens_collection_rules__kind___entity_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "user" | "organization";
+                entity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lens_login_lens_login_get: {
         parameters: {
             query?: never;
@@ -76075,6 +76819,7 @@ export interface operations {
         parameters: {
             query?: {
                 model_group?: string | null;
+                team_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -78256,6 +79001,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 organization_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -84920,6 +85669,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
@@ -85615,6 +86368,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 team_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -87925,6 +88682,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 /** @description Start date in YYYY-MM-DD format */
                 start_date?: string | null;
                 /** @description End date in YYYY-MM-DD format */
@@ -91787,7 +92548,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["NewMCPServerRequest"];
+                "application/json": components["schemas"]["AdminNewMCPServerRequest"];
             };
         };
         responses: {

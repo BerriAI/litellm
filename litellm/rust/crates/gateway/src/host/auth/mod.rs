@@ -25,8 +25,8 @@ use litellm_config::{AgentIdentityProvider, Config, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
 use litellm_gateway_auth_core::{
-    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey,
-    OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
+    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, JsonFetch, KeyHash,
+    MasterKey, OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
@@ -395,7 +395,7 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.jwt_io("fetch_json")?
             .fetch_json(url)
             .await
@@ -2009,6 +2009,26 @@ mod tests {
                 role
             )
         );
+    }
+
+    #[rstest]
+    #[case::server_error(StatusCode::INTERNAL_SERVER_ERROR, true)]
+    #[case::rate_limited(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::not_found(StatusCode::NOT_FOUND, false)]
+    #[tokio::test]
+    async fn only_a_5xx_or_429_from_the_provider_verifies_with_the_stale_signing_keys(
+        #[case] status: StatusCode,
+        #[case] verified: bool,
+    ) {
+        let jwks = jwt::serve_jwks().await;
+        let gateway = verifying_with(&jwks.url, "    public_key_ttl: 0\n", None);
+        let token = jwt::issue(json!({"sub": "user-123"}).as_object().unwrap(), 3600);
+        let warmed = bearing(&gateway, &token).await.is_ok();
+        jwks.answer_with(status);
+
+        let stale = bearing(&gateway, &token).await.is_ok();
+
+        assert_eq!((warmed, stale, jwks.fetches()), (true, verified, 2));
     }
 
     #[tokio::test]
