@@ -1,9 +1,11 @@
+import asyncio
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
+import anyio
 import httpx
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -367,8 +369,10 @@ async def _settle_completed_job(logging: object) -> None:
     if settle is None:
         return
     logging.enqueue_deferred_logging = None  # rebind-ok: the parked log is sent once
-    _ = await finalize_proxy_response_cost(logging, logging.deferred_success_result[0])
+    with anyio.CancelScope(shield=True):
+        _ = await finalize_proxy_response_cost(logging, logging.deferred_success_result[0])
     settle()
+    logging.prepared_cost = None  # rebind-ok: the success log carries the charge, so the failure row must not
 
 
 async def dispatch_3d(
@@ -412,7 +416,7 @@ async def dispatch_3d(
 
     try:
         result: Final = await _run_3d(route, data, llm_router, auth, log_result)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await _settle_completed_job(data.get("litellm_logging_obj"))
         raise
     if isinstance(result, Generation3D) and route != "aget_3d_generation":

@@ -3,6 +3,7 @@ import json
 import time
 from asyncio import FIRST_COMPLETED, Event, Semaphore, create_task, gather, wait
 from base64 import urlsafe_b64decode
+from collections.abc import Callable
 from datetime import datetime, timezone
 from io import BytesIO
 from secrets import token_urlsafe
@@ -1100,9 +1101,21 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
     assert (await download()).body == b"model bytes"
 
 
+def _cancel_download(_: httpx.Request) -> httpx.Response:
+    raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize(
+    ("download_outcome", "raised"),
+    [(httpx.Response(500), APIError), (_cancel_download, asyncio.CancelledError)],
+)
 @pytest.mark.asyncio
 @respx.mock
-async def test_completed_job_is_charged_when_its_download_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_completed_job_is_charged_once_when_its_download_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    download_outcome: httpx.Response | Callable[[httpx.Request], httpx.Response],
+    raised: type[BaseException],
+) -> None:
     rate: Final = 0.003
     monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -1120,7 +1133,9 @@ async def test_completed_job_is_charged_when_its_download_fails(monkeypatch: pyt
             "content": {"file_url": "https://assets.volces.com/model.zip"},
         }
     )
-    respx.get("https://assets.volces.com/model.zip").respond(status_code=500)
+    respx.get("https://assets.volces.com/model.zip").mock(
+        side_effect=download_outcome if callable(download_outcome) else [download_outcome]
+    )
     created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
     assert isinstance(created, Generation3D)
 
@@ -1129,15 +1144,14 @@ async def test_completed_job_is_charged_when_its_download_fails(monkeypatch: pyt
     logging.defer_async_logging = True
     settled: Final[list[object]] = []
     monkeypatch.setattr(logging, "mark_async_success_log_enqueued", lambda: settled.append(logging.prepared_cost))
-    with pytest.raises(APIError):
+    with pytest.raises(raised):
         await dispatch_3d("aget_3d_generation_content", {**download, "litellm_logging_obj": logging}, router, auth)
 
     assert len(settled) == 1
     assert logging.enqueue_deferred_logging is None
     assert logging.finalized_cost is not None
-    cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
-    assert cost is not None
-    assert cost.amount == 10 * rate
+    assert logging.prepared_cost is None
+    assert logging.finalized_cost.amount == 10 * rate
 
 
 @pytest.mark.asyncio
