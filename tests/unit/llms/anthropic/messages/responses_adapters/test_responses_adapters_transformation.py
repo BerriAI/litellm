@@ -3260,6 +3260,21 @@ def test_invalid_tool_choice_is_bad_request(tool_choice: dict[str, str], message
     assert message in exc_info.value.message
 
 
+@pytest.mark.parametrize("tool_choice", ["auto", 5, True, ["auto"]])
+def test_non_object_tool_choice_is_rejected_before_deployment(tool_choice: object) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        _ADAPTER.translate_tool_choice_to_responses_api(cast(AnthropicMessagesToolChoice, tool_choice))
+
+    assert exc_info.value.status_code == 400
+    assert "tool_choice: Input should be a valid dictionary or object" in exc_info.value.message
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"name": "get_weather"}, {"type": "web_search"}])
+def test_invalid_tool_choice_raises_cooldown_exempt_malformed_request_error(tool_choice: dict[str, str]) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError):
+        _ADAPTER.translate_tool_choice_to_responses_api(cast(AnthropicMessagesToolChoice, tool_choice))
+
+
 class TestTranslateChatBridgedResponse:
     @staticmethod
     def _bridged(message: Message, finish_reason: str) -> ResponsesAPIResponse:

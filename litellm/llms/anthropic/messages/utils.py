@@ -18,10 +18,9 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import BadRequestError, MissingMessageRoleError
+from litellm.exceptions import MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
-from litellm.types.llms.anthropic import AnthropicMessagesToolChoice
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
@@ -698,15 +697,23 @@ def normalize_reasoning_effort_value(
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
 
 
-def validate_anthropic_tool_choice(tool_choice: AnthropicMessagesToolChoice) -> None:
+def validate_anthropic_tool_choice(tool_choice: object) -> None:
+    # MalformedRequestFieldError: rejected by litellm before the deployment is called, so the
+    # router leaves the deployment out of cooldown even under a BadRequestErrorAllowedFails policy.
+    if not isinstance(tool_choice, Mapping):
+        raise MalformedRequestFieldError(
+            message="tool_choice: Input should be a valid dictionary or object to extract fields from",
+            model="",
+            llm_provider="anthropic",
+        )
     if "type" not in tool_choice:
-        raise BadRequestError(
+        raise MalformedRequestFieldError(
             message="tool_choice.type: Field required",
             model="",
             llm_provider="anthropic",
         )
     if tool_choice["type"] not in ("auto", "any", "tool", "none"):
-        raise BadRequestError(
+        raise MalformedRequestFieldError(
             message=(
                 f"tool_choice: Input tag {tool_choice['type']!r} found using 'type' "
                 "does not match any of the expected tags: 'auto', 'any', 'tool', 'none'"
