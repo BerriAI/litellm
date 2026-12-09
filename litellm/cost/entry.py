@@ -44,6 +44,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_pricing_info,
+    bedrock_profile_base_model,
     foreign_deployment_model_info,
     get_provider_for_cost_calc,
     invoked_model_id_for_cost,
@@ -299,6 +300,7 @@ def completion_cost(
         priced_base_model: Final = base_model_for_pricing(base_model) or (
             subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
         )
+        profile_base_model: Final = bedrock_profile_base_model(priced_base_model)
         explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
         caller_set_prices: Final = (
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
@@ -339,7 +341,8 @@ def completion_cost(
             model or get_response_model(completion_response),
             invoked_model_id,
             get_provider_for_cost_calc(model, custom_llm_provider),
-            explicit_pricing,
+            custom_pricing is True,
+            priced_base_model,
         )
         requested_model: Final = model
         request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
@@ -423,7 +426,8 @@ def completion_cost(
                     litellm_logging_obj=litellm_logging_obj,
                     reported_cost_applies=not caller_set_prices,
                 )
-                if pricing_provider_override is None
+                if profile_base_model is None
+                and pricing_provider_override is None
                 and custom_cost_per_token is None
                 and custom_cost_per_second is None
                 and model_info_override is None

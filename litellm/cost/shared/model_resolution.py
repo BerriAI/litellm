@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
 
@@ -11,7 +11,7 @@ from litellm import verbose_logger
 from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, strip_to_bedrock_arn
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
@@ -125,12 +125,16 @@ def bedrock_pricing_info(
     model: str | None,
     invoked_model_id: str | None,
     custom_llm_provider: str | None,
-    explicit_pricing: bool,
+    custom_pricing: bool,
+    priced_base_model: str | None = None,
 ) -> ModelInfo | None:
+    profile_base_model: Final = bedrock_profile_base_model(priced_base_model)
+    explicit_pricing: Final = custom_pricing or (priced_base_model is not None and profile_base_model is None)
     if explicit_pricing or custom_llm_provider != "bedrock" or not model:
         return None
     registration: Final = _bedrock_cost_registration(model)
-    profile: Final = cost_map_model_info(invoked_model_id, "bedrock") if invoked_model_id else None
+    profile_id: Final = profile_base_model or invoked_model_id
+    profile: Final = cost_map_model_info(profile_id, "bedrock") if profile_id else None
     profile_prices: Final = cost_map_key_declared_prices(profile["key"]) if profile is not None else None
     if profile is None or not profile_prices:
         return cost_map_model_info(registration[0], None) if registration is not None else None
@@ -177,21 +181,26 @@ def bedrock_profile_pricing(profile_key: str, overrides: Mapping[str, object]) -
     return pricing_with_overrides(cost_map_key_declared_prices(profile_key), overrides)
 
 
-def _bedrock_arn_cost_map_keys(model: str) -> Iterator[str]:
-    names: Final = dict.fromkeys((model, strip_to_bedrock_arn(model)))
-    return (key for name in names if (key := cached_cost_map_key(name, "bedrock")) is not None)
-
-
 def unpriced_bedrock_arn(model: str) -> bool:
-    return contains_bedrock_arn(model) and not any(map(cost_map_key_declared_prices, _bedrock_arn_cost_map_keys(model)))
+    if not contains_bedrock_arn(model):
+        return False
+    key: Final = cached_cost_map_key(model, "bedrock")
+    return key is None or not cost_map_key_declared_prices(key)
 
 
 def bedrock_arn_without_rates(model: str) -> bool:
-    return contains_bedrock_arn(model) and not any(map(cost_map_key_prices_anything, _bedrock_arn_cost_map_keys(model)))
+    if not contains_bedrock_arn(model):
+        return False
+    key: Final = cached_cost_map_key(model, "bedrock")
+    return key is None or not cost_map_key_prices_anything(key)
 
 
 def base_model_for_pricing(base_model: object) -> str | None:
     return base_model if isinstance(base_model, str) and not unpriced_bedrock_arn(base_model) else None
+
+
+def bedrock_profile_base_model(priced_base_model: str | None) -> str | None:
+    return priced_base_model if priced_base_model is not None and contains_bedrock_arn(priced_base_model) else None
 
 
 def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None) -> str | None:
@@ -281,7 +290,7 @@ def select_model_name_for_cost_calc(
         completion_response_model if isinstance(completion_response_model, str) else None
     )
     bedrock_model_info: Final = bedrock_pricing_info(
-        configured_model, invoked_model_id, custom_llm_provider, explicit_pricing
+        configured_model, invoked_model_id, custom_llm_provider, custom_pricing is True, priced_base_model
     )
     bedrock_pricing_model: Final = bedrock_model_info["key"] if bedrock_model_info is not None else None
     priced_from_response: Final = provider_response_model is not None or completion_response_model is not None
@@ -595,7 +604,8 @@ def pricing_entry_for_cost_calc(
         model or _get_response_model(completion_response),
         invoked_model_id_for_cost(None, litellm_logging_obj),
         get_provider_for_cost_calc(model, custom_llm_provider),
-        custom_pricing is True or base_model_for_pricing(base_model) is not None,
+        custom_pricing is True,
+        base_model_for_pricing(base_model),
     )
     if bedrock_model_info is not None:
         key: Final = bedrock_model_info["key"]
