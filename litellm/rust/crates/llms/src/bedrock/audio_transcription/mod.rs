@@ -24,7 +24,7 @@ use crate::{
         },
         auth::AuthScheme,
     },
-    bedrock::messages::invoke::transformation::bearer_token,
+    bedrock::{common_utils::validated_region, messages::invoke::transformation::bearer_token},
 };
 
 const SUPPORTED_PARAMS: &[&str] = &["language", "prompt", "temperature", "response_format"];
@@ -161,14 +161,16 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
             &AwsParams::from_optional_params(optional_params),
             env_lookup,
         );
-        let endpoint = optional_params
+        let endpoint = match optional_params
             .get("aws_bedrock_runtime_endpoint")
             .and_then(Value::as_str)
             .or(api_base)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| bedrock_runtime_endpoint(&region));
+        {
+            Some(endpoint) => endpoint.to_string(),
+            None => bedrock_runtime_endpoint(&validated_region(region)?),
+        };
         Ok(format!(
             "{}/model/{model_id}/converse",
             endpoint.trim_end_matches('/')
@@ -332,5 +334,25 @@ mod tests {
             url,
             "https://bedrock-runtime.eu-west-1.amazonaws.com/model/mistral.voxtral-mini-3b-2507/converse"
         );
+    }
+
+    #[rstest]
+    #[case::a_host_suffix("us-east-1.example.com#")]
+    #[case::a_path("us-east-1/x")]
+    fn a_region_that_is_not_a_region_name_never_reaches_the_default_endpoint(#[case] region: &str) {
+        let params = Map::from_iter([("aws_region_name".to_string(), json!(region))]);
+        let result = BEDROCK_AUDIO_TRANSCRIPTION_CONFIG.get_complete_url(
+            None,
+            "bedrock/mistral.voxtral-mini-3b-2507",
+            &params,
+            &no_env,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::InvalidRequest(ErrorDetail::InvalidValue {
+                field: "aws_region_name",
+                ..
+            }))
+        ));
     }
 }
