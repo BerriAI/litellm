@@ -125,7 +125,7 @@ describe("matchNavItems", () => {
   it("shows Prompt Management linked to Lens Agents only when Lens is visible", () => {
     const lens = { key: "lens", label: "Lens", section: "Observability", route: "lens" };
     expect(matchNavItems([lens], "Prompt management")).toMatchObject([
-      { label: "Prompt Management", route: "lens?tab=agents" },
+      { label: "Prompt Management", route: "lens?tab=prompts" },
     ]);
     expect(matchNavItems([], "Prompt management")).toEqual([]);
   });

@@ -56,7 +56,7 @@ export const matchNavItems = (items: readonly PaletteNavItem[], query: string): 
     ...lens,
     key: "lens-config",
     label: productNames.lensPromptManagement,
-    route: `${lens.route}?tab=agents`,
+    route: `${lens.route}?tab=prompts`,
     keywords: ["agent config", "agent prompts"],
   }] : items;
   return candidates

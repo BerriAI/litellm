@@ -66,6 +66,17 @@ def test_fetch_and_render_typed_gateway_revision(configure: None, transport: res
     assert route.calls.last.request.headers["authorization"] == "Bearer <API_KEY>"
 
 
+def test_reads_standalone_prompt_by_name(configure: None, transport: respx.MockRouter) -> None:
+    route = transport.get("/lens/agents/config", params={"name": "order-status", "label": "production"}).respond(
+        json={**_REVISION, "agent": "order-status", "name": "order-status"}
+    )
+
+    config = litellm.get_agent_config(name="order-status")
+
+    assert (config.name, config.linked_agent, config.version) == ("order-status", None, 3)
+    assert route.called
+
+
 @pytest.mark.asyncio
 async def test_explicit_version_selects_version_not_label(configure: None, transport: respx.MockRouter) -> None:
     transport.get("/lens/agents/config", params={"agent": "support/eu", "version": "3"}).respond(json=_REVISION)

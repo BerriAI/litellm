@@ -97,6 +97,8 @@ class AgentParams(BaseModel):
 class AgentConfig(BaseModel):
     id: str
     agent: str
+    name: str | None = None
+    linked_agent: str | None = None
     version: int
     model: str
     params: AgentParams
@@ -127,6 +129,8 @@ class _RuntimeConfig(BaseModel):
 class _RuntimeRevision(BaseModel):
     id: str
     agent: str
+    name: str | None = None
+    linked_agent: str | None = None
     version: int
     author: str
     created_at: str
@@ -137,6 +141,8 @@ class _RuntimeRevision(BaseModel):
         return AgentConfig(
             id=self.id,
             agent=self.agent,
+            name=self.name or self.agent,
+            linked_agent=self.agent if self.name is None else self.linked_agent,
             version=self.version,
             author=self.author,
             created_at=self.created_at,
@@ -153,7 +159,8 @@ _lock: Final = Lock()
 
 
 def _request_args(
-    agent: str,
+    agent: str | None,
+    name: str | None,
     label: Label,
     version: int | None,
     api_base: str | None,
@@ -168,17 +175,22 @@ def _request_args(
         raise ValueError("api_base must be an HTTP(S) gateway URL without credentials, query, or fragment")
     if url.path.endswith("/v1"):
         base = base[:-3]
-    if not agent.strip():
-        raise ValueError("agent must not be empty")
+    if (agent is None) == (name is None):
+        raise ValueError("Pass either an agent or a prompt name")
+    identifier = name if name is not None else agent
+    if not identifier or not identifier.strip():
+        raise ValueError("agent or prompt name must not be empty")
     if version is not None and (type(version) is not int or version < 1):
         raise ValueError("version must be a positive integer")
     if label not in ("production", "staging"):
         raise ValueError("label must be production or staging")
     selector: Label | int = label if version is None else version
-    params: dict[str, str | int] = (
-        {"agent": agent, "label": label} if version is None else {"agent": agent, "version": version}
-    )
-    return (f"{base}/lens/agents/config", hashlib.sha256(key.encode()).digest(), agent, selector), params, key
+    params: dict[str, str | int] = {"name" if name is not None else "agent": identifier}
+    if version is None:
+        params["label"] = label
+    else:
+        params["version"] = version
+    return (f"{base}/lens/agents/config", hashlib.sha256(key.encode()).digest(), identifier, selector), params, key
 
 
 def _cached(key: _CacheKey) -> AgentConfig | None:
@@ -209,14 +221,15 @@ def _remember(key: _CacheKey, response: httpx.Response, started: float) -> Agent
 
 
 def get_agent_config(
-    agent: str,
+    agent: str | None = None,
     label: Label = "production",
     version: int | None = None,
     *,
+    name: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
 ) -> AgentConfig:
-    cache_key, params, key = _request_args(agent, label, version, api_base, api_key)
+    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
     cached = _cached(cache_key)
     if cached is not None:
         return cached
@@ -226,14 +239,15 @@ def get_agent_config(
 
 
 async def aget_agent_config(
-    agent: str,
+    agent: str | None = None,
     label: Label = "production",
     version: int | None = None,
     *,
+    name: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
 ) -> AgentConfig:
-    cache_key, params, key = _request_args(agent, label, version, api_base, api_key)
+    cache_key, params, key = _request_args(agent, name, label, version, api_base, api_key)
     cached = _cached(cache_key)
     if cached is not None:
         return cached
