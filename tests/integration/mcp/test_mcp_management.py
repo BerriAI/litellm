@@ -173,6 +173,24 @@ def test_legacy_server_edits_and_rollback_preserve_history(gateway: Gateway, app
         assert restored.json()["allowed_tools"] == ["add"], restored.text
 
 
+def test_server_rollback_restores_an_explicit_null_alias(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "nullalias" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias)
+        update_path: Final = "/v1/mcp/server"
+        versions_path: Final = f"{update_path}/{identity}/versions"
+        cleared: Final = gateway.request("PUT", update_path, {"server_id": identity, "alias": None})
+        assert cleared.status_code == 202, cleared.text
+        renamed: Final = gateway.request("PUT", update_path, {"server_id": identity, "alias": alias})
+        assert renamed.status_code == 202, renamed.text
+
+        rollback: Final = gateway.request("POST", f"{versions_path}/2/rollback")
+        assert rollback.status_code == 200, rollback.text
+        restored: Final = gateway.request("GET", f"{versions_path}/4")
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["snapshot"]["alias"] is None, restored.text
+
+
 def test_guardrail_rollback_restores_mcp_hook_settings_without_disclosing_code(gateway: Gateway) -> None:
     original_code: Final = 'def apply_guardrail(inputs, request_data, input_type):\n    return block("Original rule")\n'
     updated_code: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()\n"

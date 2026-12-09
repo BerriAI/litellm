@@ -348,8 +348,8 @@ if MCP_AVAILABLE:
                 },
             )
 
-    def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike) -> None:
-        _base_validate_and_normalize_mcp_server_payload(payload)
+    def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike, *, default_alias: bool = True) -> None:
+        _base_validate_and_normalize_mcp_server_payload(payload, default_alias=default_alias)
         _validate_mcp_server_name_fields(payload)
         _validate_upstream_token_header(payload)
 
@@ -3286,7 +3286,10 @@ if MCP_AVAILABLE:
         payload_fields_set: Final = set(payload.fields_set())
 
         # Validate and normalize payload fields
-        validate_and_normalize_mcp_server_payload(payload)
+        validate_and_normalize_mcp_server_payload(
+            payload,
+            default_alias=not (change_type == "rollback" and payload.alias is None and "alias" in payload_fields_set),
+        )
 
         # Authz - restrict only admins to delete mcp servers
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:

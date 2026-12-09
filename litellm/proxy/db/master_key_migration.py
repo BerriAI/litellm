@@ -29,6 +29,11 @@ class _SecretColumn:
     only_rows_with_marked_ciphertexts: bool = False
     legacy_mcp_format: Literal["credential", "secret_map"] | None = None
     in_lock_order: bool = False
+    additional_key_columns: tuple[str, ...] = ()
+
+    @property
+    def key_columns(self) -> tuple[str, ...]:
+        return (self.primary_key, *self.additional_key_columns)
 
 
 _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
@@ -58,10 +63,11 @@ _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_UserTable", "user_id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedTeamTable", "id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedVerificationToken", "id", "metadata", only_rows_with_marked_ciphertexts=True),
+    _SecretColumn("LiteLLM_ConfigVersion", "entity_type", "snapshot", additional_key_columns=("entity_id", "version")),
 )
 
 _STORED_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
-_PRIMARY_KEY: Final = TypeAdapter(str)
+_PRIMARY_KEY: Final[TypeAdapter[str | int]] = TypeAdapter(str | int)
 _CIPHERTEXT: Final = TypeAdapter(str)
 _MCP_SECRET_MAP: Final = TypeAdapter(dict[str, str])
 
@@ -199,9 +205,10 @@ async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -
         else ""
     )
     lock_order: Final = f' ORDER BY "{secret_column.primary_key}" COLLATE "C"' if secret_column.in_lock_order else ""
+    keys: Final = ", ".join(f'"{key}"' for key in secret_column.key_columns)
     return tuple(
         await database.query_raw(
-            f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
+            f'SELECT {keys}, "{secret_column.column}" FROM "{secret_column.table}" '
             f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
         )
     )
@@ -219,11 +226,13 @@ async def _reencrypt_row(
     if count == 0:
         return 0
     cast_to: Final = "::jsonb" if secret_column.is_json else ""
+    keys: Final = secret_column.key_columns
+    predicates: Final = " AND ".join(f'"{key}" = ${index}' for index, key in enumerate(keys, start=2))
     rows_updated: Final = await database.execute_raw(
         f'UPDATE "{secret_column.table}" SET "{secret_column.column}" = $1{cast_to} '
-        f'WHERE "{secret_column.primary_key}" = $2 AND "{secret_column.column}" = $3{cast_to}',
+        f'WHERE {predicates} AND "{secret_column.column}" = ${len(keys) + 2}{cast_to}',
         _as_sql_parameter(migrated, secret_column),
-        _PRIMARY_KEY.validate_python(row[secret_column.primary_key]),
+        *(_PRIMARY_KEY.validate_python(row[key]) for key in keys),
         _as_sql_parameter(stored, secret_column),
     )
     return count if rows_updated else None
