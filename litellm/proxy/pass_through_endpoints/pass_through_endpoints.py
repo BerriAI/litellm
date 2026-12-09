@@ -1101,8 +1101,18 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return None
 
 
+def _configured_websocket_failure_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    # The failure hook rebuilds litellm_params.metadata from the request metadata.
+    routed: Final = _json_object(_json_object(kwargs.get("litellm_params")).get("metadata"))
+    return {
+        field: routed[field]
+        for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
+        if field in routed
+    }
+
+
 def _build_passthrough_failure_request_payload(
-    parsed_body: dict[str, object] | None,
+    parsed_body: Mapping[str, object] | None,
     kwargs: Mapping[str, object] | None,
     logging_obj: LiteLLMLoggingObj | None,
     custom_llm_provider: str | None,
@@ -1127,7 +1137,7 @@ def _build_passthrough_failure_request_payload(
     model and provider. A user-defined route never gets that, since its URL
     names an upstream model rather than a LiteLLM-managed one.
     """
-    request_payload: Final = dict(cast(Mapping[str, object], parsed_body or {}))  # cast-ok: json body
+    request_payload: Final = dict(parsed_body) if parsed_body is not None else {}
     if kwargs:
         request_payload.update(_json_object(_DECODED_JSON.validate_python(kwargs)))
     if websocket_session_id is not None:
@@ -3784,13 +3794,21 @@ async def websocket_passthrough_request(
         method="WEBSOCKET",
         headers=request_headers,
     )
-    session_id: Final = get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
-    if prepare_session is not None and session_id is None and general_settings.get("missing_session_id") == "reject":
+    supplied_session_id: Final = (
+        get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
+    )
+    missing_session_policy: Final = general_settings.get("missing_session_id")
+    if prepare_session is not None and supplied_session_id is None and missing_session_policy == "reject":
         await _deny_websocket_upgrade(websocket, "Send an x-litellm-session-id header", status_code=400)
         return
-    if session_id is not None and websocket_message_exceeds_limit(session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES):
+    if supplied_session_id is not None and websocket_message_exceeds_limit(
+        supplied_session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES
+    ):
         await websocket.close(code=1008, reason="Session ID exceeds the 1024-byte limit")
         return
+    session_id: Final = supplied_session_id or (
+        str(uuid.uuid4()) if prepare_session is not None and missing_session_policy == "generate" else None
+    )
 
     def new_call_logging(call_start: datetime, call_id: str) -> LiteLLMLoggingObj:
         return Logging(
@@ -4348,15 +4366,16 @@ async def websocket_passthrough_request(
         if recovered_usage is not None:
             await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage, model)
 
-        failure_body: Final[dict[str, object]] = {} if model is None else {"model": model}
-        if configured_session is not None:
-            # The failure hook rebuilds litellm_params.metadata from the request metadata.
-            routed_metadata: Final = _json_object(_json_object(kwargs.get("litellm_params")).get("metadata"))
-            failure_body["metadata"] = {
-                field: routed_metadata[field]
-                for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
-                if field in routed_metadata
+        failure_body: Final = MappingProxyType(
+            {
+                **({"model": model} if model is not None else {}),
+                **(
+                    {"metadata": _configured_websocket_failure_metadata(kwargs)}
+                    if configured_session is not None
+                    else {}
+                ),
             }
+        )
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,

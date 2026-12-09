@@ -464,7 +464,8 @@ async def check_shared_session_iterations(proxy: Gateway, endpoint: str, chat_mo
             assert refused.status_code == 429, refused.text
 
 
-async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing_session_id", ("reject", "generate"))
+async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path, missing_session_id: str) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         await upstream.recv()
         await upstream.recv()
@@ -483,7 +484,9 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
         }
         proxy_config: Final = tmp_path / "proxy.yaml"
         proxy_config.write_text(
-            PROXY_CONFIG.read_text().replace("general_settings:\n", "general_settings:\n  missing_session_id: reject\n")
+            PROXY_CONFIG.read_text().replace(
+                "general_settings:\n", f"general_settings:\n  missing_session_id: {missing_session_id}\n"
+            )
         )
         with (
             gateway_from_environment() as base,
@@ -506,14 +509,20 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
             key: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
             first_trace: Final = uuid4().hex
-            next_trace: Final = uuid4().hex
+            caller_session: Final = uuid4().hex
             request: Final = {"model": chat_model, "messages": [{"role": "user", "content": "hello"}]}
             http_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-trace-id": first_trace}
-            socket_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-session-id": next_trace}
-            with pytest.raises(InvalidStatus) as missing_session:
-                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {key}"}):
-                    pytest.fail("The proxy requires a session ID for Soniox")
-            assert missing_session.value.response.status_code == 400
+            socket_auth: Final = {"Authorization": f"Bearer {key}"}
+            socket_first: Final = (
+                {**socket_auth, "x-litellm-session-id": caller_session}
+                if missing_session_id == "reject"
+                else socket_auth
+            )
+            if missing_session_id == "reject":
+                with pytest.raises(InvalidStatus) as missing_session:
+                    async with connect(endpoint, additional_headers=socket_auth):
+                        pytest.fail("The proxy requires a session ID for Soniox")
+                assert missing_session.value.response.status_code == 400
             async with httpx.AsyncClient(base_url=str(proxy.client.base_url)) as client:
                 accepted: Final = await client.post("/v1/chat/completions", json=request, headers=http_first)
                 assert accepted.status_code == 200, accepted.text
@@ -528,8 +537,26 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
                     await asyncio.sleep(IDLE_SECONDS)
                     await socket.send(KEEPALIVE)
                     assert await socket.recv() == FINISHED
-                await wait_for_recorded_session_spend(proxy, next_trace, session_budget)
-                refused: Final = await client.post("/v1/chat/completions", json=request, headers=socket_first)
+                key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
+                rows: Final = await asyncio.to_thread(
+                    eventually,
+                    lambda: proxy.rows(
+                        'SELECT session_id FROM "LiteLLM_SpendLogs" WHERE api_key = %s AND model = %s',
+                        (key_hash, MODEL),
+                    ),
+                    bool,
+                    seconds=70,
+                )
+                recorded_session: Final = string_value(rows[0]["session_id"])
+                assert recorded_session
+                if missing_session_id == "reject":
+                    assert recorded_session == caller_session
+                await wait_for_recorded_session_spend(proxy, recorded_session, session_budget)
+                refused: Final = await client.post(
+                    "/v1/chat/completions",
+                    json=request,
+                    headers={**socket_auth, "x-litellm-session-id": recorded_session},
+                )
                 assert refused.status_code == 429, refused.text
 
 
