@@ -211,9 +211,7 @@ def normalize_responses_request_extra_body(
         return cast("dict[str, _RequestValueT]", wrapped_input)  # cast-ok: wrapped input matches request value type
     assert extra_body_mapping is not None
     remaining_extra_body: Final = {
-        key: value
-        for key, value in extra_body_mapping.items()
-        if key not in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS
+        key: value for key, value in extra_body_mapping.items() if key not in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS
     }
     base: Final = {key: value for key, value in data.items() if key != "extra_body"}
     normalized: Final = (
