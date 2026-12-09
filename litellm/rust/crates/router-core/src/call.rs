@@ -421,13 +421,13 @@ fn fallback_lookup<'a>(
     )
 }
 
-/// The host refused an attempt, the dynamic queue did, or a follow-up names a response no provider
-/// holds, somewhere in the walk: the request ends with that error, whichever level or fallback hop
-/// raised it.
+/// The host refused an attempt, the dynamic queue did, or the request is invalid as sent,
+/// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
+/// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
         || retried_failure(error)
-            .is_some_and(|failure| failure.queue_rejected() || failure.is_unknown_follow_up())
+            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -893,8 +893,9 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:
-    /// fallbacks are off, the error is a guardrail's or an unresolvable follow-up's, a bad request
-    /// without `fallback_on_unsupported_params`, or no fallback serves the error at all.
+    /// fallbacks are off, the error is a guardrail's or the request is invalid as sent (an unknown
+    /// follow-up, a Responses message without a role), a bad request without
+    /// `fallback_on_unsupported_params`, or no fallback serves the error at all.
     fn raises_without_fallback(
         &self,
         snapshot: &RouterStateSnapshot,
@@ -911,7 +912,7 @@ impl<H: RouterHost> Call<'_, H> {
             failure.kind == FailureKind::GuardrailIntervention
                 || failure.create_may_exist
                 || failure.queue_rejected()
-                || failure.is_unknown_follow_up()
+                || failure.invalid_as_sent()
                 || (!snapshot.settings.fallback_on_unsupported_params
                     && is_bad_request_without_fallback(&failure))
         })
@@ -1483,6 +1484,7 @@ impl<H: RouterHost> Call<'_, H> {
         };
         match ran {
             Ok(output) => {
+                let tpm_tokens = deployment.tpm_tokens(output.total_tokens, output.cached_tokens);
                 if !output.deferred {
                     checks
                         .settle(
@@ -1490,6 +1492,7 @@ impl<H: RouterHost> Call<'_, H> {
                             Settled::LoggedUsage {
                                 deployment: &deployment,
                                 total_tokens: output.total_tokens,
+                                tpm_tokens,
                             },
                             self.core.clock.now(),
                         )
@@ -1518,7 +1521,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let recorded = match (output.deferred, tracks) {
                     (true, true) => {
-                        let tokens = output.total_tokens as f64;
+                        let tokens = tpm_tokens as f64;
                         self.health()
                             .add_usage(&deployment, None, tokens, 1.0)
                             .await
@@ -1527,7 +1530,7 @@ impl<H: RouterHost> Call<'_, H> {
                     (true, false) => Ok(()),
                     (false, _) => {
                         self.health()
-                            .record_success(callbacks, &deployment, output.total_tokens, tracks)
+                            .record_success(callbacks, &deployment, tpm_tokens, tracks)
                             .await
                     }
                 };
@@ -1850,6 +1853,7 @@ impl<H: RouterHost> Call<'_, H> {
                     Settled::LoggedUsage {
                         deployment,
                         total_tokens: u64::from(failure.billed_response_tokens),
+                        tpm_tokens: u64::from(failure.billed_response_tokens),
                     },
                     self.core.clock.now(),
                 )

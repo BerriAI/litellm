@@ -102,6 +102,7 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -428,27 +429,6 @@ _SpendTableName = Literal[
     "customer_team_list_transactions",
     "customer_member_list_transactions",
 ]
-_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
-    "org_list_transactions",
-    "org_member_list_transactions",
-    "team_list_transactions",
-    "user_list_transactions",
-    "end_user_list_transactions",
-    "team_member_list_transactions",
-    "key_list_transactions",
-    "project_list_transactions",
-    "tag_list_transactions",
-    "model_access_group_list_transactions",
-    "agent_list_transactions",
-    "app_group_list_transactions",
-    "app_group_customer_org_list_transactions",
-    "app_list_transactions",
-    "app_customer_org_list_transactions",
-    "app_customer_member_list_transactions",
-    "customer_org_list_transactions",
-    "customer_team_list_transactions",
-    "customer_member_list_transactions",
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -461,6 +441,25 @@ class _CustomerHierarchyLevel:
 
 
 _CUSTOMER_HIERARCHY_LEVELS: Final = (
+    # Customer deletes lock the hierarchy before cascading to app and app-group associations.
+    _CustomerHierarchyLevel(
+        "customer_org_list_transactions",
+        "LiteLLM_CustomerOrganizationTable",
+        lambda batcher: batcher.litellm_customerorganizationtable,
+        "customer_org_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_team_list_transactions",
+        "LiteLLM_CustomerTeamTable",
+        lambda batcher: batcher.litellm_customerteamtable,
+        "customer_team_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_member_list_transactions",
+        "LiteLLM_CustomerMemberTable",
+        lambda batcher: batcher.litellm_customermembertable,
+        "customer_member_id",
+    ),
     _CustomerHierarchyLevel(
         "app_group_list_transactions",
         "LiteLLM_AppGroupTable",
@@ -502,24 +501,20 @@ _CUSTOMER_HIERARCHY_LEVELS: Final = (
         "app_id",
         "customer_member_id",
     ),
-    _CustomerHierarchyLevel(
-        "customer_org_list_transactions",
-        "LiteLLM_CustomerOrganizationTable",
-        lambda batcher: batcher.litellm_customerorganizationtable,
-        "customer_org_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_team_list_transactions",
-        "LiteLLM_CustomerTeamTable",
-        lambda batcher: batcher.litellm_customerteamtable,
-        "customer_team_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_member_list_transactions",
-        "LiteLLM_CustomerMemberTable",
-        lambda batcher: batcher.litellm_customermembertable,
-        "customer_member_id",
-    ),
+)
+_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
+    "org_list_transactions",
+    "org_member_list_transactions",
+    "team_list_transactions",
+    "user_list_transactions",
+    "end_user_list_transactions",
+    "team_member_list_transactions",
+    "key_list_transactions",
+    "project_list_transactions",
+    "tag_list_transactions",
+    "model_access_group_list_transactions",
+    "agent_list_transactions",
+    *(level.transactions for level in _CUSTOMER_HIERARCHY_LEVELS),
 )
 
 
@@ -768,6 +763,16 @@ def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
             {*(updates.get("team_list_transactions") or {}), *(key.split("::")[1] for key in members)},
         )
     )
+
+
+async def lock_teams(transaction: _SpendTransaction, team_ids: tuple[str, ...]) -> None:
+    for team_id in team_ids:
+        try:
+            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        except Exception as error:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+                raise GroupLockTimeout(team_id) from error
+            raise
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
@@ -2669,8 +2674,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in charged_team_ids(updates):
-            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        await lock_teams(transaction, charged_team_ids(updates))
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
         )

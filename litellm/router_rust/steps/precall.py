@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
@@ -31,7 +31,10 @@ from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
     deployment_openai_model,
     inline_pdf_token_deltas,
+    input_audio_durations,
+    input_audio_rate_delta,
     message_count_framing,
+    messages_contain_input_audio_content_blocks,
     offload_token_count,
     openai_tokenizer_encoding_name,
     split_embedding_input_tokens,
@@ -607,13 +610,36 @@ class PreCallFacts:
             verbose_router_logger.debug("litellm.router.py::_pre_call_checks: PDF repricing failed. Got - %s", e)
             return None
 
+    def _audio_repriced(
+        self, models: Mapping[str, str | None], counts: Mapping[str, _DeploymentCount]
+    ) -> Mapping[str, _DeploymentCount]:
+        """The stand-in counts priced `input_audio` at OpenAI's rate, so each takes its own deployment's rate."""
+        served: Final = {
+            id: deployment_pricing_models(for_requested_model(self._record(id), self._name))
+            for id in counts
+            if models[id] is None
+        }
+        if not served or not _counts_with_litellm(self._host):
+            return counts
+        clips: Final = input_audio_durations(self._counted_messages())
+        if not clips:
+            return counts
+        return {
+            id: _DeploymentCount(count.tokens + input_audio_rate_delta(clips, served[id]), count.estimated)
+            if id in served
+            else count
+            for id, count in counts.items()
+        }
+
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
         keys: Final = {id: _token_count_key(model) for id, model in models.items()}
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
-        return _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+        return self._audio_repriced(
+            models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+        )
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
@@ -622,7 +648,11 @@ class PreCallFacts:
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
-        return _repriced(counts, repriced, delta)
+        priced: Final = _repriced(counts, repriced, delta)
+        sent: Final = self._messages if self._messages is not None else self._input
+        if not messages_contain_input_audio_content_blocks(sent):
+            return priced
+        return await offload_token_count(self._audio_repriced)(models, priced)
 
     def _answer(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, object]:
         if not self._has_input:

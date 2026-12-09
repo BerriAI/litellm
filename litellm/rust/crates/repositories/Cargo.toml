@@ -28,5 +28,7 @@ uuid.workspace = true
 veil.workspace = true
 
 [dev-dependencies]
+litellm-db-resolve.workspace = true
+litellm-db-testing.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
