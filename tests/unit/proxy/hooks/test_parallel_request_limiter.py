@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Final
 
 import pytest
+from fastapi import HTTPException
 
 from litellm.caching.caching import DualCache
 from litellm.constants import (
@@ -17,6 +18,7 @@ from litellm.constants import (
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.parallel_request_limiter import (
@@ -885,3 +887,58 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     await proxy_logging_obj.arelease_responses_websocket_slot(auth)
     after_socket_close = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_socket_close["current_requests"] == 0, after_socket_close
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_success_log",
+    [
+        pytest.param(LiteLLMLoggingObj.claim_stream_success, id="stream_success_log_started"),
+        pytest.param(LiteLLMLoggingObj.mark_async_success_log_enqueued, id="success_log_enqueued"),
+        pytest.param(None, id="success_log_never_started"),
+    ],
+)
+async def test_a_failure_after_the_success_log_started_frees_the_slot_only_once(
+    start_success_log: Callable[[LiteLLMLoggingObj], object] | None,
+):
+    api_key: Final = hash_token("sk-refused-after-last-chunk")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    bucket: Final = f"{api_key}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    await handler.internal_usage_cache.async_set_cache(
+        key=bucket,
+        value={"current_requests": 2, "current_tpm": 0, "current_rpm": 2},
+        litellm_parent_otel_span=None,
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type=CallTypes.acompletion.value,
+        start_time=FROZEN_INSTANT,
+        litellm_call_id="refused-after-last-chunk",
+        function_id="refused-after-last-chunk",
+        dynamic_async_failure_callbacks=[handler],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+    )
+    if start_success_log is not None:
+        start_success_log(logging_obj)
+        await handler.async_log_success_event(
+            kwargs=logging_obj.model_call_details,
+            response_obj=ModelResponse(),
+            start_time=FROZEN_INSTANT,
+            end_time=FROZEN_INSTANT,
+        )
+
+    await ProxyLogging._dispatch_proxy_only_failure_handlers(
+        litellm_logging_obj=logging_obj, original_exception=HTTPException(status_code=400, detail="refused")
+    )
+
+    after_failure: Final = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
+    assert after_failure["current_requests"] == 1, after_failure

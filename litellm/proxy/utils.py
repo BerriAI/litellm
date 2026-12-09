@@ -326,6 +326,7 @@ from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # l
     _PROXY_CacheControlCheck,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.parallel_request_limiter import (  # noqa: F401, RUF100  # legacy module exports
+    SLOT_RELEASED_BY_SUCCESS_LOG,
     PROXY_MaxParallelRequestsHandler,
     _PROXY_MaxParallelRequestsHandler,  # pyright: ignore[reportPrivateUsage]  # backwards-compatible package export
 )
@@ -5153,6 +5154,10 @@ class ProxyLogging:
             original_exception
         )
         traceback_str: Final = traceback.format_exc() if include_traceback else ""
+        if litellm_logging_obj.async_success_log_enqueued or litellm_logging_obj.stream_success_claimed:
+            litellm_logging_obj.model_call_details |= {  # rebind-ok: the limiter's failure callback reads these details
+                SLOT_RELEASED_BY_SUCCESS_LOG: True,
+            }
         await litellm_logging_obj.async_failure_handler(
             exception=original_exception,
             traceback_exception=traceback_str,
