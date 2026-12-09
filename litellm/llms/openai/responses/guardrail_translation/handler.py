@@ -1264,8 +1264,11 @@ def _patch_or_convert_request_fields(
 
 def _tool_call_key(item: object) -> tuple[object, str] | None:
     fields: Final = as_str_mapping(item)
+    item_type: Final = fields.get("type") if fields is not None else None
     call_id: Final = fields.get("call_id") if fields is not None else None
-    return (fields.get("type"), call_id) if fields is not None and isinstance(call_id, str) else None
+    if item_type not in _TOOL_CALL_ITEM_TYPES or not isinstance(call_id, str):
+        return None
+    return item_type, call_id
 
 
 def _keys_seen_once(items: Sequence[object]) -> frozenset[tuple[object, str]]:
