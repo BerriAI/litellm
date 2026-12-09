@@ -1,9 +1,22 @@
 import json
 import re
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,  # noqa: TID251  # UserAPIKeyAuth.aliases is declared as a bare dict
+    get_args,
+    get_origin,
+)
 
 import orjson
 from fastapi import HTTPException, Request, UploadFile, status
@@ -13,6 +26,7 @@ from starlette.datastructures import FormData
 from starlette.requests import ClientDisconnect, HTTPConnection
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX,
@@ -22,10 +36,11 @@ from litellm.constants import (
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
     OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX,
+    URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
 from litellm.integrations.otel.runtime import phase_event
 from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes, require_attributes
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
@@ -42,6 +57,14 @@ _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequ
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
+
+
+InferenceModelKind: TypeAlias = Literal[
+    "completion", "image_generation", "image_edit", "moderation", "speech", "body", "path"
+]
+GroupAliasAtDispatch: TypeAlias = Literal["applied", "ignored"]
+_Handler = TypeVar("_Handler", bound=Callable[..., object])
 
 
 def read_request_path_params(request: Request | None) -> Mapping[str, object] | None:
@@ -77,9 +100,7 @@ def resolve_inference_model(
     cli_model: str | None,
     endpoint_model: object = None,
     *,
-    kind: Literal[
-        "completion", "image_generation", "image_edit", "moderation", "speech", "body", "path"
-    ] = "completion",
+    kind: InferenceModelKind = "completion",
 ) -> object:
     match kind:
         case "image_generation":
@@ -103,6 +124,83 @@ def resolve_inference_model(
         case "completion":
             return settings.get("completion_model") or cli_model or endpoint_model or body_model
     return assert_never(kind)
+
+
+def apply_model_name_aliases(model: object, key: UserAPIKeyAuth) -> object:
+    """``model`` after ``litellm.model_alias_map`` and then the key's ``aliases``, the order dispatch applies them."""
+    global_target: Final = (
+        litellm.model_alias_map[model] if isinstance(model, str) and model in litellm.model_alias_map else model
+    )
+    if not isinstance(global_target, str):
+        return global_target
+    key_aliases: Final = cast(Mapping[str, object] | None, key.aliases)  # cast-ok: aliases is declared as a bare dict
+    return (
+        key_aliases[global_target]
+        if isinstance(key_aliases, Mapping) and global_target in key_aliases
+        else global_target
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _UrlModelDispatch:
+    param: Literal["model", "model_name"]
+    kind: InferenceModelKind
+    group_alias: GroupAliasAtDispatch
+
+
+class ResolvedModelTarget(str):
+    """Model name already resolved past key, team, and global aliases."""
+
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchedUrlModel:
+    name: str
+    group_alias: GroupAliasAtDispatch
+    target: str
+
+
+def dispatches_url_model(
+    param: Literal["model", "model_name"], kind: InferenceModelKind, *, group_alias: GroupAliasAtDispatch
+) -> Callable[[_Handler], _Handler]:
+    """Mark a handler that runs its ``param`` argument as ``resolve_inference_model`` ranks ``kind``,
+    then applies the key's ``model_group_alias`` to it or not, as ``group_alias`` says."""
+
+    def mark(handler: _Handler) -> _Handler:
+        setattr(handler, _URL_MODEL_DISPATCH_MARKER, _UrlModelDispatch(param, kind, group_alias))
+        return handler
+
+    return mark
+
+
+def dispatched_url_model(request: object, body_model: object) -> DispatchedUrlModel | None:
+    """The URL model the dispatched handler runs in place of ``body_model``, or None."""
+    if litellm.check_url_model_against_key_models is False:
+        return None
+    scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
+    dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
+    if not isinstance(dispatch, _UrlModelDispatch):
+        return None
+    in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
+    params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})
+    url_model: Final = params.get(dispatch.param)
+    if not isinstance(url_model, str) or not url_model:
+        return None
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # circular import
+
+    settings: Final = proxy_server.general_settings_view()
+    user_model: Final[object] = getattr(proxy_server, "user_model", None)
+    cli_model: Final = user_model if isinstance(user_model, str) else None
+    with_url_model: Final = resolve_inference_model(body_model, settings, cli_model, url_model, kind=dispatch.kind)
+    without_url_model: Final = resolve_inference_model(body_model, settings, cli_model, kind=dispatch.kind)
+    if with_url_model == without_url_model:
+        return None
+    match scope.get(URL_MODEL_ALIAS_TARGET_SCOPE_KEY):
+        case (str() as aliased, str() as target) if aliased == url_model:
+            return DispatchedUrlModel(url_model, dispatch.group_alias, ResolvedModelTarget(target))
+        case _:
+            return DispatchedUrlModel(url_model, dispatch.group_alias, url_model)
 
 
 def _normalize_media_type(content_type: str) -> str:

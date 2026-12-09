@@ -37,6 +37,7 @@ from litellm.constants import (
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
+    URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -178,7 +179,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    apply_model_name_aliases,
     can_rewrite_request_model,
+    dispatched_url_model,
     get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
@@ -336,16 +339,23 @@ async def _normalize_claude_model(
     if request is not None and request.scope.get(_CLAUDE_MODEL_NORMALIZED) is True:
         return
     requested: Final = get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id)
-    if not isinstance(requested, str) or requested != request_data.get("model"):
+    sent_model: Final = cast(object, request_data.get("model"))  # cast-ok: request_data is a bare dict
+    candidates: Final = (
+        requested
+        if isinstance(requested, list) and dispatched_url_model(request, sent_model) is not None
+        else [requested]
+    )
+    body_model: Final = next((name for name in candidates if name == sent_model), None)
+    if not isinstance(body_model, str):
         return
-    if not claude_code_looks_listed(requested):
+    if not claude_code_looks_listed(body_model):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     source: Final = claude_code_requested_group(
-        requested, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
+        body_model, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
     )
     if request is not None:
         request.scope[_CLAUDE_MODEL_NORMALIZED] = True
@@ -472,27 +482,39 @@ async def _resolve_router_settings_model_group_alias(
         and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
-    if not isinstance(requested, str) or not await can_rewrite_request_model(request):
+    rewritable: Final = requested if isinstance(requested, str) and await can_rewrite_request_model(request) else None
+    first_url_model: Final = dispatched_url_model(request, requested)
+    if rewritable is None and (first_url_model is None or first_url_model.group_alias == "ignored"):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     if not isinstance(settings, Mapping):
         return
-    target: Final = resolve_model_group_alias(settings.get("model_group_alias"), requested)
-    if target is None or target == requested:
+    aliases: Final = settings.get("model_group_alias")
+    target: Final = resolve_model_group_alias(aliases, rewritable) if rewritable is not None else None
+    url_model: Final = dispatched_url_model(request, target or requested)
+    url_staged: Final = (
+        apply_model_name_aliases(url_model.name, valid_token)
+        if url_model is not None and url_model.group_alias == "applied"
+        else None
+    )
+    url_target: Final = resolve_model_group_alias(aliases, url_staged) if isinstance(url_staged, str) else None
+    if url_model is not None and url_target is not None:
+        request.scope[URL_MODEL_ALIAS_TARGET_SCOPE_KEY] = (url_model.name, url_target)  # rebind-ok: auth checks it
+    if rewritable is None or target is None or target == rewritable:
         return
     if request_dispatched_to_provider_pass_through(request):
         from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_turn_serves_through_litellm
 
-        if not await native_turn_serves_through_litellm(requested, llm_router, request, valid_token):
+        if not await native_turn_serves_through_litellm(rewritable, llm_router, request, valid_token):
             return
     verbose_proxy_logger.debug(
         "router_settings.model_group_alias resolved %s -> %s before auth",
-        requested.replace("\r", "").replace("\n", ""),
+        rewritable.replace("\r", "").replace("\n", ""),
         target.replace("\r", "").replace("\n", ""),
     )
-    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    _rewrite_model_keeping_client_name(request_data, request, rewritable, target)
 
 
 def _resolve_codex_native_chatgpt_model(
@@ -575,11 +597,16 @@ async def _latest_alias_candidates(
     if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
         return None
     path_model: Final = google_native_path_model(request, route)
-    requested: Final = path_model or request_data.get("model")
+    url_model: Final = dispatched_url_model(request, request_data.get("model")) if path_model is not None else None
+    requested: Final = (
+        url_model.target
+        if path_model is not None and url_model is not None and url_model.name == path_model
+        else path_model or request_data.get("model")
+    )
     if not isinstance(requested, str) or request_data.get("user_config") is not None:
         return None
     if path_model is not None and (
-        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != path_model
+        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != requested
     ):
         return None
     candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
@@ -598,6 +625,7 @@ def _rewrite_latest_alias(
     _rewrite_model_keeping_client_name(request_data, request, requested, target)
     if path_model is not None:
         request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+        request.scope.pop(URL_MODEL_ALIAS_TARGET_SCOPE_KEY, None)
 
 
 async def _resolve_latest_alias_model(
@@ -2405,6 +2433,11 @@ async def _core_outcome(
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
             resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
+            jwt_url_model: Final = dispatched_url_model(request, request_data.get("model"))
+            if jwt_url_model is not None and resolved.model != jwt_url_model.target:
+                return await core.drive(
+                    RustAuth.authenticate_jwt(replace(resolved, model=jwt_url_model.target), settings), host
+                )
             return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")

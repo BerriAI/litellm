@@ -10,7 +10,15 @@ from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_netw
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
-from typing import Any, Final, Literal, NoReturn, Protocol, TypeAlias
+from typing import (
+    Any,
+    Final,
+    Literal,
+    NoReturn,
+    Protocol,
+    TypeAlias,
+    cast,  # noqa: TID251  # request_data is a legacy bare dict
+)
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
@@ -47,6 +55,8 @@ from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
+    ResolvedModelTarget,
+    dispatched_url_model,
     extract_nested_form_metadata,
     read_request_path_params,
     resolve_inference_model,
@@ -2660,6 +2670,18 @@ _MODEL_ROUTING_ID_FIELDS: Final = (
 )
 
 
+def _split_model_value(item: str) -> tuple[str, ...]:
+    wrap: Final = ResolvedModelTarget if isinstance(item, ResolvedModelTarget) else str
+    return tuple(wrap(stripped) for part in item.split(",") if (stripped := part.strip()))
+
+
+def _model_candidates(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    values: Final[tuple[str, ...]] = (value,) if isinstance(value, str) else tuple(value)
+    return tuple(chain.from_iterable(_split_model_value(item) for item in values))
+
+
 def _append_model_candidates(candidates: list[str], value: object) -> None:
     if value is None:
         return
@@ -2680,6 +2702,10 @@ def _dedupe_model_candidates(candidates: Collection[str]) -> list[str]:
     for model in candidates:
         if model not in deduped:
             deduped.append(model)
+        elif isinstance(model, ResolvedModelTarget):
+            idx = deduped.index(model)
+            if not isinstance(deduped[idx], ResolvedModelTarget):
+                deduped[idx] = model
     return deduped
 
 
@@ -3006,8 +3032,19 @@ def get_model_from_request(
     handler_request_data: Final = _MODEL_REQUEST_DATA.validate_python(request_data)
     handler_path_params: Final = read_request_path_params(request) if request is not None else path_params
     handler_model: Final = _handler_selected_model(route, handler_request_data, handler_path_params)
+    url_model: Final = (
+        dispatched_url_model(request, cast(object, request_data.get("model")))  # cast-ok: request_data is a bare dict
+        if request is not None
+        else None
+    )
     if handler_model is not None:
-        return handler_model
+        if url_model is None:
+            return handler_model
+        if handler_model == url_model.name:
+            return url_model.target
+        return _format_model_candidates(
+            _dedupe_model_candidates((*_model_candidates(handler_model), *_model_candidates(url_model.target)))
+        )
 
     candidates: Final = _extract_model_candidates_from_request(
         request_data=request_data,
@@ -3018,7 +3055,11 @@ def get_model_from_request(
         team_id=team_id,
     )
     model = _format_model_candidates(candidates)
-    if model is None:
+    if request is not None and url_model is not None:
+        model = _format_model_candidates(  # rebind-ok: adds the URL model
+            _dedupe_model_candidates((*_model_candidates(model), *_model_candidates(url_model.target)))
+        )
+    elif model is None:
         model = _model_from_route_path(route)
 
     if route.lower().startswith("/bedrock"):

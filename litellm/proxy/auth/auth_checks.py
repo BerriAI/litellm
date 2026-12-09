@@ -5198,25 +5198,39 @@ def _can_object_call_model(
             )
         return True
 
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
-    compaction_parent: Final = native_compaction_parent(model)
+    resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_or_router_alias_target: Final = (
-        litellm.model_alias_map[model]
-        if model in litellm.model_alias_map
+        None
+        if resolved_target
         else (
-            llm_router.registry().resolve(model, kind="alias")
-            if llm_router is not None and model in llm_router.registry().aliases()
-            else None
+            litellm.model_alias_map[model]
+            if model in litellm.model_alias_map
+            else (
+                llm_router.registry().resolve(model, kind="alias")
+                if llm_router is not None and model in llm_router.registry().aliases()
+                else None
+            )
         )
     )
-    after_team_alias: Final = team_model_aliases.get(model, model) if team_model_aliases else model
-    after_key_alias: Final = (
-        key_model_aliases.get(after_team_alias, after_team_alias) if key_model_aliases else after_team_alias
+    after_team_alias: Final = (
+        model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
     )
-    after_global_alias: Final = litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    after_key_alias: Final = (
+        after_team_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_team_alias, after_team_alias)
+    )
+    after_global_alias: Final = (
+        after_key_alias if resolved_target else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    )
     dispatched_model: Final = (
-        key_model_aliases.get(after_global_alias, after_global_alias) if key_model_aliases else after_global_alias
+        after_global_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_global_alias, after_global_alias)
     )
     key_alias_applied: Final = after_key_alias != after_team_alias or dispatched_model != after_global_alias
     potential_models: Final = (
@@ -5227,11 +5241,12 @@ def _can_object_call_model(
             *((global_or_router_alias_target,) if global_or_router_alias_target else ()),
         )
     )
+    effective_team_aliases: Final = None if resolved_target else team_model_aliases
     owning_team_names: Final = (
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=team_model_aliases
+            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=effective_team_aliases
         )
     )
 
@@ -5241,7 +5256,7 @@ def _can_object_call_model(
             model=m,
             llm_router=llm_router,
             models=models,
-            team_model_aliases=team_model_aliases,
+            team_model_aliases=effective_team_aliases,
             team_id=team_id,
         ):
             return True
@@ -5758,7 +5773,7 @@ async def can_key_call_model(
                 return can_object_call_model(
                     model=model,
                     llm_router=llm_router,
-                    models=models_from_groups,
+                    models=[*key_models, *models_from_groups],
                     team_model_aliases=valid_token.team_model_aliases,
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),

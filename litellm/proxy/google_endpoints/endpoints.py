@@ -20,6 +20,7 @@ from litellm.proxy.common_request_processing import (
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    dispatches_url_model,
     read_request_body,
 )
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
@@ -317,6 +318,7 @@ def _google_count_tokens_request(model_name: str, data: object) -> TokenCountReq
     "/models/{model_name:path}:generateContent",
     dependencies=[Depends(user_api_key_auth)],
 )
+@dispatches_url_model("model_name", "completion", group_alias="applied")
 async def google_generate_content(
     request: Request,
     model_name: str,
@@ -378,6 +380,7 @@ async def google_generate_content(
     "/models/{model_name:path}:streamGenerateContent",
     dependencies=[Depends(user_api_key_auth)],
 )
+@dispatches_url_model("model_name", "completion", group_alias="applied")
 async def google_stream_generate_content(
     request: Request,
     model_name: str,
@@ -445,6 +448,7 @@ async def google_stream_generate_content(
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountDetailsResponse,
 )
+@dispatches_url_model("model_name", "path", group_alias="ignored")
 async def google_count_tokens(
     request: Request,
     model_name: str,

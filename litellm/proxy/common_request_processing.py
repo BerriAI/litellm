@@ -1399,8 +1399,10 @@ async def resolve_per_request_model_group_alias(
     target: Final = resolve_model_group_alias(router_settings.get("model_group_alias"), requested_model)
     if target is None or target == requested_model:
         return None
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+
     await can_key_call_resolved_model(
-        model=target,
+        model=ResolvedModelTarget(target),
         llm_model_list=llm_router.registry().all(),
         valid_token=user_api_key_dict,
         llm_router=llm_router,
