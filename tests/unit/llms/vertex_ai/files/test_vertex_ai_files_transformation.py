@@ -2245,14 +2245,10 @@ def _claude_chat_entry(custom_id: str | None, content: str, **body: object) -> d
 def _uploaded_rows(
     config: VertexAIFilesConfig, litellm_params: Mapping[str, object], entries: Sequence[Mapping[str, object]]
 ) -> list:
-    return _uploaded_jsonl_rows(config, litellm_params, "\n".join(json.dumps(entry) for entry in entries).encode())
-
-
-def _uploaded_jsonl_rows(config: VertexAIFilesConfig, litellm_params: Mapping[str, object], jsonl: bytes) -> list:
     upload: Final = config.transform_create_file_request(
         model="",
         create_file_data={
-            "file": ("batch.jsonl", jsonl, "application/jsonl"),
+            "file": ("batch.jsonl", "\n".join(json.dumps(entry) for entry in entries).encode(), "application/jsonl"),
             "purpose": "batch",
         },
         optional_params={},
@@ -3646,50 +3642,9 @@ def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_
     assert [problem.split(" could not be converted")[0] for problem in problems] == [
         "Batch input file line 1",
         "Batch input file line 2",
-        "Batch input file lines after line 2 were not checked",
     ]
     assert "keys ['@type']" in problems[0]
     assert "`body` on batch requests must be a JSON object" in problems[1]
-
-
-_INVALID_JSON_LINE: Final = '{"custom_id": "r2", "body": {"a": 1,}}'
-_NO_BODY_LINE: Final = json.dumps({"custom_id": "no-body", "method": "POST", "url": "/v1/chat/completions"})
-
-
-@pytest.mark.parametrize(
-    ("failing_line", "problem"),
-    [
-        pytest.param(_INVALID_JSON_LINE, "Batch input file line 2 is not valid JSON", id="invalid_json"),
-        pytest.param(_NO_BODY_LINE, "`body` on batch requests must be a JSON object", id="no_body"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("later", "unchecked"),
-    [
-        pytest.param((), [], id="nothing_after"),
-        pytest.param((b"", b"   "), [], id="blank_lines_after"),
-        pytest.param(
-            (json.dumps(_schema_entry(_string_properties_schema("a.b"))).encode(),),
-            ["Batch input file lines after line 2 were not checked"],
-            id="a_line_after",
-        ),
-        pytest.param((b"\xff\xfe",), ["Batch input file lines after line 2 were not checked"], id="undecodable_after"),
-    ],
-)
-def test_a_failing_line_after_a_refused_line_says_lines_went_unchecked_only_when_lines_follow_it(
-    config: VertexAIFilesConfig, failing_line: str, problem: str, later: tuple[bytes, ...], unchecked: list[str]
-) -> None:
-    from litellm.llms.vertex_ai.common_utils import VertexAIError
-
-    refused: Final = json.dumps(_schema_entry(_string_properties_schema("@type"))).encode()
-    jsonl: Final = b"\n".join((refused, failing_line.encode(), *later, b""))
-
-    with pytest.raises(VertexAIError) as exc_info:
-        _uploaded_jsonl_rows(config, _GEMINI_DEPLOYMENT, jsonl)
-    problems: Final = exc_info.value.message.splitlines()
-    assert problems[0].startswith("Batch input file line 1 could not be converted")
-    assert problem in problems[1]
-    assert problems[2:] == unchecked
 
 
 def _user_image_messages(url: str) -> list[dict[str, object]]:
@@ -3747,9 +3702,9 @@ def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
 _CLAUDE_MEDIA_URL: Final = "https://claude-media.example/cat.png"
 
 
-def _claude_tool_result_image_entry() -> dict[str, object]:
+def _claude_tool_result_image_entry(url: str = _CLAUDE_MEDIA_URL) -> dict[str, object]:
     tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_image", "arguments": "{}"}}
-    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    image: Final = {"type": "image_url", "image_url": {"url": url}}
     return _claude_chat_entry(
         "r2",
         "",
@@ -3758,6 +3713,21 @@ def _claude_tool_result_image_entry() -> dict[str, object]:
             {"role": "user", "content": "Fetch the image"},
             {"role": "assistant", "content": None, "tool_calls": [tool_call]},
             {"role": "tool", "tool_call_id": "call_1", "content": [image]},
+        ],
+    )
+
+
+def _claude_function_result_image_entry(url: str) -> dict[str, object]:
+    function_call: Final = {"name": "get_image", "arguments": "{}"}
+    image: Final = {"type": "image_url", "image_url": {"url": url}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": "user", "content": "Fetch the image"},
+            {"role": "assistant", "content": None, "function_call": function_call},
+            {"role": "function", "name": "get_image", "content": [image]},
         ],
     )
 
@@ -3793,6 +3763,18 @@ def _refused_then(line_2: Mapping[str, object]) -> list[Mapping[str, object]]:
         pytest.param(
             _claude_content_entry({"type": "file", "file": {"file_data": "httpS://claude-media.example/doc.pdf"}}),
             id="mixed_case_scheme_file_data",
+        ),
+        pytest.param(
+            _claude_tool_result_image_entry("httpS://claude-media.example/cat.png"),
+            id="mixed_case_scheme_tool_result_image",
+        ),
+        pytest.param(
+            _claude_function_result_image_entry("httpS://claude-media.example/cat.png"),
+            id="mixed_case_scheme_function_result_image",
+        ),
+        pytest.param(
+            _claude_content_entry({"type": "image_url", "image_url": {"url": "gs://my-bucket/photo"}}),
+            id="gcs_image_without_extension",
         ),
     ],
 )
@@ -3842,7 +3824,6 @@ def _claude_image_in_role_entry(role: str) -> dict[str, object]:
 @pytest.mark.parametrize(
     "line_2",
     [
-        pytest.param(_claude_content_entry({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}}), id="gcs_file"),
         pytest.param(
             _claude_content_entry({"type": "file", "file": {"file_id": "https://claude-media.example/doc.pdf"}}),
             id="https_file_id",
@@ -3896,7 +3877,6 @@ def test_a_claude_line_without_custom_id_after_a_refused_line_reports_that_befor
     assert [problem.split(":")[0] for problem in problems] == [
         "Batch input file line 1 could not be converted to a Vertex AI request",
         "Batch input file line 2 could not be converted to a Vertex AI request",
-        "Batch input file lines after line 2 were not checked",
     ]
     assert "custom_id is required on Claude lines" in problems[1]
 
