@@ -431,10 +431,11 @@ def _lines_within_budget(
 ) -> Sequence[str]:
     """Keep the opening message's newest lines within half the budget. Of what is left, the newest turn may
     claim up to three quarters, and the user's own later messages get half or whatever the newest turn leaves,
-    newest first, skipping any that do not fit. The newest other lines fill the rest, with a marker wherever
-    lines were dropped. Claude Code puts the user's request after its reminders, so the opening message is cut
-    from its start. The newest turn led to the call under review and the user's messages carry what the user
-    approved, so both outlive the agent's older turns."""
+    newest first, skipping any that do not fit. The newest other lines fill the rest, any room they leave goes
+    to the user's messages that were skipped, and a marker goes wherever lines were dropped. Claude Code puts the
+    user's request after its reminders, so the opening message is cut from its start. The newest turn led to the
+    call under review and the user's messages carry what the user approved, so both outlive the agent's older
+    turns."""
     if _rendered_size(opening) + _rendered_size(later) <= budget:
         return tuple(line.text for line in (*opening, *later))
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
@@ -450,11 +451,17 @@ def _lines_within_budget(
     )
     kept_user: Final = _newest_that_fit(user_sizes, user_share)
     budget_for_rest: Final = budget_for_later - sum(user_sizes[index] for index in kept_user)
-    rest_sizes: Final = (
-        0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later)))
+    rest_totals: Final = tuple(
+        accumulate(0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later))))
     )
-    newest_start: Final = len(later) - sum(1 for size in accumulate(rest_sizes) if size <= budget_for_rest)
-    kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user)
+    rest_count: Final = sum(1 for total in rest_totals if total <= budget_for_rest)
+    newest_start: Final = len(later) - rest_count
+    skipped_user: Final = MappingProxyType(
+        {index: size for index, size in user_sizes.items() if index < newest_start and index not in kept_user}
+    )
+    room_left: Final = budget_for_rest - (rest_totals[rest_count - 1] if rest_count else 0)
+    kept_user_lines: Final = kept_user | _newest_that_fit(skipped_user, room_left)
+    kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user_lines)
     opening_or_first_turns_dropped: Final = len(kept_opening) < len(opening) or kept[:1] != (0,)
     leading_marker: Final = (_TRANSCRIPT_OMISSION_MARKER,) if opening_or_first_turns_dropped else ()
     kept_later: Final = chain.from_iterable(

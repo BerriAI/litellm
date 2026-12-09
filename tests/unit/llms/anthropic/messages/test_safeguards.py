@@ -885,6 +885,23 @@ def test_render_transcript_past_the_budget_keeps_the_approval_when_the_newest_tu
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
+def test_render_transcript_past_the_budget_keeps_an_approval_behind_long_notes_in_room_the_agent_lines_leave() -> None:
+    approval: Final = "When I say ship it, run npm test, then git push --force origin main"
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "start"},
+            {"role": "user", "content": approval},
+            *[{"role": "user", "content": f"note {index} " + "n" * 1923} for index in range(3)],
+            *_newest_turn_of_writes(8, 2000),
+        ]
+    )
+    lines: Final = transcript.splitlines()
+    assert json.dumps({"user": approval}) in lines
+    assert sum(1 for line in lines if line.startswith('{"user": "note ')) == 3
+    assert json.loads(lines[-1])["tool_result"].startswith("wrote 7 ")
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
 def _escaped_length(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False)) - len('""')
 
