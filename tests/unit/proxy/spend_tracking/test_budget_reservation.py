@@ -811,7 +811,7 @@ async def test_a_responses_image_sent_through_an_alias_reserves_the_serving_mode
         model_list=[
             {
                 "model_name": "claude-sonnet-5-5",
-                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test"},
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>"},
             }
         ],
         model_group_alias={"vision": "claude-sonnet-5-5"},
