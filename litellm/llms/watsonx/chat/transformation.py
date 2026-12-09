@@ -8,7 +8,6 @@ import copy
 from collections.abc import Mapping
 from typing import Final, Protocol
 
-import litellm
 from litellm import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
@@ -16,8 +15,13 @@ from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
     WatsonXModelPattern,
 )
+from litellm.types.utils import LlmProviders
 
-from ....utils import remove_additional_properties, remove_strict_from_schema
+from ....utils import (
+    _get_model_cost_entry_for_provider_config,  # pyright: ignore[reportPrivateUsage]  # the typed cost map row lookup
+    remove_additional_properties,
+    remove_strict_from_schema,
+)
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ..common_utils import IBMWatsonXMixin
 
@@ -28,10 +32,8 @@ class _HFTemplateFn(Protocol):
 
 def _accepts_param(model: str, param: str) -> bool:
     """Reads `supports_<param>` from the cost map. An unmapped `mistral-large-2512` answers 400 `extra_forbidden`."""
-    for candidate in (model, f"watsonx/{model}"):
-        if isinstance(flag := litellm.model_cost.get(candidate, {}).get(f"supports_{param}"), bool):
-            return flag
-    return "mistral-large-2512" not in model
+    flag: Final = _get_model_cost_entry_for_provider_config(model, LlmProviders.WATSONX).get(f"supports_{param}")
+    return flag if isinstance(flag, bool) else "mistral-large-2512" not in model
 
 
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
