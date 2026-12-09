@@ -287,7 +287,7 @@ function Thread({
               </span>
               {message.role === "assistant" && <Sparkles aria-hidden className="chat-mark size-8 shrink-0" />}
               <MessageContent className={message.role === "user" ? "chat-user-message" : undefined}>
-                {segmentParts(message.parts).map((segment, index, segments) =>
+                {segmentParts(message.parts).map((segment) =>
                   segment.kind === "text" ? (
                     <MessageResponse key={segment.key}>{segment.text}</MessageResponse>
                   ) : (
@@ -295,7 +295,7 @@ function Thread({
                       key={segment.key}
                       tools={segment.tools}
                       servers={catalog.mcpServers}
-                      running={busy && messageIndex === messages.length - 1 && index === segments.length - 1}
+                      running={busy && messageIndex === messages.length - 1}
                     />
                   ),
                 )}
@@ -468,14 +468,14 @@ function Conversations() {
   }
 
   function create() {
-    if (!choice || saving) return;
+    if (!choice || saving || !prompt.trim()) return;
     const binding = choice.startsWith("agent:")
       ? { a2a_agent_id: choice.slice(6) }
       : { default_model: choice.slice(6) };
     void mutate(async () => {
       const record = await gateway.request<Summary>(`${prefix}/conversations`, "POST", binding);
       setPage((current) => (current ? { ...current, items: [record, ...current.items] } : current));
-      firstPrompt.current = prompt.trim() ? { conversationId: record.id, text: prompt } : null;
+      firstPrompt.current = { conversationId: record.id, text: prompt };
       setInitialTools({ id: record.id, servers: record.a2a_agent_id ? [] : tools });
       setPrompt("");
       setConversation({ ...record, messages: [] });
@@ -712,7 +712,7 @@ function Conversations() {
                     className="chat-send ml-auto"
                     aria-label={t("conversationChat.start")}
                     title={t("conversationChat.start")}
-                    disabled={!choice || saving}
+                    disabled={!choice || saving || !prompt.trim()}
                   >
                     <ArrowUp />
                   </PromptInputSubmit>

@@ -155,6 +155,8 @@ it.each([
     expect(screen.queryByRole("button", { name: "Tools" })).not.toBeInTheDocument();
   }
   const draft = screen.getByRole("textbox", { name: "Draft message" });
+  fireEvent.keyDown(draft, { key: "Enter" });
+  expect(screen.getByRole("button", { name: "Start chat" })).toBeDisabled();
   fireEvent.change(draft, { target: { value: "What comes next?" } });
   expect(fireEvent.keyDown(draft, { key: "Enter", shiftKey: true })).toBe(true);
   expect(requests).toHaveLength(0);
