@@ -2462,7 +2462,7 @@ def test_a_sync_output_cap_too_large_for_the_store_to_count_is_refused_instead_o
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("mode", ["chat", "responses"])
-async def test_io_reserves_only_commentary_sent_by_the_deployment(mode: str, asynchronous: bool) -> None:
+async def test_io_reserves_a_saved_note_once_on_every_route(mode: str, asynchronous: bool) -> None:
     from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
 
     note: Final = "Checking the request carefully. " * 10
@@ -2500,8 +2500,6 @@ async def test_io_reserves_only_commentary_sent_by_the_deployment(mode: str, asy
         check.pre_call_check(deployment)
     expected: Final = litellm.token_counter(
         model=model,
-        messages=[
-            {"role": "assistant", "content": "Paris", **({"reasoning_content": note} if mode == "responses" else {})}
-        ],
+        messages=[{"role": "assistant", "content": "Paris", "reasoning_content": note}],
     )
     assert request["metadata"][ITPM_RESERVED_KEY] == expected

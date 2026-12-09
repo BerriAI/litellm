@@ -18,6 +18,10 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_commentary,
+    message_with_commentary,
+)
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.secret_managers.main import get_secret_str
@@ -187,6 +191,17 @@ class _ENTERPRISE_LLMGuard(CustomLogger):
         return data
 
     async def _moderate_message(
+        self, message: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        note: Final = message_commentary(message)
+        if note is None:
+            return await self._moderate_message_content(message)
+        sanitized_note, moderated = await asyncio.gather(
+            self.moderation_check(text=note), self._moderate_message_content(message)
+        )
+        return message_with_commentary(moderated, sanitized_note)
+
+    async def _moderate_message_content(
         self, message: Mapping[str, object]
     ) -> Mapping[str, object]:
         content = message.get("content")

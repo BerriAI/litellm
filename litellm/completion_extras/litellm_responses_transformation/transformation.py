@@ -57,7 +57,10 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    COMMENTARY_FIELDS,
+    is_unrendered_block_without_text,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
     whole_prompt_cache_breakpoint_or_none,
@@ -72,6 +75,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
@@ -635,11 +639,21 @@ def _reasoning_ids(items: Sequence[Mapping[str, object]]) -> frozenset[str]:
     return frozenset(item_id for item_id in ids if isinstance(item_id, str))
 
 
-def _assistant_replay_items(msg: "AllMessageValues", replay_tool_search: bool) -> tuple[Mapping[str, object], ...]:
+def _note_input_items(msg: "AllMessageValues", replay_openai_history: bool) -> tuple[Mapping[str, object], ...]:
+    note: Final = message_commentary(msg)
+    if note is None:
+        return ()
+    phase: Final[Mapping[str, object]] = {PHASE_FIELD: "commentary"} if replay_openai_history else {}
+    return ({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": note}], **phase},)
+
+
+def _assistant_replay_items(
+    msg: "AllMessageValues", replay_tool_search: bool, replay_openai_history: bool
+) -> tuple[Mapping[str, object], ...]:
     searched: Final = _tool_search_input_items(msg) if replay_tool_search else ()
     searched_reasoning_ids: Final = _reasoning_ids(searched)
     reasoning: Final = (item for item in _reasoning_input_items(msg) if item.get("id") not in searched_reasoning_ids)
-    return (*searched, *reasoning)
+    return (*searched, *reasoning, *_note_input_items(msg, replay_openai_history))
 
 
 def _as_chat_reasoning_items(
@@ -1456,7 +1470,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         )
                     )
             elif role == "assistant" and tool_calls and isinstance(tool_calls, list):
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
                 if content:
                     input_items.append(
                         {
@@ -1501,7 +1515,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         raise ValueError(f"tool call not supported: {tool_call}")
             elif content is not None:
                 if role == "assistant":
-                    input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                    input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
                 input_items.append(
                     {
                         "type": "message",
@@ -1516,7 +1530,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     }
                 )
             elif role == "assistant":
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
 
         return input_items, instructions
 
@@ -2562,6 +2576,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._commentary_texts: tuple[tuple[int | None, str], ...] = ()
         self._released_note_count: int = 0
         self._notes_released_as_commentary: bool = False
+        self._notes_released_as_content: bool = False
         self._answer_streamed: bool = False
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
 
@@ -2977,32 +2992,40 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         return False
 
     def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
-        """Notes are held until the answer starts or the response ends, since only then is it known
-        whether they are ``commentary`` or content, and go out in front of the answer."""
+        """Notes are held until the answer starts, a tool call starts, or the response ends, since only
+        then is it known whether they are ``commentary`` or content, and go out in front of what follows."""
         choice: Final = translated.choices[0]
         terminal: Final = _responses_event_type(chunk) in ("response.completed", "response.incomplete")
-        if not (terminal or choice.delta.content):
+        starts_tool_call: Final = bool(choice.delta.tool_calls) and not self._answer_streamed
+        if not (terminal or choice.delta.content or starts_tool_call):
             return translated
         text: Final = "\n\n".join(text for _, text in self._commentary_texts[self._released_note_count :] if text)
         self._released_note_count = len(self._commentary_texts)
-        released_before: Final = self._notes_released_as_commentary
-        self._notes_released_as_commentary = released_before or bool(text and self._answer_streamed)
-        if not text and not (terminal and released_before):
-            return translated
-        if not self._answer_streamed:
+        notes_in_content: Final = self._notes_released_as_content
+        if text and not self._answer_streamed:
+            self._notes_released_as_content = True
             phase: Final = (
                 {"provider_specific_fields": {**(translated.provider_specific_fields or {}), PHASE_FIELD: "commentary"}}
                 if self._replays_openai_history
                 else {}
             )
-            content_delta: Final = choice.delta.model_copy(update={"content": text})
+            content_delta: Final = choice.delta.model_copy(
+                update={"content": ("\n\n" if notes_in_content else "") + text}
+            )
             return translated.model_copy(
                 update={"choices": [choice.model_copy(update={"delta": content_delta})], **phase}
             )
-        annotations: Final = _completed_commentary_annotations(chunk) if terminal else ()
+        released_before: Final = self._notes_released_as_commentary
+        self._notes_released_as_commentary = released_before or bool(text)
+        if not text and not (terminal and (released_before or notes_in_content)):
+            return translated
+        dropped: Final[frozenset[str]] = (
+            COMMENTARY_FIELDS if notes_in_content else frozenset({"commentary"}) if released_before else frozenset()
+        )
+        annotations: Final = _completed_commentary_annotations(chunk) if terminal and not notes_in_content else ()
         carried: Final = choice.delta.provider_specific_fields or {}
         fields: Final = {
-            **{key: value for key, value in carried.items() if key != "commentary" or not released_before},
+            **{key: value for key, value in carried.items() if key not in dropped},
             **({"commentary": text} if text else {}),
             **({"commentary_annotations": list(annotations)} if annotations else {}),
         }

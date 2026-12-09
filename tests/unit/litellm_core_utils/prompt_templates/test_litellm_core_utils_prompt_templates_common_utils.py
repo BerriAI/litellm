@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     hoist_images_from_tool_messages,
     merge_consecutive_system_messages,
+    messages_with_commentary_in_content,
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
@@ -57,6 +58,74 @@ def test_get_str_from_messages_includes_replayed_commentary(commentary: object) 
     )
     assert get_str_from_messages(messages, preserve_responses_order=True) == expected
     assert get_semantic_cache_prompt_from_messages(messages) == expected
+
+
+_NOTE: Final = "Checking the weather."
+_NOTE_FIELDS: Final = {
+    "commentary": _NOTE,
+    "commentary_annotations": [{"type": "url_citation", "url": "https://example.com", "start_index": 0}],
+    "phase": "final_answer",
+}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("Paris: light rain.", f"{_NOTE}\n\nParis: light rain."),
+        (
+            [{"type": "text", "text": "Paris: light rain."}],
+            [{"type": "text", "text": _NOTE}, {"type": "text", "text": "Paris: light rain."}],
+        ),
+        (None, _NOTE),
+        ("", _NOTE),
+        ([], _NOTE),
+    ],
+    ids=["text", "parts", "none", "empty-text", "no-parts"],
+)
+def test_messages_with_commentary_in_content_puts_the_note_in_front_of_the_content(
+    content: object, expected: object
+) -> None:
+    messages: Final = cast(
+        "list[AllMessageValues]",
+        [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": content, "provider_specific_fields": dict(_NOTE_FIELDS)},
+        ],
+    )
+    sent_by_caller: Final = copy.deepcopy(messages)
+
+    folded: Final = messages_with_commentary_in_content(messages)
+
+    assert folded == [
+        messages[0],
+        {"role": "assistant", "content": expected, "provider_specific_fields": {"phase": "final_answer"}},
+    ]
+    assert messages == sent_by_caller
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "", "phase": "final"}},
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": ["not text"]}},
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": None},
+        {"role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Paris", "provider_specific_fields": {"commentary": _NOTE}},
+    ],
+    ids=["empty-note", "malformed-note", "null-fields", "no-fields", "user-turn"],
+)
+def test_messages_with_commentary_in_content_leaves_a_message_without_an_assistant_note_alone(
+    message: Mapping[str, object],
+) -> None:
+    assert messages_with_commentary_in_content(cast("list[AllMessageValues]", [message])) == [message]
+
+
+def test_messages_with_commentary_in_content_drops_the_fields_once_only_the_note_was_there() -> None:
+    message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": _NOTE}}
+
+    assert messages_with_commentary_in_content(cast("list[AllMessageValues]", [message])) == [
+        {"role": "assistant", "content": f"{_NOTE}\n\nParis"}
+    ]
 
 
 def test_handle_any_messages_to_chat_completion_str_messages_conversion_list():

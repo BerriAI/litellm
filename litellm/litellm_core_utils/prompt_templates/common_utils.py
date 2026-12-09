@@ -1587,6 +1587,49 @@ def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessa
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
 
 
+COMMENTARY_FIELDS: Final = frozenset({"commentary", "commentary_annotations"})
+
+
+def _content_after_note(note: str, content: object) -> object:
+    parts: Final = as_object_list(content)
+    if parts:
+        return [{"type": "text", "text": note}, *parts]
+    if isinstance(content, str) and content:
+        return f"{note}\n\n{content}"
+    return note
+
+
+def _note_moved_into_content(message: Mapping[str, object], note: str) -> AllMessageValues:
+    fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    kept: Final = {key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS}
+    rest: Final = {key: value for key, value in message.items() if key != "provider_specific_fields"}
+    return cast(  # cast-ok: same assistant message with the note moved into its content
+        AllMessageValues,
+        {
+            **rest,
+            "content": _content_after_note(note, message.get("content")),
+            **({"provider_specific_fields": kept} if kept else {}),
+        },
+    )
+
+
+def _message_with_commentary_in_content(message: AllMessageValues) -> AllMessageValues:
+    note: Final = _replayed_commentary(message)
+    match message:
+        case {"role": "assistant"} if note:
+            return _note_moved_into_content(message, note)
+        case _:
+            return message
+
+
+def messages_with_commentary_in_content(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    if not any(_replayed_commentary(message) for message in messages):
+        return messages
+    return [_message_with_commentary_in_content(message) for message in messages]
+
+
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:
     """Drop the ``prefix`` flag Mistral and DeepSeek read off a prefill, for endpoints that reject unknown keys."""
     return _message_without_fields(message, frozenset({"prefix"}))

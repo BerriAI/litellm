@@ -13,16 +13,17 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import json
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import accumulate, chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
 import httpx
 from fastapi import HTTPException
@@ -40,6 +41,7 @@ from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     decoded_json_object,
     iter_items,
@@ -50,13 +52,19 @@ from litellm.litellm_core_utils.litellm_logging import (
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_payload,
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_commentary,
     message_speech_styles,
+    message_text_fields,
     message_with_speech_styles_as_texts,
     scoped_structured_message_indices,
+    stream_item_field,
+    stream_item_items,
+    write_message_commentary,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
 from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
@@ -125,7 +133,6 @@ from litellm.types.utils import (
     LLMResponseTypes,
     Message,
     ModelResponse,
-    StreamingChoices,
     TextChoices,
 )
 
@@ -229,6 +236,7 @@ class ApplyGuardrailMessageSelection(NamedTuple):
     scanned_role_subset: bool
     # True when there is nothing to scan (e.g. no user-role message).
     skip_scan: bool = False
+    scanned_positions: tuple[int, ...] | None = None
 
 
 def _redact_pii_matches(response_json: dict[str, object]) -> dict[str, object]:
@@ -363,6 +371,103 @@ def _masked_block_texts(response: BedrockGuardrailResponse, blocks: Sequence[str
     outputs: Final = response.get("outputs") or []
     texts: Final = (output.get("text") for output in outputs)
     return tuple(block if text is None else text for text, block in zip(texts, blocks, strict=True))
+
+
+class _ResponseTextSlot(NamedTuple):
+    text: str
+    write: Callable[[str], None]
+
+
+def _payload_field_writer(payload: object, field: Literal["content", "commentary"]) -> Callable[[str], None]:
+    if field == "commentary":
+        return functools.partial(write_message_commentary, payload)
+    return functools.partial(setattr, payload, "content")
+
+
+def _response_text_slots(choice: object) -> tuple[_ResponseTextSlot, ...]:
+    if isinstance(choice, TextChoices):
+        completion_text: Final = stream_item_field(choice, "text")
+        if not isinstance(completion_text, str) or not completion_text:
+            return ()
+        return (_ResponseTextSlot(completion_text, functools.partial(setattr, choice, "text")),)
+    payload: Final = choice_payload(choice)
+    refusal: Final = choice_refusal(choice)
+    note_and_answer: Final = tuple(
+        _ResponseTextSlot(text, _payload_field_writer(payload, field)) for field, text in message_text_fields(payload)
+    )
+    if refusal is None:
+        return note_and_answer
+    return (*note_and_answer, _ResponseTextSlot(refusal, functools.partial(setattr, payload, "refusal")))
+
+
+def _streamed_last_choice_texts(chunks: Sequence[object]) -> tuple[str, ...]:
+    choices: Final = tuple(chain.from_iterable(stream_item_items(chunk, "choices") for chunk in chunks))
+    last_index: Final = max(
+        (index for choice in choices if isinstance(index := stream_item_field(choice, "index"), int)), default=None
+    )
+    if last_index is None:
+        return ()
+    last_choice: Final = tuple(choice for choice in choices if stream_item_field(choice, "index") == last_index)
+    fields: Final = tuple(chain.from_iterable(message_text_fields(choice_payload(choice)) for choice in last_choice))
+    note: Final = "".join(text for field, text in fields if field == "commentary")
+    answer: Final = "".join(text for field, text in fields if field == "content")
+    refusals: Final = (choice_refusal(choice) for choice in last_choice)
+    refusal: Final = "".join(text for text in refusals if text is not None)
+    return tuple(text for text in (note, answer, refusal) if text)
+
+
+def _last_choice_texts(request_data: Mapping[str, object]) -> tuple[str, ...]:
+    response: Final = request_data.get("response")
+    if isinstance(response, ModelResponse) and response.choices:
+        return tuple(slot.text for slot in _response_text_slots(response.choices[-1]))
+    return _streamed_last_choice_texts(stream_item_items(request_data, "responses"))
+
+
+def _text_content_part(item: object) -> str | Mapping[str, object] | None:
+    if isinstance(item, str):
+        return item
+    fields: Final = as_str_mapping(item)
+    return fields if fields is not None and "text" in fields else None
+
+
+def _masked_content_part(part: str | Mapping[str, object], masked_text: str | None) -> str | dict[str, object]:
+    if isinstance(part, str):
+        return part if masked_text is None else masked_text
+    return dict(part) if masked_text is None else {**part, "text": masked_text}
+
+
+def _masked_content_list(content: Sequence[object], masked_texts: Sequence[str]) -> list[str | dict[str, object]]:
+    parts: Final = tuple(part for item in content if (part := _text_content_part(item)) is not None)
+    return [
+        _masked_content_part(part, masked_texts[index] if index < len(masked_texts) else None)
+        for index, part in enumerate(parts)
+    ]
+
+
+def _message_with_masked_content(message: AllMessageValues, masked_texts: Sequence[str]) -> AllMessageValues:
+    content: Final = stream_item_field(message, "content")
+    if isinstance(content, str) and masked_texts:
+        return cast("AllMessageValues", {**message, "content": masked_texts[0]})  # cast-ok: only content swapped
+    content_parts: Final = as_object_list(content)
+    if content_parts is None:
+        return message
+    masked_content: Final = _masked_content_list(content_parts, masked_texts)
+    return cast("AllMessageValues", {**message, "content": masked_content})  # cast-ok: only content swapped
+
+
+def _message_with_masked_commentary(message: AllMessageValues, masked_texts: Sequence[str]) -> AllMessageValues:
+    fields: Final = as_str_mapping(stream_item_field(message, "provider_specific_fields"))
+    if not masked_texts or fields is None:
+        return message
+    rewritten: Final = {**message, "provider_specific_fields": dict(fields)}
+    write_message_commentary(rewritten, masked_texts[0])
+    return cast("AllMessageValues", rewritten)  # cast-ok: the same row with only its note swapped
+
+
+def _masked_message(message: AllMessageValues, masked_texts: Sequence[str]) -> AllMessageValues:
+    if message_commentary(message) is None:
+        return _message_with_masked_content(message, masked_texts)
+    return _message_with_masked_commentary(_message_with_masked_content(message, masked_texts[1:]), masked_texts[:1])
 
 
 def _overridden(guardrail: object, name: str) -> bool:
@@ -594,27 +699,11 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         """Build content item(s) from the model response. When the request supplied
         grounding, the response is qualified ``guard_content`` so Bedrock can score it.
         """
-        items: Final[list[BedrockContentItem]] = []
         if not isinstance(response, litellm.ModelResponse):
-            return items
-        for choice in response.choices:
-            if (
-                isinstance(choice, litellm.Choices)
-                and isinstance(choice.message.content, str)
-                and choice.message.content
-            ):
-                block = QualifiedTextBlock(
-                    text=choice.message.content,
-                    qualifier="guard_content" if has_grounding else None,
-                )
-                items.append(self._build_content_item(block))
-            if (refusal := choice_refusal(choice)) is not None:
-                items.append(
-                    self._build_content_item(
-                        QualifiedTextBlock(text=refusal, qualifier="guard_content" if has_grounding else None)
-                    )
-                )
-        return items
+            return []
+        qualifier: Final[BedrockGuardrailQualifier | None] = "guard_content" if has_grounding else None
+        slots: Final = chain.from_iterable(_response_text_slots(choice) for choice in response.choices)
+        return [self._build_content_item(QualifiedTextBlock(text=slot.text, qualifier=qualifier)) for slot in slots]
 
     def convert_to_bedrock_format(
         self,
@@ -645,8 +734,6 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         Untagged text keeps ``qualifier=None``; the OUTPUT scan decides whether to
         derive grounding qualifiers from it.
         """
-        from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
-
         content: Final = message.get("content")
         commentary: Final = message_commentary(message)
         if content is None and not commentary:
@@ -872,12 +959,14 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         """
         mock_messages: list[AllMessageValues] = [ChatCompletionUserMessage(role="user", content=text) for text in texts]
 
-        if self.experimental_use_latest_role_message_only is not True or input_type == "response":
+        if self.experimental_use_latest_role_message_only is not True:
             return ApplyGuardrailMessageSelection(
                 filtered_messages=mock_messages,
                 scanned_slice=None,
                 scanned_role_subset=False,
             )
+        if input_type == "response":
+            return self._select_last_choice_texts(texts, request_data)
 
         # Prefer inputs["structured_messages"]: it is built alongside `texts` by
         # the translation handler and stays aligned with it even when
@@ -935,18 +1024,36 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             scanned_role_subset=True,
         )
 
+    def _select_last_choice_texts(
+        self, texts: Sequence[str], request_data: Mapping[str, object]
+    ) -> ApplyGuardrailMessageSelection:
+        last_position_of: Final = {text: position for position, text in enumerate(texts)}
+        last_choice_positions: Final = tuple(
+            sorted(last_position_of[text] for text in _last_choice_texts(request_data) if text in last_position_of)
+        )
+        positions: Final = last_choice_positions or tuple(range(len(texts)))[-1:]
+        return ApplyGuardrailMessageSelection(
+            filtered_messages=[
+                ChatCompletionUserMessage(role="user", content=texts[position]) for position in positions
+            ],
+            scanned_slice=None,
+            scanned_role_subset=False,
+            scanned_positions=positions,
+        )
+
     def _merge_masked_texts(
         self,
         masked_texts: list[str],
         texts: list[str],
         scanned_slice: tuple[int, int] | None,
         scanned_role_subset: bool,
+        scanned_positions: tuple[int, ...] | None = None,
     ) -> list[str]:
         """
         Reconcile the guardrail's masked output with the flat `texts` list.
 
         - No masked output: keep the originals (guardrail allowed content as-is).
-        - A slice was scanned: write masked content back to those positions only,
+        - A slice or a set of positions was scanned: write masked content back to those positions only,
           keeping the list aligned with the caller's message↔text mappings.
         - A role-selected subset was scanned but could not be mapped back to
           flat-text positions (scanned_slice is None): keep the originals rather
@@ -958,12 +1065,14 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         """
         if not masked_texts:
             return texts
-        if scanned_slice is not None:
-            offset, length = scanned_slice
-            merged_texts: Final = list(texts)
-            for masked_index, masked_text in enumerate(masked_texts[:length]):
-                merged_texts[offset + masked_index] = masked_text
-            return merged_texts
+        positions: Final = (
+            scanned_positions
+            if scanned_slice is None
+            else tuple(range(scanned_slice[0], scanned_slice[0] + scanned_slice[1]))
+        )
+        if positions is not None:
+            masked_at: Final = dict(zip(positions, masked_texts, strict=False))
+            return [masked_at.get(position, text) for position, text in enumerate(texts)]
         if scanned_role_subset:
             verbose_proxy_logger.warning(
                 "Bedrock Guardrail: could not align masked texts with request texts, skipping masking write-back"
@@ -3102,17 +3211,11 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
         # Check if the ModelResponse has text content in its choices
         # to avoid sending empty content to Bedrock (e.g., during tool calls)
-        if isinstance(response, litellm.ModelResponse):
-            has_text_content = False
-            for choice in response.choices:
-                if isinstance(choice, litellm.Choices):
-                    if (choice.message.content and isinstance(choice.message.content, str)) or choice_refusal(choice):
-                        has_text_content = True
-                        break
-
-            if not has_text_content:
-                verbose_proxy_logger.warning("Bedrock AI: not running guardrail. No output text in response")
-                return
+        if isinstance(response, litellm.ModelResponse) and not any(
+            _response_text_slots(choice) for choice in response.choices
+        ):
+            verbose_proxy_logger.warning("Bedrock AI: not running guardrail. No output text in response")
+            return
 
         #########################################################
         ########## 1. Make Bedrock API requests ##########
@@ -3411,75 +3514,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
     def _apply_masking_to_messages(
         self, messages: list[AllMessageValues], masked_texts: Sequence[str]
     ) -> list[AllMessageValues]:
-        """
-        Apply masked texts to message content using index tracking.
-
-        Args:
-            messages: Original messages
-            masked_texts: List of masked text strings from guardrail
-
-        Returns:
-            Updated messages with masked content
-        """
-        updated_messages: Final = []
-        masking_index = 0
-
-        for message in messages:
-            new_message = message.copy()
-            content = new_message.get("content")
-
-            # Skip messages with no content
-            if content is None:
-                updated_messages.append(new_message)
-                continue
-
-            # Handle string content
-            if isinstance(content, str):
-                if masking_index < len(masked_texts):
-                    new_message["content"] = masked_texts[masking_index]
-                    masking_index += 1
-            # Handle list content
-            elif isinstance(content, list):
-                new_message["content"], masking_index = self._mask_content_list(
-                    content_list=content,
-                    masked_texts=masked_texts,
-                    masking_index=masking_index,
-                )
-
-            updated_messages.append(new_message)
-
-        return updated_messages
-
-    def _mask_content_list(
-        self, content_list: Sequence[object], masked_texts: Sequence[str], masking_index: int
-    ) -> tuple[list[Any], int]:
-        """
-        Apply masking to a list of content items.
-
-        Args:
-            content_list: List of content items
-            masked_texts: List of masked text strings
-            starting_index: Starting index in the masked_texts list
-
-        Returns:
-            Updated content list with masked items
-        """
-        new_content: Final[list[dict[str, object] | str]] = []
-        for item in content_list:
-            if isinstance(item, dict) and "text" in item:
-                new_item = item.copy()
-                if masking_index < len(masked_texts):
-                    new_item["text"] = masked_texts[masking_index]
-                    masking_index += 1
-                new_content.append(new_item)
-            elif isinstance(item, str):
-                if masking_index < len(masked_texts):
-                    item = masked_texts[masking_index]
-                    masking_index += 1
-                if item is not None:
-                    new_content.append(item)
-
-        return new_content, masking_index
+        counts: Final = tuple(len(self.get_content_items_for_message(message) or ()) for message in messages)
+        offsets: Final = tuple(accumulate(counts, initial=0))
+        return [
+            _masked_message(message, masked_texts[offset : offset + count])
+            for message, offset, count in zip(messages, offsets[:-1], counts, strict=True)
+        ]
 
     def _apply_masking_to_response(
         self,
@@ -3509,40 +3549,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             verbose_proxy_logger.warning("Unsupported response type for masking: %s", type(response))
 
     def _apply_masking_to_model_response(self, response: litellm.ModelResponse, masked_texts: list[str]) -> None:
-        """
-        Apply masked texts to a ModelResponse object.
-
-        Args:
-            response: The ModelResponse object to modify in-place
-            masked_texts: List of masked text strings from guardrail
-        """
-        masking_index = 0
-
-        for choice in response.choices:
-            if isinstance(choice, Choices):
-                # For chat completions
-                if choice.message.content and isinstance(choice.message.content, str):
-                    if masking_index < len(masked_texts):
-                        choice.message.content = masked_texts[masking_index]
-                        masking_index += 1
-                        verbose_proxy_logger.debug("Applied masking to choice message content")
-                if choice_refusal(choice) and masking_index < len(masked_texts):
-                    choice.message.refusal = masked_texts[masking_index]
-                    masking_index += 1
-            elif isinstance(choice, StreamingChoices):
-                # For streaming responses, modify delta content
-                if choice.delta.content and isinstance(choice.delta.content, str):
-                    if masking_index < len(masked_texts):
-                        choice.delta.content = masked_texts[masking_index]
-                        masking_index += 1
-                        verbose_proxy_logger.debug("Applied masking to choice delta content")
-            elif isinstance(choice, TextChoices):
-                # For text completions
-                if choice.text and isinstance(choice.text, str):
-                    if masking_index < len(masked_texts):
-                        choice.text = masked_texts[masking_index]
-                        masking_index += 1
-                        verbose_proxy_logger.debug("Applied masking to choice text content")
+        slots: Final = tuple(chain.from_iterable(_response_text_slots(choice) for choice in response.choices))
+        for slot, masked_text in zip(slots, masked_texts, strict=False):
+            slot.write(masked_text)
 
     @staticmethod
     def _incremental_scan_cache() -> DualCache:
@@ -3931,6 +3940,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             texts=texts,
             scanned_slice=scanned_slice,
             scanned_role_subset=scanned_role_subset,
+            scanned_positions=selection.scanned_positions,
         )
 
         verbose_proxy_logger.debug("Bedrock Guardrail: Successfully applied guardrail")

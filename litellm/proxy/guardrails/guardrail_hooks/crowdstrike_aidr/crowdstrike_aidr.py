@@ -182,8 +182,12 @@ def _messages_since_last_assistant(
         return _FilteredMessages([], ())
 
     if messages[-1]["role"] == "assistant":
-        indices = tuple(i for i, m in enumerate(messages) if m["role"] == "system") + (len(messages) - 1,)
-        return _FilteredMessages([messages[i] for i in indices], indices)
+        turn_start: Final = next(
+            (i + 1 for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] != "assistant"), 0
+        )
+        system_rows: Final = tuple(i for i in range(turn_start) if messages[i]["role"] == "system")
+        turn_indices: Final = system_rows + tuple(range(turn_start, len(messages)))
+        return _FilteredMessages([messages[i] for i in turn_indices], turn_indices)
 
     last_assistant_idx = -1
     for i in range(len(messages) - 1, -1, -1):

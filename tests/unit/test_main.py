@@ -349,6 +349,45 @@ def openai_api_response():
     return mock_response_data
 
 
+@pytest.mark.parametrize("caller", ["completion", "acompletion", "router"])
+@pytest.mark.asyncio
+async def test_a_chat_route_sends_the_saved_progress_note_in_front_of_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    openai_api_response: Mapping[str, object],
+    caller: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "http://localhost:12346/v1"
+    endpoint: Final = respx_mock.post(f"{api_base}/chat/completions").respond(json=openai_api_response)
+    answer_turn: Final = {
+        "role": "assistant",
+        "content": "Paris: light rain.",
+        "provider_specific_fields": {"commentary": "Checking the weather.", "phase": "final_answer"},
+    }
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris? Narrate as you go."},
+        answer_turn,
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+    sent_by_caller: Final = copy.deepcopy(messages)
+    params: Final = {"model": "openai/gpt-5.6", "api_base": api_base, "api_key": "test-key"}
+
+    match caller:
+        case "completion":
+            litellm.completion(messages=messages, **params)
+        case "acompletion":
+            await litellm.acompletion(messages=messages, **params)
+        case _:
+            await litellm.Router(model_list=[{"model_name": "gpt", "litellm_params": params}]).acompletion(
+                model="gpt", messages=messages
+            )
+
+    sent: Final = json.loads(endpoint.calls.last.request.content)["messages"]
+    assert sent[1]["content"] == "Checking the weather.\n\nParis: light rain."
+    assert messages == sent_by_caller
+
+
 def test_completion_missing_role(openai_api_response):
     from openai import OpenAI
 

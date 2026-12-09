@@ -32,7 +32,11 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
-from litellm.llms.base_llm.guardrail_translation.utils import message_text_fields, write_message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_text_fields,
+    messages_with_commentary_rows,
+    write_message_commentary,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -183,7 +187,7 @@ class NomaGuardrail(CustomGuardrail):
             return None
 
         input_items, instructions = self._responses_transform_handler.convert_chat_completion_messages_to_responses_api(
-            messages
+            list(messages_with_commentary_rows(messages))
         )
 
         if instructions:

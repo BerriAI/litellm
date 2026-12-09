@@ -20,7 +20,6 @@ from litellm.proxy.spend_tracking.input_tokens import (
     _count_text_tokens,
     count_input_tokens,
     count_input_tokens_for_model,
-    counted_routes_for,
     models_counted_for,
 )
 from litellm.router import Router
@@ -28,8 +27,11 @@ from litellm.router import Router
 CL100K_MODEL: Final = "gpt-4"
 
 
+COMMENTARY_NOTE: Final = "Checking the request carefully. " * 100
+
+
 def commentary_request(model: str) -> Mapping[str, object]:
-    note: Final = "Checking the request carefully. " * 100
+    note: Final = COMMENTARY_NOTE
     message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": note}}
     output: Final = tuple(
         {
@@ -73,16 +75,25 @@ def commentary_router() -> Router:
     )
 
 
-def test_commentary_counts_use_deployment_route_even_with_a_shared_tokenizer() -> None:
-    router: Final = commentary_router()
-    request: Final = commentary_request("unused-alias")
-    native: Final = counted_routes_for("native", router, None)[0]
-    bridge: Final = counted_routes_for("bridge", router, None)[0]
-    plain: Final = [{"role": "assistant", "content": "Paris"}, {"role": "user", "content": "Continue"}]
-    expected: Final = litellm.token_counter(model=native.tokenizer_model, messages=plain)
-    assert native.tokenizer_model == bridge.tokenizer_model
-    assert count_input_tokens_for_model(dict(native.request(request)), native.tokenizer_model) == expected
-    assert count_input_tokens_for_model(dict(bridge.request(request)), bridge.tokenizer_model) > expected
+def commentary_counted_once(model: str, answer: str) -> int:
+    return litellm.token_counter(
+        model=model,
+        messages=[
+            {"role": "assistant", "content": answer, "reasoning_content": COMMENTARY_NOTE},
+            {"role": "user", "content": "Continue"},
+        ],
+    )
+
+
+@pytest.mark.parametrize("answer", ["Paris", "Paris, edited by the client after the reply"])
+@pytest.mark.parametrize("group", ["native", "bridge", "mixed"])
+def test_a_saved_note_is_reserved_once_whether_or_not_its_replay_still_matches(group: str, answer: str) -> None:
+    sent: Final = commentary_request(group)
+    messages: Final = sent["messages"]
+    assert isinstance(messages, list)
+    request: Final = {**sent, "messages": [{**messages[0], "content": answer}, messages[1]]}
+    for model in models_counted_for(group, commentary_router(), None):
+        assert count_input_tokens_for_model(request, model) == commentary_counted_once(model, answer)
 
 
 @pytest.mark.asyncio

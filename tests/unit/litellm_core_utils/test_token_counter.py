@@ -44,7 +44,6 @@ from litellm.litellm_core_utils.token_counter import (
     _get_tiktoken_count_function,
     _resolve_exact_count,
     calculate_img_tokens,
-    commentary_count_mode,
     estimate_image_tokens,
     estimate_media_block_tokens,
     has_only_text_content,
@@ -4604,61 +4603,22 @@ def test_custom_tokenizer_counts_are_not_memoized():
     assert encoder.calls == 2
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "vertex_ai/claude-sonnet-5-5"])
-def test_rerouted_history_counts_only_text_the_target_sends(model: str) -> None:
+@pytest.mark.parametrize("count_response_tokens", [False, True])
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "vertex_ai/claude-sonnet-5-5", "ollama/llama3"])
+def test_a_saved_note_counts_once_on_a_route_that_sends_it_inside_the_content(
+    model: str, count_response_tokens: bool
+) -> None:
     replayed: Final[list[AllMessageValues]] = [
         {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking the weather."}},
         {"role": "user", "content": "Continue."},
     ]
-    sent: Final[list[AllMessageValues]] = [
-        {"role": "assistant", "content": "Paris"},
+    counted_once: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris", "reasoning_content": "Checking the weather."},
         {"role": "user", "content": "Continue."},
     ]
-    assert token_counter_new(model=model, messages=replayed) == token_counter_new(model=model, messages=sent)
-    assert token_counter_new(model=model, messages=replayed, count_response_tokens=True) > token_counter_new(
-        model=model, messages=sent, count_response_tokens=True
-    )
-
-
-@pytest.mark.parametrize(
-    "summary_params",
-    [{"reasoningSummary": "auto"}, {"extra_body": {"reasoningSummary": "auto"}}, {"reasoning_summary": "auto"}],
-)
-def test_commentary_count_mode_follows_summary_aliases_that_bridge_to_responses(
-    summary_params: Mapping[str, object],
-) -> None:
-    plain: Final = {"reasoning_effort": "medium"}
-    assert commentary_count_mode("openai/gpt-5", plain) == "none"
-    assert commentary_count_mode("openai/gpt-5", {**plain, **summary_params}) == "replay"
-    assert commentary_count_mode("openai/gpt-5", {"litellm_params": {**plain, **summary_params}}) == "replay"
-
-
-def test_commentary_count_mode_routes_on_the_deployment_model_over_the_request_alias() -> None:
-    deployment: Final = {"model": "openai/responses/gpt-5.6"}
-    assert commentary_count_mode("gpt-5.6", {"model": "gpt-5.6", "litellm_params": deployment}) == (
-        commentary_count_mode("gpt-5.6", {"litellm_params": deployment})
-    )
-
-
-@pytest.mark.parametrize("text_completion", [False, True])
-def test_ollama_counts_a_replayed_note_only_when_its_prompt_sends_it(text_completion: bool) -> None:
-    from litellm.llms.ollama.completion.transformation import OllamaConfig
-
-    note: Final = "replayed reasoning note"
-    answer: Final = {"role": "assistant", "content": "answer"}
-    turns: Final = (
-        {"role": "user", "content": "hi"},
-        {**answer, "provider_specific_fields": {"commentary": note}},
-        {"role": "user", "content": "next"},
-    )
-    context: Final = {"text_completion": text_completion}
-    prompt: Final = OllamaConfig().transform_request("llama3", list(turns), {}, context, {})["prompt"]
-    with_note: Final = token_counter_new(model="ollama/llama3", messages=list(turns), request_context=context)
-    without_note: Final = token_counter_new(
-        model="ollama/llama3", messages=[turns[0], answer, turns[2]], request_context=context
-    )
-
-    assert (with_note > without_note) == (note in prompt)
+    assert token_counter_new(
+        model=model, messages=replayed, count_response_tokens=count_response_tokens
+    ) == token_counter_new(model=model, messages=counted_once, count_response_tokens=count_response_tokens)
 
 
 def test_token_counter_with_input_audio_content_block():

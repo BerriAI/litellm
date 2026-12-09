@@ -563,13 +563,14 @@ class _PreCallHost:
         return _write_output_cap(self.data, self.call_type, _HOST_INT.validate_python(request["cap"]))
 
     async def media_estimate(self, request: Mapping[str, object]) -> list[int | bool]:
-        """Estimate media and deployment-dependent commentary through Python's provider-aware counters."""
+        """The input and output estimate of a request whose media (images, audio, video, files) only Python's
+        estimator prices, or that holds a value Rust cannot read, and whether it counted embedding media no
+        deployment prices as text. Text, chat and Responses requests the native estimator reads never come here."""
         from litellm.litellm_core_utils.token_counter import offload_token_count
         from litellm.proxy.hooks.parallel_request_limiter_v3 import (
             RememberedTokenEstimate,
             estimate_tokens_and_unpriced_media,
             get_request_stash,
-            request_counting_routes,
         )
 
         include_media: Final = request["include_media"] is True
@@ -581,11 +582,6 @@ class _PreCallHost:
             include_media=include_media,
             team_id=self.team_id,
             media_model_resolver=self.limiter.media_model_resolver,
-            counted_routes=(
-                request_counting_routes(self.limiter, self.data, self.model, self.team_id)
-                if has_commentary(self.data)
-                else None
-            ),
         )
         stash: Final = get_request_stash()
         model: Final = self.data.get("model")

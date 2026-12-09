@@ -27,7 +27,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast
 
 from litellm._internal_context import is_resent_failure
 from litellm._logging import redact_string
@@ -142,6 +142,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_has_gemini_slices,
     message_without_gemini_slices,
     messages_have_pdf_file_part,
+    messages_with_commentary_in_content,
     messages_without_pdf_file_parts,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -7008,7 +7009,7 @@ def completion(
             logging=logging,
             max_retries=max_retries,
             max_tokens=max_tokens,
-            messages=messages,
+            messages=messages_with_commentary_in_content(messages),
             metadata=metadata,
             model=model,
             model_response=model_response,

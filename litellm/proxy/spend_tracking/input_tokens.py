@@ -49,7 +49,6 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     billable_input_since_newest_compaction,
     holds_compaction_summary,
 )
-from litellm.router_attempt import for_requested_model
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -110,7 +109,9 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(request_body.get("input")) or has_commentary(request_body) else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -206,35 +207,8 @@ def models_counted_for(model: str, llm_router: Router | None, team_id: str | Non
     return tuple(dict.fromkeys(_counted_name(model, deployment) for deployment in deployments)) or (model,)
 
 
-@dataclass(frozen=True, slots=True)
-class TokenCountRoute:
-    tokenizer_model: str
-    context: Mapping[str, object]
-
-    def request(self, body: Mapping[str, object]) -> Mapping[str, object]:
-        if not self.context:
-            return body
-        return {
-            **self.context,
-            **body,
-            "model": self.context.get("model"),
-            "model_info": self.context.get("model_info"),
-        }
-
-
 def has_commentary(request: Mapping[str, object]) -> bool:
     return any(message_commentary(message) for message in _as_list(request.get("messages")))
-
-
-def counted_routes_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[TokenCountRoute, ...]:
-    deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
-
-    def route(deployment: object) -> TokenCountRoute:
-        resolved: Final = for_requested_model(str_keyed(deployment), model)
-        params: Final = str_keyed(resolved.get("litellm_params"))
-        return TokenCountRoute(_counted_name(model, deployment), {**params, "model_info": resolved.get("model_info")})
-
-    return tuple(map(route, deployments)) or (TokenCountRoute(model, MappingProxyType({})),)
 
 
 def models_served_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -319,7 +293,6 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     messages=request_body.get("messages") or (),
                     tools=request_body.get("tools"),
                     tool_choice=request_body.get("tool_choice"),
-                    request_context=request_body,
                 )
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)

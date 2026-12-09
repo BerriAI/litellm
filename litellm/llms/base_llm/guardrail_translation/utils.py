@@ -15,6 +15,7 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import COMMENTARY_FIELDS
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -284,6 +285,34 @@ def write_message_commentary(message: object, text: str) -> None:
     if message_commentary(message) != text and isinstance(fields, dict):
         fields["commentary"] = text
         fields.pop("commentary_annotations", None)
+
+
+def message_with_commentary(message: Mapping[str, object], text: str) -> Mapping[str, object]:
+    if message_commentary(message) == text:
+        return message
+    fields: Final = _mapping_or_none(message.get("provider_specific_fields")) or {}
+    kept: Final = {key: value for key, value in fields.items() if key != "commentary_annotations"}
+    return {**message, "provider_specific_fields": {**kept, "commentary": text}}
+
+
+def _commentary_rows(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
+    note: Final = message_commentary(message)
+    if note is None:
+        return (message,)
+    fields: Final = _mapping_or_none(_row_field(message, "provider_specific_fields")) or {}
+    note_row: Final = {"role": _row_field(message, "role"), "content": note}
+    answer_row: Final = {
+        **message,
+        "provider_specific_fields": {key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS},
+    }
+    return (
+        cast("AllMessageValues", note_row),  # cast-ok: the note as its own row in its message's role
+        cast("AllMessageValues", answer_row),  # cast-ok: the same row without its note
+    )
+
+
+def messages_with_commentary_rows(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(chain.from_iterable(map(_commentary_rows, messages)))
 
 
 def choice_refusal(choice: object) -> str | None:

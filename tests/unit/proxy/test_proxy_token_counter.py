@@ -9634,7 +9634,7 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["chat", "responses"])
-async def test_local_estimate_counts_only_commentary_sent_by_deployment(
+async def test_local_estimate_counts_a_saved_note_once_on_every_route(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
@@ -9674,8 +9674,6 @@ async def test_local_estimate_counts_only_commentary_sent_by_deployment(
     )
     expected: Final = litellm.token_counter(
         model=model,
-        messages=[
-            {"role": "assistant", "content": "Paris", **({"reasoning_content": note} if mode == "responses" else {})}
-        ],
+        messages=[{"role": "assistant", "content": "Paris", "reasoning_content": note}],
     )
     assert result.total_tokens == expected

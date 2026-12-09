@@ -25,6 +25,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -9028,3 +9029,237 @@ def test_native_bedrock_inspects_saved_commentary_with_assistant_history(content
     )
     assert request["source"] == "INPUT"
     assert [item["text"]["text"] for item in request["content"]] == ["note secret", *([content] if content else [])]
+
+
+_NOTE_EMAIL: Final = "a@b.com"
+
+
+class _EmailMaskingBedrock:
+    """Bedrock ApplyGuardrail behind a real AsyncHTTPHandler: records each scan's texts and anonymizes the email in
+    every text, one output per scanned text as AWS does"""
+
+    def __init__(self) -> None:
+        self.scans: tuple[tuple[str, ...], ...] = ()
+        self.handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(self._answer))
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        texts: Final = tuple(item["text"]["text"] for item in json.loads(request.content)["content"])
+        self.scans = (*self.scans, texts)
+        if not any(_NOTE_EMAIL in text for text in texts):
+            return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": text.replace(_NOTE_EMAIL, "{EMAIL}")} for text in texts],
+                "assessments": [
+                    {
+                        "sensitiveInformationPolicy": {
+                            "piiEntities": [{"type": "EMAIL", "match": _NOTE_EMAIL, "action": "ANONYMIZED"}]
+                        }
+                    }
+                ],
+            },
+        )
+
+
+def _email_masking_guardrail(
+    bedrock: _EmailMaskingBedrock, event_hook: GuardrailEventHooks, experimental_use_latest_role_message_only: bool = False
+) -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrail_name=f"bedrock-notes-{uuid.uuid4().hex}",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        event_hook=event_hook,
+        default_on=True,
+        mask_request_content=True,
+        mask_response_content=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=bedrock.handler,
+        experimental_use_latest_role_message_only=experimental_use_latest_role_message_only,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_hook", [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call])
+async def test_request_masking_puts_a_replayed_note_back_in_the_note_and_keeps_every_message_in_place(
+    event_hook: GuardrailEventHooks,
+) -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(bedrock, event_hook)
+    data: Final[dict[str, object]] = {
+        "model": "gpt-5.5",
+        "messages": [
+            {"role": "user", "content": "Add 2 and 2."},
+            {
+                "role": "assistant",
+                "content": '{"result":4}',
+                "provider_specific_fields": {"commentary": f"Mail me at {_NOTE_EMAIL} while I check."},
+            },
+            {"role": "user", "content": f"My email is {_NOTE_EMAIL}, now add 3."},
+        ],
+    }
+
+    if event_hook == GuardrailEventHooks.pre_call:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+        )
+    else:
+        await guardrail.async_moderation_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), call_type="completion")
+
+    assert [(message["role"], message["content"], message_commentary(message)) for message in data["messages"]] == [
+        ("user", "Add 2 and 2.", None),
+        ("assistant", '{"result":4}', "Mail me at {EMAIL} while I check."),
+        ("user", "My email is {EMAIL}, now add 3.", None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ['{"result":4}', None])
+async def test_post_call_scans_and_masks_the_progress_note(content: str | None) -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(bedrock, GuardrailEventHooks.post_call)
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "provider_specific_fields": {"commentary": f"Mail me at {_NOTE_EMAIL}."},
+                }
+            }
+        ]
+    )
+
+    await guardrail.async_post_call_success_hook(
+        data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hi"}]},
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=response,
+    )
+
+    assert message_commentary(response.choices[0].message) == "Mail me at {EMAIL}."
+    assert response.choices[0].message.content == content
+
+
+@pytest.mark.asyncio
+async def test_buffered_stream_scan_masks_the_progress_note_the_client_reads() -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(bedrock, GuardrailEventHooks.post_call)
+    chunks: Final = (
+        litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    index=0,
+                    delta=litellm.types.utils.Delta(
+                        role="assistant", provider_specific_fields={"commentary": f"Mail me at {_NOTE_EMAIL}."}
+                    ),
+                )
+            ]
+        ),
+        litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    index=0, delta=litellm.types.utils.Delta(content='{"result":4}'), finish_reason="stop"
+                )
+            ]
+        ),
+    )
+
+    async def upstream():
+        for chunk in chunks:
+            yield chunk
+
+    yielded: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=upstream(),
+            request_data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    ]
+
+    notes: Final = [note for chunk in yielded for choice in chunk.choices if (note := message_commentary(choice.delta))]
+    assert notes == ["Mail me at {EMAIL}."]
+    assert _NOTE_EMAIL not in "".join(chunk.model_dump_json() for chunk in yielded)
+
+
+def _two_choice_response() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            {
+                "index": index,
+                "message": {
+                    "role": "assistant",
+                    "content": f"choice {index} answer for {_NOTE_EMAIL}",
+                    "provider_specific_fields": {"commentary": f"choice {index} note for {_NOTE_EMAIL}"},
+                },
+            }
+            for index in range(2)
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_latest_message_only_output_scan_covers_only_the_last_choice_and_its_note() -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(
+        bedrock, GuardrailEventHooks.post_call, experimental_use_latest_role_message_only=True
+    )
+    response: Final = _two_choice_response()
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert frozenset(chain.from_iterable(bedrock.scans)) == {
+        f"choice 1 answer for {_NOTE_EMAIL}",
+        f"choice 1 note for {_NOTE_EMAIL}",
+    }
+    assert [(choice.message.content, message_commentary(choice.message)) for choice in response.choices] == [
+        (f"choice 0 answer for {_NOTE_EMAIL}", f"choice 0 note for {_NOTE_EMAIL}"),
+        ("choice 1 answer for {EMAIL}", "choice 1 note for {EMAIL}"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_latest_message_only_stream_scan_covers_only_the_last_choice_and_its_note() -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(
+        bedrock, GuardrailEventHooks.post_call, experimental_use_latest_role_message_only=True
+    )
+    chunks: Final = [
+        litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    index=index,
+                    delta=litellm.types.utils.Delta(
+                        role="assistant",
+                        provider_specific_fields={"commentary": f"choice {index} note for {_NOTE_EMAIL}"},
+                    ),
+                ),
+            ]
+        )
+        for index in range(2)
+    ] + [
+        litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    index=index, delta=litellm.types.utils.Delta(content=f"choice {index} answer for {_NOTE_EMAIL}")
+                )
+            ]
+        )
+        for index in range(2)
+    ]
+    texts: Final = [
+        f"choice 0 answer for {_NOTE_EMAIL}",
+        f"choice 1 answer for {_NOTE_EMAIL}",
+        f"choice 0 note for {_NOTE_EMAIL}",
+        f"choice 1 note for {_NOTE_EMAIL}",
+    ]
+
+    guarded: Final = await guardrail.apply_guardrail(
+        inputs={"texts": list(texts)}, request_data={"responses": chunks}, input_type="response"
+    )
+
+    assert frozenset(chain.from_iterable(bedrock.scans)) == {texts[1], texts[3]}
+    assert guarded["texts"] == [texts[0], "choice 1 answer for {EMAIL}", texts[2], "choice 1 note for {EMAIL}"]

@@ -133,10 +133,10 @@ async def test_a_short_prompt_may_pick_either_deployment(make_core: MakeCore) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("responses_first", [False, True])
+@pytest.mark.parametrize("edited_answer", [None, "Lyon"])
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_context_check_counts_commentary_only_on_deployments_that_replay_it(
-    make_core: MakeCore, host: ScriptedHost, responses_first: bool, asynchronous: bool
+async def test_context_check_counts_a_saved_note_on_every_deployment(
+    make_core: MakeCore, host: ScriptedHost, edited_answer: str | None, asynchronous: bool
 ) -> None:
     note: Final = "Checking the request carefully. " * 100
     answer: Final = "Paris"
@@ -153,6 +153,7 @@ async def test_context_check_counts_commentary_only_on_deployments_that_replay_i
     messages: Final = [
         {
             **message,
+            "content": edited_answer or answer,
             "provider_specific_fields": {
                 "commentary": note,
                 **replay_fields(output, message, completed=True, first_message_only=False),
@@ -169,15 +170,16 @@ async def test_context_check_counts_commentary_only_on_deployments_that_replay_i
             reasoning_effort="none",
             model_info={"mode": mode},
         )
-        for mode in (("responses", "chat") if responses_first else ("chat", "responses"))
+        for mode in ("chat", "responses")
     )
     core: Final = make_core(model_list=list(deployments), enable_pre_call_checks=True)
-    for _ in range(8):
-        if asynchronous:
+    if asynchronous:
+        with pytest.raises(litellm.ContextWindowExceededError):
             await core.acompletion(model="g", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # core protocol omits endpoint helpers
-        else:
+    else:
+        with pytest.raises(litellm.ContextWindowExceededError):
             core.completion(model="g", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # core protocol omits endpoint helpers
-    assert host.deployments_called() == ["chat"] * 8
+    assert host.calls == []
 
 
 @pytest.mark.asyncio

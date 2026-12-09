@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.core_helpers import (
     joined,
 )
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
+from litellm.litellm_core_utils.prompt_templates.common_utils import COMMENTARY_FIELDS
 from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -580,7 +581,7 @@ class _CombinedChunkSplitter:
         remainder: Final = copy.deepcopy(chunk)
         fields: Final = remainder.choices[0].delta.provider_specific_fields or {}
         remainder.choices[0].delta.provider_specific_fields = {
-            key: value for key, value in fields.items() if key not in ("commentary", "commentary_annotations")
+            key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS
         }
         return note, remainder
 
