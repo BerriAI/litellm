@@ -1037,3 +1037,162 @@ async def test_a_tool_run_from_the_local_registry_runs_its_server_pre_call_guard
 
     scans: Final = sum((guardrail.scanned_arguments for guardrail in guardrails), ())
     assert (refusal, recorder.arguments, scans) == (expected_refusal, expected_runs, expected_scans)
+
+
+def _cold_worker_tickets(
+    monkeypatch: pytest.MonkeyPatch, upstream: _ServedRecorder
+) -> tuple[MCPServer, MCPServerManager, ProxyLogging]:
+    server: Final = _server((SCOPED,)).model_copy(update={"url": "https://tickets.example.invalid/mcp"})
+    manager: Final = MCPServerManager(upstream_transport=_fake_upstream(upstream))
+    manager.registry = {server.server_id: server}
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations.global_mcp_tool_registry, "tools", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    return server, manager, proxy_logging
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "allowed", "tool_perms", "loaded", "tool_name", "status", "expect_reason"),
+    [
+        ("prefixed", True, None, False, "tickets-get_ticket", 403, True),
+        ("server-id", True, None, False, "get_ticket", 403, True),
+        ("direct-call-tool", True, None, False, "get_ticket", 403, True),
+        ("prefixed", True, {"tickets-id": ["list_tickets"]}, False, "tickets-get_ticket", 403, False),
+        ("prefixed", False, None, False, "tickets-get_ticket", 403, False),
+        ("prefixed", True, None, True, "tickets-missing_tool", 404, False),
+    ],
+    ids=[
+        "prefixed-refuses-403",
+        "server-id-refuses-403",
+        "direct-call-tool-refuses-403",
+        "no-tool-permission-hides-guardrail-name",
+        "no-server-permission-hides-guardrail-name",
+        "healthy-server-unknown-tool-stays-404",
+    ],
+)
+async def test_cold_worker_refuses_unresolved_guardrail_with_403_instead_of_tool_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+    entry: Literal["prefixed", "server-id", "direct-call-tool"],
+    allowed: bool,
+    tool_perms: dict[str, list[str]] | None,
+    loaded: bool,
+    tool_name: str,
+    status: int,
+    expect_reason: bool,
+) -> None:
+    upstream: Final = _ServedRecorder()
+    server, manager, proxy_logging = _cold_worker_tickets(monkeypatch, upstream)
+    callbacks: Final = (
+        [_CallRecordingGuardrail(default_on=False, event_hook=GuardrailEventHooks.pre_mcp_call)] if loaded else []
+    )
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="user-1",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="scoped",
+            mcp_servers=[server.server_id] if allowed else [],
+            mcp_tool_permissions=tool_perms,
+        ),
+    )
+    call = (
+        manager.call_tool(
+            server_name=server.name,
+            name=tool_name,
+            arguments={"ticket": "T-1"},
+            user_api_key_auth=caller,
+            proxy_logging_obj=proxy_logging,
+        )
+        if entry == "direct-call-tool"
+        else operations.execute_mcp_tool(
+            name=tool_name,
+            arguments={"ticket": "T-1"},
+            allowed_mcp_servers=[server] if allowed else [],
+            start_time=_CALL_TIME,
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id if entry == "server-id" else None,
+        )
+    )
+    try:
+        with pytest.raises(HTTPException) as refusal:
+            await call
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert refusal.value.status_code == status, refusal.value.detail
+    if expect_reason:
+        assert refusal.value.detail == {"error": _UNRESOLVED_REASON}
+        assert (upstream.servers, upstream.listings_before_call) == ((), 0)
+    else:
+        assert SCOPED not in str(refusal.value.detail), refusal.value.detail
+        assert upstream.servers == ()
+
+
+@pytest.mark.asyncio
+async def test_cold_worker_recovers_once_unresolved_guardrail_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    upstream: Final = _ServedRecorder()
+    server, _, _ = _cold_worker_tickets(monkeypatch, upstream)
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="user-1",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="scoped", mcp_servers=[server.server_id]),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [])
+    ProxyLogging._callback_capabilities_cache.clear()
+    try:
+        with pytest.raises(HTTPException) as refusal:
+            await operations.execute_mcp_tool(
+                name="tickets-get_ticket",
+                arguments={"ticket": "T-1"},
+                allowed_mcp_servers=[server],
+                start_time=_CALL_TIME,
+                user_api_key_auth=caller,
+            )
+        assert (refusal.value.status_code, refusal.value.detail) == (403, {"error": _UNRESOLVED_REASON})
+
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [_CallRecordingGuardrail(default_on=False, event_hook=GuardrailEventHooks.pre_mcp_call)],
+        )
+        ProxyLogging._callback_capabilities_cache.clear()
+        result: Final = await operations.execute_mcp_tool(
+            name="tickets-get_ticket",
+            arguments={"ticket": "T-1"},
+            allowed_mcp_servers=[server],
+            start_time=_CALL_TIME,
+            user_api_key_auth=caller,
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert isinstance(result, CallToolResult) and not result.is_error
+    assert upstream.servers == ("tickets",)
+
+
+def test_blocked_longer_prefix_server_does_not_shadow_healthy_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    healthy: Final = _server(None)
+    blocked: Final = _server((SCOPED,)).model_copy(
+        update={"server_id": "tickets-admin-id", "name": "tickets-admin", "server_name": "tickets-admin"}
+    )
+    manager: Final = MCPServerManager()
+    manager.registry = {healthy.server_id: healthy, blocked.server_id: blocked}
+    manager.tool_name_to_mcp_server_name_mapping = {"admin-get_ticket": healthy.name}
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert manager.get_mcp_server_from_tool_name("tickets-admin-get_ticket") is healthy
+    assert manager._resolve_mcp_server_for_tool_call("tickets", "admin-get_ticket") is healthy
+    assert manager.get_mcp_server_from_tool_name("tickets-admin-other") is blocked
+
+    # Healthy longer-prefix server must not fall through to a shorter blocked server
+    healthy_long: Final = _server(None).model_copy(
+        update={"server_id": "tickets-admin-id", "name": "tickets-admin", "server_name": "tickets-admin"}
+    )
+    blocked_short: Final = _server((SCOPED,))
+    manager.registry = {blocked_short.server_id: blocked_short, healthy_long.server_id: healthy_long}
+    manager.tool_name_to_mcp_server_name_mapping = {}
+    assert manager.get_mcp_server_from_tool_name("tickets-admin-missing") is None

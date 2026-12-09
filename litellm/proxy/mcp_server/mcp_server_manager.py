@@ -7553,7 +7553,11 @@ class MCPServerManager:
         if is_mcp_stdio_blocked(mcp_server.transport):
             raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
 
-        if resolved_by_server_name_only and not self.server_exposes_tool(mcp_server, name):
+        if (
+            resolved_by_server_name_only
+            and not self.server_exposes_tool(mcp_server, name)
+            and unresolved_guardrails_reason(mcp_server) is None
+        ):
             raise ValueError(f"Tool {name} not found")
 
         return mcp_server
@@ -8051,16 +8055,28 @@ class MCPServerManager:
                     return server
 
         # If not found and tool name is prefixed, extract the prefix and
-        # match against any known form.
-        matched: Final = match_known_server_prefix(tool_name, prefix_to_server.keys())
-        if matched is not None:
-            matched_prefix, original_tool_name = matched
-            matched_server: Final = prefix_to_server.get(matched_prefix)
-            if matched_server is not None and (
-                self.server_exposes_tool(matched_server, original_tool_name)
-                or is_mcp_stdio_blocked(matched_server.transport)
-            ):
-                return matched_server
+        # match against any known form. Only fall past the longest prefix when
+        # it matched solely for unresolved guardrails and a shorter prefix
+        # actually exposes the tool.
+        candidates: Final = tuple(
+            (prefix_to_server[prefix], tool_name[len(prefix) + len(MCP_TOOL_PREFIX_SEPARATOR) :])
+            for prefix in sorted(prefix_to_server, key=len, reverse=True)
+            if tool_name.startswith(prefix + MCP_TOOL_PREFIX_SEPARATOR)
+        )
+        if candidates:
+            first_server, first_tool = candidates[0]
+            if self.server_exposes_tool(first_server, first_tool) or is_mcp_stdio_blocked(first_server.transport):
+                return first_server
+            if unresolved_guardrails_reason(first_server) is not None:
+                return next(
+                    (
+                        server
+                        for server, original_tool_name in candidates[1:]
+                        if self.server_exposes_tool(server, original_tool_name)
+                        or is_mcp_stdio_blocked(server.transport)
+                    ),
+                    first_server,
+                )
 
         return self._builtin_artifacts_server_for_tool(tool_name)
 

@@ -161,6 +161,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     url_elicitation_as_error_result,
 )
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
+from litellm.proxy.mcp_server.tool_catalog_guard import unresolved_guardrails_reason
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
@@ -2262,7 +2263,11 @@ async def _list_tools_before_first_call(
     requested tool, not on any prior listing, keeps callers with different upstream catalogs
     from masking each other.
     """
-    if server is None or global_mcp_server_manager.server_exposes_tool(server, tool_name):
+    if (
+        server is None
+        or global_mcp_server_manager.server_exposes_tool(server, tool_name)
+        or unresolved_guardrails_reason(server) is not None
+    ):
         return None
     if not _admits(allowed_mcp_servers, server):
         return None
