@@ -96,7 +96,7 @@ impl AppState {
         let services = crate::services::is_prometheus_system(config)
             .then(|| metrics.services().map(Arc::new))
             .transpose()?;
-        let redis = crate::redis::connect(config, resources).await?;
+        let redis = crate::redis::connect(config, resources, services.clone()).await?;
         let routing = crate::redis::routing(&redis, environment);
         let counters = parallel_request_limiter::counters(redis.coordination.clone());
         let connected = db::connect(config, &resources.secrets, services).await?;
@@ -521,17 +521,27 @@ mod tests {
     #[case::prometheus_system("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
     #[case::unset("", false)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_gateway_records_its_database_calls_under_prometheus_system(
+    async fn the_gateway_records_its_redis_and_database_calls_under_prometheus_system(
         #[case] settings: &str,
         #[case] recorded: bool,
     ) {
         let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
         let config = Config::from_yaml(&format!(
-            "{settings}general_settings:\n  database_url: {}\n",
-            held.url()
+            "{settings}general_settings:\n  database_url: {}\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
         ))
         .unwrap();
         let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        state
+            .redis
+            .coordination
+            .as_ref()
+            .unwrap()
+            .ping()
             .await
             .unwrap();
         let store = state.auth_store.as_ref().unwrap();
@@ -540,10 +550,12 @@ mod tests {
         let text = state.metrics.scrape(Vec::new());
         assert_eq!(
             (
+                text.contains("litellm_redis_total_requests_total{redis=\"redis\"}"),
+                text.contains("litellm_redis_latency_count{redis=\"redis\"}"),
                 text.contains("litellm_postgres_total_requests_total{postgres=\"postgres\"}"),
                 text.contains("litellm_postgres_latency_count{postgres=\"postgres\"}"),
             ),
-            (recorded, recorded)
+            (recorded, recorded, recorded, recorded)
         );
         state.close().await;
     }

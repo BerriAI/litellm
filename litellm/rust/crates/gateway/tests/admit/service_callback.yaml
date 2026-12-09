@@ -1,5 +1,5 @@
-# A config that names any service callback goes to Python until the Rust gateway records every
-# family Python emits on a call.
+# The Rust gateway records `prometheus_system`'s Redis and Postgres families, and leaves a config
+# that names any service callback to Python until it records every family Python emits on a call.
 config:
   model_list:
     - model_name: claude
