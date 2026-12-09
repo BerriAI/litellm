@@ -773,7 +773,7 @@ class VertexBase:
     ) -> None:
         """Kick off a single background refresh for ``credential_cache_key``.
 
-        Skips scheduling if a refresh is already in flight. The done-callback
+        Skips scheduling if a refresh is already in flight on a running loop. The done-callback
         guards against removing a newer task that has replaced this one in the
         tracking dict (done_callbacks are scheduled via ``call_soon``).
         """
@@ -785,7 +785,7 @@ class VertexBase:
 
         with self._credentials_cache_lock:
             existing: Final = self._background_refresh_tasks.get(credential_cache_key)
-            if existing is not None and not existing.done():
+            if existing is not None and not existing.done() and existing.get_loop().is_running():
                 return
             task: Final = asyncio.create_task(self._background_refresh_credentials(credentials))
             task.add_done_callback(_drop_background_refresh_task)
