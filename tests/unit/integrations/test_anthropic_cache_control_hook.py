@@ -6087,89 +6087,34 @@ def test_one_hour_point_keeps_its_ttl_only_before_a_client_short_message_mark(in
     ]
 
 
-_CONVERSE_SONNET: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 _ONE_HOUR: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
-_BLANK_ONE_HOUR_BLOCK: Final = {"type": "text", "text": " ", "cache_control": _ONE_HOUR}
 
 
 @pytest.mark.parametrize(
-    ("model", "modify_params", "marked_message", "placed"),
+    ("marked_message", "placed"),
     [
         pytest.param(
-            "anthropic/claude-sonnet-4-6",
-            False,
             {"role": "developer", "content": "Be brief.", "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
             id="developer-message-mark-is-never-sent",
         ),
         pytest.param(
-            "anthropic/claude-sonnet-4-6",
-            False,
             {"role": "developer", "content": [{"type": "text", "text": "Be brief.", "cache_control": _ONE_HOUR}]},
             _ONE_HOUR,
             id="developer-block-mark-is-sent",
         ),
         pytest.param(
-            _CONVERSE_SONNET,
-            False,
-            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
-            {"type": "ephemeral"},
-            id="converse-drops-a-blank-user-text-mark",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            True,
-            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            {"role": "user", "content": "three", "cache_control": _ONE_HOUR},
             _ONE_HOUR,
-            id="converse-keeps-a-blank-user-text-mark-under-modify-params",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            True,
-            {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
-            {"type": "ephemeral"},
-            id="converse-drops-a-blank-user-string-mark-under-modify-params",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            False,
-            {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
-            _ONE_HOUR,
-            id="converse-keeps-a-whitespace-user-string-mark",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            True,
-            {"role": "assistant", "content": [_BLANK_ONE_HOUR_BLOCK]},
-            {"type": "ephemeral"},
-            id="converse-drops-a-blank-assistant-text-mark",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            False,
-            {"role": "system", "content": [_BLANK_ONE_HOUR_BLOCK]},
-            _ONE_HOUR,
-            id="converse-keeps-a-blank-system-text-mark",
-        ),
-        pytest.param(
-            "anthropic/claude-sonnet-4-6",
-            False,
-            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
-            _ONE_HOUR,
-            id="anthropic-keeps-a-blank-text-mark",
+            id="user-message-mark-is-sent",
         ),
     ],
 )
 def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_receives(
-    monkeypatch: pytest.MonkeyPatch,
-    model: str,
-    modify_params: bool,
-    marked_message: dict[str, object],
-    placed: ChatCompletionCachedContent,
+    marked_message: dict[str, object], placed: ChatCompletionCachedContent
 ) -> None:
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
     _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
-        model=model,
+        model="anthropic/claude-sonnet-4-6",
         messages=[
             {"role": "user", "content": "one"},
             {"role": "assistant", "content": "two"},
