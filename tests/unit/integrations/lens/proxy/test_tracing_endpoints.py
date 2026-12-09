@@ -1490,3 +1490,48 @@ async def test_connected_gateway_sends_lens_no_spans_of_its_own_for_a_model_call
         assert not any(isinstance(callback, OpenTelemetryV2) for callback in litellm.callbacks)
 
     assert tuple(path for path, _, _ in lens_uploads if path in ("/v1/traces", "/v1/logs")) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_at_start", (False, True), ids=("default-saved-later", "default-saved-before-start"))
+async def test_a_connected_gateway_sends_its_own_traces_only_after_a_default_is_saved(
+    saved_at_start: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    import litellm
+    from litellm.integrations.lens.collection import CollectionSettings, collection_state
+    from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
+    from litellm.integrations.lens.remote import LensConnection
+    from litellm.integrations.lens.sdk_callback import LensLogger
+    from litellm.proxy import proxy_server
+    from tests.unit.integrations.lens.collection_store import CollectionStore
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "http://lens.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "test-service-token-with-32-characters")
+    store: Final = CollectionStore(CollectionSettings(mode="selected") if saved_at_start else None)
+    monkeypatch.setattr(proxy_server, "prisma_client", store)
+
+    def client(connection: LensConnection) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=connection.url, transport=httpx.MockTransport(lambda _: httpx.Response(204)))
+
+    def gateway_loggers() -> list[LensLogger]:
+        return [
+            callback
+            for callback in litellm._async_success_callback
+            if isinstance(callback, LensLogger) and callback.sends_as_gateway
+        ]
+
+    async with manage_tracing(enabled=True, client_factory=client):
+        state: Final = collection_state()
+        assert state is not None
+        assert len(gateway_loggers()) == int(saved_at_start)
+        store.settings = CollectionSettings(mode="everyone")
+        await state.refresh()
+        await state.refresh()
+        started: Final = gateway_loggers()
+        assert len(started) == 1
+        assert started[0].OTEL_ENDPOINT == "http://lens.test/v1/traces"
+
+    assert gateway_loggers() == []
+    assert collection_state() is None

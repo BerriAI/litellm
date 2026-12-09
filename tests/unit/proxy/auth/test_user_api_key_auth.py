@@ -1715,7 +1715,9 @@ async def test_user_api_key_auth_websocket():
         assert mock_user_api_key_auth.call_args.kwargs["api_key"] == "Bearer some_api_key"
 
 
-def _websocket_with_authorization(sent: list[Message], authorization: str) -> WebSocket:
+def _websocket_with_authorization(
+    sent: list[Message], authorization: str, client: tuple[str, int] | None = None
+) -> WebSocket:
     async def receive() -> Message:
         return {"type": "websocket.connect"}
 
@@ -1728,6 +1730,7 @@ def _websocket_with_authorization(sent: list[Message], authorization: str) -> We
             "path": "/v1/responses",
             "query_string": b"model=gpt-5.4",
             "headers": [(b"authorization", authorization.encode())],
+            "client": client,
         },
         receive,
         send,
@@ -1752,6 +1755,35 @@ async def test_user_api_key_auth_websocket_accepts_a_non_canonical_case_of_the_b
     assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
     assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "allowed"), [("192.0.2.9", True), ("198.51.100.9", False)])
+async def test_websocket_checks_the_virtual_keys_ip_allowlist_against_the_peer(
+    monkeypatch: pytest.MonkeyPatch, peer: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    server: Final = litellm.proxy.proxy_server
+    key: Final = "sk-" + "websocket-allowlist-test"
+    token: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.virtual_key(token), UserAPIKeyAuth(token=token, allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", _NoMembershipRowPrisma())
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, f"Bearer {key}", client=(peer, 8000))
+
+    if allowed:
+        auth: Final = await user_api_key_auth_websocket(websocket)
+        assert auth.token == token and sent == []
+        return
+    with pytest.raises(HTTPException) as rejected:
+        await user_api_key_auth_websocket(websocket)
+    assert rejected.value.status_code == 403
+    assert "Client IP is not allowed" in rejected.value.detail
 
 
 @pytest.mark.asyncio
@@ -1934,6 +1966,33 @@ async def test_a_pass_through_route_registered_after_startup_joins_openai_routes
         LiteLLMRoutes.openai_routes.value.remove(route)
 
     assert result["is_proxy_admin"] is True
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.asyncio
+async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_method(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JWT route list matches by path alone, so a group that grants a path for one HTTP method is
+    not one it can name: naming the Skills Hub reading group opens no route, the delete on a
+    skill's path included."""
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(
+            admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["skill_hub_catalog_routes"]
+        ),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    with pytest.raises(Exception, match="Admin not allowed to access this route"):
+        await proxy_jwt.authorize(
+            core.proxy_settings(), token, "/skill-hub/skills/release-notes", method, provisioning=True
+        )
 
 
 def test_user_api_key_auth_end_user_str():

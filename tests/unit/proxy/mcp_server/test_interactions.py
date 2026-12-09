@@ -6,7 +6,8 @@ from mcp.types import CallToolRequest, CallToolRequestParams, InputRequiredResul
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.contracts import OperationContext
-from litellm.proxy.mcp_server.interactions import bind_target, open_continuation, seal_continuation
+from litellm.proxy.mcp_server.interactions import bind_target, open_continuation, seal_continuation, target_digest
+from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
@@ -178,7 +179,9 @@ async def test_modern_sampling_errors_abort_without_relaying_form_input() -> Non
 
     send, receive = anyio.create_memory_object_stream[SessionMessage](1)
     try:
-        interaction: Final = ModernClientInteraction(ClientSession(receive, send, sampling_callback=sampling), allow_elicitation=True)
+        interaction: Final = ModernClientInteraction(
+            ClientSession(receive, send, sampling_callback=sampling), allow_elicitation=True
+        )
         form: Final = ElicitRequest(
             params=ElicitRequestFormParams(message="Confirm", requested_schema={"type": "object", "properties": {}})
         )
@@ -255,3 +258,14 @@ async def test_gateway_rejects_invalid_interaction_boundaries(
         dispatch.assert_awaited_once()
     else:
         dispatch.assert_not_awaited()
+
+
+def test_continuation_target_digest_binds_the_effective_auth_profile() -> None:
+    default_server: Final = MCPServer(
+        server_id="srv", name="srv", transport=MCPTransport.http, url="https://example.com/mcp"
+    )
+    profile_a: Final = default_server.model_copy(update={"auth_profile_id": "alpha"})
+    profile_b: Final = default_server.model_copy(update={"auth_profile_id": "beta"})
+
+    digests: Final = {target_digest(default_server), target_digest(profile_a), target_digest(profile_b)}
+    assert len(digests) == 3

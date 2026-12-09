@@ -127,6 +127,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
+    lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
 from litellm.secret_managers.main import get_secret_bool
@@ -1425,7 +1426,7 @@ async def exchange_token_with_server(
         # identity, and unwrap the real upstream refresh token BEFORE building token_data, so the exchange
         # sends the upstream token and never the envelope. A failure returns without touching the upstream.
         if is_bridge:
-            prepared_refresh: Final = await prepare_bridge_refresh(resolved_server, refresh_token)
+            prepared_refresh: Final = await prepare_bridge_refresh(request, resolved_server, refresh_token)
             if not isinstance(prepared_refresh, _BridgeRefreshReady):
                 return bridge_mint_error_response(prepared_refresh)
             bridge_mint_ready = prepared_refresh.ready
@@ -2498,6 +2499,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_teams_from_database=lookup_consent_teams_from_database,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(
