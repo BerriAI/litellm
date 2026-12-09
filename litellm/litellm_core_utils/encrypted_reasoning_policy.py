@@ -9,10 +9,9 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 
 _ORIGIN_FIELDS: Final = frozenset({"encrypted_content", "id", "status"})
 _TURN_START_ROLES: Final = frozenset({"user", "developer", "system"})
-_REJECTION_TEXT: Final = re.compile(
-    r"\binvalid[ _]encrypted[ _]reasoning\b|\bencrypted content (?:.+? )?could not be verified\b",
-    re.IGNORECASE,
-)
+_INVALID_ENCRYPTED_REASONING: Final = re.compile(r"\binvalid[ _]encrypted[ _]reasoning\b", re.IGNORECASE)
+_ENCRYPTED_CONTENT_PREFIX: Final = re.compile(r"\bencrypted content ", re.IGNORECASE)
+_UNVERIFIED_CONTENT_SUFFIX: Final = re.compile(r"(?:.+? )?could not be verified\b", re.IGNORECASE)
 
 
 def _error_fields(body: object) -> Mapping[str, object]:
@@ -29,10 +28,18 @@ def names_invalid_encrypted_content(code: object, body: object, text: str) -> bo
     )
 
 
+def _rejects_reasoning_text(text: str) -> bool:
+    return _INVALID_ENCRYPTED_REASONING.search(text) is not None or any(
+        (prefix := _ENCRYPTED_CONTENT_PREFIX.search(line)) is not None
+        and _UNVERIFIED_CONTENT_SUFFIX.match(line, prefix.end()) is not None
+        for line in text.split("\n")
+    )
+
+
 def rejects_encrypted_reasoning(code: object, body: object, text: str) -> bool:
     fields: Final = _error_fields(body)
     return names_invalid_encrypted_content(code, body, text) or any(
-        isinstance(value, str) and _REJECTION_TEXT.search(value) is not None
+        isinstance(value, str) and _rejects_reasoning_text(value)
         for value in (text, code, fields.get("code"), fields.get("message"))
     )
 
