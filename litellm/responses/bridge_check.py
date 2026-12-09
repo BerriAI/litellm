@@ -592,6 +592,14 @@ def responses_api_bridge_check(
             )
         )
     )
+    supported_endpoints: Final = model_info.get("supported_endpoints")
+    chat_rejects_max_effort: Final = (
+        requested_effort == "max"
+        and (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+        and model_info.get("supports_max_reasoning_effort") is True
+        and isinstance(supported_endpoints, Sequence)
+        and "/v1/responses" in supported_endpoints
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -604,6 +612,7 @@ def responses_api_bridge_check(
         and (
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
+            or chat_rejects_max_effort
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )
