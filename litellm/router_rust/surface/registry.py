@@ -109,7 +109,12 @@ from litellm.litellm_core_utils.routing_common_utils import (
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
+from litellm.llms.openai_like.model_info import (
+    MODEL_INFO_REFRESH_SECONDS,
+    UPSTREAM_MODEL_INFO_FIELDS,
+    select_model_card_metadata,
+    upstream_model_info_fields,
+)
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.bridge_check import keep_registered_mode
@@ -1083,9 +1088,7 @@ class HostRegistry(HostModelInfo):
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
         from litellm.llms.openai_like.model_info import (
             MODEL_INFO_DISCOVERY_PROVIDERS,
-            UPSTREAM_MODEL_INFO_FIELDS,
             discover_openai_compatible_model_info,
-            upstream_model_info_fields,
         )
         from litellm.utils import aresolve_api_key_secret_reference
 
@@ -1686,9 +1689,17 @@ class HostRegistry(HostModelInfo):
             discovered: Final = self._live_discovered_model_info(model_id)
             self._install_deployment(deployment, replace_existing=True)
             if discovered is not None and on_router is not None and _same_backend(on_router, served):
+                fields: Final = upstream_model_info_fields(
+                    (deployment.model_info.model_extra or {}).get(UPSTREAM_MODEL_INFO_FIELDS)
+                )
                 self._discovered_model_info_cache.delete_cache(model_id)
                 self._discovered_model_info_cache.set_cache(
-                    model_id, dataclasses.replace(discovered, deployment=self._core_get_model_info(model_id))
+                    model_id,
+                    dataclasses.replace(
+                        discovered,
+                        deployment=self._core_get_model_info(model_id),
+                        metadata=select_model_card_metadata(discovered.metadata, fields),
+                    ),
                 )
             if on_router is not None:
                 withdraw_shared_capabilities(

@@ -62,13 +62,19 @@ class _ModelCard(LiteLLMBaseModel):
         )
 
     def metadata(self, fields: tuple[str, ...]) -> Mapping[str, JsonValue]:
-        display: Final = {"name": self.name, "description": self.description}
-        meta_paths: Final = tuple(tuple(field.split(".")[1:]) for field in fields if field.startswith("meta."))
-        meta: Final = _select_metadata(self.meta, meta_paths)
-        return {
-            **{key: value for key, value in display.items() if key in fields and isinstance(value, str)},
-            **({"meta": meta} if meta else {}),
-        }
+        return select_model_card_metadata(
+            {"name": self.name, "description": self.description, "meta": self.meta}, fields
+        )
+
+
+def select_model_card_metadata(metadata: Mapping[str, JsonValue], fields: tuple[str, ...]) -> Mapping[str, JsonValue]:
+    display: Final = {"name": metadata.get("name"), "description": metadata.get("description")}
+    meta_paths: Final = tuple(tuple(field.split(".")[1:]) for field in fields if field.startswith("meta."))
+    meta: Final = _select_metadata(metadata.get("meta"), meta_paths)
+    return {
+        **{key: value for key, value in display.items() if key in fields and isinstance(value, str)},
+        **({"meta": meta} if meta else {}),
+    }
 
 
 def _select_metadata(value: JsonValue, paths: tuple[tuple[str, ...], ...]) -> JsonValue:
