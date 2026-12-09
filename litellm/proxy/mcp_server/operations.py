@@ -3158,6 +3158,7 @@ async def call_gateway_native_tool(
     user_api_key_auth: UserAPIKeyAuth,
     raw_headers: Mapping[str, str] | None,
     client_ip: str | None,
+    undo: Callable[[CallToolResult], Awaitable[None]] | None = None,
 ) -> CallToolResult:
     """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
     opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
@@ -3166,7 +3167,8 @@ async def call_gateway_native_tool(
     pre-call hook against this log entry, so a call that skipped the logging would hold it until it expired.
 
     ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
-    large to keep. ``run`` gets the arguments as the guardrails left them.
+    large to keep. ``run`` gets the arguments as the guardrails left them. ``undo`` gets the tool's result when a
+    ``post_mcp_call`` guardrail rejects it, so a call the caller is told failed leaves nothing behind.
     """
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
@@ -3242,14 +3244,20 @@ async def call_gateway_native_tool(
             server_guardrails=(),
             litellm_logging_obj=logging_obj,
         )
-        result: Final = await _run_post_mcp_call_guardrails(
-            result=await run(guarded_arguments),
-            litellm_logging_obj=logging_obj,
-            original_auth=user_api_key_auth,
-            guardrail_auth=None,
-            request_data=request_data,
-            server_guardrails=(),
-        )
+        ran: Final = await run(guarded_arguments)
+        try:
+            result: Final = await _run_post_mcp_call_guardrails(
+                result=ran,
+                litellm_logging_obj=logging_obj,
+                original_auth=user_api_key_auth,
+                guardrail_auth=None,
+                request_data=request_data,
+                server_guardrails=(),
+            )
+        except Exception:
+            if undo is not None:
+                await undo(ran)
+            raise
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
         raise

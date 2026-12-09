@@ -191,6 +191,24 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     return {**arguments, "html": f"<{len(html)} characters>"} if isinstance(html, str) else arguments
 
 
+class _PublishedId(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    artifact_id: str
+
+
+def _created_artifact_id(name: str, arguments: Mapping[str, object], result: CallToolResult) -> str | None:
+    """The ID of the artifact this call created, or None for a call that created none: another tool, an update
+    of an existing artifact, or a publish that was refused."""
+    if name != PUBLISH_ARTIFACT_TOOL_NAME or arguments.get("artifact_id") is not None or result.is_error:
+        return None
+    texts: Final = tuple(block.text for block in result.content if isinstance(block, TextContent))
+    try:
+        return _PublishedId.model_validate_json(texts[0]).artifact_id if texts else None
+    except ValidationError:
+        return None
+
+
 async def _run(
     call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
 ) -> CallToolResult:
@@ -264,11 +282,17 @@ async def dispatch_artifact_tool(
         except ValidationError as error:
             return _invalid(name, error)
 
+    async def discard_created(result: CallToolResult) -> None:
+        created: Final = _created_artifact_id(name, given, result)
+        if created is not None:
+            _ = await service.delete(prisma_client, settings, viewer, created)
+
     return await call_gateway_native_tool(
         name=name,
         arguments=given,
         logged_arguments=_logged(given),
         run=run,
+        undo=discard_created,
         server_name=ARTIFACT_SERVER_NAME,
         user_api_key_auth=user_api_key_auth,
         raw_headers=raw_headers,
