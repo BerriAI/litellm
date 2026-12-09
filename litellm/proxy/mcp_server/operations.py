@@ -2253,7 +2253,7 @@ async def _list_tools_before_first_call(
     oauth2_headers: dict[str, str] | None,
     raw_headers: dict[str, str] | None,
     client_ip: str | None = None,
-) -> None:
+) -> ServerOutcome | None:
     """List ``server`` with the caller's own credentials when it does not yet expose ``tool_name`` here.
 
     The startup fill skips a server whose upstream wants the caller's token, and mcp 2 no
@@ -2263,12 +2263,12 @@ async def _list_tools_before_first_call(
     from masking each other.
     """
     if server is None or global_mcp_server_manager.server_exposes_tool(server, tool_name):
-        return
+        return None
     if not _admits(allowed_mcp_servers, server):
-        return
+        return None
     await verify_profile_token(server, user_api_key_auth)
     try:
-        await _get_tools_from_mcp_servers(
+        listing: Final = await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_servers=[server.server_id],
@@ -2284,6 +2284,8 @@ async def _list_tools_before_first_call(
         raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        return None
+    return listing.outcomes.get(_aggregate_server_key(server))
 
 
 async def execute_mcp_tool(
@@ -2420,7 +2422,7 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
     )
-    await _list_tools_before_first_call(
+    first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,
         allowed_mcp_servers=allowed_mcp_servers,
@@ -2692,6 +2694,19 @@ async def _execute_mcp_tool(
         # unknown tool name into a misleading 503.
         registered_local_tool: Final = global_mcp_tool_registry.get_tool(original_tool_name)
         if registered_local_tool is None:
+            if (
+                first_call_target is not None
+                and isinstance(first_call_outcome, ServerListFault)
+                and first_call_outcome.tag in ("auth_required", "forbidden")
+            ):
+                refusal_status: Final = 401 if first_call_outcome.tag == "auth_required" else 403
+                raise HTTPException(
+                    status_code=refusal_status,
+                    detail=(
+                        f"MCP server '{_aggregate_server_key(first_call_target)}' requires authorization before "
+                        f"tool '{name}' can be called (upstream HTTP {first_call_outcome.status_code or refusal_status})"
+                    ),
+                )
             raise HTTPException(status_code=404, detail=f"Tool '{original_tool_name}' not found")
 
         # `mcp_server` is None here because the tool name is not in the
@@ -3817,6 +3832,7 @@ async def _dispatch_local_mcp_tool(
         mcp_auth_header=upstream_credential,
         user_api_key_auth=user_api_key_auth,
         forwarded_headers=openapi_forwarded_headers,
+        authorization=auth_header_value,
     )
     _auth_token: Final = request_auth_header.set(auth_header_value)
     _extra_token: Final = request_extra_headers.set(forwarded_headers)

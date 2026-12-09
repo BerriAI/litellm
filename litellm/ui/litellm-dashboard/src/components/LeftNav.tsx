@@ -95,6 +95,10 @@ import {
   proxyAdminTierRoles,
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
+import { useLensService } from "@/components/lens/LensProductLink";
+import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
+
+export type { MenuVisibilityContext };
 import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
@@ -126,14 +130,6 @@ export interface MenuGroup {
   groupLabel: string;
   items: MenuItem[];
   roles?: string[];
-}
-
-export interface MenuVisibilityContext extends SidebarProps {
-  userRole: string;
-  isViewOnly: boolean;
-  isOrgAdmin: boolean;
-  isTeamAdmin: boolean;
-  hasAppGrant?: boolean;
 }
 
 const adminPageVisibility = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean | null => {
@@ -187,6 +183,7 @@ const CUSTOMER_PORTAL_ADMIN_KEYS: ReadonlySet<string> = new Set([
 const menuItemIsVisible = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean => {
   if (item.children && item.children.length === 0) return false;
   if (item.key === "apps" && context.hasAppGrant) return true;
+  if (item.key === "lens-settings-personal" && !context.lensConnected) return false;
   if (context.isViewOnly && CUSTOMER_PORTAL_ADMIN_KEYS.has(item.key)) return false;
   if (item.key === "llm-playground" && context.isViewOnly) return false;
   const adminVisibility = adminPageVisibility(item, context, isAdmin);
@@ -394,6 +391,13 @@ const menuGroups: MenuGroup[] = [
         icon: <Aperture {...ICON} />,
       },
       {
+        key: "lens-settings-personal",
+        page: "lens-settings",
+        label: "shell.nav.items.lensSettings",
+        icon: <SettingsIcon {...ICON} />,
+        roles: internalUserRoles,
+      },
+      {
         key: "guardrails-monitor",
         page: "guardrails-monitor",
         label: "shell.nav.items.guardrailsMonitor",
@@ -571,15 +575,12 @@ const routeForPathname = (pathname: string): string =>
 const findParentKey = (route: string): string | null =>
   menuGroups.flatMap((g) => g.items).find((item) => item.children?.some((c) => routeOf(c) === route))?.key ?? null;
 
-const findMenuItemKey = (route: string): string => {
-  for (const group of [...menuGroups, ...customerPortalGroups]) {
-    for (const item of group.items) {
-      if (routeOf(item) === route) return item.key;
-      const child = item.children?.find((c) => routeOf(c) === route);
-      if (child) return child.key;
-    }
-  }
-  return HOME_ROUTE;
+const findMenuItemKeys = (route: string): readonly string[] => {
+  const keys = [...menuGroups, ...customerPortalGroups]
+    .flatMap((group) => group.items.flatMap((item) => [item, ...(item.children ?? [])]))
+    .filter((item) => routeOf(item) === route)
+    .map((item) => item.key);
+  return keys.length > 0 ? keys : [HOME_ROUTE];
 };
 
 const GROUP_LABELS: Record<string, ParseKeys> = {
@@ -658,7 +659,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   };
 
   const currentRoute = routeForPathname(usePathname());
-  const selectedKey = currentRoute === "aria" ? null : findMenuItemKey(currentRoute);
+  const selectedKeys = currentRoute === "aria" ? [] : findMenuItemKeys(currentRoute);
   const inLensWorkspace = currentRoute === LENS_ROUTE;
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
@@ -677,6 +678,8 @@ const Sidebar_: React.FC<SidebarProps> = ({
 
   const isTeamAdmin = useMemo(() => isUserTeamAdminForAnyTeam(teams ?? null, userId ?? ""), [teams, userId]);
   const { hasGrant: hasAppGrant } = useGrantedApps();
+  const { data: lensService } = useLensService(!isAdminRole(userRole));
+  const lensConnected = lensService?.connected === true;
 
   const visibleGroups = useMemo(() => {
     const context: MenuVisibilityContext = {
@@ -685,6 +688,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
       isOrgAdmin,
       isTeamAdmin,
       hasAppGrant,
+      lensConnected,
       enabledPagesInternalUsers,
       disableAgentsForInternalUsers,
       allowAgentsForTeamAdmins,
@@ -694,6 +698,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
     return visibleMenuGroups(pluginMode === "customer-portal" ? customerPortalGroups : menuGroups, context);
   }, [
     pluginMode,
+    lensConnected,
     allowAgentsForTeamAdmins,
     allowVectorStoresForTeamAdmins,
     disableAgentsForInternalUsers,
@@ -738,7 +743,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   );
 
   const renderItem = (item: MenuItem) => {
-    const active = selectedKey === item.key;
+    const active = selectedKeys.includes(item.key);
     const title = collapsed ? term(labelText(item)) : undefined;
     if (!item.children?.length) {
       return (
@@ -775,7 +780,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
             {item.children.map((child) => (
               <SidebarMenuSubItem key={child.key}>
                 <SidebarMenuSubButton
-                  isActive={selectedKey === child.key}
+                  isActive={selectedKeys.includes(child.key)}
                   className={navMenuSubButtonClassName}
                   render={leafLink(child)}
                 >

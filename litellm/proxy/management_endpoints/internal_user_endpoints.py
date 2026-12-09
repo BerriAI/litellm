@@ -90,6 +90,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
+    resolve_key_allowed_ips,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
@@ -138,6 +139,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     UserSearchWhere,
     UserUpdateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_DIRECTORY_METADATA_KEYS,
 )
@@ -704,6 +706,10 @@ async def new_user(
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
+        allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
+        effective_allowed_ips: Final = (
+            None if data_json.get("table_name") == "user" else resolve_key_allowed_ips(allowed_ips, actor)
+        )
         # Persist the requested grants as their own row and link it, mirroring key/team creation.
         # generate_key_helper_fn only forwards object_permission_id, so without this the entitlement
         # the caller sent would be dropped on the floor.
@@ -718,9 +724,11 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
+        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
         response: Final = await generate_key_helper_fn(
             request_type="user",
-            **data_json,
+            **key_params,
+            allowed_ips=effective_allowed_ips,
             llm_router=None,
             actor=actor,
             key_writer=None,
