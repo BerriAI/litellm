@@ -416,5 +416,20 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "malibu": {
+    "base_url": "https://api.malibu.tech/v1",
+    "api_key_env": "MALIBU_API_KEY",
+    "api_base_env": "MALIBU_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ],
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
   }
 }
