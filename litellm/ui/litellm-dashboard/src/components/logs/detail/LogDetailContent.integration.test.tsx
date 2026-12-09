@@ -36,6 +36,35 @@ const createLogEntry = (overrides: Partial<LogEntry> = {}): LogEntry =>
   }) as LogEntry;
 
 describe("LogDetailContent", () => {
+  it("keeps the payload visible while request properties and raw metadata remain available on demand", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <LogDetailContent logEntry={createLogEntry({ metadata: { status: "success", trace_region: "region-one" } })} />,
+    );
+
+    expect(screen.getByText("hello")).toBeVisible();
+    expect(screen.getByText("hi")).toBeVisible();
+    expect(screen.getByText("https://api.example.com")).not.toBeVisible();
+    expect(screen.getByText(/region-one/)).not.toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Request Details", exact: true }));
+    await user.click(screen.getByRole("button", { name: "Metadata", exact: true }));
+    expect(screen.getByText("https://api.example.com")).toBeVisible();
+    expect(screen.getByText(/region-one/)).toBeVisible();
+
+    const nextLog = createLogEntry({
+      request_id: "second-request",
+      api_base: "https://another.example.com",
+      metadata: { status: "success", trace_region: "region-two" },
+      messages: [{ role: "user", content: "second prompt" }],
+    });
+    rerender(<LogDetailContent logEntry={nextLog} />);
+    expect(screen.getByText("second prompt")).toBeVisible();
+    expect(screen.getByText("https://another.example.com")).toBeVisible();
+    expect(screen.getByText(/region-two/)).toBeVisible();
+    expect(screen.queryByText(/region-one/)).not.toBeInTheDocument();
+  });
+
   it("should render the component successfully", () => {
     render(<LogDetailContent logEntry={createLogEntry()} />);
 
@@ -322,6 +351,8 @@ describe("LogDetailContent", () => {
       if (section !== "Metadata") {
         await user.click(screen.getByRole("tab", { name: "JSON", exact: true }));
         await user.click(screen.getByRole("tab", { name: section, exact: true }));
+      } else {
+        await user.click(screen.getByRole("button", { name: "Metadata", exact: true }));
       }
       const label = section === "Metadata" ? "Copy Metadata" : "Copy JSON";
       const button = screen.getByRole("button", { name: label, exact: true });
@@ -579,6 +610,7 @@ describe("LogDetailContent", () => {
     render(<LogDetailContent logEntry={createLogEntry({ cache_hit: "True" })} />);
 
     expect(screen.getByText("Response Cache")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Metrics", exact: true }));
     const infoIcons = screen.getAllByRole("img", { name: /info/i });
     expect(infoIcons).toHaveLength(1);
     await user.hover(infoIcons[0]);
@@ -604,6 +636,7 @@ describe("LogDetailContent", () => {
     );
 
     expect(screen.getByText("Prompt Cache Read Tokens")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Metrics", exact: true }));
     const infoIcons = screen.getAllByRole("img", { name: /info/i });
     expect(infoIcons).toHaveLength(1);
     await user.hover(infoIcons[0]);

@@ -115,7 +115,7 @@ export function LogDetailContent({
   };
 
   return (
-    <div className="px-6 pt-6">
+    <div className="px-6 pt-5">
       {/* Error Alert */}
       {hasError && errorInfo && (
         <div
@@ -130,73 +130,91 @@ export function LogDetailContent({
         </div>
       )}
 
+      <MetricsSection logEntry={logEntry} metadata={metadata} />
+
+      {/* Configuration Info Message */}
+      {missingData && (
+        <div className="mb-6">
+          <ConfigInfoMessage show={missingData} />
+        </div>
+      )}
+
+      {/* Request/Response JSON */}
+      {isLoadingDetails ? (
+        <div className="mb-4 w-full overflow-hidden rounded-lg border border-border bg-card p-8 text-center">
+          <UiLoadingSpinner className="inline-block size-5" />
+          <div className="mt-2 text-muted-foreground">{t("logs.detail.content.loadingDetails")}</div>
+        </div>
+      ) : null}
+      {!isLoadingDetails && hasClassifierAudit && (
+        <ClassifierAuditView request={rawRequest} response={getFormattedResponse()} />
+      )}
+      {!isLoadingDetails && !hasClassifierAudit && (
+        <RequestResponseSection
+          hasResponse={hasResponse}
+          hasError={hasError}
+          getRawRequest={() => rawRequest}
+          getFormattedResponse={getFormattedResponse}
+          logEntry={logEntry}
+        />
+      )}
+
+      <DetailSection title={t("logs.detail.content.requestDetails")}>
+        <DescriptionList>
+          <DescriptionItem label={t("logs.detail.content.model")}>{logEntry.model}</DescriptionItem>
+          <DescriptionItem label={t("logs.detail.content.provider")}>
+            {logEntry.custom_llm_provider || "-"}
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.content.callType")}>{logEntry.call_type}</DescriptionItem>
+          {logEntry.user && (
+            <DescriptionItem label={t("logs.detail.content.user")}>
+              <UserIdentity userId={logEntry.user} email={userEmail} />
+            </DescriptionItem>
+          )}
+          <DescriptionItem label={t("logs.detail.content.modelId")}>
+            <TruncatedValue value={logEntry.model_id} />
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.content.apiBase")}>
+            <TruncatedValue value={logEntry.api_base} maxWidth={200} />
+          </DescriptionItem>
+          {podRouting && typeof podRouting === "object" && (
+            <DescriptionItem label={t("logs.detail.content.pod")}>
+              {podRouting.pod_ip}
+              {" · "}
+              {Object.hasOwn(KUBERNETES_POD_ROUTING_LABELS, podRouting.selection) &&
+                t(KUBERNETES_POD_ROUTING_LABELS[podRouting.selection])}
+              {" · "}
+              {t("logs.detail.content.podCount", { count: podRouting.pod_count })}
+            </DescriptionItem>
+          )}
+          {logEntry.requester_ip_address && (
+            <DescriptionItem label={t("logs.detail.content.ipAddress")}>
+              {logEntry.requester_ip_address}
+            </DescriptionItem>
+          )}
+          {typeof logEntry.metadata?.used_client_oauth_token === "boolean" && (
+            <DescriptionItem label={t("logs.detail.content.credential")}>
+              {t(CREDENTIAL_LABELS[String(logEntry.metadata.used_client_oauth_token)])}
+            </DescriptionItem>
+          )}
+          {hasGuardrailData && (
+            <DescriptionItem label={t("logs.detail.content.guardrail")}>
+              <GuardrailLabel label={primaryGuardrailLabel} maskedCount={totalMaskedEntities} />
+            </DescriptionItem>
+          )}
+        </DescriptionList>
+      </DetailSection>
+
       {/* Tags */}
       {logEntry.request_tags && Object.keys(logEntry.request_tags).length > 0 && (
         <TagsSection tags={logEntry.request_tags} />
       )}
-
-      {/* Request Details */}
-      <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
-        <Card size="sm" className="mb-0">
-          <CardHeader>
-            <CardTitle>{t("logs.detail.content.requestDetails")}</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <DescriptionList>
-              <DescriptionItem label={t("logs.detail.content.model")}>{logEntry.model}</DescriptionItem>
-              <DescriptionItem label={t("logs.detail.content.provider")}>
-                {logEntry.custom_llm_provider || "-"}
-              </DescriptionItem>
-              <DescriptionItem label={t("logs.detail.content.callType")}>{logEntry.call_type}</DescriptionItem>
-              {logEntry.user && (
-                <DescriptionItem label={t("logs.detail.content.user")}>
-                  <UserIdentity userId={logEntry.user} email={userEmail} />
-                </DescriptionItem>
-              )}
-              <DescriptionItem label={t("logs.detail.content.modelId")}>
-                <TruncatedValue value={logEntry.model_id} />
-              </DescriptionItem>
-              <DescriptionItem label={t("logs.detail.content.apiBase")}>
-                <TruncatedValue value={logEntry.api_base} maxWidth={200} />
-              </DescriptionItem>
-              {podRouting && typeof podRouting === "object" && (
-                <DescriptionItem label={t("logs.detail.content.pod")}>
-                  {podRouting.pod_ip}
-                  {" · "}
-                  {Object.hasOwn(KUBERNETES_POD_ROUTING_LABELS, podRouting.selection) &&
-                    t(KUBERNETES_POD_ROUTING_LABELS[podRouting.selection])}
-                  {" · "}
-                  {t("logs.detail.content.podCount", { count: podRouting.pod_count })}
-                </DescriptionItem>
-              )}
-              {logEntry.requester_ip_address && (
-                <DescriptionItem label={t("logs.detail.content.ipAddress")}>
-                  {logEntry.requester_ip_address}
-                </DescriptionItem>
-              )}
-              {typeof logEntry.metadata?.used_client_oauth_token === "boolean" && (
-                <DescriptionItem label={t("logs.detail.content.credential")}>
-                  {t(CREDENTIAL_LABELS[String(logEntry.metadata.used_client_oauth_token)])}
-                </DescriptionItem>
-              )}
-              {hasGuardrailData && (
-                <DescriptionItem label={t("logs.detail.content.guardrail")}>
-                  <GuardrailLabel label={primaryGuardrailLabel} maskedCount={totalMaskedEntities} />
-                </DescriptionItem>
-              )}
-            </DescriptionList>
-          </CardContent>
-        </Card>
-      </div>
 
       {/* Batch Results */}
       {isBatchCallType(logEntry.call_type) && <BatchResultsSection logEntry={logEntry} metadata={metadata} />}
 
       {/* Routing */}
       <RoutingDecisionCard decision={metadata?.routing_decision as RoutingDecision | undefined} />
-
-      {/* Metrics */}
-      <MetricsSection logEntry={logEntry} metadata={metadata} />
 
       <CustomerSection metadata={metadata} endUser={logEntry.end_user} />
 
@@ -214,33 +232,6 @@ export function LogDetailContent({
 
       {/* Tools */}
       <ToolsSection log={logEntry} />
-
-      {/* Configuration Info Message */}
-      {missingData && (
-        <div className="mb-6">
-          <ConfigInfoMessage show={missingData} />
-        </div>
-      )}
-
-      {/* Request/Response JSON */}
-      {isLoadingDetails ? (
-        <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6 p-8 text-center">
-          <UiLoadingSpinner className="inline-block size-5" />
-          <div className="mt-2 text-muted-foreground">{t("logs.detail.content.loadingDetails")}</div>
-        </div>
-      ) : null}
-      {!isLoadingDetails && hasClassifierAudit && (
-        <ClassifierAuditView request={rawRequest} response={getFormattedResponse()} />
-      )}
-      {!isLoadingDetails && !hasClassifierAudit && (
-        <RequestResponseSection
-          hasResponse={hasResponse}
-          hasError={hasError}
-          getRawRequest={() => rawRequest}
-          getFormattedResponse={getFormattedResponse}
-          logEntry={logEntry}
-        />
-      )}
 
       {/* Guardrail Data */}
       {hasGuardrailData && (
@@ -280,8 +271,41 @@ export function LogDetailContent({
 // Helper Components
 // ============================================================================
 
+function DetailSection({ title, children }: { title: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="mb-4 overflow-hidden rounded-lg border border-border bg-card"
+    >
+      <CollapsibleTrigger className="flex w-full items-center gap-2 px-4 py-3 text-left text-sm font-medium text-foreground hover:bg-muted/50 active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50">
+        {open ? (
+          <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground" />
+        ) : (
+          <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground" />
+        )}
+        {title}
+      </CollapsibleTrigger>
+      <CollapsibleContent keepMounted>
+        <div className="border-t border-border px-4 py-4">{children}</div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function SummaryItem({ label, children, wide = false }: { label: string; children: React.ReactNode; wide?: boolean }) {
+  return (
+    <div className={wide ? "col-span-2 min-w-0" : "min-w-0"}>
+      <div className="mb-1 text-xs text-muted-foreground">{label}</div>
+      <div className="break-words font-medium tabular-nums">{children}</div>
+    </div>
+  );
+}
+
 function DescriptionList({ children }: { children: React.ReactNode }) {
-  return <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">{children}</div>;
+  return <div className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">{children}</div>;
 }
 
 function DescriptionItem({ label, children }: { label: React.ReactNode; children: React.ReactNode }) {
@@ -346,8 +370,7 @@ function ErrorDescription({ errorInfo }: { errorInfo: any }) {
 function TagsSection({ tags }: { tags: Record<string, any> }) {
   const { t } = useTranslation();
   return (
-    <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden p-4 mb-6">
-      <span className="mb-2 block text-[16px] font-semibold">{t("logs.detail.content.tags")}</span>
+    <DetailSection title={t("logs.detail.content.tags")}>
       <div className="flex flex-wrap items-center gap-2">
         {Object.entries(tags).map(([key, value]) => (
           <Badge key={key} variant="outline">
@@ -355,7 +378,7 @@ function TagsSection({ tags }: { tags: Record<string, any> }) {
           </Badge>
         ))}
       </div>
-    </div>
+    </DetailSection>
   );
 }
 
@@ -448,7 +471,7 @@ function BatchResultsSection({ logEntry, metadata }: { logEntry: LogEntry; metad
   if (!counts && !batchId && !batchModels) return null;
 
   return (
-    <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
+    <div className="mb-4 w-full max-w-full overflow-hidden rounded-lg border border-border bg-card">
       <Card size="sm" className="mb-0">
         <CardHeader>
           <CardTitle>{t("logs.detail.batch.title")}</CardTitle>
@@ -509,137 +532,134 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
   const reasoningTokens = getReasoningTokens(metadata);
 
   return (
-    <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
-      <Card size="sm" className="mb-0">
-        <CardHeader>
-          <CardTitle>{t("logs.detail.metrics.title")}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <DescriptionList>
-            {showAnthropicMessagesInputOutput ? (
-              <>
-                <DescriptionItem label={t("logs.detail.metrics.inputTokens")}>
-                  {formatNumberWithCommas(uncachedInputTokens)}
-                </DescriptionItem>
-                <DescriptionItem label={t("logs.detail.metrics.outputTokens")}>
-                  {formatNumberWithCommas(logEntry.completion_tokens)}
-                </DescriptionItem>
-              </>
-            ) : (
-              <DescriptionItem label={t("logs.detail.metrics.tokens")}>
-                <TokenFlow
-                  prompt={logEntry.prompt_tokens}
-                  completion={logEntry.completion_tokens}
-                  total={logEntry.total_tokens}
-                />
-              </DescriptionItem>
-            )}
-            {reasoningTokens !== undefined && reasoningTokens > 0 && (
-              <DescriptionItem label={t("logs.detail.metrics.reasoningTokens")}>
-                {formatNumberWithCommas(reasoningTokens)}
-              </DescriptionItem>
-            )}
-            <DescriptionItem label={t("logs.detail.metrics.cost")}>
-              ${formatNumberWithCommas(logEntry.spend || 0, 8)}
+    <div className="mb-4">
+      <div className="mb-4 grid grid-cols-2 gap-4 border-b border-border pb-5 text-sm sm:grid-cols-4">
+        {showAnthropicMessagesInputOutput ? (
+          <>
+            <SummaryItem label={t("logs.detail.metrics.inputTokens")}>
+              {formatNumberWithCommas(uncachedInputTokens)}
+            </SummaryItem>
+            <SummaryItem label={t("logs.detail.metrics.outputTokens")}>
+              {formatNumberWithCommas(logEntry.completion_tokens)}
+            </SummaryItem>
+          </>
+        ) : (
+          <SummaryItem label={t("logs.detail.metrics.tokens")} wide>
+            <TokenFlow
+              prompt={logEntry.prompt_tokens}
+              completion={logEntry.completion_tokens}
+              total={logEntry.total_tokens}
+            />
+          </SummaryItem>
+        )}
+        <SummaryItem label={t("logs.detail.metrics.cost")}>
+          ${formatNumberWithCommas(logEntry.spend || 0, 8)}
+        </SummaryItem>
+        <SummaryItem label={t("logs.detail.metrics.duration")}>
+          {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
+          {t("logs.detail.metrics.secondsSuffix")}
+        </SummaryItem>
+      </div>
+      <DetailSection title={t("logs.detail.metrics.title")}>
+        <DescriptionList>
+          {reasoningTokens !== undefined && reasoningTokens > 0 && (
+            <DescriptionItem label={t("logs.detail.metrics.reasoningTokens")}>
+              {formatNumberWithCommas(reasoningTokens)}
             </DescriptionItem>
-            <DescriptionItem label={t("logs.detail.metrics.duration")}>
-              {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
+          )}
+          {ttftMs != null && ttftMs > 0 && (
+            <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>
+              {(ttftMs / 1000).toFixed(3)}
               {t("logs.detail.metrics.secondsSuffix")}
             </DescriptionItem>
-            {ttftMs != null && ttftMs > 0 && (
-              <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>
-                {(ttftMs / 1000).toFixed(3)}
-                {t("logs.detail.metrics.secondsSuffix")}
-              </DescriptionItem>
-            )}
+          )}
 
-            {showResponseCache && (
-              <DescriptionItem
-                label={
-                  <MetricLabel
-                    label={t("logs.detail.metrics.responseCache")}
-                    tooltip={t(RESPONSE_CACHE_TOOLTIP)}
-                    docsUrl={RESPONSE_CACHE_DOCS_URL}
-                  />
-                }
-              >
-                <Badge variant="secondary" className={isResponseCacheHit ? "bg-success/15 text-success" : undefined}>
-                  {isResponseCacheHit ? t("logs.detail.metrics.hit") : t("logs.detail.metrics.miss")}
-                </Badge>
-              </DescriptionItem>
-            )}
-            {responseCacheKey && (
-              <DescriptionItem
-                label={
-                  <MetricLabel
-                    label={t("logs.detail.metrics.cacheKey")}
-                    tooltip={t(CACHE_KEY_TOOLTIP)}
-                    docsUrl={RESPONSE_CACHE_DOCS_URL}
-                  />
-                }
-              >
-                <TruncatedValue value={responseCacheKey} />
-              </DescriptionItem>
-            )}
-            {promptCacheReadTokens > 0 && (
-              <DescriptionItem
-                label={
-                  <MetricLabel
-                    label={t("logs.detail.metrics.promptCacheReadTokens")}
-                    tooltip={t(PROMPT_CACHE_READ_TOOLTIP)}
-                    docsUrl={PROMPT_CACHE_DOCS_URL}
-                  />
-                }
-              >
-                {formatNumberWithCommas(promptCacheReadTokens)}
-              </DescriptionItem>
-            )}
-            {promptCacheCreationTokens > 0 && (
-              <DescriptionItem
-                label={
-                  <MetricLabel
-                    label={t("logs.detail.metrics.promptCacheCreationTokens")}
-                    tooltip={t(PROMPT_CACHE_CREATION_TOOLTIP)}
-                    docsUrl={PROMPT_CACHE_DOCS_URL}
-                  />
-                }
-              >
-                {formatNumberWithCommas(promptCacheCreationTokens)}
-              </DescriptionItem>
-            )}
-
-            {metadata?.litellm_overhead_time_ms !== undefined && metadata.litellm_overhead_time_ms !== null && (
-              <DescriptionItem label={t("logs.detail.metrics.overhead")}>
-                {t("logs.detail.metrics.overheadValue", { value: metadata.litellm_overhead_time_ms.toFixed(2) })}
-              </DescriptionItem>
-            )}
-
-            <DescriptionItem label={t("logs.detail.metrics.retries")}>
-              {metadata?.attempted_retries != null && metadata.attempted_retries > 0 && (
-                <>
-                  {metadata.attempted_retries}
-                  {metadata.max_retries !== undefined && metadata.max_retries !== null
-                    ? ` / ${metadata.max_retries}`
-                    : ""}
-                </>
-              )}
-              {metadata?.attempted_retries != null && metadata.attempted_retries <= 0 && (
-                <Badge variant="secondary" className="bg-success/15 text-success">
-                  {t("logs.detail.metrics.noRetries")}
-                </Badge>
-              )}
-              {metadata?.attempted_retries == null && "-"}
+          {showResponseCache && (
+            <DescriptionItem
+              label={
+                <MetricLabel
+                  label={t("logs.detail.metrics.responseCache")}
+                  tooltip={t(RESPONSE_CACHE_TOOLTIP)}
+                  docsUrl={RESPONSE_CACHE_DOCS_URL}
+                />
+              }
+            >
+              <Badge variant="secondary" className={isResponseCacheHit ? "bg-success/15 text-success" : undefined}>
+                {isResponseCacheHit ? t("logs.detail.metrics.hit") : t("logs.detail.metrics.miss")}
+              </Badge>
             </DescriptionItem>
+          )}
+          {responseCacheKey && (
+            <DescriptionItem
+              label={
+                <MetricLabel
+                  label={t("logs.detail.metrics.cacheKey")}
+                  tooltip={t(CACHE_KEY_TOOLTIP)}
+                  docsUrl={RESPONSE_CACHE_DOCS_URL}
+                />
+              }
+            >
+              <TruncatedValue value={responseCacheKey} />
+            </DescriptionItem>
+          )}
+          {promptCacheReadTokens > 0 && (
+            <DescriptionItem
+              label={
+                <MetricLabel
+                  label={t("logs.detail.metrics.promptCacheReadTokens")}
+                  tooltip={t(PROMPT_CACHE_READ_TOOLTIP)}
+                  docsUrl={PROMPT_CACHE_DOCS_URL}
+                />
+              }
+            >
+              {formatNumberWithCommas(promptCacheReadTokens)}
+            </DescriptionItem>
+          )}
+          {promptCacheCreationTokens > 0 && (
+            <DescriptionItem
+              label={
+                <MetricLabel
+                  label={t("logs.detail.metrics.promptCacheCreationTokens")}
+                  tooltip={t(PROMPT_CACHE_CREATION_TOOLTIP)}
+                  docsUrl={PROMPT_CACHE_DOCS_URL}
+                />
+              }
+            >
+              {formatNumberWithCommas(promptCacheCreationTokens)}
+            </DescriptionItem>
+          )}
 
-            <DescriptionItem label={t("logs.detail.metrics.startTime")}>
-              {formatTimestamp(logEntry.startTime)}
+          {metadata?.litellm_overhead_time_ms !== undefined && metadata.litellm_overhead_time_ms !== null && (
+            <DescriptionItem label={t("logs.detail.metrics.overhead")}>
+              {t("logs.detail.metrics.overheadValue", { value: metadata.litellm_overhead_time_ms.toFixed(2) })}
             </DescriptionItem>
-            <DescriptionItem label={t("logs.detail.metrics.endTime")}>
-              {formatTimestamp(logEntry.endTime)}
-            </DescriptionItem>
-          </DescriptionList>
-        </CardContent>
-      </Card>
+          )}
+
+          <DescriptionItem label={t("logs.detail.metrics.retries")}>
+            {metadata?.attempted_retries != null && metadata.attempted_retries > 0 && (
+              <>
+                {metadata.attempted_retries}
+                {metadata.max_retries !== undefined && metadata.max_retries !== null
+                  ? ` / ${metadata.max_retries}`
+                  : ""}
+              </>
+            )}
+            {metadata?.attempted_retries != null && metadata.attempted_retries <= 0 && (
+              <Badge variant="secondary" className="bg-success/15 text-success">
+                {t("logs.detail.metrics.noRetries")}
+              </Badge>
+            )}
+            {metadata?.attempted_retries == null && "-"}
+          </DescriptionItem>
+
+          <DescriptionItem label={t("logs.detail.metrics.startTime")}>
+            {formatTimestamp(logEntry.startTime)}
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.metrics.endTime")}>
+            {formatTimestamp(logEntry.endTime)}
+          </DescriptionItem>
+        </DescriptionList>
+      </DetailSection>
     </div>
   );
 }
@@ -681,17 +701,17 @@ function RequestResponseSection({
   const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
 
   return (
-    <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
+    <div className="mb-4 w-full max-w-full overflow-hidden rounded-lg border border-border bg-card">
       <Collapsible open={open} onOpenChange={setOpen}>
         <Tabs value={viewMode} onValueChange={(value) => setViewMode(value as "pretty" | "json")}>
           <div className="flex w-full items-center justify-between">
-            <CollapsibleTrigger className="flex flex-1 items-center gap-3 px-4 py-3 text-left">
+            <CollapsibleTrigger className="flex flex-1 items-center gap-2 px-4 py-3 text-left hover:bg-muted/50 active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
               {open ? (
                 <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
               ) : (
                 <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
               )}
-              <h3 className="m-0 text-lg font-medium text-foreground">{t("logs.detail.requestResponse.title")}</h3>
+              <h3 className="m-0 text-sm font-medium text-foreground">{t("logs.detail.requestResponse.title")}</h3>
             </CollapsibleTrigger>
             <TabsList className="mr-4">
               <TabsTrigger value="pretty">{t("logs.detail.requestResponse.pretty")}</TabsTrigger>
@@ -699,7 +719,7 @@ function RequestResponseSection({
             </TabsList>
           </div>
           <CollapsibleContent>
-            <div>
+            <div className="border-t border-border px-4 pb-2">
               <TabsContent value="pretty">
                 <PrettyMessagesView
                   request={getRawRequest()}
@@ -804,30 +824,15 @@ export function GuardrailJumpLink({ guardrailEntries }: { guardrailEntries: any[
 
 function MetadataSection({ metadata }: { metadata: Record<string, any> }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(true);
 
   return (
-    <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <CollapsibleTrigger className="flex w-full items-center gap-3 px-4 py-3 text-left">
-          {open ? (
-            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-          ) : (
-            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-          )}
-          <h3 className="text-lg font-medium text-foreground">{t("logs.detail.metadata.title")}</h3>
-        </CollapsibleTrigger>
-        <CollapsibleContent>
-          <div>
-            <div className="mb-2 flex justify-end">
-              <CopyButton getText={() => JSON.stringify(metadata, null, 2)} label={t("logs.detail.metadata.copy")} />
-            </div>
-            <pre className="m-0 max-h-[300px] overflow-y-auto text-[12px] break-all whitespace-pre-wrap [font-family:monospace]">
-              {JSON.stringify(metadata, null, 2)}
-            </pre>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    </div>
+    <DetailSection title={t("logs.detail.metadata.title")}>
+      <div className="mb-2 flex justify-end">
+        <CopyButton getText={() => JSON.stringify(metadata, null, 2)} label={t("logs.detail.metadata.copy")} />
+      </div>
+      <pre className="m-0 max-h-[300px] overflow-y-auto text-xs break-all whitespace-pre-wrap font-mono">
+        {JSON.stringify(metadata, null, 2)}
+      </pre>
+    </DetailSection>
   );
 }

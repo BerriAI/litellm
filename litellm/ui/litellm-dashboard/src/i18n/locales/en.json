@@ -15086,6 +15086,8 @@
       },
       "header": {
         "requestId": "Request ID",
+        "previous": "Previous request",
+        "next": "Next request",
         "provider": "Provider",
         "copied": "Copied!",
         "copyLabel": "Copy {{label}}",

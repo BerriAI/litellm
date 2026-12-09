@@ -52,15 +52,18 @@ export function DrawerHeader({
   return (
     <div className="sticky top-0 z-chrome border-b border-border bg-background px-6 py-4">
       {/* Row 0: Model + Provider with Logo */}
-      <div className="mb-2 flex items-center gap-2">
-        {showToggleWithProvider && <SidebarToggle isCollapsed onToggle={onToggleSidebar} />}
-        <ModelProviderSection
-          model={log.model}
-          modelGroup={log.model_group}
-          internalCallOrigin={log.metadata?.internal_call_origin}
-          providerLogo={providerInfo?.logo}
-          providerName={providerInfo?.displayName}
-        />
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          {showToggleWithProvider && <SidebarToggle isCollapsed onToggle={onToggleSidebar} />}
+          <ModelProviderSection
+            model={log.model}
+            modelGroup={log.model_group}
+            internalCallOrigin={log.metadata?.internal_call_origin}
+            providerLogo={providerInfo?.logo}
+            providerName={providerInfo?.displayName}
+          />
+        </div>
+        <NavigationSection onPrevious={onPrevious} onNext={onNext} onClose={onClose} />
       </div>
 
       {/* Row 1: Request ID + Actions */}
@@ -77,7 +80,6 @@ export function DrawerHeader({
             </div>
           )}
         </div>
-        <NavigationSection onPrevious={onPrevious} onNext={onNext} onClose={onClose} />
       </div>
 
       {/* Row 2: Status + Env + Timestamp */}
@@ -116,8 +118,8 @@ function ModelProviderSection({
           }}
         />
       )}
-      <div className="flex items-center gap-2">
-        <span className="text-[14px] font-semibold">{model}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="break-all text-base font-semibold">{model}</span>
         {providerName && <span className="text-[12px] text-muted-foreground">{providerName}</span>}
         <AutoRouterTag modelGroup={modelGroup} />
         <ClassifyTag origin={internalCallOrigin} />
@@ -143,7 +145,7 @@ function CopyableId({ value, label, muted }: { value: string; label: string; mut
         <TooltipTrigger
           render={
             <span
-              className={`block truncate [font-family:monospace] ${muted ? "text-[13px] text-muted-foreground" : "text-[16px] font-semibold"}`}
+              className={`block truncate [font-family:monospace] ${muted ? "text-[13px] text-muted-foreground" : "text-[13px] text-muted-foreground"}`}
             />
           }
         >
@@ -152,7 +154,7 @@ function CopyableId({ value, label, muted }: { value: string; label: string; mut
             type="button"
             aria-label={copied ? t("logs.detail.header.copied") : t("logs.detail.header.copyLabel", { label })}
             onClick={handleCopy}
-            className="ml-1 align-middle text-muted-foreground hover:text-foreground"
+            className="ml-1 rounded-sm align-middle text-muted-foreground hover:text-foreground active:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
           </button>
@@ -180,14 +182,14 @@ function NavigationSection({
 
   return (
     <div className="flex items-center gap-1">
-      <Button variant="ghost" size="sm" onClick={onPrevious}>
+      <Button variant="ghost" size="sm" onClick={onPrevious} aria-label={t("logs.detail.header.previous")}>
         <ChevronUp className="size-4" />
         <span className="ml-1 rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace]">
           K
         </span>
       </Button>
       <div className="h-5 w-px bg-border" />
-      <Button variant="ghost" size="sm" onClick={onNext}>
+      <Button variant="ghost" size="sm" onClick={onNext} aria-label={t("logs.detail.header.next")}>
         <ChevronDown className="size-4" />
         <span className="ml-1 rounded-[4px] border border-border bg-muted px-1 text-[12px] [font-family:monospace]">
           J
@@ -196,7 +198,16 @@ function NavigationSection({
       <div className="h-5 w-px bg-border" />
       <TooltipProvider>
         <Tooltip>
-          <TooltipTrigger render={<Button variant="ghost" size="icon-sm" onClick={onClose} />}>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onClose}
+                aria-label={t("logs.detail.header.escToClose")}
+              />
+            }
+          >
             <X className="size-4" />
           </TooltipTrigger>
           <TooltipContent>{t("logs.detail.header.escToClose")}</TooltipContent>
@@ -224,7 +235,7 @@ function StatusBar({
   const start = moment(log.startTime);
   const zone = useRequestLogTimeZone();
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
       <Badge variant={statusColor === "error" ? "destructive" : "secondary"}>{statusLabel}</Badge>
       <Badge variant="outline">{t("logs.detail.header.environment", { environment })}</Badge>
       <div className="flex items-center gap-2">
