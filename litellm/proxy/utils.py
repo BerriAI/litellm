@@ -267,7 +267,7 @@ from litellm.proxy.db.create_views import (
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
-    _is_settle_once_cost_row,  # pyright: ignore[reportPrivateUsage]  # mirror the legacy writer's settlement policy
+    _keeps_cost_receipt_without_logs,  # pyright: ignore[reportPrivateUsage]  # mirror the legacy writer's settlement policy
     legacy_cost_receipt,
 )
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
@@ -10334,7 +10334,7 @@ def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequen
             return row
         if _carries_a_charge(row):
             return accounting_only_spend_log(row)
-        return legacy_cost_receipt(row) if _is_settle_once_cost_row(row) else None
+        return legacy_cost_receipt(row) if _keeps_cost_receipt_without_logs(row) else None
 
     return tuple(allowed for row in rows if (allowed := row_for_flush(row)) is not None)
 

@@ -243,6 +243,21 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 
 
+def _keeps_cost_receipt_without_logs(payload: Mapping[str, object]) -> bool:
+    """A batch or video job's cost row, which charges the job once even while spend logs are off.
+
+    A background response is charged once by its settlement claim, and a proxy older than that
+    claim writes no row to find while logs are off, so its cost row is not written then.
+    """
+    return _is_settle_once_cost_row(payload) and payload.get("call_type") != CallTypes.pass_through.value
+
+
+def _claims_its_cost_row(payload: SpendLogsPayload, disable_spend_logs: bool) -> bool:
+    if "accounting_payload" in payload or disable_spend_logs is False:
+        return _is_settle_once_cost_row(payload)
+    return _keeps_cost_receipt_without_logs(payload)
+
+
 _COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
 
 
@@ -1160,7 +1175,7 @@ class DBSpendUpdateWriter:
         disable_spend_logs: bool,
         llm_router: "Router | None" = None,
     ) -> bool:
-        if prisma_client is not None and _is_settle_once_cost_row(payload):
+        if prisma_client is not None and _claims_its_cost_row(payload, disable_spend_logs):
             return await self._claim_settle_once_cost_row(
                 payload=payload, prisma_client=prisma_client, disable_spend_logs=disable_spend_logs
             )

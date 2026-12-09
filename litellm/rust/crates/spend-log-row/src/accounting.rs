@@ -231,6 +231,13 @@ impl SpendLogRow {
             && is_settle_once_cost_row(&self.call_type, &self.request_id)
     }
 
+    /// `_keeps_cost_receipt_without_logs(payload)`: a batch's or video's cost row, which charges the
+    /// job once even while spend logs are off. A background response is charged once by its
+    /// settlement claim, so its cost row is not written then.
+    pub fn keeps_cost_receipt_without_logs(&self) -> bool {
+        self.settles_once() && self.call_type != "pass_through_endpoint"
+    }
+
     /// The row's columns the accounting payload keeps, after the ledger set its spend and the
     /// resolved organization and team.
     fn accounting_columns(&self, spend: f64, ledger: &LedgerInput) -> Vec<(&'static str, Value)> {

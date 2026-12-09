@@ -48,7 +48,7 @@ pub use accounting::{
     AccountingSavings, AccountingWindow, LedgerColumns, LedgerInput, guardrail_information_cost,
     is_settle_once_cost_row,
 };
-pub use consts::{SETTLE_ONCE_COST_ROW_SUFFIXES, VIDEO_STATUS_CALL_TYPES};
+pub use consts::VIDEO_STATUS_CALL_TYPES;
 pub use input::RowInput;
 pub use row::{SpendLogRow, SpendLogStatus, hash_token, is_sha256_hex, strip_bearer};
 

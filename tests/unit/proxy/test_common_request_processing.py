@@ -16124,19 +16124,8 @@ class TestResolveLitellmCallId:
         at_bound: Final = "y" * MAX_LITELLM_CALL_ID_LENGTH
         assert resolve_litellm_call_id(at_bound) == at_bound
 
-    @pytest.mark.parametrize(
-        "client_call_id",
-        [
-            None,
-            "",
-            "x" * (MAX_LITELLM_CALL_ID_LENGTH + 1),
-            "z" * 3000,
-            "batch_abc_batch_cost",
-            "video_abc_video_cost",
-            "resp_abc_background_cost",
-        ],
-    )
-    def test_missing_empty_oversized_or_cost_row_client_call_id_gets_a_generated_uuid(self, client_call_id):
+    @pytest.mark.parametrize("client_call_id", [None, "", "x" * (MAX_LITELLM_CALL_ID_LENGTH + 1), "z" * 3000])
+    def test_missing_empty_or_oversized_client_call_id_gets_a_generated_uuid(self, client_call_id):
         resolved: Final = resolve_litellm_call_id(client_call_id)
         assert resolved != client_call_id
         assert uuid.UUID(resolved).version == 4

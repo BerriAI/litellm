@@ -5160,12 +5160,17 @@ async def test_update_database_charges_a_batch_once_even_with_spend_logs_disable
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_ordinary_spend_row_with_spend_logs_disabled():
+@pytest.mark.parametrize(
+    ("call_type", "request_id"),
+    [("acompletion", "batch_abc_batch_cost"), ("pass_through_endpoint", "resp_abc_background_cost")],
+    ids=["ordinary_request", "background_response_cost_row"],
+)
+async def test_update_database_writes_no_ordinary_spend_row_with_spend_logs_disabled(call_type: str, request_id: str):
     """The batch carve-out above stays a carve-out: every other row still goes unwritten."""
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
     prisma = _spend_logs_prisma(1, None)
-    payload = {**_batch_cost_payload(), "call_type": "acompletion"}
+    payload = {**_batch_cost_payload(), "call_type": call_type, "request_id": request_id}
 
     assert await _update_database_with(db_writer, prisma, payload, True) is True
 
