@@ -23,6 +23,7 @@ pub(crate) struct Location {
     pub source: &'static str,
     pub host: String,
     pub port: u16,
+    pub socket: Option<PathBuf>,
     pub username: String,
     pub password: Option<SecretValue>,
     pub database: String,
@@ -32,8 +33,8 @@ pub(crate) struct Location {
 
 impl Location {
     pub(crate) fn server(&self) -> Server {
-        match self.query.get(Key::Host) {
-            Some(path) => Server::Socket(PathBuf::from(path)),
+        match &self.socket {
+            Some(directory) => Server::Socket(directory.clone()),
             None => Server::Tcp {
                 host: self.host.clone(),
                 port: self.port,
@@ -51,6 +52,7 @@ impl Location {
             });
         }
         let query = Query::from_url(&url);
+        let named = HostParameter::read(&query, source)?;
         let host = match url.host() {
             Some(Host::Domain(name)) => name.to_lowercase(),
             Some(Host::Ipv4(address)) => address.to_string(),
@@ -58,11 +60,15 @@ impl Location {
             None => String::new(),
         };
         let username = percent_decode(url.username());
-        if ((hostless || host.is_empty()) && query.get(Key::Host).is_none()) || username.is_empty()
-        {
+        if ((hostless || host.is_empty()) && named.is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting: source });
         }
         let database = percent_decode(url.path().trim_start_matches('/'));
+        let (host, socket) = match named {
+            Some(HostParameter::Tcp(named)) => (named.to_owned(), None),
+            Some(HostParameter::Socket(directory)) => (host, Some(PathBuf::from(directory))),
+            None => (host, None),
+        };
         Ok(Self {
             source,
             host: if host.is_empty() {
@@ -71,6 +77,7 @@ impl Location {
                 host
             },
             port: url.port().unwrap_or(DEFAULT_PORT),
+            socket,
             username,
             password: url
                 .password()
@@ -85,6 +92,25 @@ impl Location {
             tls: Tls::read(&query),
             query,
         })
+    }
+}
+
+enum HostParameter<'a> {
+    Tcp(&'a str),
+    Socket(&'a str),
+}
+
+impl<'a> HostParameter<'a> {
+    fn read(query: &'a Query, source: &'static str) -> Result<Option<Self>, Error> {
+        match query.get(Key::Host) {
+            None => Ok(None),
+            Some(listed) if listed.contains(',') => Err(Error::Invalid {
+                setting: format!("{source} ?{}", Key::Host),
+                expected: Expected::OneHost,
+            }),
+            Some(directory) if directory.starts_with('/') => Ok(Some(Self::Socket(directory))),
+            Some(name) => Ok(Some(Self::Tcp(name))),
+        }
     }
 }
 
@@ -195,6 +221,7 @@ impl Fields {
             source,
             host: host.to_lowercase(),
             port,
+            socket: None,
             username,
             password: self.password.map(SecretValue::new),
             database,

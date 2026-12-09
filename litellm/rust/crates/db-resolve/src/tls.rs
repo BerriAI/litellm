@@ -48,7 +48,7 @@ pub(crate) enum SettledTls {
     Required(Option<Verify>),
 }
 
-/// Where a connection goes. The pool reads `?host=` as a Unix socket path.
+/// Where a connection goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Server {
     Tcp { host: String, port: u16 },
