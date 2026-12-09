@@ -55,7 +55,7 @@ pub(crate) enum Requested {
     QuaintVerifyIfOffered(Verify),
 }
 
-/// Where a connection goes. The pool reads `?host=` as a Unix socket path.
+/// Where a connection goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Server {
     Tcp { host: String, port: u16 },
@@ -105,7 +105,7 @@ impl Requested {
         match self {
             Self::Tls(tls) => Settling::Settled(Settled(tls)),
             Self::QuaintVerifyIfOffered(verify) => match server {
-                Server::Socket(_) => Settling::Settled(Settled(Tls::Required(Some(verify)))),
+                Server::Socket(_) => Settling::Settled(Settled(Tls::Off)),
                 Server::Tcp { host, port } => Settling::Ask {
                     host,
                     port,

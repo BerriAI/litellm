@@ -9,7 +9,7 @@ use crate::{
     Error,
     endpoint::{Rule, fold, setting},
     render,
-    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, SslModeText},
+    source::{Authority, DatabaseUrl, Key, Query, SslModeText},
     tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
@@ -193,18 +193,12 @@ pub fn connect_options(url: &DatabaseUrl) -> Result<Unpinned, Error> {
 pub(crate) fn rewrite(url: &DatabaseUrl) -> Unpinned {
     let query = &url.query;
     let tls = spelled_for_libpq(query).then(|| QuaintTls::from(&url.tls));
-    let port = url
-        .authority
-        .port
-        .filter(|port| *port != 0)
-        .unwrap_or(DEFAULT_PORT);
     let root_cert = tls
         .as_ref()
         .and_then(|tls| tls.sslcert.clone())
-        .map(|path| RootCert {
-            path,
-            host: url.authority.host.clone(),
-            port,
+        .map(|path| {
+            let (host, port) = url.pin_target();
+            RootCert { path, host, port }
         });
     let pairs = query
         .pairs()
@@ -419,6 +413,32 @@ mod tests {
             connect_options(&format!("{url}?sslrootcert=/bundle.pem")).root_cert,
             Some(RootCert {
                 path: "/bundle.pem".to_owned(),
+                host: host.to_owned(),
+                port,
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::a_tcp_host_parameter(
+        "postgresql://u@db.invalid:6543/litellm?host=db.example.com&sslrootcert=/b.pem",
+        "db.example.com",
+        6543
+    )]
+    #[case::a_socket_directory_keeps_the_urls_host(
+        "postgresql://u@db.example.com/litellm?host=/run/pg&sslrootcert=/b.pem",
+        "db.example.com",
+        5432
+    )]
+    fn a_root_cert_is_pinned_against_the_host_a_host_parameter_names(
+        #[case] url: &str,
+        #[case] host: &str,
+        #[case] port: u16,
+    ) {
+        assert_eq!(
+            connect_options(url).root_cert,
+            Some(RootCert {
+                path: "/b.pem".to_owned(),
                 host: host.to_owned(),
                 port,
             })

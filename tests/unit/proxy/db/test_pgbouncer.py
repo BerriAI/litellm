@@ -89,6 +89,21 @@ class TestPlanPgBouncer:
         ini: Final = _ini(_plan("postgresql://app:pw@db/litellm"))
         assert ini["databases"]["litellm"] == "host='db' port=5432 dbname='litellm' user='app'"
 
+    @pytest.mark.parametrize(
+        ("url", "upstream_host"),
+        [
+            ("postgresql://app@db.invalid:5433/litellm?host=localhost", "host='localhost' port=5433"),
+            ("postgresql://app@localhost/litellm?host=/run/postgresql", "host='/run/postgresql' port=5432"),
+        ],
+    )
+    def test_a_host_parameter_names_the_server_pgbouncer_connects_to(self, url: str, upstream_host: str):
+        ini: Final = _ini(_plan(url))
+        assert ini["databases"]["litellm"] == f"{upstream_host} dbname='litellm' user='app'"
+
+    def test_the_host_parameter_stays_off_the_loopback_url(self):
+        pooled: Final = _plan("postgresql://app@db.invalid/litellm?host=localhost&connection_limit=5").pooled_url
+        assert _query(pooled) == {"connection_limit": "5", "pgbouncer": "true"}
+
     def test_pool_is_sized_from_settings_in_transaction_mode(self):
         pgb: Final = _ini(_plan())["pgbouncer"]
         assert pgb["pool_mode"] == "transaction"

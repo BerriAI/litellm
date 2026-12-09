@@ -6,7 +6,7 @@ use std::{fmt, path::PathBuf};
 use url::{Host, Url};
 
 use crate::{
-    Error, render,
+    Error, Expected, render,
     source::{Key, Query, Setting},
     tls::{Requested, Server},
 };
@@ -87,13 +87,63 @@ impl DatabaseUrl {
         }
     }
 
+    /// The server a client connects to: the url's own host, or the one `?host=` names, on the url's port. A
+    /// list of hosts leaves the url's own host, and the pool refuses it in `check_one_host`.
     pub(crate) fn server(&self) -> Server {
-        match self.query.get(Key::Host) {
-            Some(path) => Server::Socket(PathBuf::from(path)),
-            None => Server::Tcp {
-                host: self.authority.host.clone(),
-                port: self.authority.port.unwrap_or(DEFAULT_PORT),
+        let port = self.authority.port.unwrap_or(DEFAULT_PORT);
+        match self.query.get(Key::Host).map(HostParameter::from) {
+            Some(HostParameter::Socket(path)) => Server::Socket(PathBuf::from(path)),
+            Some(HostParameter::Tcp(host)) => Server::Tcp {
+                host: host.to_owned(),
+                port,
             },
+            Some(HostParameter::List) | None => Server::Tcp {
+                host: self.authority.host.clone(),
+                port,
+            },
+        }
+    }
+
+    /// The host and port a CA is pinned against: the server's, or the url's own host for a socket directory.
+    pub(crate) fn pin_target(&self) -> (String, u16) {
+        let port = self
+            .authority
+            .port
+            .filter(|port| *port != 0)
+            .unwrap_or(DEFAULT_PORT);
+        match self.server() {
+            Server::Tcp { host, .. } => (host, port),
+            Server::Socket(_) => (self.authority.host.clone(), port),
+        }
+    }
+
+    /// Refuses a `?host=` list, since the pool connects to a single server.
+    pub(crate) fn check_one_host(&self) -> Result<(), Error> {
+        match self.query.get(Key::Host).map(HostParameter::from) {
+            Some(HostParameter::List) => Err(Error::Invalid {
+                setting: format!("{} ?{}", self.setting, Key::Host),
+                expected: Expected::OneHost,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// How libpq reads `?host=`: a list of hosts, a socket directory, or one TCP host.
+enum HostParameter<'a> {
+    Socket(&'a str),
+    Tcp(&'a str),
+    List,
+}
+
+impl<'a> From<&'a str> for HostParameter<'a> {
+    fn from(value: &'a str) -> Self {
+        if value.contains(',') {
+            Self::List
+        } else if value.starts_with('/') {
+            Self::Socket(value)
+        } else {
+            Self::Tcp(value)
         }
     }
 }

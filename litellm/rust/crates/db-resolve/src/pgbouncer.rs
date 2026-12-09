@@ -14,7 +14,7 @@ use litellm_secret_value::SecretValue;
 use crate::{
     DatabaseUrl, PgBouncerRefusal, render,
     source::{Authority, ChannelBinding, DEFAULT_PORT, Key},
-    tls::{CaFile, Settled},
+    tls::{CaFile, Server, Settled},
 };
 
 const LISTEN_ADDR: &str = "127.0.0.1";
@@ -146,12 +146,16 @@ impl Plan {
             "" => None,
             options => Some(connect_query(options)?),
         };
-        let port = authority
-            .port
-            .filter(|port| *port != 0)
-            .unwrap_or(DEFAULT_PORT);
+        let (host, port) = match url.server() {
+            Server::Tcp { host, port } => (host, port),
+            Server::Socket(directory) => (
+                directory.to_string_lossy().into_owned(),
+                authority.port.unwrap_or(DEFAULT_PORT),
+            ),
+        };
+        let port = Some(port).filter(|port| *port != 0).unwrap_or(DEFAULT_PORT);
         let upstream = [
-            format!("host={}", single_quoted(&authority.host)),
+            format!("host={}", single_quoted(&host)),
             format!("port={port}"),
             format!("dbname={}", single_quoted(dbname)),
             format!("user={}", single_quoted(&authority.username)),
@@ -446,9 +450,13 @@ mod tests {
         "postgresql://u@[0:0:0:0:0:0:0:1]/x",
         "host='::1' port=5432 dbname='x' user='u'"
     )]
-    #[case::a_socket_host_is_not_read(
+    #[case::a_socket_directory_is_the_host(
         "postgresql://u@db/x?host=/run/pg",
-        "host='db' port=5432 dbname='x' user='u'"
+        "host='/run/pg' port=5432 dbname='x' user='u'"
+    )]
+    #[case::a_tcp_host_parameter_on_the_urls_port(
+        "postgresql://u@db.invalid:5433/x?host=localhost",
+        "host='localhost' port=5433 dbname='x' user='u'"
     )]
     #[case::decoded_names(
         "postgresql://o%27neil@db/my%20db",
