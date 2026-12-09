@@ -309,7 +309,9 @@ nothing here imports outside it:
   `db.system.name` spellings `redis` / `postgresql`). Set
   `LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE` or `callback_settings.otel.excluded_services_scope`
   to one of `tenant` (the default), `operator`, or `all` (both). The YAML settings
-  override their environment equivalents. Unknown names are logged and ignored;
+  override their environment equivalents. With scope `operator` or `all`, a YAML
+  `excluded_services: null` or `excluded_services: []` clears the global list;
+  omit the YAML list to inherit the environment list. Unknown names are logged and ignored;
   invalid scopes are logged and use `tenant`. Team and key callback values are
   validated when saved, and invalid values are rejected. A tenant span is withheld when its `db.system.name` /
   `db.system` attribute is in the set, so request root, auth, guardrail and

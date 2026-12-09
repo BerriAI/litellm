@@ -1079,23 +1079,24 @@ def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
     return frozenset() if scope == "operator" else services
 
 
-def _exclusion_policy(
-    config: OpenTelemetryV2Config, *, clear_null_list: bool = False
-) -> tuple[frozenset[str], ExcludedServicesScope]:
+def _exclusion_policy(config: OpenTelemetryV2Config) -> tuple[frozenset[str], ExcludedServicesScope]:
     settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
+    scope: Final = (
+        parse_excluded_services_scope(settings["excluded_services_scope"])
+        if "excluded_services_scope" in settings
+        else config.excluded_services_scope
+    )
     configured_services: Final = settings.get("excluded_services")
     return (
         excluded_db_systems_from(configured_services)
-        if configured_services is not None or (clear_null_list and "excluded_services" in settings)
+        if configured_services is not None or (scope != "tenant" and "excluded_services" in settings)
         else config.excluded_services,
-        parse_excluded_services_scope(settings["excluded_services_scope"])
-        if "excluded_services_scope" in settings
-        else config.excluded_services_scope,
+        scope,
     )
 
 
 def _config_with_exclusion_policy(config: OpenTelemetryV2Config) -> OpenTelemetryV2Config:
-    services, scope = _exclusion_policy(config, clear_null_list=True)
+    services, scope = _exclusion_policy(config)
     if (services, scope) == (config.excluded_services, config.excluded_services_scope):
         return config
     return config.model_copy(update={"excluded_services": services, "excluded_services_scope": scope})

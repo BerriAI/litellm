@@ -3702,7 +3702,9 @@ def test_datastore_policy_filters_vendor_and_generic_specs_built_together(
         ("yaml", None, ("redis", "postgres"), ("postgres",)),
         ("yaml", "operator", ("postgres",), ("redis", "postgres")),
         ("yaml", "all", ("postgres",), ("postgres",)),
-        pytest.param("yaml-null", "all", ("redis", "postgres"), ("redis",), id="operator-clears-null"),
+        pytest.param("yaml-null", None, ("redis", "postgres"), ("redis",), id="legacy-tenant-null"),
+        pytest.param("yaml-null", "all", ("redis", "postgres"), ("redis", "postgres"), id="all-clears-null"),
+        pytest.param("yaml-null", "operator", ("redis", "postgres"), ("redis", "postgres"), id="operator-clears-null"),
         pytest.param("yaml-empty", "all", ("redis", "postgres"), ("redis", "postgres"), id="empty-list-clears"),
         pytest.param("yaml-nonstring-key", "all", ("postgres",), ("postgres",), id="ignore-nonstring-key"),
         pytest.param("yaml-env-scope", None, ("postgres",), ("postgres",), id="null-scope-inherits-env"),
@@ -3770,7 +3772,9 @@ def test_shared_exclusion_scope_routes_the_same_list(
         assert tuple(spans for headers, spans in received.items() if headers != "x-probe=tenant") == (
             (*operator_spans, "request"),
         )
-        expected_tenant: Final = ("redis", "postgres") if source == "yaml-null" and vendor == "otel" else tenant_spans
+        expected_tenant: Final = (
+            ("redis", "postgres") if source == "yaml-null" and scope is None and vendor == "otel" else tenant_spans
+        )
         assert received["x-probe=tenant"] == (*expected_tenant, "request")
     finally:
         reset_request_destinations(token)
