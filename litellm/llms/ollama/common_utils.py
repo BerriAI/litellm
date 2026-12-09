@@ -248,32 +248,30 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
         return frozenset(field for field, value in row.items() if value is not None)
 
-    def _registration_for_this_provider(
-        self, key: str, rows: Mapping[str, Mapping[str, object]]
-    ) -> Mapping[str, object] | None:
-        from litellm.utils import unmapped_registration
-
-        row: Final = unmapped_registration(key, rows)
-        if row is None or row.get("litellm_provider") not in (None, self.custom_llm_provider):
+    def _own_registrations(
+        self, rows: tuple[tuple[str, Mapping[str, object] | None], ...]
+    ) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        unmapped: Final = tuple((key, row) for key, row in rows if row is not None)
+        if len(unmapped) != len(rows):
             return None
-        return row
+        own: Final = tuple(
+            (key, row) for key, row in unmapped if row.get("litellm_provider") in (None, self.custom_llm_provider)
+        )
+        return own if own or not unmapped else None
 
     def _registrations_to_complete(self, model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
-        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows, unmapped_registration
 
         live: Final = live_model_cost_rows()
         registered: Final = catalog_with_runtime_registrations()
         registered_names: Final = (name for name in OllamaModelInfo._potential_model_names(model) if name in registered)
         keys: Final = tuple(dict.fromkeys((*OllamaModelInfo._cost_map_keys(model), *registered_names)))
-        registrations: Final = tuple(
-            (key, registration)
-            for key in keys
-            if (registration := self._registration_for_this_provider(key, live if key in live else registered))
-            is not None
+        registrations: Final = self._own_registrations(
+            tuple((key, unmapped_registration(key, live if key in live else registered)) for key in keys)
         )
-        if len(registrations) != len(keys):
+        if registrations is None:
             return None
-        if registrations and not any(key in registered for key in keys):
+        if registrations and not any(key in registered for key, _ in registrations):
             return None
         if registrations and _SERVER_REPORTED_FIELDS <= OllamaModelInfo._set_fields(registrations[0][1]):
             return None
@@ -366,16 +364,17 @@ class OllamaModelInfo(BaseLLMModelInfo):
         }
 
     def server_fields_to_discover(self, model: str) -> frozenset[str]:
-        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows, unmapped_registration
 
         keys: Final = self._cost_map_keys(model)
         rows: Final = live_model_cost_rows()
-        if any(self._registration_for_this_provider(key, rows) is None for key in keys):
+        if self._own_registrations(tuple((key, unmapped_registration(key, rows)) for key in keys)) is None:
             return frozenset()
         registered: Final = catalog_with_runtime_registrations()
-        registrations: Final = (self._registration_for_this_provider(key, registered) for key in keys)
-        registration: Final = next((row for row in registrations if row is not None), None)
-        return _SERVER_REPORTED_FIELDS - (frozenset() if registration is None else self._set_fields(registration))
+        registrations: Final = self._own_registrations(
+            tuple((key, unmapped_registration(key, registered)) for key in keys if key in registered)
+        )
+        return _SERVER_REPORTED_FIELDS - (self._set_fields(registrations[0][1]) if registrations else frozenset())
 
     async def aget_server_model_info(
         self,

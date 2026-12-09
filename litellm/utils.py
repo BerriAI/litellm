@@ -4951,10 +4951,15 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
+def _is_unregistered_row(row: Mapping[str, object]) -> bool:
+    return isinstance(row, dict) and not isinstance(row, AliasedCostEntry)
+
+
 def unmapped_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
-    if GetModelCostMap.loaded_model_cost_map_key(key) is not None:
+    row: Final = rows.get(key)
+    if row is None or _is_unregistered_row(row) or GetModelCostMap.loaded_model_cost_map_key(key) is not None:
         return None
-    return rows.get(key)
+    return row
 
 
 def live_model_cost_rows() -> Mapping[str, Mapping[str, object]]:

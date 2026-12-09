@@ -1612,6 +1612,26 @@ def test_a_price_registered_for_ollama_applies_to_ollama_calls_only(
 
 
 @pytest.mark.respx(assert_all_called=False)
+def test_prices_registered_for_both_ollama_routes_keep_the_window_and_tool_support_on_each_route(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama/both-routes-probe", "ollama")
+    _register_prices("ollama_chat/both-routes-probe", "ollama_chat")
+
+    described: Final = tuple(
+        (info["max_input_tokens"], info["supports_function_calling"], info["input_cost_per_token"])
+        for info in map(
+            lambda model: litellm.get_model_info(model, api_base=_CALL_API_BASE),
+            ("ollama/both-routes-probe", "ollama_chat/both-routes-probe"),
+        )
+    )
+
+    assert described == ((40960, True, 1e-7), (40960, True, 1e-7))
+
+
+@pytest.mark.respx(assert_all_called=False)
 def test_max_tokens_of_a_price_registered_model_is_the_window_the_server_reports(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
@@ -1710,6 +1730,8 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
         {"max_tokens": 1000, "max_input_tokens": 1000, "max_output_tokens": 500, "supports_function_calling": False},
     )
     _register_prices("ollama_chat/partly-registered-probe", "ollama_chat", {"max_input_tokens": 1000})
+    _register_prices("ollama/both-routes-router-probe", "ollama")
+    _register_prices("ollama_chat/both-routes-router-probe", "ollama_chat")
     declared_sibling: Final = {
         "model_name": "declared-sibling",
         "litellm_params": {"model": "ollama/sibling-probe", "api_base": _CALL_API_BASE},
@@ -1721,6 +1743,8 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
             _ollama_deployment("ollama_chat/partly-registered-probe"),
             declared_sibling,
             _ollama_deployment("ollama/sibling-probe"),
+            _ollama_deployment("ollama/both-routes-router-probe"),
+            _ollama_deployment("ollama_chat/both-routes-router-probe"),
         ]
     )
 
@@ -1733,6 +1757,8 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
             "ollama_chat/partly-registered-probe",
             "declared-sibling",
             "ollama/sibling-probe",
+            "ollama/both-routes-router-probe",
+            "ollama_chat/both-routes-router-probe",
         )
         if (info := router.get_model_group_info(name)) is not None
     }
@@ -1741,6 +1767,8 @@ async def test_a_model_info_refresh_keeps_the_limits_and_tool_support_set_throug
         "ollama_chat/partly-registered-probe": (1000, 40960, True),
         "declared-sibling": (200, 40960, True),
         "ollama/sibling-probe": (40960, 40960, True),
+        "ollama/both-routes-router-probe": (40960, 40960, True),
+        "ollama_chat/both-routes-router-probe": (40960, 40960, True),
     }
     assert b'{"name":"fully-registered-probe"}' not in [request.content for request, _ in show.calls]
 
