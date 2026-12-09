@@ -16859,6 +16859,8 @@
         "supports_native_structured_output": true,
         "supports_parallel_tool_use_config": true,
         "prompt_cache_min_tokens": 1024,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4-5.md",
         "token_count_model": {
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -17031,6 +17033,8 @@
         "supports_native_structured_output": true,
         "supports_parallel_tool_use_config": true,
         "prompt_cache_min_tokens": 1024,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4-5.md",
         "token_count_model": {
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -56763,6 +56767,8 @@
         "supports_native_structured_output": true,
         "supports_parallel_tool_use_config": true,
         "prompt_cache_min_tokens": 1024,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4-5.md",
         "token_count_model": {
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
