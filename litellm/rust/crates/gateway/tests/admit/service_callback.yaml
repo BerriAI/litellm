@@ -1,5 +1,5 @@
-# The Rust gateway records `prometheus_system`'s Redis and Postgres families, and leaves a config
-# that names any service callback to Python until it records every family Python emits on a call.
+# The Rust gateway records every `prometheus_system` family Python records on a `/v1/messages`
+# call, so a config that names it alone is served in Rust.
 config:
   model_list:
     - model_name: claude
@@ -15,6 +15,4 @@ requests:
   - name: prometheus system
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: settings
-    over: litellm_settings.service_callback
+    expect: rust

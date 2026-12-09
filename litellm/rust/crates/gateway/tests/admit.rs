@@ -326,6 +326,8 @@ impl Sent {
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
 #[case::service_callback("service_callback")]
+#[case::service_callback_string("service_callback_string")]
+#[case::service_callback_beside_another("service_callback_beside_another")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
 #[case::response_cache_redis("response_cache_redis")]
 #[case::response_cache_redis_unread("response_cache_redis_unread")]

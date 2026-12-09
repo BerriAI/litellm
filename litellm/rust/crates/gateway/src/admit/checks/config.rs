@@ -5,7 +5,7 @@
 use axum::http::request::Parts;
 use litellm_config::{
     CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
-    PriorityReservationSettings, RouterSettings, Unread,
+    PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -20,6 +20,7 @@ use crate::{
         registration::{self, HostFact},
         s3_log,
     },
+    services,
     stored::holds,
 };
 
@@ -521,7 +522,6 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             num_retries,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
-            service_callback,
         ],
         on: [modify_params, enable_anthropic_prompt_caching],
         by: [
@@ -530,6 +530,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            service_callback => |callbacks: &Option<Value>| {
+                callbacks.is_some() && !services::is_prometheus_system_alone(callbacks.as_ref())
             }
         ]
     )
