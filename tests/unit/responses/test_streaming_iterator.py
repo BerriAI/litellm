@@ -1667,7 +1667,9 @@ class _SuccessRecordingLogger(CustomLogger):
         super().__init__()
         self.success_logged = False
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.success_logged = True
 
 
