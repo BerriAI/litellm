@@ -1,5 +1,6 @@
 {
   "conversationChat": {
+    "backToDashboard": "Back to dashboard",
     "messages": "Conversation messages",
     "emptyThread": "Send a message to start the conversation.",
     "you": "You",

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
@@ -44,6 +45,9 @@ _SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatConversation" (
 _DELETE_OWNERS: Final = (
     'DELETE FROM "LiteLLM_ChatConversation" WHERE owner = ANY($1::text[]) OR CASE '
     """WHEN owner LIKE '["key",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) """
+    """WHEN owner LIKE '["user",%' THEN owner::jsonb->>1 = ANY($3::text[]) AND NOT EXISTS (
+        SELECT 1 FROM "LiteLLM_UserTable" u WHERE u.user_id = owner::jsonb->>1
+        AND u.chat_owner_id::text = owner::jsonb->>2) """
     "ELSE FALSE END"
 )
 
@@ -75,6 +79,25 @@ def _message(row: Mapping[str, object]) -> Message:
 class PrismaChatStore(_Store):
     def __init__(self, prisma_client: PrismaClient) -> None:
         self._client = prisma_client
+
+    async def user_owner(self, user_id: str) -> str | None:
+        db: Final = self._client.writer_db
+        async with db_span("chat_user_identity", "LiteLLM_UserTable"):
+            users: Final = await db.query_raw(
+                'SELECT chat_owner_id::text FROM "LiteLLM_UserTable" WHERE user_id = $1', user_id
+            )
+            if not users:
+                return None
+            if isinstance(identity := users[0]["chat_owner_id"], str):
+                return json.dumps(("user", user_id, identity))
+            initialized: Final = await db.query_raw(
+                'UPDATE "LiteLLM_UserTable" SET chat_owner_id = COALESCE(chat_owner_id, gen_random_uuid()) '
+                "WHERE user_id = $1 RETURNING chat_owner_id::text",
+                user_id,
+            )
+            if initialized and isinstance(new_identity := initialized[0]["chat_owner_id"], str):
+                return json.dumps(("user", user_id, new_identity))
+        return None
 
     async def delete_for_principals(self, *, user_ids: Sequence[str] = (), key_hashes: Sequence[str] = ()) -> None:
         if user_ids or key_hashes:

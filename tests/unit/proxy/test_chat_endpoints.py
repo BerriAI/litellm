@@ -12,19 +12,26 @@ import litellm
 from litellm.chat import Chat
 from litellm.chat.stores import InMemoryChatStore
 from litellm.proxy import chat_endpoints, proxy_server
-from litellm.proxy._types import UI_TEAM_ID, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_UserTable, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 
 
-def test_chat_owner_fingerprints_opaque_credentials() -> None:
+class GatewayTestStore(InMemoryChatStore):
+    async def user_owner(self, user_id: str) -> str:
+        return f"user:{user_id}"
+
+
+@pytest.mark.asyncio
+async def test_chat_owner_fingerprints_opaque_credentials() -> None:
     credential = "opaque custom auth credential"
     auth = UserAPIKeyAuth(api_key=credential, user_id="member", team_id="sales")
 
-    assert json.loads(chat_endpoints._principal(auth)) == [
+    assert json.loads(await chat_endpoints._principal(auth)) == [
         "key",
         hashlib.sha256(credential.encode()).hexdigest(),
         "member",
         "sales",
+        None,
     ]
 
 
@@ -58,7 +65,7 @@ def test_mapped_jwt_cannot_read_conversations_of_another_subject_or_issuer(monke
 def test_team_key_cannot_read_dashboard_or_other_team_conversations(monkeypatch) -> None:
     auth = UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard")
     monkeypatch.setattr(proxy_server, "prisma_client", object())
-    store = InMemoryChatStore()
+    store = GatewayTestStore()
     monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
     monkeypatch.setattr(chat_endpoints.AgentRequestHandler, "is_agent_allowed", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -77,11 +84,13 @@ def test_team_key_cannot_read_dashboard_or_other_team_conversations(monkeypatch)
         assert client.get(f"/conversations/{team.json()['id']}").status_code == 404
 
 
-@pytest.mark.parametrize("allow_a2a", [False, True])
-def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access(monkeypatch, allow_a2a) -> None:
+@pytest.mark.parametrize("policy", ["key-denies", "proxy-denies", "admin-only", "allowed"])
+def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access(monkeypatch, policy) -> None:
     auth = UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard")
     monkeypatch.setattr(proxy_server, "prisma_client", object())
-    store = InMemoryChatStore()
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(chat_endpoints, "get_user_object", AsyncMock(return_value=LiteLLM_UserTable(user_id="member")))
+    store = GatewayTestStore()
     monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
     monkeypatch.setattr(chat_endpoints.AgentRequestHandler, "is_agent_allowed", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -103,9 +112,15 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
     with TestClient(app) as client:
         prefix = chat_endpoints.CHAT_PREFIX
         chat_id = client.post(f"{prefix}/conversations", json={"a2a_agent_id": "renewal"}).json()["id"]
-        auth.allowed_routes = (
-            [f"{prefix}/vercel-ai/chat", "/a2a/renewal/message/stream"] if allow_a2a else [f"{prefix}/vercel-ai/chat"]
-        )
+        auth.allowed_routes = [f"{prefix}/vercel-ai/chat"]
+        if policy != "key-denies":
+            auth.allowed_routes.append("/a2a/renewal/message/stream")
+        if policy == "proxy-denies":
+            monkeypatch.setattr(proxy_server, "general_settings", {"allowed_routes": [f"{prefix}/vercel-ai/chat"]})
+        elif policy == "admin-only":
+            monkeypatch.setattr(
+                proxy_server, "general_settings", {"admin_only_routes": ["/a2a/renewal/message/stream"]}
+            )
         response = client.post(
             f"{prefix}/vercel-ai/chat",
             json={
@@ -114,7 +129,7 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
             },
         )
 
-    if allow_a2a:
+    if policy == "allowed":
         assert response.status_code == 200, response.text
         invoke.assert_awaited_once()
     else:
@@ -159,7 +174,7 @@ def test_gateway_dispatch_uses_the_admitted_model_and_billing_identity(monkeypat
     origin = UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard")
     billed = origin.model_copy(update={"team_id": "sales", "team_rpm_limit": 17})
     billed.bind_dashboard_session(origin, model="admitted")
-    store = InMemoryChatStore()
+    store = GatewayTestStore()
     saved = asyncio.run(Chat(store=store, default_model="saved").create_conversation(owner="user:member"))
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
@@ -210,9 +225,8 @@ def test_custom_auth_model_allowlist_applies_before_chat_dispatch(monkeypatch) -
     auth = UserAPIKeyAuth(api_key="custom principal", models=["allowed"])
     auth.authenticated_by_custom_auth = True
     store = InMemoryChatStore()
-    saved = asyncio.run(
-        Chat(store=store, default_model="allowed").create_conversation(owner=chat_endpoints._principal(auth))
-    )
+    owner = asyncio.run(chat_endpoints._principal(auth))
+    saved = asyncio.run(Chat(store=store, default_model="allowed").create_conversation(owner=owner))
     router = litellm.Router(
         model_list=[{"model_name": name, "litellm_params": {"model": "openai/gpt-4o"}} for name in ("allowed", "other")]
     )

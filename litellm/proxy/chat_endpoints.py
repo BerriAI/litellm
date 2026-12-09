@@ -11,13 +11,17 @@ from pydantic import TypeAdapter
 from litellm.chat import A2AChat, Chat
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
 from litellm.chat.tools import ChatCompletionToolParam
-from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
 from litellm.proxy.agent_endpoints.auth.managed_authorization import prepare_agent_invocation
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
-from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_checks import (
+    _is_api_route_allowed,  # pyright: ignore[reportPrivateUsage]  # Same role admission as native A2A requests.
+    can_key_call_resolved_model,
+    get_user_object,
+)
+from litellm.proxy.auth.auth_utils import get_request_route, require_proxy_allowed_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
@@ -30,7 +34,7 @@ _Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]  # pyri
 _OBJECT: Final = TypeAdapter(dict[str, object])
 
 
-def _principal(auth: _Auth) -> str:
+async def _principal(auth: _Auth) -> str:
     origin: Final = auth.dashboard_session_origin or auth
     claims: Final = _OBJECT.validate_python(origin.jwt_claims) if origin.jwt_claims is not None else None
     if origin.via_virtual_key and claims is not None:
@@ -40,11 +44,19 @@ def _principal(auth: _Auth) -> str:
             raise HTTPException(401, "Mapped JWT chat requires an issuer and subject")
         if not origin.api_key:
             raise HTTPException(401, "Authentication required")
-        return json.dumps(("key", hash_token(origin.api_key), origin.user_id, origin.team_id, issuer, subject))
+        return json.dumps(
+            ("key", hash_token(origin.api_key), origin.user_id, origin.team_id, issuer, subject, origin.key_id)
+        )
     if origin.user_id and origin.team_id == UI_TEAM_ID and auth.impersonated_by is None:
-        return f"user:{origin.user_id}"
+        from litellm.proxy.proxy_server import prisma_client
+
+        if prisma_client is None:
+            raise HTTPException(503, "Chat requires a Gateway database")
+        owner: Final = await PrismaChatStore(prisma_client).user_owner(origin.user_id)
+        if owner is not None:
+            return owner
     if auth.api_key:
-        return json.dumps(("key", hash_token(auth.api_key), auth.user_id, auth.team_id))
+        return json.dumps(("key", hash_token(auth.api_key), auth.user_id, auth.team_id, auth.key_id))
     raise HTTPException(401, "Authentication required")
 
 
@@ -92,12 +104,45 @@ async def _events(response: object) -> AsyncGenerator[Mapping[str, object], None
             await iterator.aclose()
 
 
+async def _authorize_a2a_turn(route: str, request: Request, auth: UserAPIKeyAuth) -> None:
+    from litellm.proxy import proxy_server as proxy
+
+    require_proxy_allowed_route(route)
+    user: Final = (
+        LiteLLM_UserTable(user_id=auth.user_id or "", user_role=LitellmUserRoles.PROXY_ADMIN)
+        if auth.user_role == LitellmUserRoles.PROXY_ADMIN
+        else await get_user_object(
+            user_id=auth.user_id,
+            prisma_client=proxy.prisma_client,
+            user_api_key_cache=proxy.user_api_key_cache,
+            user_id_upsert=False,
+        )
+    )
+    _is_api_route_allowed(route, request, {}, auth, user)
+
+
+async def _authorize_a2a(
+    agent_id: str, request: Request, auth: UserAPIKeyAuth, store: AgentIdentityStore, is_turn: bool
+) -> None:
+    route: Final = f"/a2a/{agent_id}/message/stream"
+    RouteChecks.should_call_route(route, auth, request)
+    if is_turn:
+        await _authorize_a2a_turn(route, request, auth)
+    if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
+        raise HTTPException(403, "A2A agent unavailable")
+    if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
+        raise HTTPException(403, "A2A agent unavailable")
+    if is_turn:
+        await prepare_agent_invocation(auth, agent_id, store)
+
+
 def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
     from litellm.proxy import proxy_server as proxy
 
     if proxy.prisma_client is None:
         raise HTTPException(503, "Chat requires a Gateway database")
     store: Final = PrismaChatStore(proxy.prisma_client)
+    agent_store: Final = AgentIdentityStore.from_client(proxy.prisma_client)
     is_turn: Final = get_request_route(request) == f"{CHAT_PREFIX}/vercel-ai/chat"
 
     def admitted_model(model: str) -> str:
@@ -119,13 +164,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             await can_key_call_resolved_model(selected, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
 
     async def authorize_a2a(agent_id: str) -> None:
-        RouteChecks.should_call_route(f"/a2a/{agent_id}/message/stream", auth, request)
-        if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
-            raise HTTPException(403, "A2A agent unavailable")
-        if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
-            raise HTTPException(403, "A2A agent unavailable")
-        if is_turn:
-            await prepare_agent_invocation(auth, agent_id, AgentIdentityStore.from_client(proxy.prisma_client))
+        await _authorize_a2a(agent_id, request, auth, agent_store, is_turn)
 
     async def complete(
         conversation_id: str,

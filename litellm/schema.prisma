@@ -507,6 +507,7 @@ model LiteLLM_UserTable {
     budget_limits Json?
     verified_subjects LiteLLM_VerifiedSubject[]
 		user_id    String @id
+    chat_owner_id String? @default(dbgenerated("gen_random_uuid()")) @client.Uuid @ignore
     user_alias String? 
     team_id    String?
     sso_user_id String? @unique

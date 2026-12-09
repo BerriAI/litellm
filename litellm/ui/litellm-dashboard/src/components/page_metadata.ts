@@ -10,7 +10,6 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   home: "shell.pageDescriptions.home",
   "api-keys": "shell.pageDescriptions.apiKeys",
   "llm-playground": "shell.pageDescriptions.llmPlayground",
-  conversations: "conversationChat.chooseBackend",
   models: "shell.pageDescriptions.models",
   agents: "shell.pageDescriptions.agents",
   agentic: "shell.pageDescriptions.agentic",

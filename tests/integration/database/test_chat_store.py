@@ -49,9 +49,42 @@ class TestPrismaChatStore(ChatStoreConformance):
         assert read_rows(query, (chat.id,)) == []
 
     @pytest_asyncio.fixture(loop_scope="function")
-    async def store(self) -> AsyncIterator[PrismaChatStore]:
+    async def client(self) -> AsyncIterator[PrismaClient]:
         client: Final = PrismaClient(os.environ["DATABASE_URL"], proxy_logging_obj)
         await client.connect()
+        try:
+            yield client
+        finally:
+            await client.disconnect()
+
+    async def test_recreated_user_cannot_read_transcripts_left_by_failed_cleanup(self, client: PrismaClient) -> None:
+        user_id: Final = uuid4().hex
+        insert: Final = 'INSERT INTO "LiteLLM_UserTable" (user_id, updated_at) VALUES ($1, CURRENT_TIMESTAMP)'
+        delete: Final = 'DELETE FROM "LiteLLM_UserTable" WHERE user_id = $1'
+        db: Final = client.writer_db
+        store: Final = PrismaChatStore(client)
+        await db.execute_raw(insert, user_id)
+        try:
+            old_owner: Final = await store.user_owner(user_id)
+            assert old_owner is not None
+            old_chat: Final = await store.create_chat(old_owner, ChatDraft(default_model="model"))
+            await db.execute_raw(delete, user_id)
+            await db.execute_raw(insert, user_id)
+            new_owner: Final = await store.user_owner(user_id)
+            assert new_owner is not None and new_owner != old_owner
+            assert await store.load(old_owner, old_chat.id) is not None
+            assert await store.load(new_owner, old_chat.id) is None
+            assert (await store.list_chats(new_owner)).items == ()
+            new_chat: Final = await store.create_chat(new_owner, ChatDraft(default_model="model"))
+            await store.delete_for_principals(user_ids=(user_id,))
+            assert await store.load(old_owner, old_chat.id) is None
+            assert await store.load(new_owner, new_chat.id) is not None
+        finally:
+            await db.execute_raw(delete, user_id)
+            await store.delete_for_principals(user_ids=(user_id,))
+
+    @pytest_asyncio.fixture(loop_scope="function")
+    async def store(self, client: PrismaClient) -> AsyncIterator[PrismaChatStore]:
         owner_prefix: Final = uuid4().hex
 
         class IsolatedStore(PrismaChatStore):
@@ -72,4 +105,3 @@ class TestPrismaChatStore(ChatStoreConformance):
                 owner_prefix + "owner",
                 owner_prefix + "other",
             )
-            await client.disconnect()

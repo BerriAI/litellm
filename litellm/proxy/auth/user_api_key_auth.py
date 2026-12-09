@@ -183,6 +183,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_raw_json_body,
     read_request_body,
     read_request_path_params,
+    resolve_inference_model,
     resolve_realtime_route_model,
     rewrite_request_model,
     safe_get_request_headers,
@@ -363,6 +364,7 @@ def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm
     return routes_to_litellm(model, llm_router, team_id)
 
 
+_PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
 _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
@@ -399,7 +401,11 @@ async def budget_served_model(
     with through the caller's team, key, global and router aliases. Everywhere else it stays the requested model:
     requests built inside the proxy, a path or query `model`, a configured `completion_model` or CLI `--model`,
     and requests whose body auth has not yet passed through the router aliases."""
-    if request is None or llm_router is None or not isinstance(model, str):
+    if request is None or llm_router is None:
+        return model
+    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        return await _persistent_chat_budget_model(request_data, llm_router, valid_token)
+    if not isinstance(model, str):
         return model
     if get_request_route_template(request) not in _SERVED_MODEL_BUDGET_WAIVER_ROUTES:
         return model
@@ -420,6 +426,27 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+async def _persistent_chat_budget_model(
+    request_data: Mapping[str, object], llm_router: litellm.Router, valid_token: UserAPIKeyAuth
+) -> str | None:
+    from litellm.proxy import proxy_server as proxy
+
+    cli_model: Final[object] = proxy.user_model  # pyright: ignore[reportUnknownMemberType]  # legacy CLI global
+    body_model: Final = request_data.get("model")
+    if not isinstance(body_model, str):
+        return None
+    selected: Final = resolve_inference_model(
+        body_model, proxy.general_settings_view(), cli_model if isinstance(cli_model, str) else None
+    )
+    if not isinstance(selected, str):
+        return None
+    settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
+    )
+    alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+    return request_served_model(selected, valid_token, alias, llm_router)
 
 
 async def _resolve_router_settings_model_group_alias(
@@ -1932,7 +1959,6 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
     set_request_parent_otel_span(parent_otel_span)
 
 
-_PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
 _CHAT_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 
 
