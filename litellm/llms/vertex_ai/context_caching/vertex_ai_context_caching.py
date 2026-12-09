@@ -837,11 +837,9 @@ class ContextCachingEndpoints(VertexBase):
         except _CachedContentsNotServedError:
             verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
             return messages, optional_params, None
-        if (
-            not google_cache_name
-            and downloads_web_media_gemini_fetches
-            and self._known_caches.falls_back(scope, fallback_key)
-        ):
+        if google_cache_name:
+            self._known_caches.forget_fallback(scope, fallback_key)
+        elif downloads_web_media_gemini_fetches and self._known_caches.falls_back(scope, fallback_key):
             return without_web_media_downloads()
         try:
             inlined_turns: Final = (
@@ -1030,6 +1028,7 @@ class ContextCachingEndpoints(VertexBase):
             )
 
             if google_cache_name:
+                self._known_caches.forget_fallback(scope, fallback_key)
                 return google_cache_name
             if downloads_web_media_gemini_fetches and self._known_caches.falls_back(scope, fallback_key):
                 raise _CacheCannotDownloadWebMediaError("An earlier request could not download this web media.")

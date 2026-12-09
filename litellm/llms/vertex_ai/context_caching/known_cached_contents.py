@@ -119,6 +119,10 @@ class KnownCachedContents:
                 (*kept[-(MAX_KNOWN_CACHED_CONTENTS - 1) :], ((scope, cache_key), (now + seconds, next_lookup)))
             )
 
+    def forget_fallback(self, scope: tuple[str, str], cache_key: str) -> None:
+        with self._lock:
+            self._fallbacks.pop((scope, cache_key), None)
+
     def falls_back(self, scope: tuple[str, str], cache_key: str) -> bool:
         with self._lock:
             return self._fallbacks.get((scope, cache_key), (0.0, 0.0))[0] > self._clock()
