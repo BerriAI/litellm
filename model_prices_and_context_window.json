@@ -134497,5 +134497,82 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "fal_ai/google/nano-banana-3": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"text-to-image; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/google/nano-banana-3/edit": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image editing; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/edit",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/google/nano-banana-3/dense-perception": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image dense perception; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/dense-perception"
+    },
+    "fal_ai/google/nano-banana-3/layer-decomposition": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image layer decomposition; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/layer-decomposition"
+    },
+    "fal_ai/google/nano-banana-3/segment": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image segmentation; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/segment"
+    },
+    "fal_ai/google/nano-banana-3/svg-layering": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image SVG layering; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/svg-layering"
+    },
+    "fal_ai/google/nano-banana-3/upsample": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image upsampling; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/upsample"
+    },
+    "fal_ai/fal-ai/recast-pro": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of video by output resolution; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.24,
+        "output_cost_per_second_1080p": 0.48,
+        "output_cost_per_second_480p": 0.12,
+        "output_cost_per_second_720p": 0.24,
+        "source": "https://fal.ai/models/fal-ai/recast-pro",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
