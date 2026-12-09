@@ -678,7 +678,7 @@ async def _with_turns_before_missed_lookups(
     depth: int = 0,
 ) -> Sequence[Mapping[str, object]]:
     """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path,
-    or from its session when the walk stops at a turn that is not a conversation's first."""
+    or from its session when the walk reaches a turn logged before paths were stored."""
     if not spend_logs:
         return spend_logs
     read_ids: Final = frozenset(path)
@@ -692,7 +692,7 @@ async def _with_turns_before_missed_lookups(
             (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
             depth + 1,
         )
-    if first_turns_path == ():
+    if first_turns_path is not None:
         return spend_logs
     return await _with_session_turns_before(read_spend_logs, spend_logs)
 
