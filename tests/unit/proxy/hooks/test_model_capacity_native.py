@@ -37,6 +37,7 @@ from litellm.integrations.custom_logger_v2.legacy import (
 from litellm.integrations.custom_logger_v2.rust import ABORT_ERRORS
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS
+from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ProxyRateLimitError,
@@ -63,9 +64,11 @@ from litellm.proxy.v2_proxy_fields import (
     PRE_CALL_SOURCES,
 )
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, RateLimitScope, RateLimitStore
+from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, with_token_limit_checks
 from litellm.rust_bridge._rust import rust_log_lines_delivered
 from litellm.rust_bridge.host import redis_events
 from litellm.types.integrations.custom_logger_v2 import Outcome as AttemptOutcome
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import (
     ModelLimitBorrowingConfig,
     ModelResponse,
@@ -1213,6 +1216,116 @@ async def test_an_unverifiable_frame_check_is_a_service_unavailable(monkeypatch:
         )
     assert native[0][1][0] == "ServiceUnavailableError", native[0]
 
+
+@pytest.mark.parametrize(
+    "input_words, history",
+    [(80, ResponsesWsTurnHistory()), (10, ResponsesWsTurnHistory(uncached_tokens=60, tokens_with_cached=600))],
+    ids=["turns-that-pass-the-share-on-their-own", "continued-turns-whose-histories-pass-the-share"],
+)
+async def test_concurrent_socket_turns_hold_their_tokens_on_the_team_share_until_each_turn_settles(
+    monkeypatch: pytest.MonkeyPatch, isolated: Clock, input_words: int, history: ResponsesWsTurnHistory
+):
+    _borrowing(monkeypatch, 0.0)
+    router: Final = _router(("sock", 1000, None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    side: Final = NativeSide(router, isolated)
+    monkeypatch.setattr(litellm, "callbacks", [side.logger])
+    team: Final = _key("team", team_id="team-h", team_metadata={"model_tpm_limit": {"sock": 150}})
+    connection: Final = Request(team, "sock", "conn-h", call_type="aresponses_websocket")
+    turn: Final = MappingProxyType({"input": "word " * input_words, "max_output_tokens": 20})
+    team_share_tokens: Final = RateLimitScope("model_per_team_saturated", "team-h:sock").counter("tokens")
+    logged_usage: Final = (10, 20)
+
+    async def socket() -> tuple[int, object, object, bool]:
+        get_or_create_request_stash().owner_litellm_call_id = connection.call_id
+        admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((side.logger,), team, "sock"), history)
+        assert admit is not None
+        with collect_socket_logging():
+            concurrent: Final = await asyncio.gather(admit(turn), admit(turn), return_exceptions=True)
+            held_while_running: Final = await side.limiter.rate_limits.get(team_share_tokens)
+            admitted: Final = next(outcome for outcome in concurrent if isinstance(outcome, Mapping))
+            await side.ended(
+                {
+                    **_turn_kwargs(connection, Turn("sock", logged_usage), 0),
+                    "litellm_params": {
+                        "metadata": {"model_group": "sock"},
+                        "litellm_metadata": {RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: connection.call_id, **admitted},
+                    },
+                },
+                _response(logged_usage),
+                False,
+            )
+            held_once_logged: Final = await side.limiter.rate_limits.get(team_share_tokens)
+            next_turn: Final = await asyncio.gather(admit(turn), return_exceptions=True)
+        refusals: Final = [type(outcome) for outcome in concurrent].count(ProxyRateLimitError)
+        return refusals, held_while_running, held_once_logged, isinstance(next_turn[0], Mapping)
+
+    refusals, held_while_running, held_once_logged, next_turn_admitted = await asyncio.create_task(
+        socket(), context=contextvars.Context()
+    )
+
+    assert (refusals, held_once_logged, next_turn_admitted) == (1, sum(logged_usage), True)
+    assert isinstance(held_while_running, (int, float)) and sum(logged_usage) < held_while_running <= 150
+
+
+
+@pytest.mark.parametrize(
+    "rate_limit_type, refusals",
+    [("output", 0), ("input", 1), ("total", 1)],
+    ids=["output-limit", "input-limit", "total-limit"],
+)
+async def test_continued_socket_turns_hold_their_history_on_the_team_share_only_when_the_limit_counts_input(
+    monkeypatch: pytest.MonkeyPatch, isolated: Clock, rate_limit_type: str, refusals: int
+):
+    _borrowing(monkeypatch, 0.0)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"token_rate_limit_type": rate_limit_type})
+    router: Final = _router(("sock", 1000, None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    side: Final = NativeSide(router, isolated)
+    monkeypatch.setattr(litellm, "callbacks", [side.logger])
+    team: Final = _key("team", team_id="team-o", team_metadata={"model_tpm_limit": {"sock": 150}})
+    connection: Final = Request(team, "sock", "conn-o", call_type="aresponses_websocket")
+    turn: Final = MappingProxyType({"input": "word " * 10, "max_output_tokens": 20})
+    history: Final = ResponsesWsTurnHistory(uncached_tokens=140, tokens_with_cached=140)
+
+    async def socket() -> list[object]:
+        get_or_create_request_stash().owner_litellm_call_id = connection.call_id
+        admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((side.logger,), team, "sock"), history)
+        assert admit is not None
+        with collect_socket_logging():
+            return await asyncio.gather(admit(turn), admit(turn), return_exceptions=True)
+
+    concurrent: Final = await asyncio.create_task(socket(), context=contextvars.Context())
+
+    assert [type(outcome) for outcome in concurrent].count(ProxyRateLimitError) == refusals
+
+@pytest.mark.parametrize(
+    "warmup, refusals", [({"generate": False}, 0), ({}, 1)], ids=["warmup-turns", "generating-turns"]
+)
+async def test_concurrent_warmup_socket_turns_hold_only_their_input_on_the_team_share(
+    monkeypatch: pytest.MonkeyPatch, isolated: Clock, warmup: dict[str, object], refusals: int
+):
+    _borrowing(monkeypatch, 0.0)
+    router: Final = _router(("sock", 1000, None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    side: Final = NativeSide(router, isolated)
+    monkeypatch.setattr(litellm, "callbacks", [side.logger])
+    team: Final = _key("team", team_id="team-w", team_metadata={"model_tpm_limit": {"sock": 150}})
+    connection: Final = Request(team, "sock", "conn-w", call_type="aresponses_websocket")
+    turn: Final = MappingProxyType({"input": "word " * 50, "max_output_tokens": 50, **warmup})
+
+    async def socket() -> list[object]:
+        get_or_create_request_stash().owner_litellm_call_id = connection.call_id
+        admit: Final = with_token_limit_checks(
+            None, ResponsesWsTokenLimits((side.logger,), team, "sock"), ResponsesWsTurnHistory()
+        )
+        assert admit is not None
+        with collect_socket_logging():
+            return await asyncio.gather(admit(turn), admit(turn), return_exceptions=True)
+
+    concurrent: Final = await asyncio.create_task(socket(), context=contextvars.Context())
+
+    assert [type(outcome) for outcome in concurrent].count(ProxyRateLimitError) == refusals
 
 async def _settled() -> None:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER

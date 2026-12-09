@@ -1637,14 +1637,17 @@ async def test_unlisted_statuses_are_not_retried_in_call(
     monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket, status: int, code: str | None
 ) -> None:
     logger: Final = _logger(monkeypatch, bucket)
-    bucket.reply("/test-bucket/", (status, _coded_body(code)))
+    bucket.reply("/test-bucket/", (status, _coded_body(code)), (200, ""))
 
-    started: Final = time.monotonic()
     await _upload(logger, _payload("req"))
 
-    assert len(bucket.puts()) == 1
-    assert time.monotonic() - started < 0.5
-    assert len(logger.sink.queued_keys()) == 1
+    assert _names(bucket.puts()) == ["req.json"]
+    assert logger.sink.queued_keys() == [_key("req")]
+
+    await logger.flush_queue()
+
+    assert _names(bucket.puts()) == ["req.json", "req.json"]
+    assert logger.sink.queued_keys() == []
 
 
 @pytest.mark.asyncio

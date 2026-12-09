@@ -64,6 +64,7 @@ class RustDatabaseFailure(Exception):
     kind: str
     unavailable: bool
     requeue_safe: bool
+    tls_rejected: bool
 
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
@@ -2693,6 +2694,23 @@ class ModelCapacity:
         facts: Mapping[str, object],
         request: RequestRedis | None = None,
     ) -> Future[dict[str, object]]: ...
+    def reserve_turn(
+        self,
+        connection: ModelCapacityState,
+        key: Mapping[str, object],
+        model: str,
+        turn: str,
+        history_tokens: int,
+        call_type: str | None,
+        facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def refund_turn(
+        self,
+        connection: ModelCapacityState,
+        turn: str,
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
     def charge_turn(
         self,
         connection: ModelCapacityState | None,
@@ -3491,6 +3509,7 @@ class RouterCoreHandle:
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
+        cached_tokens: float = 0.0,
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
     def count_success(

@@ -1,8 +1,11 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use litellm_config::{Config, GeneralSettings};
-use litellm_db::{ClientIdentity, Endpoint, PoolLimits, SslMode};
-use litellm_db_resolve::{Database, Error, Expected, Limits, Overlay, Rule, WRITER_URL, interpret};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db_resolve::{
+    Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
+    interpret,
+};
 use litellm_secret_value::SecretValue;
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
 use rstest::rstest;
@@ -41,8 +44,8 @@ async fn resolve_url(url: &str) -> Database {
     resolve("model_list: []", &[("DATABASE_URL", url)]).await
 }
 
-fn endpoint() -> Endpoint {
-    Endpoint {
+fn endpoint() -> ConnectOptions {
+    ConnectOptions {
         host: "db.internal".to_owned(),
         port: 5432,
         socket: None,
@@ -58,6 +61,7 @@ fn endpoint() -> Endpoint {
         pool: PoolLimits {
             max_connections: 10,
             acquire_timeout_seconds: Some(60.0),
+            connect_timeout_seconds: Some(PRISMA_CONNECT_TIMEOUT_SECONDS),
             idle_timeout_seconds: Some(60.0),
             socket_timeout_seconds: None,
         },
@@ -84,7 +88,7 @@ general_settings:
     assert_eq!(
         database,
         Database {
-            writer: Endpoint {
+            writer: ConnectOptions {
                 port: 6543,
                 password: Some(SecretValue::new("p@ss")),
                 options: vec![
@@ -123,7 +127,7 @@ async fn discrete_variables_assemble_the_writer_and_a_root_cert_alone_verifies()
 
     assert_eq!(
         database.writer,
-        Endpoint {
+        ConnectOptions {
             port: 6543,
             password: Some(SecretValue::new("p@ss/word")),
             ssl_mode: SslMode::VerifyFull,
@@ -153,7 +157,7 @@ async fn what_a_replica_url_pins_wins_over_the_configured_pool() {
     assert_eq!(database.writer.pool.max_connections, 20);
     assert_eq!(
         database.reader,
-        Some(Endpoint {
+        Some(ConnectOptions {
             host: "replica.internal".to_owned(),
             pool: PoolLimits {
                 max_connections: 3,
@@ -162,6 +166,58 @@ async fn what_a_replica_url_pins_wins_over_the_configured_pool() {
             },
             ..endpoint()
         })
+    );
+}
+
+#[rstest]
+#[case::nothing_set_takes_prismas_default(
+    "",
+    "",
+    "",
+    Some(PRISMA_CONNECT_TIMEOUT_SECONDS),
+    Some(PRISMA_CONNECT_TIMEOUT_SECONDS)
+)]
+#[case::the_urls_pin_it("", "?connect_timeout=3", "?connect_timeout=2", Some(3.0), Some(2.0))]
+#[case::the_config_replaces_the_writers_pin_and_only_defaults_the_replica(
+    "database_connect_timeout: 9",
+    "?connect_timeout=3",
+    "?connect_timeout=2",
+    Some(9.0),
+    Some(2.0)
+)]
+#[case::the_config_reaches_a_replica_that_pins_none(
+    "database_connect_timeout: 9",
+    "",
+    "",
+    Some(9.0),
+    Some(9.0)
+)]
+#[case::zero_never_times_out("database_connect_timeout: 0", "", "?connect_timeout=0", None, None)]
+#[tokio::test]
+async fn the_connect_timeout_follows_the_config_then_the_url_then_prisma(
+    #[case] configured: &str,
+    #[case] writer_query: &str,
+    #[case] replica_query: &str,
+    #[case] writer: Option<f64>,
+    #[case] replica: Option<f64>,
+) {
+    let database = resolve(
+        &format!("general_settings:\n  database_url: \"{WRITER}{writer_query}\"\n  {configured}\n"),
+        &[(
+            "DATABASE_URL_READ_REPLICA",
+            &format!("postgresql://app@replica.internal/proxy{replica_query}"),
+        )],
+    )
+    .await;
+
+    assert_eq!(
+        (
+            database.writer.pool.connect_timeout_seconds,
+            database
+                .reader
+                .map(|reader| reader.pool.connect_timeout_seconds)
+        ),
+        (writer, Some(replica))
     );
 }
 
@@ -183,7 +239,7 @@ async fn a_replica_host_takes_the_writer_fields_it_does_not_set() {
     assert_eq!(database.writer, endpoint());
     assert_eq!(
         database.reader,
-        Some(Endpoint {
+        Some(ConnectOptions {
             host: "replica.internal".to_owned(),
             password: Some(SecretValue::new("other")),
             ..endpoint()
@@ -436,6 +492,7 @@ fn budgeted(max_connections: u32) -> Overlay {
         limits: Limits {
             max_connections: Rule::OverUrl(max_connections),
             acquire_timeout: Rule::UnderUrl(Some(10.0)),
+            connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
             idle_timeout: Rule::UnderUrl(None),
             socket_timeout: Rule::UnderUrl(None),
         },
@@ -445,8 +502,8 @@ fn budgeted(max_connections: u32) -> Overlay {
     }
 }
 
-fn budgeted_endpoint() -> Endpoint {
-    Endpoint {
+fn budgeted_endpoint() -> ConnectOptions {
+    ConnectOptions {
         host: "db".to_owned(),
         port: 5432,
         socket: None,
@@ -462,6 +519,7 @@ fn budgeted_endpoint() -> Endpoint {
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(10.0),
+            connect_timeout_seconds: Some(PRISMA_CONNECT_TIMEOUT_SECONDS),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
@@ -471,7 +529,7 @@ fn budgeted_endpoint() -> Endpoint {
 #[rstest]
 #[case::the_hosts_share_replaces_the_urls_limit_and_the_url_keeps_its_timeouts(
     "postgresql://litellm:p%40ss%3Aword@db.internal:6543/proxy?connection_limit=12&pool_timeout=20&max_idle_connection_lifetime=60&socket_timeout=7&application_name=litellm-prisma",
-    Endpoint {
+    ConnectOptions {
         host: "db.internal".to_owned(),
         port: 6543,
         username: "litellm".to_owned(),
@@ -479,6 +537,7 @@ fn budgeted_endpoint() -> Endpoint {
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(20.0),
+            connect_timeout_seconds: Some(PRISMA_CONNECT_TIMEOUT_SECONDS),
             idle_timeout_seconds: Some(60.0),
             socket_timeout_seconds: Some(7.0),
         },
@@ -487,7 +546,7 @@ fn budgeted_endpoint() -> Endpoint {
 )]
 #[case::strict_tls_schema_timeouts_and_pgbouncer(
     "postgresql://svc%40corp@db/proxy?sslmode=require&sslcert=/certs/root.pem&sslaccept=strict&schema=Tenant&options=-c%20statement_timeout%3D30000%20-clock_timeout%3D5000&pgbouncer=true",
-    Endpoint {
+    ConnectOptions {
         username: "svc@corp".to_owned(),
         ssl_mode: SslMode::VerifyFull,
         ssl_root_cert: Some(PathBuf::from("/certs/root.pem")),
@@ -502,24 +561,38 @@ fn budgeted_endpoint() -> Endpoint {
 )]
 #[case::require_without_strict_never_verifies_the_operator_cert(
     "postgresql://u@db/proxy?sslmode=require&sslcert=/certs/root.pem&schema=public",
-    Endpoint { ssl_mode: SslMode::Require, ..budgeted_endpoint() }
+    ConnectOptions { ssl_mode: SslMode::Require, ..budgeted_endpoint() }
 )]
 #[case::disable_wins_over_strict(
     "postgresql://u@db/proxy?sslmode=disable&sslaccept=strict",
-    Endpoint { ssl_mode: SslMode::Disable, ..budgeted_endpoint() }
+    ConnectOptions { ssl_mode: SslMode::Disable, ..budgeted_endpoint() }
 )]
 #[case::unix_socket_and_pool_timeout_zero_waits_forever(
     "postgresql://u@localhost/proxy?host=/cloudsql/project:region:db&pool_timeout=0",
-    Endpoint {
+    ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/cloudsql/project:region:db")),
         pool: PoolLimits { acquire_timeout_seconds: None, ..budgeted_endpoint().pool },
         ..budgeted_endpoint()
     }
 )]
+#[case::the_url_pins_the_connect_timeout(
+    "postgresql://u@db/proxy?connect_timeout=3",
+    ConnectOptions {
+        pool: PoolLimits { connect_timeout_seconds: Some(3.0), ..budgeted_endpoint().pool },
+        ..budgeted_endpoint()
+    }
+)]
+#[case::connect_timeout_zero_never_times_out(
+    "postgresql://u@db/proxy?connect_timeout=0",
+    ConnectOptions {
+        pool: PoolLimits { connect_timeout_seconds: None, ..budgeted_endpoint().pool },
+        ..budgeted_endpoint()
+    }
+)]
 #[case::a_socket_url_may_leave_the_host_out(
     "postgresql://u@/proxy?host=/run/postgresql",
-    Endpoint {
+    ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
         ..budgeted_endpoint()
@@ -528,7 +601,7 @@ fn budgeted_endpoint() -> Endpoint {
 #[tokio::test]
 async fn a_final_url_is_read_under_what_the_host_sets(
     #[case] url: &str,
-    #[case] expected: Endpoint,
+    #[case] expected: ConnectOptions,
 ) {
     let (endpoint, ignored) = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap();
 
