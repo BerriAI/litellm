@@ -1,13 +1,16 @@
-use litellm_auth::AwsParams;
+use litellm_auth::{AwsParams, CredentialPlacement};
 use litellm_auth_aws::{
     AwsCredentialSource, CallerSigningHeaders, bedrock_model_id_and_region,
-    bedrock_runtime_endpoint, constants::BEDROCK_SERVICE, resolve_bedrock_region,
+    bedrock_runtime_endpoint,
+    constants::{AWS_BEARER_TOKEN_BEDROCK, BEDROCK_SERVICE},
+    resolve_bedrock_region,
 };
 use litellm_core_utils::core_helpers::json_type_name;
 use litellm_llms_types::{
     formats::audio_transcription::{AudioTranscriptionResponseData, AudioTranscriptionUsage},
     providers::bedrock::{ConverseResponse, ConverseUsage},
 };
+use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use strum::IntoStaticStr;
@@ -21,6 +24,7 @@ use crate::{
         },
         auth::AuthScheme,
     },
+    bedrock::messages::invoke::transformation::bearer_token,
 };
 
 const SUPPORTED_PARAMS: &[&str] = &["language", "prompt", "temperature", "response_format"];
@@ -79,7 +83,11 @@ fn optional_string<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a 
 
 impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
     fn secret_names(&self) -> Vec<&'static str> {
-        litellm_auth::AwsParams::secret_names().to_vec()
+        AwsParams::secret_names()
+            .iter()
+            .copied()
+            .chain([AWS_BEARER_TOKEN_BEDROCK])
+            .collect()
     }
 
     fn get_supported_openai_params(&self) -> &'static [&'static str] {
@@ -174,10 +182,20 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
     fn validate_environment(
         &self,
         headers: Headers,
+        api_key: Option<&str>,
         model: &str,
         optional_params: &Map<String, Value>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
+        if let Some(token) = bearer_token(api_key, env_lookup) {
+            return Ok(ValidatedEnvironment {
+                headers,
+                auth: AuthScheme::Credential {
+                    placement: CredentialPlacement::Bearer,
+                    secret: SecretValue::new(token),
+                },
+            });
+        }
         let (_, model_region) = bedrock_model_id_and_region(model);
         let params = AwsParams::from_optional_params(optional_params);
         Ok(ValidatedEnvironment {
