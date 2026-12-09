@@ -1,10 +1,11 @@
 import json
+from typing import Final
 
 import pytest
 
 from litellm.proxy._types import LitellmUserRoles
 
-from tests.integration._support.actors import Actor, SeededKey
+from tests.integration._support.actors import Actor, GatewayClient, ManagementDatabase, ScratchResources, SeededKey
 from tests.integration._support.actors import create_scratch_actor, create_scratch_team
 from tests.integration._support.client import team_admin_permissions
 
@@ -468,3 +469,46 @@ async def test_team_update_org_relocation_allowed_for_dual_org_admin(
     assert (
         row.organization_id == actors.org_b_id
     ), "dual-org admin relocation not applied"
+
+
+@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
+async def test_team_update_blank_member_key_duration_still_lets_a_member_key_be_created(
+    blank: str, gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources
+) -> None:
+    member: Final = await create_scratch_actor(
+        db, resources.prefix, user_role=LitellmUserRoles.INTERNAL_USER.value, suffix="member"
+    )
+    team_id: Final = await create_scratch_team(db, resources.tag("team"), member_user_ids=[member.user_id])
+
+    cleared: Final = await gateway_client.post(
+        "/team/update", json={"team_id": team_id, "team_member_key_duration": blank}
+    )
+    assert cleared.status_code == 200, cleared.text
+
+    created: Final = await gateway_client.post(
+        "/key/generate",
+        json={"team_id": team_id, "user_id": member.user_id, "key_alias": resources.tag("member-team-key")},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["expires"] is None, created.text
+
+
+async def test_team_update_rejects_an_unparseable_member_key_duration_without_storing_it(
+    gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources
+) -> None:
+    member: Final = await create_scratch_actor(
+        db, resources.prefix, user_role=LitellmUserRoles.INTERNAL_USER.value, suffix="member"
+    )
+    team_id: Final = await create_scratch_team(db, resources.tag("team"), member_user_ids=[member.user_id])
+
+    rejected: Final = await gateway_client.post(
+        "/team/update", json={"team_id": team_id, "team_member_key_duration": "soon"}
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    created: Final = await gateway_client.post(
+        "/key/generate",
+        json={"team_id": team_id, "user_id": member.user_id, "key_alias": resources.tag("member-team-key")},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["expires"] is None, created.text
