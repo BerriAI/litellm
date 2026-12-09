@@ -1762,7 +1762,13 @@ class TestAnthropicMessagesHandlerInputProcessing:
     @pytest.mark.asyncio
     async def test_equal_structured_rows_hoist_only_the_leading_system_rows(self):
         class CopyingGuardrail(MockPassThroughGuardrail):
-            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return deepcopy(inputs)
 
         first: Final = {"role": "system", "content": "Use short answers."}
