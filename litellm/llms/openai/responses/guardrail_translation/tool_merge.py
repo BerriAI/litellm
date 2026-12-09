@@ -99,15 +99,30 @@ def _leaves(tool: Tool) -> Mapping[str, object]:
     return dict(chain.from_iterable(_field_leaves(key, value) for key, value in tool.items()))
 
 
-def _difference(left: Tool, right: Tool) -> int:
+def _one_contains_the_other(left: object, right: object) -> bool:
+    return isinstance(left, str) and isinstance(right, str) and (left in right or right in left)
+
+
+Difference: TypeAlias = tuple[int, int]
+
+
+def _difference(left: Tool, right: Tool) -> Difference:
     left_leaves: Final = _leaves(_comparable(left, with_description=True))
     right_leaves: Final = _leaves(_comparable(right, with_description=True))
-    return sum(left_leaves.get(key) != right_leaves.get(key) for key in left_leaves.keys() | right_leaves.keys())
+    changed: Final = tuple(
+        (left_leaves.get(key), right_leaves.get(key))
+        for key in left_leaves.keys() | right_leaves.keys()
+        if left_leaves.get(key) != right_leaves.get(key)
+    )
+    return (
+        len(changed),
+        sum(not _one_contains_the_other(left_value, right_value) for left_value, right_value in changed),
+    )
 
 
 Anchor: TypeAlias = tuple[int, int]
 OrderBreaks: TypeAlias = Callable[[int, int], int]
-Distance: TypeAlias = Callable[[int, int], tuple[int, int]]
+Distance: TypeAlias = Callable[[int, int], tuple[Difference, int]]
 
 
 def _order_breaks(
@@ -127,7 +142,7 @@ def _order_breaks(
 
 def _kept_distance(
     guardrailed: Sequence[Tool], originals: Sequence[Tool], order_breaks: OrderBreaks, kept: int, candidate: int
-) -> tuple[int, int]:
+) -> tuple[Difference, int]:
     return (_difference(guardrailed[kept], originals[candidate]), order_breaks(kept, candidate))
 
 
@@ -148,37 +163,9 @@ def _paired(kept: Sequence[int], candidates: Sequence[int], *, rebuilt: bool) ->
     return tuple((index, _Match(ordinal, rebuilt)) for index, ordinal in zip(kept, candidates))
 
 
-Pairs: TypeAlias = tuple[tuple[int, int], ...]
-
-
-def _with_nearest(candidates: Sequence[int], distance: Distance, pairs: Pairs, index: int) -> Pairs:
-    claimed: Final = frozenset(candidate for _, candidate in pairs)
-    nearest: Final = min(
-        (candidate for candidate in candidates if candidate not in claimed),
-        key=lambda candidate: (distance(index, candidate), candidate),
-    )
-    return (*pairs, (index, nearest))
-
-
-def _nearest_pairs(kept: Sequence[int], candidates: Sequence[int], distance: Distance) -> Pairs:
-    no_pairs: Final[Pairs] = ()
-    return reduce(partial(_with_nearest, candidates, distance), kept, no_pairs)
-
-
-Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], tuple[int, ...]]
-
-
-def _nearest_claim(distance: Distance, kept: Sequence[int], candidates: Sequence[int]) -> tuple[int, ...]:
-    return tuple(sorted(candidate for _, candidate in _nearest_pairs(kept, candidates, distance)))
-
-
-def _ordered_claim(kept: Sequence[int], candidates: Sequence[int]) -> tuple[int, ...]:
-    return tuple(candidates[: len(kept)])
-
-
 Forward: TypeAlias = Callable[[Tool], str]
 Forwarded: TypeAlias = Callable[[int, int], str]
-Interchangeable: TypeAlias = Callable[[Sequence[int], Sequence[int]], bool]
+LookAlike: TypeAlias = Callable[[Sequence[int]], bool]
 
 
 def _forwarded_view(forwards: Sequence[Forward], kept_tools: Sequence[Tool], kept: int, candidate: int) -> str:
@@ -193,12 +180,46 @@ def _look_alike(originals: Sequence[Tool], candidates: Sequence[int]) -> bool:
     return len({_view(originals[candidate], with_description=True) for candidate in candidates}) == 1
 
 
-def _interchangeable(
-    originals: Sequence[Tool], forwarded: Forwarded | None, kept: Sequence[int], candidates: Sequence[int]
-) -> bool:
-    if _look_alike(originals, candidates):
-        return True
-    return forwarded is not None and all(_forwarded_the_same(forwarded, candidates, index) for index in kept)
+@dataclass(frozen=True, slots=True)
+class _Pick:
+    kept: int
+    candidate: int
+    equally_close: tuple[int, ...]
+
+
+def _with_nearest(
+    candidates: Sequence[int], distance: Distance, picks: tuple[_Pick, ...], index: int
+) -> tuple[_Pick, ...]:
+    claimed: Final = frozenset(pick.candidate for pick in picks)
+    unclaimed: Final = tuple(candidate for candidate in candidates if candidate not in claimed)
+    distances: Final = tuple(distance(index, candidate) for candidate in unclaimed)
+    nearest: Final = min(distances)
+    equally_close: Final = tuple(
+        candidate for candidate, (difference, _) in zip(unclaimed, distances) if difference == nearest[0]
+    )
+    return (*picks, _Pick(kept=index, candidate=unclaimed[distances.index(nearest)], equally_close=equally_close))
+
+
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    candidates: tuple[int, ...]
+    certain: bool
+
+
+Claim: TypeAlias = Callable[[Sequence[int], Sequence[int]], _Claim]
+
+
+def _nearest_claim(distance: Distance, forwarded: Forwarded, kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
+    no_picks: Final[tuple[_Pick, ...]] = ()
+    picks: Final = reduce(partial(_with_nearest, candidates, distance), kept, no_picks)
+    return _Claim(
+        candidates=tuple(sorted(pick.candidate for pick in picks)),
+        certain=all(_forwarded_the_same(forwarded, pick.equally_close, pick.kept) for pick in picks),
+    )
+
+
+def _ordered_claim(kept: Sequence[int], candidates: Sequence[int]) -> _Claim:
+    return _Claim(candidates=tuple(candidates[: len(kept)]), certain=False)
 
 
 def _class_resolution(
@@ -206,7 +227,7 @@ def _class_resolution(
     candidates: tuple[int, ...],
     rebuildable: Sequence[Tool | None],
     claim: Claim,
-    interchangeable: Interchangeable,
+    look_alike: LookAlike,
 ) -> _Resolution | None:
     if not kept or len(kept) >= len(candidates):
         return _Resolution(
@@ -214,13 +235,17 @@ def _class_resolution(
             passed=kept[len(candidates) :],
             remaining=candidates[len(kept) :],
         )
-    if any(rebuildable[candidate] is None for candidate in candidates) and not interchangeable(kept, candidates):
+    claimed: Final = claim(kept, candidates)
+    if (
+        not claimed.certain
+        and any(rebuildable[candidate] is None for candidate in candidates)
+        and not look_alike(candidates)
+    ):
         return None
     rebuilt: Final = any(rebuildable[candidate] != rebuildable[candidates[0]] for candidate in candidates)
-    claimed: Final = claim(kept, candidates)
-    taken: Final = frozenset(claimed)
+    taken: Final = frozenset(claimed.candidates)
     return _Resolution(
-        pairs=_paired(kept, claimed, rebuilt=rebuilt),
+        pairs=_paired(kept, claimed.candidates, rebuilt=rebuilt),
         remaining=tuple(candidate for candidate in candidates if candidate not in taken),
     )
 
@@ -238,14 +263,14 @@ def _round(
     rebuildable: Sequence[Tool | None],
     previous: _Resolution,
     claim: Claim,
-    interchangeable: Interchangeable,
+    look_alike: LookAlike,
     *,
     with_description: bool,
 ) -> _Resolution | None:
     candidate_classes: Final = _classes(originals, previous.remaining, with_description=with_description)
     kept_classes: Final = _classes(guardrailed, previous.passed, with_description=with_description)
     resolved: Final = tuple(
-        _class_resolution(kept, candidate_classes.get(view, ()), rebuildable, claim, interchangeable)
+        _class_resolution(kept, candidate_classes.get(view, ()), rebuildable, claim, look_alike)
         for view, kept in kept_classes.items()
     )
     if any(resolution is None for resolution in resolved):
@@ -264,16 +289,16 @@ def _content_matches(
     guardrailed: Sequence[Tool],
     rebuildable: Sequence[Tool | None],
     claim: Claim,
-    interchangeable: Interchangeable,
+    look_alike: LookAlike,
 ) -> tuple[_Match | None, ...] | None:
     start: Final = _Resolution(passed=tuple(range(len(guardrailed))), remaining=tuple(range(len(originals))))
-    exact: Final = _round(originals, guardrailed, rebuildable, start, claim, interchangeable, with_description=True)
+    exact: Final = _round(originals, guardrailed, rebuildable, start, claim, look_alike, with_description=True)
     if exact is None:
         return None
-    loose: Final = _round(originals, guardrailed, rebuildable, exact, claim, interchangeable, with_description=False)
+    loose: Final = _round(originals, guardrailed, rebuildable, exact, claim, look_alike, with_description=False)
     if loose is None:
         return None
-    leftover: Final = _class_resolution(loose.passed, loose.remaining, rebuildable, claim, interchangeable)
+    leftover: Final = _class_resolution(loose.passed, loose.remaining, rebuildable, claim, look_alike)
     if leftover is None:
         return None
     match_by_index: Final = MappingProxyType(dict(chain(loose.pairs, leftover.pairs)))
@@ -295,19 +320,20 @@ def _positioned_matches(
     kept_tools: Final = tuple(map(guardrailed.__getitem__, guardrailed_positions))
     order_breaks: Final = partial(_order_breaks, anchors, guardrailed_positions, flattened_positions)
     claim: Final[Claim] = (
-        partial(_nearest_claim, partial(_kept_distance, kept_tools, originals, order_breaks))
+        partial(
+            _nearest_claim,
+            partial(_kept_distance, kept_tools, originals, order_breaks),
+            partial(_forwarded_view, tuple(map(forwards.__getitem__, flattened_positions)), kept_tools),
+        )
         if scored
         else _ordered_claim
-    )
-    forwarded: Final = (
-        partial(_forwarded_view, tuple(map(forwards.__getitem__, flattened_positions)), kept_tools) if scored else None
     )
     matches: Final = _content_matches(
         originals,
         kept_tools,
         tuple(map(rebuildable_originals.get, flattened_positions)),
         claim,
-        partial(_interchangeable, originals, forwarded),
+        partial(_look_alike, originals),
     )
     if matches is None:
         return None
