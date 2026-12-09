@@ -1,6 +1,6 @@
 use std::{iter, path::PathBuf};
 
-use litellm_db::{ClientIdentity, Endpoint, PoolLimits, SslMode};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_python_compat::number;
 
 use crate::{
@@ -116,7 +116,7 @@ pub(crate) fn endpoint(
     location: &Location,
     overlay: &Overlay,
     tls_offered: bool,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let params = &location.params;
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = Tls::read(params).ssl(tls_offered);
@@ -155,7 +155,7 @@ pub(crate) fn endpoint(
         })
         .chain(unsent_identity)
         .collect();
-    let endpoint = Endpoint {
+    let endpoint = ConnectOptions {
         host: location.host.clone(),
         port: location.port,
         socket: params.host.as_deref().map(PathBuf::from),
