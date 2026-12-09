@@ -4024,31 +4024,39 @@ class TestStructuredMessagesWriteBack:
         assert _texts(next(item for item in result["input"] if item.get("role") == "user")) == [COMPRESSED_MARKER]
 
     @pytest.mark.asyncio
-    async def test_full_conversion_keeps_the_gemini_thought_signature_a_call_item_id_carries(self):
+    @pytest.mark.parametrize(
+        ("call_type", "call_body", "output_type"),
+        [
+            ("function_call", {"arguments": '{"city": "Paris"}'}, "function_call_output"),
+            ("custom_tool_call", {"input": "Paris"}, "custom_tool_call_output"),
+        ],
+    )
+    async def test_full_conversion_keeps_the_gemini_thought_signature_a_call_item_id_carries(
+        self, call_type: str, call_body: dict[str, str], output_type: str
+    ):
         signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", "Ab+/" * 200)
         signed_call: Final = {
-            "type": "function_call",
-            "id": openai_shaped_tool_call_item_id("function_call", signed_tool_id),
+            "type": call_type,
+            "id": openai_shaped_tool_call_item_id(call_type, signed_tool_id),
             "call_id": responses_call_id(signed_tool_id),
             "name": "get_weather",
-            "arguments": '{"city": "Paris"}',
+            **call_body,
         }
         data: Final = {
             "model": "gemini/gemini-3.5-flash",
             "input": [
                 {"role": "user", "content": "memo " * 400},
                 signed_call,
-                {"type": "function_call_output", "call_id": signed_call["call_id"], "output": "14C"},
+                {"type": output_type, "call_id": signed_call["call_id"], "output": "14C"},
                 {"role": "user", "content": "Thanks"},
             ],
         }
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
 
-        sent_calls: Final = [item for item in result["input"] if item.get("type") == "function_call"]
-        assert [(call["call_id"], call.get("id")) for call in sent_calls] == [
-            (signed_call["call_id"], signed_call["id"])
-        ]
+        tool_call_types: Final = ("function_call", "custom_tool_call")
+        sent_calls: Final = [item for item in result["input"] if item.get("type") in tool_call_types]
+        assert [call["call_id"] for call in sent_calls] == [signed_call["call_id"]]
         replayed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=result["input"], responses_api_request={}, replay_reasoning=True
         )
