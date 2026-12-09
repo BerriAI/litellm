@@ -587,6 +587,19 @@ def test_watsonx_chat_tools_are_rewritten_without_touching_the_callers_tool() ->
     assert tools == tools_before
 
 
+@pytest.mark.parametrize(
+    "param",
+    [{"max_completion_tokens": 50}, {"logit_bias": {"1": -100}}],
+    ids=["max_completion_tokens", "logit_bias"],
+)
+def test_watsonx_chat_forwards_params_the_text_chat_api_documents(param: dict[str, object]) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", **param
+    )
+
+    assert optional_params == {**param, "stream": False}
+
+
 async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
     monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")

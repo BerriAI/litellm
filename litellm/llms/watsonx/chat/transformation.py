@@ -30,6 +30,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
         return [
             "temperature",  # equivalent to temperature
             "max_tokens",  # equivalent to max_new_tokens
+            "max_completion_tokens",
             "top_p",  # equivalent to top_p
             "frequency_penalty",  # equivalent to repetition_penalty
             "stop",  # equivalent to stop_sequences
@@ -43,6 +44,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "presence_penalty",
             "response_format",
             "reasoning_effort",
+            "logit_bias",
         ]
 
     def is_tool_choice_option(self, tool_choice: object) -> bool:
