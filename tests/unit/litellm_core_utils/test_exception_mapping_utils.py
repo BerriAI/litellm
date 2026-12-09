@@ -2203,11 +2203,11 @@ def test_bedrock_mantle_openai_envelope_context_overflow_maps_to_context_window_
 def test_bedrock_mantle_gpt_oss_chat_overflow_maps_to_context_window_exceeded():
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
-    provider_message = (
+    provider_message: Final = (
         'ErrorEvent { error: APIError { type: "BadRequestError", code: Some(400), message: "Input length (165068) '
         "exceeds model's maximum context length (131072).\", param: None } }"
     )
-    original_exception = BaseLLMException(
+    original_exception: Final = BaseLLMException(
         status_code=400,
         message=json.dumps(
             {
@@ -2252,7 +2252,7 @@ def test_bedrock_mantle_streamed_context_overflow_event_maps_to_context_window_e
 def test_bedrock_mantle_gpt_oss_responses_overflow_event_maps_to_context_window_exceeded():
     from litellm.responses.streaming_iterator import map_stream_error_to_exception
 
-    mapped_exception = map_stream_error_to_exception(
+    mapped_exception: Final = map_stream_error_to_exception(
         {
             "code": "invalid_prompt",
             "message": (
@@ -2274,7 +2274,7 @@ def test_bedrock_mantle_gpt_oss_responses_overflow_event_maps_to_context_window_
 def test_vllm_gpt_oss_responses_overflow_maps_to_context_window_exceeded_on_any_provider(custom_llm_provider):
     from litellm.responses.streaming_iterator import map_stream_error_to_exception
 
-    mapped_exception = map_stream_error_to_exception(
+    mapped_exception: Final = map_stream_error_to_exception(
         {
             "type": "invalid_request_error",
             "message": "The engine prompt length 165068 exceeds the max_model_len 131072. Please reduce prompt.",
