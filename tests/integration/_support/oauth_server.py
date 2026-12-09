@@ -35,6 +35,7 @@ class AuthorizationServer:
     mint: Callable[[str], str] | None = None
     granted_scope: Callable[[str], str] | None = None
     authorization_code_expires_in: int | None = 3600
+    invalid_grant_status: int = 400
     id_token: Callable[[str], str] | None = None
 
     @property
@@ -123,6 +124,7 @@ def oauth_server(
     mint: Callable[[str], str] | None = None,
     granted_scope: Callable[[str], str] | None = None,
     authorization_code_expires_in: int | None = 3600,
+    invalid_grant_status: int = 400,
     id_token: Callable[[str], str] | None = None,
 ) -> Iterator[AuthorizationServer]:
     """``mint(grant)``, when given, chooses each issued access token instead of a random one.
@@ -232,7 +234,10 @@ def oauth_server(
                     release: Final = server.refresh_invalid_grant_release
                     if release is not None:
                         release.wait(10)
-                    return _json(400, {"error": "invalid_grant", "error_description": "unknown refresh token"})
+                    return _json(
+                        server.invalid_grant_status,
+                        {"error": "invalid_grant", "error_description": "unknown refresh token"},
+                    )
                 return _json(200, server.issue("refresh_token", known["client_id"], known["subject"], known["scope"]))
             if grant == "client_credentials":
                 with server.lock:
@@ -268,6 +273,7 @@ def oauth_server(
                 mint=mint,
                 granted_scope=granted_scope,
                 authorization_code_expires_in=authorization_code_expires_in,
+                invalid_grant_status=invalid_grant_status,
                 id_token=id_token,
             )
         )

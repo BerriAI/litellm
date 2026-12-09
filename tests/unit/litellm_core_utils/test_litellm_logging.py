@@ -1645,7 +1645,11 @@ def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[st
     ("litellm_params", "model_info", "warns"),
     [
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
-        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5-typo"}, True),
+        (
+            {"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"},
+            {"base_model": "anthropic.claude-haiku-5-5-typo"},
+            True,
+        ),
         ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
         (
@@ -5042,7 +5046,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     class LoggingOnlyGuardrail(CustomGuardrail):
         def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
-            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}), result
+            return (
+                {**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}
+            ), result
 
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
@@ -11517,6 +11523,16 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
     assert _resolve("vertex_ai", None, None, "gemini-3.5-flash") == "us-central1"
 
 
+def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retrieve of a raw Vertex batch id carries no model, and still prices in its configured location."""
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.setattr(litellm, "vertex_location", None)
+
+    assert _resolve("vertex_ai", {"vertex_location": "europe-west1"}, None, None) == "europe-west1"
+    assert _resolve("vertex_ai", {}, None, None) == _resolve("vertex_ai", {}, None, "a-model-missing-from-the-cost-map")
+
+
 def test_resolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
@@ -16975,6 +16991,118 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
     ((kwargs, response_obj),) = recorder.events
     assert not isinstance(response_obj, VideoObject)
     assert job_to_charge_once(kwargs, response_obj, 0.42) == ChargeOnceJob(kind="video", job_id="video_abc")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recorded_prompt_tokens", "priced"),
+    [(20, False), (None, True), ("many", True)],
+    ids=["recorded_charge", "no_recorded_charge", "unreadable_recorded_charge"],
+)
+async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_without_pricing_it_again(
+    monkeypatch: pytest.MonkeyPatch, recorded_prompt_tokens: object, priced: bool
+) -> None:
+    from litellm.batches.batch_utils import BatchCostUsageResult
+    from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+    from litellm.types.utils import LiteLLMBatch, Usage
+
+    class Recorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.costs: tuple[object, ...] = ()
+            self.models: tuple[object, ...] = ()
+            self.total_tokens: tuple[object, ...] = ()
+            self.request_counts: tuple[object, ...] = ()
+            self.cost_splits: tuple[object, ...] = ()
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.costs = (*self.costs, kwargs.get("response_cost"))
+            self.models = (*self.models, kwargs.get("model"))
+            self.total_tokens = (
+                *self.total_tokens,
+                getattr(getattr(response_obj, "usage", None), "total_tokens", None),
+            )
+            cost_breakdown: Final = kwargs["standard_logging_object"]["cost_breakdown"]
+            self.cost_splits = (*self.cost_splits, (cost_breakdown["input_cost"], cost_breakdown["output_cost"]))
+            hidden_params: Final = getattr(response_obj, "_hidden_params", {})
+            self.request_counts = (
+                *self.request_counts,
+                (hidden_params.get("batch_successful_requests"), hidden_params.get("batch_failed_requests")),
+            )
+
+    handle_completed_batch: Final = AsyncMock(
+        return_value=BatchCostUsageResult(
+            cost=0.42,
+            usage=Usage(prompt_tokens=20, completion_tokens=18, total_tokens=38),
+            models=["gpt-4o-mini"],
+            successful_requests=1,
+            failed_requests=0,
+            prompt_cost=0.1,
+            completion_cost=0.32,
+        )
+    )
+    monkeypatch.setattr(logging_module, "handle_completed_batch", handle_completed_batch)
+    recorder: Final = Recorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    logging_obj: Final = LitellmLogging(
+        model=None,
+        messages=[],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="retrieve-1",
+        function_id="retrieve-1",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "metadata": {},
+            "litellm_metadata": (
+                {
+                    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {
+                        "cost": 0.42,
+                        "model": "gpt-4o-mini",
+                        "prompt_tokens": recorded_prompt_tokens,
+                        "completion_tokens": 18,
+                        "total_tokens": 38,
+                        "successful_requests": 1,
+                        "failed_requests": 0,
+                        "prompt_cost": 0.1,
+                        "completion_cost": 0.32,
+                    }
+                }
+                if recorded_prompt_tokens is not None
+                else {}
+            ),
+        },
+        optional_params={},
+        custom_llm_provider="openai",
+    )
+
+    batch_sent_to_the_client: Final = LiteLLMBatch(
+        id="batch_abc",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
+    )
+    await logging_obj.async_success_handler(result=batch_sent_to_the_client)
+
+    assert handle_completed_batch.await_count == (1 if priced else 0)
+    assert priced or batch_sent_to_the_client.usage is None
+    assert priced or "response_cost" not in batch_sent_to_the_client._hidden_params
+    assert recorder.costs == (0.42,)
+    assert recorder.models == ("gpt-4o-mini",)
+    assert recorder.total_tokens == (38,)
+    assert recorder.request_counts == ((1, 0),)
+    assert recorder.cost_splits == ((0.1, 0.32),)
 
 
 @pytest.mark.asyncio

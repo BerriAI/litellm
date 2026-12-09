@@ -22,6 +22,7 @@ from litellm.constants import (
     PROMPT_INJECTION_HEURISTICS_MAX_THREADS,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_injection_detection_default_pt,
 )
@@ -262,6 +263,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                     },
                     {"role": "user", "content": formatted_prompt},
                 ],
+                metadata={LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict)},
             )
 
             self.print_verbose(f"Received LLM Moderation response: {response}")

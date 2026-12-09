@@ -41,3 +41,14 @@ A proxy admin can set `oauth_identity_binding` when creating or updating a gatew
 Set `jwks` in the policy to pin the identity provider's public signing keys as a JWK Set, such as `{"keys": [{"kty": "RSA", "kid": "key-1", "n": "...", "e": "AQAB"}]}`, when the provider does not serve its keys to anonymous callers. LiteLLM then verifies ID tokens with the pinned keys and never asks the provider for keys, neither at its keys endpoint nor through its discovery document. Every key needs a `kid`. Private and symmetric keys are rejected, and `jwks` cannot be combined with `jwks_url`. Replacing the keys with `PUT /v1/mcp/server` applies to the next sign-in without a restart, and connected users stay connected. A sign-in whose ID token was signed by a removed key is rejected, but credentials that were already bound keep working. Pinned keys are never refreshed from the provider, so when the provider rotates its signing key an admin has to pin the new one, and until then sign-ins and refreshes that return an ID token are refused. Keys that share a `kid` are all tried, so the old and the new key can be pinned together during a rotation.
 
 Enabling `enforce` or changing the enforced identity check requires users with credentials from the previous policy to sign in again. Switching to `audit` lets connected users continue and logs identity-check failures during sign-in and refresh.
+
+## Team attribution on passthrough MCP servers
+
+Set `general_settings.mcp_passthrough_trust_team_header: true` to record a caller-supplied `x-litellm-team-id` header in spend logs for `true_passthrough` and `oauth_delegate` MCP requests.
+
+```yaml
+general_settings:
+  mcp_passthrough_trust_team_header: true
+```
+
+When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` (1-255 ASCII characters; values outside this format are ignored) and writes the value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
