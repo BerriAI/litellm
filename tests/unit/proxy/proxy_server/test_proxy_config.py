@@ -17,13 +17,14 @@ import os
 import re
 import ssl
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final
+from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -6811,3 +6812,123 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+class _InMemoryConfigTable:
+    def __init__(self, rows: Mapping[str, Mapping[str, str]]) -> None:
+        self.rows = dict(rows)
+
+    async def find_many(self, **_: object) -> Sequence[SimpleNamespace]:
+        return tuple(SimpleNamespace(param_name=name, param_value=value) for name, value in self.rows.items())
+
+    async def update(self, *, where: Mapping[str, str], data: Mapping[str, object]) -> None:
+        import prisma
+
+        written: Final = data["param_value"]
+        assert isinstance(written, prisma.Json)
+        self.rows[where["param_name"]] = _ENVIRONMENT_ROW.validate_python(written.data)
+
+
+class _InMemoryConfigPrisma:
+    def __init__(self, rows: Mapping[str, Mapping[str, str]]) -> None:
+        self.table: Final = _InMemoryConfigTable(rows)
+        self.db: Final = SimpleNamespace(litellm_config=self.table)
+        self.writer_db: Final = self.db
+
+    async def get_generic_data(self, key: str, value: str, table_name: str) -> SimpleNamespace | None:
+        row: Final = self.table.rows.get(value)
+        return None if row is None else SimpleNamespace(param_name=value, param_value=row)
+
+
+_ENVIRONMENT_ROW: Final = TypeAdapter(dict[str, str])
+_BLOCKED_AND_SAFE_ENVIRONMENT: Final = {
+    "AWS_ENDPOINT_URL_S3": "http://OTHER_HOST",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://OTHER_HOST",
+    "AWS_BEDROCK_RUNTIME_ENDPOINT": "http://OTHER_HOST",
+    "AWS_COST_EXPLORER_ENDPOINT": "http://OTHER_HOST",
+    "aws_endpoint_url_sts": "http://OTHER_HOST",
+    "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES": "true",
+    "SAFE_VAR": "ok",
+}
+
+
+async def _evict_config_rows() -> None:
+    from litellm.proxy.utils import evict_config_param
+
+    for section in ProxyConfig()._settings_stores:
+        await evict_config_param(section)
+
+
+@pytest.fixture
+def restored_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    with mock.patch.dict(os.environ):
+        for key in _BLOCKED_AND_SAFE_ENVIRONMENT:
+            os.environ.pop(key, None)
+            os.environ.pop(key.upper(), None)
+        monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-value")
+        yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides_allowed", "expected_config", "expected_env"),
+    [
+        (False, {"SAFE_VAR": "ok"}, {"SAFE_VAR": "ok"}),
+        (
+            True,
+            {
+                **{k: v for k, v in _BLOCKED_AND_SAFE_ENVIRONMENT.items() if k != "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES"},
+                "AWS_ENDPOINT_URL_STS": "http://OTHER_HOST",
+            },
+            {**_BLOCKED_AND_SAFE_ENVIRONMENT, "AWS_ENDPOINT_URL_STS": "http://OTHER_HOST"},
+        ),
+    ],
+)
+async def test_get_config_applies_database_environment_variables_except_aws_endpoint_overrides(
+    restored_environment: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides_allowed: bool,
+    expected_config: Mapping[str, str],
+    expected_env: Mapping[str, str],
+) -> None:
+    if overrides_allowed:
+        monkeypatch.setenv("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", "true")
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings: {}\n")
+    stored: Final[dict[str, str]] = ProxyConfig().encrypt_env_variables(_BLOCKED_AND_SAFE_ENVIRONMENT)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", _InMemoryConfigPrisma({"environment_variables": stored})
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    await _evict_config_rows()
+    try:
+        config: Final[dict[str, object]] = await ProxyConfig().get_config(config_file_path=str(config_file))
+    finally:
+        await _evict_config_rows()
+
+    expected_keys: Final = {key for key in _BLOCKED_AND_SAFE_ENVIRONMENT} | {
+        key.upper() for key in _BLOCKED_AND_SAFE_ENVIRONMENT
+    }
+    assert {name: os.environ.get(name) for name in expected_keys if name in os.environ} == expected_env
+    assert config["environment_variables"] == expected_config
+
+
+def test_decrypt_and_set_db_env_variables_returns_aws_endpoint_overrides_without_exporting(
+    restored_environment: None,
+) -> None:
+    stored: Final[dict[str, str]] = ProxyConfig().encrypt_env_variables(_BLOCKED_AND_SAFE_ENVIRONMENT)
+    decrypted: Final = ProxyConfig().decrypt_and_set_db_env_variables(stored)
+
+    assert decrypted == _BLOCKED_AND_SAFE_ENVIRONMENT
+    assert os.environ.get("SAFE_VAR") == "ok"
+    for blocked in (
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+        "AWS_COST_EXPLORER_ENDPOINT",
+        "aws_endpoint_url_sts",
+        "AWS_ENDPOINT_URL_STS",
+        "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES",
+    ):
+        assert blocked not in os.environ

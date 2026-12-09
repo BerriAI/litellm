@@ -6780,6 +6780,29 @@ class ProxyConfig:
         "NO_PROXY",
         "no_proxy",
     }
+    _DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: Final = "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES"
+    _DB_BLOCKED_ENV_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ENDPOINT_URL_STS",
+            "AWS_STS_ENDPOINT",
+            "AWS_COST_EXPLORER_ENDPOINT",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_BEDROCK_RUNTIME_ENDPOINT",
+            _DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        }
+    )
+
+    @classmethod
+    def _is_blocked_db_env_key(cls, key: str) -> bool:
+        normalized: Final = key.upper()
+        if normalized == cls._DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR:
+            return True
+        if str_to_bool(os.getenv(cls._DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR)) is True:
+            return False
+        return normalized in cls._DB_BLOCKED_ENV_KEYS or normalized.startswith("AWS_ENDPOINT_URL_")
 
     def _load_environment_variables(self, config: dict):
         ## ENVIRONMENT VARIABLES
@@ -8301,7 +8324,15 @@ class ProxyConfig:
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
                 if decrypted_value is not None:
-                    os.environ[k] = decrypted_value
+                    if isinstance(k, str) and self._is_blocked_db_env_key(k):
+                        verbose_proxy_logger.warning(
+                            "Not applying environment variable %s stored in the database. Set it in the config file or "
+                            "process environment, or set %s=true in the process environment",
+                            k,
+                            self._DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+                        )
+                    else:
+                        os.environ[k] = decrypted_value
                     decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
@@ -8831,10 +8862,11 @@ class ProxyConfig:
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
         row: Final = _as_settings_mapping(value)
-        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
-            self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        decrypted_raw: Final = self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        appliable: Final = _ENVIRONMENT_VALUES.validate_python(
+            {key: stored for key, stored in decrypted_raw.items() if not self._is_blocked_db_env_key(key)}
         )
-        applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
+        applied: Final = {**appliable, **{key.upper(): decrypted_value for key, decrypted_value in appliable.items()}}
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
