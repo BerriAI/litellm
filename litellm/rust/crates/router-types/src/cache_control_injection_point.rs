@@ -1,6 +1,10 @@
 use litellm_llms_types::formats::messages::CacheControl;
-use litellm_python_compat::lenient::{LaxInt, Lenient};
-use serde::Deserialize;
+use litellm_python_compat::{
+    lenient::{LaxInt, Lenient},
+    truthy::json_truthy,
+};
+use serde::{Deserialize, Deserializer, de::Error as _};
+use serde_json::Value;
 use serde_with::serde_as;
 
 /// A deployment's `cache_control_injection_points`, as Python's hook reads them: a value that is
@@ -42,7 +46,7 @@ pub enum CacheControlInjectionPoint {
         #[serde_as(as = "LaxInt")]
         #[serde(default)]
         index: Option<i64>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "message_control")]
         control: Option<CacheControl>,
     },
     /// A breakpoint on the last tool the provider caches.
@@ -51,6 +55,15 @@ pub enum CacheControlInjectionPoint {
         #[serde(default)]
         control: Option<CacheControl>,
     },
+}
+
+fn message_control<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CacheControl>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    json_truthy(&value)
+        .then(|| serde_json::from_value(value).map_err(D::Error::custom))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -70,6 +83,9 @@ mod tests {
 
     #[rstest]
     #[case::a_role(json!([{"location": "message", "role": "system"}]), vec![message(Some("system"), None)])]
+    #[case::a_false_control(json!([{"location": "message", "role": "system", "control": false}]), vec![message(Some("system"), None)])]
+    #[case::an_empty_control_object(json!([{"location": "message", "role": "system", "control": {}}]), vec![message(Some("system"), None)])]
+    #[case::an_empty_control_list(json!([{"location": "message", "index": -1, "control": []}]), vec![message(None, Some(-1))])]
     #[case::an_index(json!([{"location": "message", "index": -1}]), vec![message(None, Some(-1))])]
     #[case::an_index_as_text(json!([{"location": "message", "index": "-1"}]), vec![message(None, Some(-1))])]
     #[case::an_index_int_refuses(json!([{"location": "message", "role": "user", "index": "last"}]), vec![message(Some("user"), None)])]

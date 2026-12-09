@@ -540,7 +540,7 @@ mod tests {
     #[rstest]
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
-        "      cache_control_injection_points: [{location: message, role: system}]\n",
+        "      cache_control_injection_points: [{location: message, role: system, control: false}]\n",
         "model_list.litellm_params.cache_control_injection_points"
     )]
     #[case::an_api_base_without_a_scheme(
