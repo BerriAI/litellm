@@ -5122,6 +5122,135 @@ class TestMCPServerManager:
 
         assert result is not None
         assert result.scopes == ["resource.only"]
+        
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("quoted", [True, False])
+    async def test_discovery_metadata_supports_kling_oauth_challenge(
+        self, quoted: bool
+    ) -> None:
+        manager = MCPServerManager()
+
+        server_url = "https://kling.ai/mcp/plugin"
+        issuer = "https://kling.ai/auth"
+
+        resource_metadata_url = (
+            "https://kling.ai/.well-known/"
+            "oauth-protected-resource/mcp/plugin"
+        )
+
+        authorization_metadata_url = (
+            "https://kling.ai/.well-known/"
+            "oauth-authorization-server/auth"
+        )
+
+        scopes = [
+            "generation.create",
+            "generation.read",
+            "account.credit.read",
+        ]
+
+        metadata_value = (
+            f'"{resource_metadata_url}"'
+            if quoted
+            else resource_metadata_url
+        )
+
+        authorization_metadata = {
+            "issuer": issuer,
+            "authorization_endpoint": f"{issuer}/authorize",
+            "token_endpoint": f"{issuer}/token",
+            "registration_endpoint": f"{issuer}/register",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "scopes_supported": scopes,
+        }
+
+        def build_response(url: str, **kwargs):
+            request = httpx.Request("GET", url)
+
+            if url == server_url:
+                return httpx.Response(
+                    status_code=401,
+                    headers={
+                        "WWW-Authenticate": (
+                            f"Bearer resource_metadata={metadata_value}"
+                        )
+                    },
+                    request=request,
+                )
+
+            if url == resource_metadata_url:
+                return httpx.Response(
+                    status_code=200,
+                    json={
+                        "resource": server_url,
+                        "authorization_servers": [issuer],
+                        "scopes_supported": scopes,
+                    },
+                    request=request,
+                )
+
+            if url == authorization_metadata_url:
+                return httpx.Response(
+                    status_code=200,
+                    json=authorization_metadata,
+                    request=request,
+                )
+
+            return httpx.Response(
+                status_code=404,
+                request=request,
+            )
+
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(
+            side_effect=build_response
+        )
+
+        with patch(
+            "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
+            return_value=mock_client,
+        ):
+            result = await manager._descovery_metadata(
+                server_url,
+                allow_origin_fallback=False,
+            )
+
+        assert result is not None
+        assert result.authorization_url == f"{issuer}/authorize"
+        assert result.token_url == f"{issuer}/token"
+        assert result.registration_url == f"{issuer}/register"
+        assert result.scopes == scopes
+        assert result.from_origin_fallback is False
+
+        assert result.authorization_server_metadata is not None
+
+        assert (
+            result.authorization_server_metadata[
+                "code_challenge_methods_supported"
+            ]
+            == ["S256"]
+        )
+
+        assert (
+            result.authorization_server_metadata[
+                "token_endpoint_auth_methods_supported"
+            ]
+            == ["none"]
+        )
+
+        requested_urls = [
+            call.args[0]
+            for call in mock_client.get.await_args_list
+        ]
+
+        assert requested_urls == [
+            server_url,
+            resource_metadata_url,
+            authorization_metadata_url,
+        ]
 
     @pytest.mark.asyncio
     async def test_fetch_single_authorization_server_metadata_supports_azure_issuer_path(

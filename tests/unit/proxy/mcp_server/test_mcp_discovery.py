@@ -100,7 +100,20 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    def test_kling_ai_uses_official_mcp_endpoint(
+        self, registry_path: str
+    ) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+
+        entry: Final = next(
+            server for server in data["servers"]
+            if server["name"] == "kling_ai"
+        )
+
+        assert entry["url"] == "https://kling.ai/mcp/plugin"
+        assert entry["env_vars"] == []
+    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon","kling_ai"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)

@@ -195,6 +195,17 @@
       "env_vars": []
     },
     {
+      "name": "kling_ai",
+      "title": "Kling AI",
+      "description": "Generate images and videos, manage reusable elements, and query generation tasks and account credits",
+      "category": "Media Generation",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://kling.ai/mcp/plugin",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
       "name": "granola",
       "title": "Granola",
       "description": "Search meeting notes and transcripts in Granola",
