@@ -252,7 +252,9 @@ def _image_deployments_billed_like(
 def _runnable_by_the_image_provider(
     authors: tuple[_Deployment, ...], body: Mapping[str, object], team_id: str | None, llm_router: "Router | None"
 ) -> tuple[_Deployment, ...]:
-    """The author deployments on a provider that serves the image model, since that provider writes the SVG."""
+    """The author deployments on the one provider every image deployment uses, since whichever image deployment
+    serves the call writes the SVG. An image group spread over several providers gets none, so the author name goes
+    out as the client sent it."""
     image_group: Final = body.get("model")
     image_providers: Final = (
         frozenset(
@@ -264,7 +266,9 @@ def _runnable_by_the_image_provider(
     )
     if not image_providers:
         return authors
-    return tuple(author for author in authors if _provider_and_model(author.litellm_params)[0] in image_providers)
+    return tuple(
+        author for author in authors if frozenset({_provider_and_model(author.litellm_params)[0]}) == image_providers
+    )
 
 
 def _author_price_stamps(

@@ -594,6 +594,48 @@ async def test_svg_author_group_sends_the_model_of_a_deployment_on_the_image_mod
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("author_group", ["gpt-6.2-sol", "my-nano"])
+async def test_image_group_on_several_providers_sends_the_svg_author_as_the_client_named_it(author_group: str) -> None:
+    azure_image_params: Final = {
+        "model": "azure/gpt-image-2.6-flare",
+        "api_key": "sk-test",
+        "api_base": "https://example.openai.azure.com",
+    }
+    spread: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-2.6",
+                "litellm_params": {"model": "openai/gpt-image-2.6-flare", "api_key": "sk-test"},
+                "model_info": {"id": "image-openai"},
+            },
+            {"model_name": "gpt-image-2.6", "litellm_params": azure_image_params, "model_info": {"id": "image-azure"}},
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {
+                    "model": "azure/sol-prod-eastus",
+                    "api_key": "sk-test",
+                    "api_base": "https://example.openai.azure.com",
+                },
+                "model_info": {"id": "sol-azure"},
+            },
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-test"},
+                "model_info": {"id": "sol-openai"},
+            },
+            {
+                "model_name": "my-nano",
+                "litellm_params": {"model": "openai/gpt-5-nano", "api_key": "sk-test"},
+                "model_info": {"id": "nano-openai"},
+            },
+        ]
+    )
+    authorized: Final = await _authorize(_request(_svg_top_level, author_group), UserAPIKeyAuth(), spread)
+    assert _author_sent(authorized) == author_group
+    assert _price_stamp(authorized) is None
+
+
+@pytest.mark.asyncio
 async def test_svg_author_deployment_guardrails_join_the_requests_own() -> None:
     guarded: Final = Router(
         model_list=[
