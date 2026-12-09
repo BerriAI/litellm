@@ -699,7 +699,10 @@ mod tests {
         let body: Map<String, Value> = body;
         record::scope(CallRecord::new(), async {
             let call = callbacks.begin(&caller(key(key_budget)));
-            match call.pre_call(body).await {
+            match call
+                .pre_call(litellm_gateway_inference::ClientBody::new(body))
+                .await
+            {
                 Ok(_) => None,
                 Err(HookError::Refused(refusal)) => Some(refusal),
                 Err(HookError::Failed(error)) => panic!("the call failed: {error}"),
