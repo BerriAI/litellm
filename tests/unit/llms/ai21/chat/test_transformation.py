@@ -18,7 +18,7 @@ _CHAT_RESPONSE: Final = {
 
 
 # AI21's Jamba chat API documents top_p: "Limit the pool of next tokens in each step to the top N
-# percentile of possible tokens" (https://docs.ai21.com/reference/jamba-1-6-api-ref, checked 2026-12-09).
+# percentile of possible tokens" (https://docs.ai21.com/reference/jamba-1-6-api-ref, checked 2026-12-08).
 @pytest.mark.respx()
 def test_top_p_reaches_ai21(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI21_API_KEY", "test-key")
