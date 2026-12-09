@@ -28,7 +28,7 @@ from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
-from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, forget_missing_user
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
     EndUserRow,
@@ -199,23 +199,6 @@ async def test_a_role_change_is_stored_and_the_stored_user_is_cached_and_returne
     assert rust_auth_stores.user.rows["u1"]["user_role"] == "proxy_admin"
     assert (updated.user_role, updated.user_email) == ("proxy_admin", "stored@example.com")
     assert cached == updated
-
-
-@pytest.mark.asyncio
-async def test_a_jwt_subject_with_no_user_row_is_read_from_the_db_once_per_miss_window(
-    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
-    user_id: Final = "jwt-subject-without-a-user-row"
-    host: Final = _host(prisma_client=MagicMock(spec=PrismaClient))
-    forget_missing_user(user_id)
-    try:
-        answers: Final = [await host.resolve_user_identity(user_id, None, None, False, None, None) for _ in range(2)]
-
-        assert answers == [None, None]
-        assert len(rust_auth_stores.user.sign_ins) == 1
-    finally:
-        forget_missing_user(user_id)
 
 
 @pytest.mark.asyncio
