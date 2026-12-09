@@ -10350,6 +10350,31 @@ def test_advisor_iteration_with_an_unreadable_count_does_not_change_what_a_reada
     assert cost(readable, unreadable) == pytest.approx(cost(readable) + cost({**unreadable, "type": "message"}))
 
 
+@pytest.mark.parametrize("unreadable_count", [-1000, "many", float("inf")])
+def test_advisor_iteration_with_an_unreadable_count_leaves_the_executor_token_totals_alone(unreadable_count: object):
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": unreadable_count,
+        "output_tokens": unreadable_count,
+    }
+
+    def usage(*iterations: dict[str, object]) -> litellm.Usage:
+        return AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+
+    with_unreadable: Final = usage(message, advisor)
+    alone: Final = usage(message)
+
+    assert (with_unreadable.prompt_tokens, with_unreadable.completion_tokens) == (
+        alone.prompt_tokens,
+        alone.completion_tokens,
+    )
+
+
 def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
     advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
     rows: Final = [

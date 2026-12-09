@@ -220,6 +220,12 @@ NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 
 
+def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
+    """The tokens a ``usage.iterations`` entry reports under ``field``, zero when it is not a positive number."""
+    count: Final = iteration.get(field)
+    return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
+
+
 def _tool_call_ids_failing(
     index: int, tool_calls: object, fails: Callable[[object], bool]
 ) -> Iterator[tuple[str, object]]:
@@ -3417,10 +3423,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         resolved_speed: Final = raw_speed if isinstance(raw_speed, str) else speed
 
         if iterations:
-            prompt_tokens = sum(it.get("input_tokens", 0) or 0 for it in iterations)
-            completion_tokens = sum(it.get("output_tokens", 0) or 0 for it in iterations)
-            cache_creation_input_tokens = sum(it.get("cache_creation_input_tokens", 0) or 0 for it in iterations)
-            cache_read_input_tokens = sum(it.get("cache_read_input_tokens", 0) or 0 for it in iterations)
+            prompt_tokens = sum(_iteration_tokens(it, "input_tokens") for it in iterations)
+            completion_tokens = sum(_iteration_tokens(it, "output_tokens") for it in iterations)
+            cache_creation_input_tokens = sum(_iteration_tokens(it, "cache_creation_input_tokens") for it in iterations)
+            cache_read_input_tokens = sum(_iteration_tokens(it, "cache_read_input_tokens") for it in iterations)
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
