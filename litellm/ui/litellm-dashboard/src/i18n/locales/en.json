@@ -2587,6 +2587,8 @@
         "noPrompts": "No prompts specified",
         "allowedRoutes": "Allowed Routes",
         "allRoutesAllowed": "All routes allowed",
+        "allowedIps": "Allowed IPs",
+        "allIpsAllowed": "All IPs allowed",
         "allowedPassThroughRoutes": "Allowed Pass-Through Routes",
         "noPassThroughRoutes": "No pass-through routes specified",
         "disableGlobalGuardrails": "Disable Global Guardrails",
@@ -2658,6 +2660,8 @@
         "allowedRoutes": "Allowed Routes",
         "allowedRoutesHint": "List of allowed routes for the key (comma-separated). Can be specific routes (e.g., '/chat/completions') or route patterns (e.g., 'llm_api_routes', 'management_routes', '/keys/*'). Leave empty to allow all routes.",
         "allowedRoutesPlaceholder": "Enter allowed routes (comma-separated). Special values: llm_api_routes, management_routes. Examples: llm_api_routes, /chat/completions, /keys/*. Leave empty to allow all routes",
+        "allowedIps": "Allowed IPs",
+        "allowedIpsPlaceholder": "Comma-separated IPs or CIDRs. Leave empty to allow all IPs",
         "maxBudget": "Max Budget (USD)",
         "maxBudgetPlaceholder": "Enter a numerical value",
         "softBudget": "Soft Budget (USD)",
@@ -12044,6 +12048,9 @@
         },
         "reco": {
           "description": "Reco AI agent security. Checks every prompt against your Reco policies before the model call, blocking prompt injection and sensitive data leaks."
+        },
+        "crowdstrikeAidr": {
+          "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
         }
       },
       "subcategories": {
@@ -16227,10 +16234,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16431,8 +16434,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17501,20 +17502,6 @@
   },
   "teams": {
     "teamInfo": {
-      "aiToolBudgets": {
-        "title": "AI tool budgets",
-        "tools": "AI tool IDs (comma-separated)",
-        "limit": "Limit (USD)",
-        "duration": "Budget duration (UTC)",
-        "perMember": "Per team member",
-        "create": "Create AI tool budget",
-        "delete": "Delete budget scope",
-        "refresh": "Refresh spend",
-        "loading": "Loading AI tool budgets…",
-        "error": "Could not load AI tool budgets.",
-        "empty": "No AI tool budgets for this team.",
-        "spend": "${{spend}} spent / ${{limit}} limit per {{duration}}"
-      },
       "tabs": {
         "overview": "Overview",
         "myUser": "My User",
@@ -17987,51 +17974,6 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
-    },
-    "aiToolBudgets": {
-      "sharedLimit": "Shared limit",
-      "remove": "Remove",
-      "removeFor": "Remove {{tool}} shared limit",
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",

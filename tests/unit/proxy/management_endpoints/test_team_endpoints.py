@@ -48,7 +48,6 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     SUPPORTED_TEAM_ADMIN_EDITABLE_TEAM_FIELDS,
     SUPPORTED_TEAM_ADMIN_PERMISSIONS,
 )
-from litellm.repositories.budget_scope_repository import DELETE_TEAM_SCOPES_SQL
 from litellm.proxy.management_endpoints.team_endpoints import (
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
@@ -9740,10 +9739,7 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
         "runs under it (the same lock member_add takes) so a member_add that wrote its "
         "reference just before losing the lock is still reaped"
     )
-    assert mock_lock_tx.execute_raw.await_args_list == [
-        call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"]),
-        call(DELETE_TEAM_SCOPES_SQL, ["team-doomed"]),
-    ]
+    assert mock_lock_tx.execute_raw.await_args_list == [call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"])]
 
     assert fresh_cache.get_cache(key=AuthObject.team("team-doomed")) is None
     assert fresh_cache.get_cache(key=AuthObject.team_alias("doomed-team")) is None
@@ -19073,6 +19069,52 @@ async def test_update_team_team_admin_cannot_change_a_proxy_controlled_metadata_
     assert str(exc.value.code) == "403"
     assert "'priority'" in str(exc.value.message)
     assert not prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "written"),
+    (
+        ({"region": "us"}, {"region": "us", "lens_enabled": False}),
+        (None, {"lens_enabled": False}),
+        ({"region": "us", "lens_enabled": True}, None),
+    ),
+    ids=("leaves-the-switch-out", "null-metadata", "flips-the-switch"),
+)
+async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out_and_cannot_flip_it(
+    requested: dict[str, object] | None,
+    written: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    disable_audit_logging_for_mocked_team,
+) -> None:
+    from litellm.integrations.lens.collection import CollectionSettings, CollectionState
+    from litellm.proxy import proxy_server
+    from tests.unit.integrations.lens.collection_store import CollectionStore
+
+    saved: Final = CollectionSettings(mode="everyone")
+    managed: Final = CollectionState(CollectionStore(saved), lambda: None)
+    managed.apply(saved)
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", managed, raising=False)
+
+    async def update() -> object:
+        return await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata=requested),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "eu", "lens_enabled": False})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        if written is None:
+            with pytest.raises(ProxyException) as exc:
+                await update()
+            assert str(exc.value.code) == "403" and "'lens_enabled'" in str(exc.value.message)
+            assert not prisma.db.litellm_teamtable.update.called
+            return
+        await update()
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
 
 
 @pytest.mark.asyncio

@@ -1660,6 +1660,8 @@ impl<H: RouterHost> Call<'_, H> {
         self.host.observe(&RouterEvent::PickStarted {
             model: target.group.clone(),
         });
+        let excluded_ids = union_of(&request.excluded_ids, &inputs.excluded_ids);
+        let skipped_ids = union_of(&request.retry_skipped_ids, &inputs.skipped_ids);
         let routed = self
             .pre_routed(PreRoute {
                 op,
@@ -1667,6 +1669,11 @@ impl<H: RouterHost> Call<'_, H> {
                 name: &target.group,
                 fallback_depth: at.depth,
                 retry,
+                excluded_ids: &excluded_ids,
+                skipped_ids: &skipped_ids,
+                target_order: inputs
+                    .target_order
+                    .or(request.target_order.filter(|_| !inputs.fallback_hop)),
             })
             .await?;
         let (routed, served_as) = match routed {
@@ -2078,6 +2085,11 @@ impl Level<'_> {
 }
 
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.
+fn union_of(first: &[String], second: &[String]) -> Vec<String> {
+    let added = second.iter().filter(|id| !first.contains(id));
+    first.iter().chain(added).cloned().collect()
+}
+
 fn routed_name(target: &Target, candidates: &Candidates) -> Option<String> {
     (candidates.name != target.group).then(|| candidates.name.clone())
 }
