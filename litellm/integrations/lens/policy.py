@@ -70,6 +70,17 @@ def lens_switch_changed(requested: Mapping[str, object] | None, stored: Mapping[
     return saved_collection() is not None and _enabled_override(requested) != _enabled_override(stored)
 
 
+def keeping_lens_switch(
+    requested: Mapping[str, object] | None, stored: Mapping[str, object] | None
+) -> Mapping[str, object] | None:
+    """The metadata a write stores when it leaves the Lens switch out, on a gateway that manages collection: the
+    stored switch stays, so replacing the other metadata does not count as changing it."""
+    kept: Final = _enabled_override(stored)
+    if saved_collection() is None or kept is None or LENS_ENABLED_METADATA_KEY in (requested or {}):
+        return requested
+    return {**(requested or {}), LENS_ENABLED_METADATA_KEY: kept}
+
+
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
     state: Final = collection_state()
     if state is not None and state.settings is None:
