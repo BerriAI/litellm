@@ -664,9 +664,9 @@ def register_deployment_in_model_cost(
     custom_llm_provider: str | None,
     pricing_provider: str | None = None,
     skip_empty_backend_write: bool = False,
-) -> None:
+) -> bool:
     """Write a deployment's metadata into ``litellm.model_cost`` (``_register_deployment_in_model_cost``):
-    the whole entry under its id, the schema fields under its backend model key(s)."""
+    the whole entry under its id, the schema fields under its backend model key(s). Return whether it wrote the backend."""
     registered: Final = (
         without(model_info, *CustomPricingLiteLLMParams.model_fields)
         if classify_strategy_router_model(model) is not None
@@ -684,23 +684,24 @@ def register_deployment_in_model_cost(
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     shared_raw: Final = shared_backend_model_info(registered)
     if skip_empty_backend_write and not shared_raw:
-        return
+        return False
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
         model_cost_registration_key(key) in catalog for key in backend_keys
     ):
-        return
+        return False
     shared_model_info: Final = _shared_backend_model_info_for_keys(
         catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_raw,
     )
     if skip_empty_backend_write and not shared_model_info:
-        return
+        return False
     register_model(
         model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
         persist_across_reloads=False,
     )
+    return True
 
 
 def _parse_replay_deployment(entry: Mapping[str, object]) -> Deployment | None:
@@ -714,26 +715,21 @@ def _parse_replay_deployment(entry: Mapping[str, object]) -> Deployment | None:
 
 
 def _replay_deployments_in_model_cost(host: "PythonHost", deployments: tuple[Deployment, ...]) -> None:
-    prepared: Final = tuple((deployment, deployment_model_cost_payload(host, deployment)) for deployment in deployments)
-    backend_key_groups: Final = tuple(
-        _backend_cost_map_keys(
-            model=deployment.litellm_params.model,
-            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
-        )
-        for deployment, _ in prepared
-    )
-    first_index_for_keys: Final = {keys: index for index, keys in reversed(tuple(enumerate(backend_key_groups)))}
-    for index, (deployment, payload) in enumerate(prepared):
-        keys = backend_key_groups[index]
-        register_deployment_in_model_cost(
-            host,
-            model_id=deployment.model_info.id,
-            model_info=payload,
-            model=deployment.litellm_params.model,
-            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
-            pricing_provider=deployment.model_info.pricing_provider,
-            skip_empty_backend_write=index != first_index_for_keys[keys],
-        )
+    written_backends: Final[set[tuple[str, ...]]] = set()  # mutable-ok: track successful writes in replay order
+    with model_cost_table.replaying_deployments():
+        for deployment in deployments:
+            params = deployment.litellm_params
+            keys = _backend_cost_map_keys(params.model, params.custom_llm_provider)
+            if register_deployment_in_model_cost(
+                host,
+                model_id=deployment.model_info.id,
+                model_info=deployment_model_cost_payload(host, deployment),
+                model=params.model,
+                custom_llm_provider=params.custom_llm_provider,
+                pricing_provider=deployment.model_info.pricing_provider,
+                skip_empty_backend_write=keys in written_backends,
+            ):
+                written_backends.add(keys)
 
 
 def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> None:

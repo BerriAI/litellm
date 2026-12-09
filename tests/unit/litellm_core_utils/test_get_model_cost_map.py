@@ -6,6 +6,7 @@ The Python host of the native model cost map: installing a document as ``litellm
 import asyncio
 import json
 import logging
+import math
 import re
 import sys
 import threading
@@ -35,6 +36,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     registration_rows,
 )
 from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
+from litellm.types.utils import Usage
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
@@ -237,6 +239,72 @@ def test_a_reload_counts_the_rows_it_serves_and_not_the_registrations():
 
     assert isinstance(result, ModelCostMapReloaded)
     assert result.model_count == len(GetModelCostMap.loaded_model_cost_map()) == len(litellm.model_cost) - 1
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_reload_keeps_cache_pricing_inherited_from_an_earlier_deployment() -> None:
+    source: Final = "openai/lit-reload-inheritance-source"
+    dependent: Final = "lit-reload-inheritance-dependent"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "lit-source",
+                "model_info": {"id": source, "litellm_provider": "openai", "mode": "chat"},
+                "litellm_params": {
+                    "model": "openai/lit-reload-inheritance-backend",
+                    "input_cost_per_token": 2e-6,
+                    "cache_read_input_token_cost": 1e-6,
+                },
+            },
+            {
+                "model_name": "lit-dependent",
+                "model_info": {"id": dependent, "base_model": source, "pricing_provider": "openai"},
+                "litellm_params": {
+                    "model": "openai/lit-reload-dependent-backend",
+                    "input_cost_per_token": 4e-6,
+                    "output_cost_per_token": 5e-6,
+                },
+            },
+        ]
+    )
+    usage: Final = Usage(
+        prompt_tokens=100, completion_tokens=10, total_tokens=110, prompt_tokens_details={"cached_tokens": 80}
+    )
+    before: Final = litellm.cost_per_token(model=dependent, custom_llm_provider="openai", usage_object=usage)
+
+    assert isinstance(install_model_cost_map(_BUNDLED), ModelCostMapReloaded)
+
+    assert len(router.registry().all()) == 2
+    assert math.isclose(before[0], 0.00016)
+    assert litellm.cost_per_token(model=dependent, custom_llm_provider="openai", usage_object=usage) == before
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_reload_restores_a_backend_row_even_when_its_first_deployment_does_not_write_it() -> None:
+    model: Final = "lit-reload-shared-responses"
+    backend: Final = f"openai/responses/{model}"
+    document: Final = _document_with(**{model: {"litellm_provider": "openai", "mode": "chat"}})
+    assert isinstance(install_model_cost_map(document), ModelCostMapReloaded)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "lit-foreign-metadata",
+                "model_info": {"id": "lit-foreign-id", "litellm_provider": "anthropic"},
+                "litellm_params": {"model": backend},
+            },
+            {
+                "model_name": "lit-plain-metadata",
+                "model_info": {"id": "lit-plain-id"},
+                "litellm_params": {"model": backend},
+            },
+        ]
+    )
+    assert litellm.get_model_info(backend)["key"] == backend
+
+    assert isinstance(install_model_cost_map(document), ModelCostMapReloaded)
+
+    assert len(router.registry().all()) == 2
+    assert litellm.get_model_info(backend)["key"] == backend
 
 
 @pytest.mark.usefixtures("own_model_cost")

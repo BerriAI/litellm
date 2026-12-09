@@ -27,10 +27,10 @@
 ## model_cost_table.py
 
 - This module owns the live `litellm.model_cost` table. Python code reads and writes it here, and `rust_bridge/host/model_cost.py` calls it for Rust
-- `publish`, `write` and `changed_in_place` are the only writers. Each moves `ModelCostVersion`
+- `publish`, `write`, and `changed_in_place` move `ModelCostVersion`. The Rust registration fast path calls `record_write` after updating the exact dict
 - The version is `(id(table), len(table), writes)`, so replacing the dict or changing its size moves it without a writer
   - An in-place value edit does not, so code that edits rows in place calls `changed_in_place()`
-- `model_cost_version()` first applies `scheduled_pricing`: once per UTC hour and per table write it writes every due entry's prices onto its row, moves the version when a price moved and calls the `when_scheduled_prices_move` listeners (a router's own lru caches, which check through `ScheduleCheckedCache` before they answer)
+- `model_cost_version()` applies due `scheduled_pricing` once per UTC hour and after table writes. During deployment replay, it skips writes unrelated to scheduled pricing on the replayed table. A changed price moves the version and calls the `when_scheduled_prices_move` listeners
 - Anything derived from the table is cached under the version (`@VersionCached`, `model_cost_version()`), never cleared by hand
 - Compat names exist only so code written against main keeps working. New code never calls them, and they never gain behavior of their own
   - `utils._invalidate_model_cost_lowercase_map` forwards to `changed_in_place`

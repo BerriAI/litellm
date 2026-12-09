@@ -6,7 +6,9 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Generator, Hashable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -56,6 +58,18 @@ class _Writes:
 
 
 _WRITES: Final = _Writes()
+_REPLAY_TABLE: Final[ContextVar[int | None]] = ContextVar("_REPLAY_TABLE", default=None)
+
+
+@contextmanager
+def replaying_deployments() -> Generator[None]:
+    """Skip redundant schedule scans for ordinary writes to the table being replayed."""
+    rows: Final = published()
+    token: Final = _REPLAY_TABLE.set(id(rows))
+    try:
+        yield
+    finally:
+        _REPLAY_TABLE.reset(token)
 
 
 def model_cost_version() -> ModelCostVersion:
@@ -169,7 +183,7 @@ def _rate_block_changes_billability(current: object, value: object) -> bool:
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
-    """Once per UTC hour and per scheduled-pricing change, moves every due ``scheduled_pricing`` price onto its row."""
+    """Move due prices once per hour or table write, skipping ordinary writes during deployment replay."""
     seconds: Final = time.time()
     hour: Final = int(seconds // _SCHEDULE_CHECK_SECONDS)
     if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.scheduled):
@@ -246,8 +260,11 @@ def record_write(
     affects_scheduled_pricing: bool = True,
 ) -> None:
     """Moves the table version after a registration write."""
-    _WRITES.record(affects_scheduled_pricing=affects_scheduled_pricing)
-    if affects_scheduled_pricing or table_id is None or size_before is None or size_after is None:
+    if affects_scheduled_pricing or table_id is None or table_id != _REPLAY_TABLE.get():
+        _WRITES.record()
+        return
+    _WRITES.record(affects_scheduled_pricing=False)
+    if size_before is None or size_after is None:
         return
     if size_before == size_after:
         return
@@ -256,12 +273,7 @@ def record_write(
         return
     with _SCHEDULE_CHECK.lock:
         locked: Final = _SCHEDULE_CHECK.checked
-        if (
-            locked is not None
-            and locked[1] == table_id
-            and locked[2] == size_before
-            and locked[3] == _WRITES.scheduled
-        ):
+        if locked is not None and locked[1] == table_id and locked[2] == size_before and locked[3] == _WRITES.scheduled:
             _SCHEDULE_CHECK.checked = (locked[0], table_id, size_after, locked[3])
 
 

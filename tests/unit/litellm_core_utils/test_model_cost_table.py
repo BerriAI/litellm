@@ -9,7 +9,7 @@ import litellm
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, published, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -832,7 +832,29 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
     assert (before, after) == (_PROMO, _REGULAR)
 
 
-def test_registrations_without_scheduled_pricing_skip_full_table_schedule_scans(
+@pytest.mark.parametrize("replace_row", [False, True], ids=["edit_row", "replace_row"])
+def test_registration_checks_existing_rows_for_due_prices_after_a_same_size_edit(replace_row: bool) -> None:
+    row: Final = _row(_PROMO)
+    table: Final = {**published(), _MODEL: row}
+    publish(table)
+
+    with time_machine.travel(_SWITCH, tick=False):
+        assert _billed() == _PROMO
+        scheduled: Final = _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": _REGULAR})
+        if replace_row:
+            table[_MODEL] = scheduled
+        else:
+            row.update(scheduled)
+        litellm.register_model(
+            {"lit-unrelated-during-same-size-edit": _row(5.0)},
+            persist_across_reloads=False,
+            add_to_provider_model_sets=False,
+        )
+
+        assert _billed() == _REGULAR
+
+
+def test_replay_registrations_without_scheduled_pricing_skip_full_table_schedule_scans(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.litellm_core_utils import model_cost_table
@@ -852,7 +874,7 @@ def test_registrations_without_scheduled_pricing_skip_full_table_schedule_scans(
 
     monkeypatch.setattr(model_cost_table, "_due_prices", counted_due_prices)
 
-    with time_machine.travel(_SWITCH, tick=False):
+    with time_machine.travel(_SWITCH, tick=False), model_cost_table.replaying_deployments():
         initial_version: Final = model_cost_table.model_cost_version()
         scans_after_initial: Final = len(due_calls)
         assert scans_after_initial >= 1
