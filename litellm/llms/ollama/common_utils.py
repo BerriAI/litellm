@@ -233,42 +233,47 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
+    def _potential_model_names(model: str) -> tuple[str, ...]:
+        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
+        return (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+
+    @staticmethod
     def _cost_map_keys(model: str) -> tuple[str, ...]:
         from litellm.utils import get_model_cost_key
 
-        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        potential_model_names: Final = (
-            model,
-            stripped_model,
-            "ollama/" + stripped_model,
-            "ollama_chat/" + stripped_model,
-        )
-        return tuple(dict.fromkeys(key for key in map(get_model_cost_key, potential_model_names) if key is not None))
+        names: Final = OllamaModelInfo._potential_model_names(model)
+        return tuple(dict.fromkeys(key for key in map(get_model_cost_key, names) if key is not None))
 
     @staticmethod
     def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
         return frozenset(field for field, value in row.items() if value is not None)
 
-    def _registration_for_this_provider(self, key: str) -> Mapping[str, object] | None:
+    def _registration_for_this_provider(
+        self, key: str, rows: Mapping[str, Mapping[str, object]]
+    ) -> Mapping[str, object] | None:
         from litellm.utils import unmapped_registration
 
-        row: Final = unmapped_registration(key)
+        row: Final = unmapped_registration(key, rows)
         if row is None or row.get("litellm_provider") not in (None, self.custom_llm_provider):
             return None
         return row
 
     def _registrations_to_complete(self, model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
-        from litellm.utils import catalog_with_runtime_registrations
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows
 
-        keys: Final = OllamaModelInfo._cost_map_keys(model)
+        live: Final = live_model_cost_rows()
+        registered: Final = catalog_with_runtime_registrations()
+        registered_names: Final = (name for name in OllamaModelInfo._potential_model_names(model) if name in registered)
+        keys: Final = tuple(dict.fromkeys((*OllamaModelInfo._cost_map_keys(model), *registered_names)))
         registrations: Final = tuple(
             (key, registration)
             for key in keys
-            if (registration := self._registration_for_this_provider(key)) is not None
+            if (registration := self._registration_for_this_provider(key, live if key in live else registered))
+            is not None
         )
         if len(registrations) != len(keys):
             return None
-        if registrations and not any(key in catalog_with_runtime_registrations() for key in keys):
+        if registrations and not any(key in registered for key in keys):
             return None
         if registrations and _SERVER_REPORTED_FIELDS <= OllamaModelInfo._set_fields(registrations[0][1]):
             return None
@@ -361,7 +366,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         }
 
     def serves_unmapped_model(self, model: str) -> bool:
-        return all(self._registration_for_this_provider(key) is not None for key in self._cost_map_keys(model))
+        from litellm.utils import live_model_cost_rows
+
+        rows: Final = live_model_cost_rows()
+        return all(self._registration_for_this_provider(key, rows) is not None for key in self._cost_map_keys(model))
 
     async def aget_server_model_info(
         self, model: str, api_base: str | None, headers: Mapping[str, str], client: "AsyncHTTPHandler"

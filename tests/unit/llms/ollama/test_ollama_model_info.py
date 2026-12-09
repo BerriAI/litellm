@@ -1691,3 +1691,36 @@ async def test_a_model_info_refresh_reads_each_unmapped_deployments_window_and_t
     assert sorted(request.content for request, _ in show.calls) == sorted(
         b'{"name":"%s"}' % name for name in (b"plain-probe", b"priced-router-probe", b"declared-probe")
     )
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_model_is_billed_at_its_registered_price_while_a_cost_map_reload_is_in_progress(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import json
+
+    from litellm import utils as litellm_utils
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    monkeypatch.setattr(litellm_utils._LiveDeploymentReplay, "callback", None)
+    monkeypatch.setattr(litellm_utils._LiveDeploymentReplay, "extra", ())
+    _ = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/reload-probe", "ollama_chat")
+    billed_during_reload: Final[list[tuple[float, float]]] = []  # mutable-ok: the replay hook records each bill
+
+    litellm_utils.add_live_deployment_replay(
+        lambda: billed_during_reload.append(
+            litellm.cost_per_token(model="ollama_chat/reload-probe", prompt_tokens=10, completion_tokens=5)
+        )
+    )
+    reloaded: Final = install_model_cost_map(json.dumps(GetModelCostMap.load_local_model_cost_map()).encode())
+
+    assert isinstance(reloaded, ModelCostMapReloaded)
+    assert billed_during_reload == [pytest.approx((10 * 1e-7, 5 * 2e-7))]

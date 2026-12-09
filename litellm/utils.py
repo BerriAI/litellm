@@ -4951,10 +4951,14 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
-def unmapped_registration(key: str) -> Mapping[str, object] | None:
+def unmapped_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
     if GetModelCostMap.loaded_model_cost_map_key(key) is not None:
         return None
-    return _builtin_cost_map().get(key)
+    return rows.get(key)
+
+
+def live_model_cost_rows() -> Mapping[str, Mapping[str, object]]:
+    return _builtin_cost_map()
 
 
 def runtime_model_cost_registrations(
