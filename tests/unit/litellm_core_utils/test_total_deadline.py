@@ -85,14 +85,31 @@ async def test_a_hold_inside_a_sync_total_deadline_runs_its_block() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sent", "expected"),
-    [({}, 5.0), ({"timeout": None}, 5.0), ({"timeout": 30}, 5.0), ({"timeout": "3"}, 3.0)],
-    ids=["unset", "none", "longer_than_the_time_left", "shorter_than_the_time_left"],
+    ("sent", "left", "expected"),
+    [
+        ({}, 5.0, 5.0),
+        ({"timeout": None}, 4.2, 5.0),
+        ({"timeout": 30}, 29.97, 30.0),
+        ({"timeout": 30}, 0.37, 0.4),
+        ({}, 0.0035, 0.1),
+        ({"timeout": "3"}, 5.0, 3.0),
+        ({"timeout": 0.25}, 0.37, 0.25),
+    ],
+    ids=[
+        "unset",
+        "none",
+        "longer_than_the_time_left",
+        "under_a_second_left",
+        "a_few_milliseconds_left",
+        "shorter_than_the_time_left",
+        "shorter_than_the_rounded_time_left",
+    ],
 )
-def test_a_sync_attempt_waits_on_its_provider_no_longer_than_its_total_timeout_has_left(
-    sent: Mapping[str, object], expected: float
+def test_a_sync_attempt_waits_on_its_provider_no_longer_than_its_total_timeout_has_left_rounded_up(
+    sent: Mapping[str, object], left: float, expected: float
 ) -> None:
-    with sync_total_deadline(5, clock=lambda: 0.0):
+    ticks: Final = iter([0.0, 30 - left])
+    with sync_total_deadline(30, clock=lambda: next(ticks)):
         assert within_total_timeout(sent) == {"timeout": expected}
 
 

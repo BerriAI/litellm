@@ -4224,11 +4224,15 @@ def _total_timeout_error(driver: "_Driver") -> BaseException:
     )
 
 
+def _total_timeout_spent() -> bool:
+    deadline: Final = current_total_deadline()
+    return deadline is not None and deadline.remaining() == 0
+
+
 def _cut_off_by_total_timeout(error: BaseException) -> bool:
     """A sync attempt waits on its provider no longer than its total_timeout has left, so a timeout once that time is
     gone is the caller's budget running out, never the deployment's failure, as the proxy cancels that attempt."""
-    deadline: Final = current_total_deadline()
-    return isinstance(error, Timeout) and deadline is not None and deadline.remaining() == 0
+    return isinstance(error, Timeout) and _total_timeout_spent()
 
 
 def _sleep_seconds(step: Mapping[str, object]) -> float:
@@ -6039,6 +6043,8 @@ class _Driver:
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
+            if _total_timeout_spent():
+                return _total_timeout_error(self)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure

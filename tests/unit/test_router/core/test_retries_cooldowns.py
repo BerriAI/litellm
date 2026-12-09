@@ -20,7 +20,7 @@ from litellm.responses.litellm_completion_transformation.transformation import _
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
-from litellm.types.router import AllowedFailsPolicy, RetryPolicy
+from litellm.types.router import AllowedFailsPolicy, CustomRoutingStrategyBase, RetryPolicy
 from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     Call,
@@ -603,6 +603,34 @@ def test_a_sync_call_whose_total_timeout_runs_out_after_its_token_reservation_ha
     assert isinstance(answered, litellm.ModelResponse)
 
 
+class _SlowPick(CustomRoutingStrategyBase):
+    def __init__(self, host: ScriptedHost, picked: Mapping[str, object]) -> None:
+        self._host: Final = host
+        self._picked: Final = picked
+
+    async def async_get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick
+        return self._picked
+
+    def get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick
+        self._host.sleep_sync(10)
+        return self._picked
+
+
+def test_sync_calls_whose_total_timeout_runs_out_before_their_attempt_leave_the_deployment_rpm_unused(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    picked: Final = deployment("g", "a", rpm=2)
+    core: Final = make_core(model_list=[picked], optional_pre_call_checks=["enforce_model_rate_limits"])
+    core.register_plugin(_SlowPick(host, picked))
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    timed_out: Final = [attempt_sync(core, total_timeout=5) for _ in range(2)]
+    answered: Final = attempt_sync(core)
+
+    assert [type(outcome) for outcome in timed_out] == [litellm.Timeout, litellm.Timeout]
+    assert isinstance(answered, litellm.ModelResponse)
+
+
 def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -653,10 +681,9 @@ def test_each_sync_attempt_waits_on_its_provider_no_longer_than_the_total_timeou
 
     calls: Final = host.calls_to("completion")
     left: Final = [20 - sum(host.sleeps[:turn]) for turn in range(len(calls))]
+    limits: Final = [seconds if configured is None else min(configured, seconds) for seconds in left]
     assert len(calls) >= 2
-    assert [sent.kwargs["timeout"] for sent in calls] == pytest.approx(
-        [seconds if configured is None else min(configured, seconds) for seconds in left]
-    )
+    assert all(limit <= sent.kwargs["timeout"] < limit + 1 for sent, limit in zip(calls, limits, strict=True))
 
 
 def test_a_sync_attempt_keeps_an_httpx_timeout_under_a_total_timeout_keyword(

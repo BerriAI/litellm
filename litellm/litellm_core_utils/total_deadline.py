@@ -254,18 +254,25 @@ def sync_total_timeout_keyword(
             yield rest
 
 
+def _attempt_timeout(left: float) -> float:
+    """Round up to a tenth of a second below one second and to whole seconds above it: the provider client cache
+    keys on ``timeout``, so an exact cut would build a client and a connection per call."""
+    return math.ceil(left * 10) / 10 if left < 1 else float(math.ceil(left))
+
+
 def within_total_timeout(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
-    """A sync attempt's kwargs with its provider ``timeout`` cut to the time its total_timeout has left, since
-    nothing can interrupt a sync provider call, or ``None`` once no time is left. An ``httpx.Timeout`` keeps its
-    own per-phase limits."""
+    """A sync attempt's kwargs with its provider ``timeout`` cut to the time its total_timeout has left, rounded up,
+    since nothing can interrupt a sync provider call, or ``None`` once no time is left. An ``httpx.Timeout`` keeps
+    its own per-phase limits."""
     deadline: Final = _CURRENT.get()
     left: Final = None if deadline is None else deadline.remaining()
     if left is None:
         return kwargs
     if left <= 0:
         return None
+    cut: Final = _attempt_timeout(left)
     configured: Final = kwargs.get("timeout")
     if configured is None:
-        return {**kwargs, "timeout": left}
+        return {**kwargs, "timeout": cut}
     seconds: Final = _positive_finite_seconds(configured)
-    return kwargs if seconds is None else {**kwargs, "timeout": min(seconds, left)}
+    return kwargs if seconds is None else {**kwargs, "timeout": min(seconds, cut)}
