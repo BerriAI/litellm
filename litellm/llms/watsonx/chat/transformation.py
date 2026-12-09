@@ -8,6 +8,7 @@ import copy
 from collections.abc import Mapping
 from typing import Final, Protocol
 
+import litellm
 from litellm import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
@@ -25,7 +26,12 @@ class _HFTemplateFn(Protocol):
     def __call__(self, *, model: str, messages: list[dict[str, str]]) -> str: ...
 
 
-_PARAMS_MISTRAL_LARGE_REJECTS: Final = frozenset({"max_completion_tokens", "logit_bias"})
+def _accepts_param(model: str, param: str) -> bool:
+    """Reads `supports_<param>` from the cost map. An unmapped `mistral-large-2512` answers 400 `extra_forbidden`."""
+    for candidate in (model, f"watsonx/{model}"):
+        if isinstance(flag := litellm.model_cost.get(candidate, {}).get(f"supports_{param}"), bool):
+            return flag
+    return "mistral-large-2512" not in model
 
 
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
@@ -49,9 +55,11 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "reasoning_effort",
             "logit_bias",
         ]
-        if "mistral-large" in model:
-            return [param for param in params if param not in _PARAMS_MISTRAL_LARGE_REJECTS]
-        return params
+        return [
+            param
+            for param in params
+            if param not in ("max_completion_tokens", "logit_bias") or _accepts_param(model, param)
+        ]
 
     def is_tool_choice_option(self, tool_choice: object) -> bool:
         if tool_choice is None:
