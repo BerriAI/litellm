@@ -70,7 +70,7 @@ async def _opened(
     try:
         artifact: Final = await service.opened(prisma_client, settings, viewer, artifact_id)
     except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
-        verbose_proxy_logger.exception("Could not read the stored page of artifact %s: %s", artifact_id, error)
+        verbose_proxy_logger.exception("Could not read the stored page of artifact %r: %s", artifact_id, error)
         raise HTTPException(status_code=502, detail="The stored page could not be read") from error
     if artifact is None:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
