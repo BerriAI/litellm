@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
 from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -163,6 +164,24 @@ async def test_pre_call_hook_propagates_callback_error_raises(proxy_logging, mak
             call_type="completion",
         )
     assert snapshot == {"body": {"messages": [{"role": "user", "content": "hello"}]}}
+
+
+@pytest.mark.asyncio
+async def test_banned_keywords_block_discards_the_spend_log_body(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["blocked-word"])
+    monkeypatch.setattr(litellm, "callbacks", [ENTERPRISE_BannedKeywords()])
+    prompt: Final = "This prompt contains a blocked-word."
+    messages: Final = [{"role": "user", "content": prompt}]
+    snapshot: Final = {"body": {"messages": messages}, "method": "POST"}
+    data: Final = {"model": "m", "messages": messages, "proxy_server_request": snapshot}
+
+    with pytest.raises(HTTPException, match="Keyword banned"):
+        await proxy_logging.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion")
+
+    assert snapshot == {"body": {}, "method": "POST"}
+    assert data["messages"] == [{"role": "user", "content": prompt}]
 
 
 @pytest.mark.asyncio

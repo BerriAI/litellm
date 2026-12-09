@@ -4276,7 +4276,9 @@ class ProxyLogging:
             if run.deferred is None:
                 run.deferred = e
         except Exception:
-            if isinstance(callback, CustomGuardrail):
+            if isinstance(callback, CustomGuardrail) or (
+                isinstance(callback, CustomLogger) and callback.enforces_request_content
+            ):
                 run.discard_request_body()
             raise
 
