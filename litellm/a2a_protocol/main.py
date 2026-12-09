@@ -879,7 +879,7 @@ async def create_a2a_client(
 
     _async_handler: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2AProvider,
-        params={"timeout": timeout},
+        params={"timeout": timeout, **({"follow_redirects": False} if extra_headers else {})},
     )
     httpx_client: Final = _async_handler.client
     if extra_headers:
@@ -945,7 +945,7 @@ async def aget_agent_card(
     # Use LiteLLM's cached httpx client
     http_handler: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2A,
-        params={"timeout": timeout},
+        params={"timeout": timeout, **({"follow_redirects": False} if extra_headers else {})},
     )
     httpx_client: Final = http_handler.client
 

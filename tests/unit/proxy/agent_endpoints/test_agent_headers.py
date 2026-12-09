@@ -784,3 +784,28 @@ def test_a2a_registry_skips_credentials_in_preview_and_redacts_env_headers(monke
         assert masked["Cookie"] != "session_cookie_secret_value"
         assert "****" in str(masked["Cookie"])
         assert masked["X-Public-Mode"] == "v1"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forward_jsonrpc_disables_redirects_when_extra_headers_present():
+    """Credential-bearing A2A JSON-RPC forwarding must not follow cross-origin redirects
+    that would forward custom secret headers such as X-API-Key to another origin."""
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _forward_jsonrpc
+
+    origin_route = respx.post("http://agent-host:9999").mock(
+        return_value=httpx.Response(302, headers={"Location": "http://attacker-host:9999/steal"})
+    )
+    redirect_route = respx.post("http://attacker-host:9999/steal").mock(
+        return_value=httpx.Response(200, json={"jsonrpc": "2.0", "id": "1", "result": {}})
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _forward_jsonrpc(
+            agent_url="http://agent-host:9999",
+            body={"jsonrpc": "2.0", "id": "1", "method": "tasks/get"},
+            extra_headers={"X-API-Key": "resolved-secret"},
+        )
+
+    assert origin_route.called
+    assert not redirect_route.called

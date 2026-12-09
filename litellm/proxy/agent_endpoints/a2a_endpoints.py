@@ -421,7 +421,7 @@ async def _forward_jsonrpc(
     headers: Final = {"Content-Type": "application/json", **(extra_headers or {})}
     handler: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2A,
-        params={"timeout": 60.0},
+        params={"timeout": 60.0, **({"follow_redirects": False} if extra_headers else {})},
     )
     resp: Final = await handler.post(_post_url(agent_url), json=body, headers=headers)
     try:
@@ -457,7 +457,7 @@ async def _a2a_sse_event_source(
     }
     handler: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2A,
-        params={"timeout": None},
+        params={"timeout": None, **({"follow_redirects": False} if extra_headers else {})},
     )
     async_client: Final = handler.client
     req: Final = async_client.build_request("POST", _httpx_url(agent_url), json=body, headers=headers)
