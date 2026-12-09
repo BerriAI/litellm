@@ -106,7 +106,14 @@ def _without_dependent_id(item: object, fields: Mapping[str, object]) -> object:
     if (
         "id" in fields
         and not _turn_start(fields)
-        and fields.get("type") not in ("reasoning", "item_reference", "function_call_output", "custom_tool_call_output")
+        and fields.get("type")
+        not in (
+            "reasoning",
+            "item_reference",
+            "function_call_output",
+            "custom_tool_call_output",
+            "mcp_approval_request",
+        )
     ):
         return {key: value for key, value in fields.items() if key != "id"}
     return item

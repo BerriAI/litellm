@@ -1992,6 +1992,29 @@ class TestStripEncryptedReasoningFromInput:
             {"type": "message", "id": "msg_2", "role": "assistant", "content": "bye"},
         ]
 
+    def test_stripping_preserves_the_mcp_approval_request_and_its_response(self):
+        approval_request = {
+            "type": "mcp_approval_request",
+            "id": "mcpr_approval",
+            "arguments": "{}",
+            "name": "lookup",
+            "server_label": "catalog",
+        }
+        approval_response = {
+            "type": "mcp_approval_response",
+            "approval_request_id": "mcpr_approval",
+            "approve": True,
+        }
+        request_input = [
+            {"type": "reasoning", "encrypted_content": "opaque"},
+            dict(approval_request),
+            dict(approval_response),
+        ]
+
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
+
+        assert request_input == [approval_request, approval_response]
+
     def test_keeps_string_form_summary_when_stripping(self):
         wrapped = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-blob", "deployment-a")
         request_input = [
