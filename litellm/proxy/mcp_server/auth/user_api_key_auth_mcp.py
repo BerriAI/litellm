@@ -689,6 +689,12 @@ class _EntitlementReads(Generic[_Entitlement]):
         task.add_done_callback(_evict_on_failure)
         return await asyncio.shield(task)
 
+    def cancel_pending(self) -> None:
+        for task in tuple(self._tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._tasks.clear()
+
 
 class CatalogEntitlements:
     def __init__(self) -> None:
@@ -702,6 +708,9 @@ class CatalogEntitlements:
         try:
             yield
         finally:
+            self.teams.cancel_pending()
+            self.permissions.cancel_pending()
+            self.user_permission_ids.cancel_pending()
             _catalog_entitlements.reset(token)
 
     @staticmethod

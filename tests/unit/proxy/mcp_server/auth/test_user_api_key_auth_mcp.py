@@ -169,6 +169,42 @@ async def test_catalog_entitlement_waiter_cancellation_preserves_shared_read(
 
 
 @pytest.mark.asyncio
+async def test_catalog_entitlement_scope_exit_cancels_pending_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    started: Final = asyncio.Event()
+    cancelled: Final = asyncio.Event()
+
+    async def blocked_team_read(**_: object) -> LiteLLM_TeamTable:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(auth_checks, "get_team_object", blocked_team_read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    async def run_listing() -> list[str] | None:
+        with CatalogEntitlements().bind():
+            return await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    listing: Final = asyncio.create_task(run_listing())
+    await started.wait()
+    listing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await listing
+    await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
 async def test_personal_key_two_team_transient_user_read_retains_second_team(
     monkeypatch: pytest.MonkeyPatch,
