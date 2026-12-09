@@ -156,7 +156,11 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
                   value: artifactToDelete.artifact_id,
                   code: true,
                 },
-                { label: t("artifacts.view.deleteModal.fields.owner"), value: artifactToDelete.owner_user_id, code: true },
+                {
+                  label: t("artifacts.view.deleteModal.fields.owner"),
+                  value: artifactToDelete.owner_user_id,
+                  code: true,
+                },
               ]
             : []
         }
