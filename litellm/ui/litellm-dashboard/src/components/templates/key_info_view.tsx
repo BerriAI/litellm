@@ -70,7 +70,7 @@ import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
 import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
 import { BudgetPresetSummary } from "../shared/BudgetPresetSummary";
-import { keyBudgetPreset, withBudgetPreset } from "../shared/keyBudgetPreset";
+import { keyBudgetPreset, mergeUpdatedKey, withBudgetPreset } from "../shared/keyBudgetPreset";
 import { inheritedBudgetGates, keyOwnerBudgetSource, teamMemberBudgetGate } from "../shared/InheritedBudgetHint";
 import { KeyEditView } from "./key_edit_view";
 import { keyOrganizationId } from "./keyEditFieldNormalizers";
@@ -456,7 +456,7 @@ export default function KeyInfoView({
       const newKeyValues = await keyUpdateCall(accessToken, formValues);
 
       setCurrentKeyData((prevData) =>
-        prevData ? { ...prevData, ...newKeyValues, org_id: newKeyValues.organization_id } : undefined,
+        prevData ? { ...mergeUpdatedKey(prevData, newKeyValues), org_id: newKeyValues.organization_id } : undefined,
       );
       void queryClient.invalidateQueries({ queryKey: keyKeys.all });
 

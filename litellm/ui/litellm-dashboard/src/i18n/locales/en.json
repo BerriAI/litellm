@@ -2670,6 +2670,8 @@
         "budgetFallbacks": "Budget Fallbacks",
         "budgetFallbacksHint": "When a model exceeds its per-model budget, requests automatically reroute to fallback models instead of failing",
         "defaultCustomerBudget": "Default Customer Budget",
+        "budgetPreset": "Budget Preset",
+        "budgetPresetHint": "Apply a reusable budget from the Budgets page to this key. Its limits take effect for any limit the key does not set itself.",
         "throttleOnBudgetExceeded": "Throttle on budget exceeded",
         "throttleOnBudgetExceededHint": "When this key exceeds its max budget, throttle its TPM/RPM to the globally configured percentage instead of blocking access entirely. Requires budget_exceeded_throttle_percentage in litellm_settings and a TPM/RPM limit on the key.",
         "enablePromptCaching": "Enable Prompt Caching",
@@ -3484,6 +3486,11 @@
       },
       "maxSpend": "Max Budget",
       "addWindow": "+ Add Budget Window"
+    },
+    "keyBudgetPresetSelect": {
+      "ariaLabel": "Budget Preset",
+      "placeholder": "Select a budget",
+      "empty": "No budgets found. Create one under Budgets."
     },
     "endUserBudgetSelect": {
       "hint": "Reusable budget applied to every new customer (end user) this key creates via `user` or x-litellm-end-user-id. Overrides the proxy-wide max_end_user_budget_id; customers that already have their own budget keep it.",

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { keyBudgetPreset, withBudgetPreset } from "./keyBudgetPreset";
+import { budgetPresetUpdate, keyBudgetPreset, mergeUpdatedKey, withBudgetPreset } from "./keyBudgetPreset";
 
 const TIER_TABLE = { max_budget: 10, rpm_limit: 100, tpm_limit: 5000, budget_duration: "7d" };
 
@@ -50,5 +50,43 @@ describe("withBudgetPreset", () => {
   it("returns the key untouched when it has no budget id", () => {
     const key = makeKey({ budget_id: null });
     expect(withBudgetPreset(key)).toBe(key);
+  });
+});
+
+describe("budgetPresetUpdate", () => {
+  it("returns the selected budget when it differs from the stored one", () => {
+    expect(budgetPresetUpdate("tier-team-b", "tier-team-a")).toBe("tier-team-b");
+  });
+
+  it("returns the selected budget for a key that had none", () => {
+    expect(budgetPresetUpdate("tier-team-a", null)).toBe("tier-team-a");
+    expect(budgetPresetUpdate("tier-team-a", undefined)).toBe("tier-team-a");
+  });
+
+  it("returns undefined when the selection is unchanged", () => {
+    expect(budgetPresetUpdate("tier-team-a", "tier-team-a")).toBeUndefined();
+  });
+
+  it("returns undefined when nothing is selected so an existing attachment is never dropped", () => {
+    expect(budgetPresetUpdate(null, "tier-team-a")).toBeUndefined();
+  });
+});
+
+describe("mergeUpdatedKey", () => {
+  it("drops the old budget's limits when the update moves the key to another budget", () => {
+    const merged = mergeUpdatedKey(makeKey(), { budget_id: "tier-team-b" });
+    expect(merged.budget_id).toBe("tier-team-b");
+    expect(merged.litellm_budget_table).toEqual({});
+  });
+
+  it("keeps the budget's limits when the update leaves the budget alone", () => {
+    expect(mergeUpdatedKey(makeKey(), { budget_id: "tier-team-a", rpm_limit: 7 }).litellm_budget_table).toEqual(
+      TIER_TABLE,
+    );
+    expect(mergeUpdatedKey(makeKey(), { rpm_limit: 7 }).litellm_budget_table).toEqual(TIER_TABLE);
+  });
+
+  it("applies the other updated fields", () => {
+    expect(mergeUpdatedKey(makeKey(), { rpm_limit: 7 }).rpm_limit).toBe(7);
   });
 });

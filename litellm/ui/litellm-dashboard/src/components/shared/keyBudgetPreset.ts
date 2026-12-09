@@ -46,3 +46,16 @@ export const withBudgetPreset = <T extends PresetSource & PresetLimits>(key: T):
     tpm_limit: key.tpm_limit ?? preset.tpmLimit,
   };
 };
+
+export const budgetPresetUpdate = (selected: string | null, stored: string | null | undefined): string | undefined =>
+  selected === null || selected === (stored ?? null) ? undefined : selected;
+
+interface UpdatableKey {
+  readonly budget_id?: string | null;
+  readonly litellm_budget_table: Readonly<Record<string, unknown>>;
+}
+
+export const mergeUpdatedKey = <T extends UpdatableKey>(current: T, updated: Partial<T>): T => {
+  const budgetChanged = updated.budget_id !== undefined && updated.budget_id !== current.budget_id;
+  return { ...current, ...updated, ...(budgetChanged ? { litellm_budget_table: {} } : {}) };
+};

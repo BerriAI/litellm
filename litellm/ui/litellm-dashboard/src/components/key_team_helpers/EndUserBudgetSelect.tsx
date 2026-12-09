@@ -18,7 +18,7 @@ interface EndUserBudgetSelectProps {
   readonly canEdit: boolean;
 }
 
-const budgetSublabel = (budget: budgetItem, t: TFunction): string | undefined => {
+export const budgetSublabel = (budget: budgetItem, t: TFunction): string | undefined => {
   const parts = [
     budget.max_budget != null ? `$${budget.max_budget}` : null,
     budget.budget_duration

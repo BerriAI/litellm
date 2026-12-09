@@ -2638,6 +2638,8 @@
         "budgetFallbacks": "预算回退",
         "budgetFallbacksHint": "模型费用超过单模型预算时，请求自动切换到回退模型，而非直接失败",
         "defaultCustomerBudget": "默认客户预算",
+        "budgetPreset": "预算预设",
+        "budgetPresetHint": "为此密钥应用「预算」页面中的可复用预算。密钥自身未设置的限制将采用该预算的限制。",
         "throttleOnBudgetExceeded": "超出预算后降速",
         "throttleOnBudgetExceededHint": "此密钥超出预算上限时，将 TPM/RPM 降至全局配置的比例，而不是完全阻止访问。需要在 litellm_settings 中设置 budget_exceeded_throttle_percentage，并为密钥设置 TPM/RPM 限额。",
         "enablePromptCaching": "启用提示词缓存",
@@ -3452,6 +3454,11 @@
       },
       "maxSpend": "预算上限（USD）",
       "addWindow": "+ 添加预算周期"
+    },
+    "keyBudgetPresetSelect": {
+      "ariaLabel": "预算预设",
+      "placeholder": "选择预算",
+      "empty": "未找到预算，请先在“预算”页面创建。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",
