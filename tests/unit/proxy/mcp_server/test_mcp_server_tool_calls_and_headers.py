@@ -12748,3 +12748,70 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
     guardrail_auth: Final = proxy_logging_obj.pre_call_hook.await_args.kwargs["user_api_key_dict"]
     assert guardrail_auth.team_id == "team-a"
     assert guardrail_auth.team_metadata == {"guardrails": ["team-guardrail"]}
+
+
+@pytest.mark.parametrize("headers", ((), ((b"x-litellm-team-id", b"network-team"),)))
+def test_legacy_sse_post_without_auth_does_not_crash(headers: tuple[tuple[bytes, bytes], ...]) -> None:
+    from starlette.types import Scope
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/sse/messages/",
+        "headers": list(headers),
+        "client": ("127.0.0.1", 12345),
+    }
+    expected: Final = gateway._UnscopedSseTeamHeader("network-team") if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") == expected
+    assert gateway._sse_message_team_id(None, scope, path="/mcp/non-passthrough") is None
+    oversized_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"a" * 256)]}
+    assert gateway._sse_message_team_id(None, oversized_scope, path="/sse/messages/") is None
+    disallowed_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"team:window:1")]}
+    assert gateway._sse_message_team_id(None, disallowed_scope, path="/sse/messages/") is None
+
+
+def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.auth.litellm_auth_handler import MCPAuthenticatedUser
+
+    stream_auth: Final = UserAPIKeyAuth().model_copy(update={"mcp_passthrough_team_id": "stream-team"})
+    connection: Final = MCPAuthenticatedUser(user_api_key_auth=stream_auth)
+    untrusted_connection: Final = MCPAuthenticatedUser(user_api_key_auth=UserAPIKeyAuth())
+    base_auth: Final = UserAPIKeyAuth()
+
+    inherited: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._USE_SSE_CONNECTION_TEAM},
+        connection,
+    )
+    assert inherited is not None and inherited.mcp_passthrough_team_id == "stream-team"
+
+    overridden: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: "post-team"},
+        connection,
+    )
+    assert overridden is not None and overridden.mcp_passthrough_team_id == "post-team"
+
+    unscoped_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("sdk-team")},
+        connection,
+    )
+    assert unscoped_post is not None and unscoped_post.mcp_passthrough_team_id == "sdk-team"
+
+    untrusted_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("spoofed-team")},
+        untrusted_connection,
+    )
+    assert untrusted_post is not None and untrusted_post.mcp_passthrough_team_id is None
+
+    cleared: Final = gateway._legacy_message_billing_auth(
+        stream_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: None},
+        connection,
+    )
+    assert cleared is not None and cleared.mcp_passthrough_team_id is None
