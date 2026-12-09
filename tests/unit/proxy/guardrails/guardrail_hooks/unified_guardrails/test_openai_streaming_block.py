@@ -317,9 +317,9 @@ async def test_responses_buffered_block_emits_full_event_sequence():
     event_types = [payload["type"] for payload in payloads]
     assert event_types[0] == "response.created"
     assert "response.output_text.delta" in event_types
-    assert event_types[-1] == "response.completed"
+    assert event_types[-1] == "response.incomplete"
     completed = payloads[-1]["response"]
-    assert completed["status"] == "completed"
+    assert completed["status"] == "incomplete"
     assert completed["incomplete_details"] == {"reason": "content_filter"}
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
     assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}
@@ -341,8 +341,8 @@ async def test_responses_mid_stream_block_continues_the_response():
     """Regression for the LIT-6496 500 error frame and bugbot's unclosed-item
     finding: after events were already forwarded, the block first closes the
     output item still open on the wire, then appends the replacement item under
-    the same response id, and closes with response.completed - never a second
-    response.created and never a completed response with an item left open."""
+    the same response id, and closes with response.incomplete without leaving
+    an output item open or emitting another response.created."""
     collected = await _run_hook("/v1/responses", _responses_stream(end=False))
     _assert_no_error_frame(collected)
     forwarded = [chunk for chunk in collected if isinstance(chunk, dict)]
@@ -352,12 +352,12 @@ async def test_responses_mid_stream_block_continues_the_response():
     assert payloads, "no block SSE chunks were emitted"
     block_types = [payload["type"] for payload in payloads]
     assert "response.created" not in block_types, "a mid-stream block must not restart the response"
-    assert block_types[-1] == "response.completed"
+    assert block_types[-1] == "response.incomplete"
 
     all_events = forwarded + list(payloads)
     opened = sorted(event["output_index"] for event in all_events if event["type"] == "response.output_item.added")
     closed = sorted(event["output_index"] for event in all_events if event["type"] == "response.output_item.done")
-    assert opened == closed, "every output item opened on the stream must be closed before response.completed"
+    assert opened == closed, "every output item opened on the stream must be closed before response.incomplete"
     original_done_position = block_types.index("response.output_item.done")
     block_item_position = block_types.index("response.output_item.added")
     assert original_done_position < block_item_position, (
@@ -383,7 +383,7 @@ async def test_responses_end_of_stream_block_reports_original_usage():
     )
     payloads = _sse_payloads(collected)
     completed = payloads[-1]["response"]
-    assert payloads[-1]["type"] == "response.completed"
+    assert payloads[-1]["type"] == "response.incomplete"
     assert completed["id"] == "resp_live"
     assert completed["output"][0]["content"][0]["text"] == BLOCK_MESSAGE
     assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}

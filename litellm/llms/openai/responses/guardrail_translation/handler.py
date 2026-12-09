@@ -126,7 +126,7 @@ from litellm.types.llms.openai import (
     OutputTextDoneEvent,
     ResponseAPIUsage,
     ResponseCompactionItem,
-    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
     ResponsesAPIStreamingResponse,
@@ -2893,8 +2893,8 @@ class OpenAIResponsesHandler(BaseTranslation):
                 output_index=output_index,
                 item=item,
             ),
-            ResponseCompletedEvent(
-                type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            ResponseIncompleteEvent(
+                type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
                 response=_blocked_response(exc, response_id=response_id, model=model, output_item=item),
             ),
         )
@@ -2963,7 +2963,7 @@ def _blocked_response(
         "created_at": int(time.time()),
         "model": model,
         "output": (output_item if output_item is not None else _blocked_output_item(exc),),
-        "status": "completed",
+        "status": "incomplete",
         "incomplete_details": IncompleteDetails(reason="content_filter"),
         "usage": blocked_responses_stream_usage(exc.original_response),
     }
