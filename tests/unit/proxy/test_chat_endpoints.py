@@ -10,6 +10,7 @@ import anyio
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 import litellm
@@ -19,7 +20,16 @@ from litellm.chat.stores import InMemoryChatStore
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import chat_endpoints, proxy_server
-from litellm.proxy._types import UI_TEAM_ID, LiteLLM_UserTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    UI_TEAM_ID,
+    LiteLLM_UserTable,
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    ProxyException,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.auth.auth_checks import _is_api_route_allowed
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.user_api_key_auth import _reserve_budget_after_common_checks
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
@@ -62,7 +72,18 @@ async def test_chat_closes_the_relay_and_upstream_when_consumption_stops() -> No
     assert closed == ["relay", "upstream"]
 
 
-def test_chat_mcp_lists_only_granted_registered_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_all_chat_routes_are_available_to_openai_route_keys() -> None:
+    assert {
+        f"{chat_endpoints.CHAT_PREFIX}{route.path}"
+        for route in chat_endpoints.router.routes
+        if isinstance(route, APIRoute)
+    } <= set(LiteLLMRoutes.openai_routes.value)
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+def test_chat_mcp_lists_only_granted_registered_servers(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
+) -> None:
     from litellm.proxy.mcp_server import rest_endpoints as mcp
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -78,12 +99,21 @@ def test_chat_mcp_lists_only_granted_registered_servers(monkeypatch: pytest.Monk
         "get_mcp_server_by_id",
         {"granted": server, "other": without_logo, "ungranted": ungranted}.get,
     )
-    auth = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    auth: Final = UserAPIKeyAuth(api_key="test-key", user_id="member", user_role=role, via_virtual_key=True)
+    user: Final = LiteLLM_UserTable(user_id="member", user_role=role)
+    monkeypatch.setattr(chat_endpoints, "get_user_object", AsyncMock(return_value=user))
+
+    async def authorize(request: Request) -> UserAPIKeyAuth:
+        _is_api_route_allowed(get_request_route(request), request, {}, auth, user)
+        return auth
+
     app: Final = FastAPI()
-    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
-    app.include_router(chat_endpoints.router)
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = authorize
+    app.include_router(chat_endpoints.router, prefix=chat_endpoints.CHAT_PREFIX)
     with TestClient(app) as client:
-        assert client.get("/mcp-servers").json() == [
+        response: Final = client.get(f"{chat_endpoints.CHAT_PREFIX}/mcp-servers")
+        assert response.status_code == 200, response.text
+        assert response.json() == [
             {"id": "granted", "name": "Lookup", "logo_url": "https://example.com/lookup.svg"},
             {"id": "other", "name": "Other", "logo_url": None},
         ]

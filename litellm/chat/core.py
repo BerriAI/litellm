@@ -40,24 +40,31 @@ def _replay(message: Message) -> Sequence[Mapping[str, object]]:
     if message.status != "complete":
         return []
     result: Final[list[Mapping[str, object]]] = []  # mutable-ok: local replay accumulator
+    text: Final[list[str]] = []  # mutable-ok: text preceding the next tool batch
     for is_tool, group in groupby(message.parts, lambda part: isinstance(part, ToolPart)):
         if is_tool:
             tools = tuple(part for part in group if isinstance(part, ToolPart))
             for _, batch in groupby(tools, lambda part: part.step):
                 calls = tuple(batch)
-                result.append({"role": "assistant", "tool_calls": [_tool_call(part) for part in calls]})
+                result.append(
+                    _assistant_tool_message(
+                        "".join(text), [_tool_call(part.id, part.name, part.arguments) for part in calls]
+                    )
+                )
+                text.clear()
                 result.extend({"role": "tool", "tool_call_id": part.id, "content": part.output} for part in calls)
         else:
-            result.extend(
-                {"role": message.role, "content": part.text}
-                for part in group
-                if isinstance(part, TextPart) and part.type == "text"
-            )
+            text.extend(part.text for part in group if isinstance(part, TextPart) and part.type == "text")
+    result.extend({"role": message.role, "content": content} for content in text)
     return result
 
 
-def _tool_call(part: ToolPart) -> Mapping[str, object]:
-    return {"id": part.id, "type": "function", "function": {"name": part.name, "arguments": part.arguments}}
+def _assistant_tool_message(content: str, calls: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {"role": "assistant", **({"content": content} if content else {}), "tool_calls": calls}
+
+
+def _tool_call(call_id: str, name: str, arguments: str) -> Mapping[str, object]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
 @dataclass
@@ -205,7 +212,6 @@ class Chat:
                 if round_state.text:
                     text_part = "".join(round_state.text)
                     parts.append(TextPart(text=text_part))
-                    messages.append({"role": "assistant", "content": text_part})
                     yield ChatEvent(type="text-end", id=round_state.text_id)
                 if round_state.calls:
                     if reason != "tool_calls" or index == self._max_tool_rounds:
@@ -308,17 +314,9 @@ class Chat:
         if any(not call.id or not call.name for call in calls) or len({call.id for call in calls}) != len(calls):
             raise ValueError("Incomplete or duplicate tool call")
         messages.append(
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": call.id,
-                        "type": "function",
-                        "function": {"name": call.name, "arguments": "".join(call.arguments)},
-                    }
-                    for call in calls
-                ],
-            }
+            _assistant_tool_message(
+                "".join(round_state.text), [_tool_call(call.id, call.name, "".join(call.arguments)) for call in calls]
+            )
         )
         for call in calls:
             tool = tools.get(call.name)

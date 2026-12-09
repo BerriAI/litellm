@@ -58,7 +58,10 @@ async def test_model_turn_rejects_discovered_tool_name_collisions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_runs_before_result_then_history_replays_on_model_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tool_round_text", ["", "Checking the renewal"])
+async def test_tool_runs_before_result_then_history_replays_on_model_switch(
+    monkeypatch: pytest.MonkeyPatch, tool_round_text: str
+) -> None:
     calls: Final[list[str]] = []
 
     def lookup(account: str) -> str:
@@ -73,6 +76,7 @@ async def test_tool_runs_before_result_then_history_replays_on_model_switch(monk
     completion: Final = AsyncMock(
         side_effect=[
             ProviderStream(
+                chunk({"content": tool_round_text}),
                 chunk(
                     {
                         "tool_calls": [
@@ -105,6 +109,7 @@ async def test_tool_runs_before_result_then_history_replays_on_model_switch(monk
     assert events == [
         "start",
         "start-step",
+        *(["text-start", "text-delta", "text-end"] if tool_round_text else []),
         "tool-input-start",
         "tool-input-available",
         "tool-output-available",
@@ -129,6 +134,7 @@ async def test_tool_runs_before_result_then_history_replays_on_model_switch(monk
         {"role": "user", "content": "Find it"},
         {
             "role": "assistant",
+            **({"content": tool_round_text} if tool_round_text else {}),
             "tool_calls": [
                 {
                     "id": "lookup-1",
@@ -141,6 +147,7 @@ async def test_tool_runs_before_result_then_history_replays_on_model_switch(monk
         {"role": "assistant", "content": "Follow up Friday"},
         {"role": "user", "content": "Draft it"},
     ]
+    assert completion.call_args_list[1].kwargs["messages"] == completion.call_args.kwargs["messages"][:3]
     assert [call.kwargs["model"] for call in completion.call_args_list] == ["default", "default", "override"]
     assert [call.kwargs["fallbacks"] for call in completion.await_args_list] == [[], [], []]
     assert [call.kwargs["cache"] for call in completion.await_args_list] == [

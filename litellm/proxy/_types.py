@@ -265,6 +265,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/litellm-chat/conversations/{chat_id}",
         "/v1/litellm-chat/vercel-ai/chat",
         "/v1/litellm-chat/a2a-agents",
+        "/v1/litellm-chat/mcp-servers",
         "/cursor/chat/completions",
         "/cursor/models",
         "/cursor/v1/models",
