@@ -134647,13 +134647,13 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.06 per second base price that the page does not state"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.12,
-        "output_cost_per_second_1080p": 0.22,
-        "output_cost_per_second_2k": 0.28,
-        "output_cost_per_second_4k": 0.41,
-        "output_cost_per_second_720p": 0.12,
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.11,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_4k": 0.205,
+        "output_cost_per_second_720p": 0.06,
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -134667,13 +134667,13 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.06 per second base price that the page does not state"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.12,
-        "output_cost_per_second_1080p": 0.22,
-        "output_cost_per_second_2k": 0.28,
-        "output_cost_per_second_4k": 0.41,
-        "output_cost_per_second_720p": 0.12,
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.11,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_4k": 0.205,
+        "output_cost_per_second_720p": 0.06,
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -134688,13 +134688,13 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; the pricing API reports a $0.065 per second base price that the page does not state"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.13, $0.23, $0.30, and $0.44 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.065, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.13,
-        "output_cost_per_second_1080p": 0.23,
-        "output_cost_per_second_2k": 0.3,
-        "output_cost_per_second_4k": 0.44,
-        "output_cost_per_second_720p": 0.13,
+        "output_cost_per_second": 0.065,
+        "output_cost_per_second_1080p": 0.115,
+        "output_cost_per_second_2k": 0.15,
+        "output_cost_per_second_4k": 0.22,
+        "output_cost_per_second_720p": 0.065,
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
