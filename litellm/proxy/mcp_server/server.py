@@ -89,8 +89,8 @@ from litellm.proxy.mcp_server.scope_challenge import (
     SCOPE_RESPONSE_KEY,
     OAuthScopeResponse,
     finish_scope_response,
+    is_challenge_request,
     is_listing_request,
-    is_tool_call_request,
 )
 from litellm.proxy.mcp_server.ui_session_utils import (
     ActingUser,
@@ -2818,7 +2818,7 @@ if MCP_AVAILABLE:
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
                 )
-                if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
+                if is_challenge_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None
             )
             if scope_response is not None:

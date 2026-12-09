@@ -21,7 +21,8 @@ from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.scope_challenge import (
     LISTING_METHODS,
     OAuthScopeResponse,
-    is_tool_call_request,
+    allow_scope_response,
+    is_challenge_request,
     scope_response_from_request,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -100,6 +101,8 @@ def create_elicitation_callback(timeout: float | None = None) -> ElicitationCall
             )
         from litellm.proxy.mcp_server.elicitation_handler import handle_elicitation_request
 
+        if request is not None:
+            allow_scope_response(getattr(request, "request", None))
         return await handle_elicitation_request(
             context=context,
             params=params,
@@ -131,8 +134,8 @@ async def record_upstream_tool_authorization(response: httpx2.Response, *, pendi
     if pending is None or not pending.pending or not response.is_success or response.request.method != "POST":
         return
     try:
-        is_tool_call: Final = is_tool_call_request(response.request.content)
+        is_challenge: Final = is_challenge_request(response.request.content)
     except httpx2.RequestNotRead:
         return
-    if is_tool_call:
+    if is_challenge:
         pending.allow()

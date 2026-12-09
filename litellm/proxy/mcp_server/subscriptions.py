@@ -64,6 +64,7 @@ from litellm.proxy.mcp_server.catalog import (
 )
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+from litellm.proxy.mcp_server.scope_challenge import allow_scope_response
 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.types.mcp import MCP_LEGACY_VERSIONS
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -664,6 +665,7 @@ class GatewaySubscriptions:
             )
             group.start_soon(_recheck_authorization, check)
             try:
+                allow_scope_response(ctx.request)
                 if ctx.protocol_version != "2026-07-28":
                     await _deliver_legacy(ctx, bus, check, notifications, ready)
                 return await handler(
