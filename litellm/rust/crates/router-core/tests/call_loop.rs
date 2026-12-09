@@ -5149,6 +5149,46 @@ async fn a_dict_target_pins_its_order_level_only_from_the_routers_own_lists(
     assert_eq!(host.selected(), ["p1", served_by]);
 }
 
+#[rstest]
+#[case::the_routers_list(json!({"fallbacks": [{"primary": [{"model": "backup", "_target_order": 2}]}]}), None, "b2")]
+#[case::a_list_the_request_passed(
+    json!({}),
+    Some(json!([{"primary": [{"model": "backup", "_target_order": 2}]}])),
+    "b1"
+)]
+#[tokio::test]
+async fn a_regular_fallback_dict_target_pins_its_order_level_only_from_the_routers_own_list(
+    #[case] settings: Value,
+    #[case] passed: Option<Value>,
+    #[case] served_by: &str,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1"}, "model_info": {"id": "p1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1", "order": 1}, "model_info": {"id": "b1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b2", "order": 2}, "model_info": {"id": "b2"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let mut dynamic = json!({"num_retries": 0});
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    let router = router(config, dynamic, host.clone());
+    let request = RouterRequest {
+        fallbacks: passed.map(|list| Some(fallback_list(list))),
+        ..request()
+    };
+    let response = router.call(Op::from("acompletion"), request).await.unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("backup", 1)
+    );
+    assert_eq!(host.selected(), ["p1", served_by]);
+}
+
 fn weighted_failover() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [
