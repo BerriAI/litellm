@@ -3,6 +3,7 @@ import contextlib
 import dataclasses
 import gc
 import importlib
+import io
 import itertools
 import json
 import logging
@@ -20,12 +21,15 @@ from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open, patch
 
+import boto3
 import fastapi.routing
 import httpx
 import pytest
 import redis
 import redis.asyncio
 import yaml
+from botocore.response import StreamingBody
+from botocore.stub import Stubber
 from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeConnection
 from fastapi import FastAPI, HTTPException, Request
@@ -1943,6 +1947,38 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         from litellm.proxy.proxy_server import master_key
 
         assert master_key == test_resolved_key
+
+
+@pytest.mark.parametrize("worker_config", [None, "s3"])
+async def test_proxy_startup_registers_models_from_s3(
+    monkeypatch: pytest.MonkeyPatch, worker_config: str | None
+) -> None:
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    if worker_config is not None:
+        monkeypatch.setenv("WORKER_CONFIG", worker_config)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "local-fixture")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "local-fixture")
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+
+    s3: Final = boto3.client("s3", region_name="us-east-1")
+    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: s3)
+    config: Final = b"model_list: [{model_name: bucket-only-model, litellm_params: {model: openai/gpt-5.5}}]"
+    with Stubber(s3) as stubber:
+        stubber.add_response(
+            "get_object",
+            {"Body": StreamingBody(io.BytesIO(config), len(config))},
+            {"Bucket": "proxy-config", "Key": "config.yaml"},
+        )
+        async with proxy_server_module.proxy_startup_event(app):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert list(router.registry().names()) == ["bucket-only-model"]
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
