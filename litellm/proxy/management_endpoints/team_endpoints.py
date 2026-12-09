@@ -426,6 +426,12 @@ class _ObjectPermissionRow(Protocol):
     def object_permission_id(self) -> str | None: ...
 
 
+class _MetadataOf(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
+
+
 class _TeamAliasBudgetRow(Protocol):
     @property
     def team_alias(self) -> str | None: ...
@@ -2813,7 +2819,8 @@ async def update_team(
                     data=data.model_copy(
                         update={
                             "metadata": keeping_lens_switch(
-                                as_str_mapping(data.metadata), as_str_mapping(existing_team.metadata)
+                                as_str_mapping(_MetadataOf.model_validate(data).metadata),
+                                as_str_mapping(_MetadataOf.model_validate(existing_team).metadata),
                             )
                         }
                     )

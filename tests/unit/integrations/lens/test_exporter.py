@@ -738,12 +738,20 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
     ("lens_settings", "capture_env", "keeps_content"),
     (
         ({"turn_off_message_logging": True}, None, False),
+        ({"message_logging": False}, None, False),
         ({}, "false", False),
         ({}, "NO_CONTENT", False),
         ({}, "SPAN_ONLY", True),
         ({}, None, True),
     ),
-    ids=("lens-setting-off", "environment-false", "environment-no-content", "environment-on", "nothing-set"),
+    ids=(
+        "lens-setting-off",
+        "lens-message-logging-off",
+        "environment-false",
+        "environment-no-content",
+        "environment-on",
+        "nothing-set",
+    ),
 )
 async def test_a_gateway_with_no_database_leaves_quoted_content_out_of_request_records_when_its_config_turns_capture_off(
     lens_settings: dict[str, object],

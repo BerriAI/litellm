@@ -3575,9 +3575,14 @@ async def prepare_key_update_data(
         and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
         and "metadata" in data_json
     ):
-        kept_metadata: Final = keeping_lens_switch(
-            as_str_mapping(_StoredKeyMetadata.model_validate(data_json).metadata),
-            as_str_mapping(_StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata),
+        sent_metadata: Final = as_str_mapping(_StoredKeyMetadata.model_validate(data_json).metadata)
+        kept_metadata: Final = (
+            keeping_lens_switch(
+                sent_metadata,
+                as_str_mapping(_StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata),
+            )
+            if sent_metadata is not None
+            else None
         )
         data_json["metadata"] = None if kept_metadata is None else dict(kept_metadata)
         raise_on_lens_switch_change(kept_metadata, existing_key_row, user_api_key_dict)

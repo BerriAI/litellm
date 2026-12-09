@@ -19074,11 +19074,15 @@ async def test_update_team_team_admin_cannot_change_a_proxy_controlled_metadata_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("requested", "written"),
-    (({"region": "us"}, {"region": "us", "lens_enabled": False}), ({"region": "us", "lens_enabled": True}, None)),
-    ids=("leaves-the-switch-out", "flips-the-switch"),
+    (
+        ({"region": "us"}, {"region": "us", "lens_enabled": False}),
+        (None, {"lens_enabled": False}),
+        ({"region": "us", "lens_enabled": True}, None),
+    ),
+    ids=("leaves-the-switch-out", "null-metadata", "flips-the-switch"),
 )
 async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out_and_cannot_flip_it(
-    requested: dict[str, object],
+    requested: dict[str, object] | None,
     written: dict[str, object] | None,
     monkeypatch: pytest.MonkeyPatch,
     disable_audit_logging_for_mocked_team,
