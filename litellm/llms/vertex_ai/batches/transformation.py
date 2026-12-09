@@ -9,7 +9,6 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.vertex_ai.common_utils import (
     VertexAIError,
     VertexAIModelRoute,
@@ -117,23 +116,6 @@ class NativeVertexBatchRowStats:
     completion_cost: float
 
 
-def reports_negative_tokens(reported_usage: object) -> bool:
-    """Whether the usage a provider reported for a batch row holds a negative count at any depth."""
-    # A local work stack that is drained in place, since recursive_detector.py rejects a recursive walk.
-    pending: Final = [reported_usage]
-    while pending:
-        value = pending.pop()
-        listed = as_object_list(value)
-        nested = as_json_object(value)
-        if listed is not None:
-            pending.extend(listed)
-        elif nested is not None:
-            pending.extend(nested.values())
-        elif isinstance(value, (int, float)) and value < 0:
-            return True
-    return False
-
-
 def _native_vertex_row_usage(
     response_body: Mapping[str, object],
     calculate_usage: Callable[[GenerateContentResponseBody], Usage],
@@ -187,10 +169,6 @@ def native_vertex_batch_row_stats(
     """
     response_body: Final = as_json_object(row.get("response"))
     if response_body is None:
-        return None
-    if reports_negative_tokens(response_body.get("usageMetadata")) or reports_negative_tokens(
-        response_body.get("usage")
-    ):
         return None
     usage: Final = _native_vertex_row_usage(response_body, calculate_usage)
     if usage is None:

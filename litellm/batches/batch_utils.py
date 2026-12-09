@@ -22,7 +22,6 @@ from litellm.llms.vertex_ai.batches.transformation import (
     is_native_vertex_batch_output_row,
     native_vertex_batch_row_model,
     native_vertex_batch_row_stats,
-    reports_negative_tokens,
 )
 from litellm.types.llms.openai import Batch, BatchInputFormat
 from litellm.types.utils import ModelInfo, Usage
@@ -315,11 +314,8 @@ def _compute_output_line_stats(
     model_name: str | None,
     model_info: ModelInfo | None,
     vertex_location: str | None = None,
-) -> _BatchOutputLineStats | None:
+) -> _BatchOutputLineStats:
     response_body: Final = _get_response_from_batch_job_output_file(entry, custom_llm_provider)
-    if reports_negative_tokens(response_body.get("usage")):
-        verbose_logger.warning("batch output line reports a negative token count, so it is billed at $0")
-        return None
     usage: Final = _get_batch_job_usage_from_response_body(response_body, custom_llm_provider)
     prompt_details: Final = parse_prompt_tokens_details(usage)
     raw_model: Final = response_body.get("model")

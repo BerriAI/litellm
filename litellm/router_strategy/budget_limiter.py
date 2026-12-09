@@ -597,8 +597,6 @@ class RouterBudgetLimiting(CustomLogger):
 
         if defers_batch_cost(callback_fields, polled_response):
             return
-        if response_cost < 0:
-            return
 
         job: Final = job_to_charge_once(callback_fields, polled_response, response_cost)
 

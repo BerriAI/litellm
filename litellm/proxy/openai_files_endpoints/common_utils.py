@@ -2156,7 +2156,7 @@ async def recorded_unmanaged_batch_cost(
         )
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to price the batch as before
         verbose_proxy_logger.warning(
-            "Could not read the batch cost row, so its retrieve prices it (%s)", type(e).__name__
+            "Could not read the cost row of batch %s, so its retrieve prices it: %s", batch_id, e
         )
         return None
     if cost_row is None or cost_row.call_type != CallTypes.aretrieve_batch.value or cost_row.status != "success":
