@@ -1887,7 +1887,9 @@ class _UnavailableJwks:
 @pytest.mark.asyncio
 async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp: None) -> None:
     from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
     from litellm.proxy.auth.host import python as jwt_host
+    from litellm.proxy.hooks.proxy_track_cost_callback import tracks_failure_spend
     from litellm.proxy.mcp_server.upstream import check_forwarded_token
 
     server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
@@ -1898,3 +1900,10 @@ async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp
     with pytest.raises(HTTPException) as exc:
         await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
+    assert is_authentication_failure(exc.value)
+    assert not tracks_failure_spend(
+        {"metadata": {}},
+        exc.value,
+        UserAPIKeyAuth(api_key="test-key", request_route="/mcp/tools/call"),
+        completed_cost=False,
+    )

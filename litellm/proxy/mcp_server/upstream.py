@@ -16,6 +16,7 @@ from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_A
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth, strip_auth_scheme
 from litellm.proxy._types import MCPTransport, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.auth_utils import is_authentication_failure, mark_authentication_failure
 from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.mcp_server.auth_profile_selection import strip_auth_headers
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
@@ -199,7 +200,10 @@ async def _verified_claims(
         return await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
     except ProxyException as exc:
         if str(exc.code) == "503":
-            raise HTTPException(status_code=503, detail=exc.message) from exc
+            unavailable: Final = HTTPException(status_code=503, detail=exc.message)
+            if is_authentication_failure(exc):
+                mark_authentication_failure(unavailable)
+            raise unavailable from exc
         raise
 
 
