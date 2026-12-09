@@ -162,8 +162,11 @@ class EncryptedContentAffinityCheck(CustomLogger):
         )
 
     def _priority_candidates(
-        self, model: str, candidates: list[dict[str, object]], target_order: object
-    ) -> list[dict[str, object]]:
+        self,
+        model: str,
+        candidates: list[dict[str, object]],  # mutable-ok: get_order_filtered_deployments takes deployment dicts
+        target_order: object,
+    ) -> list[dict[str, object]]:  # mutable-ok: the routing filter returns deployment dictionaries
         group: Final = None if self.ctx is None else self.ctx.registry().routing_group(model)
         priorities: Final = group.model_priorities if group is not None else None
         if not isinstance(priorities, Mapping):
