@@ -408,6 +408,23 @@ def _get_reasoning_items(
     return []
 
 
+_THINKING_PART_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _is_thinking_part(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is not None and fields.get("type") in _THINKING_PART_TYPES and "text" not in fields
+
+
+def _is_replayed_as_reasoning(part: object, role: str) -> bool:
+    return role == "assistant" and _is_thinking_part(part)
+
+
+def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
+    content: Final = (as_str_mapping(msg) or {}).get("content")
+    return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
+
+
 def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]:  # mutable-ok: API message payload
     """Reasoning input items for an assistant message.
 
@@ -418,9 +435,15 @@ def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]: 
     stored: Final = [_reasoning_item_to_response_input(item) for item in items]
     if stored:
         return stored
-    raw_blocks: Final = msg.get("thinking_blocks") or ()
-    blocks: Final = cast("Iterable[ChatCompletionThinkingBlock]", raw_blocks)  # cast-ok: untyped client json
-    replayed: Final = responses_reasoning_items_from_thinking_blocks(blocks)
+    blocks: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", msg.get("thinking_blocks") or ()
+    )
+    parts: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", _thinking_parts_in_content(msg)
+    )
+    replayed: Final = responses_reasoning_items_from_thinking_blocks(
+        blocks
+    ) or responses_reasoning_items_from_thinking_blocks(parts)
     return [dict(item) for item in replayed]
 
 
@@ -2170,8 +2193,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item):
-                    verbose_logger.debug("Chat provider:   unrendered block has no text; skipped")
+                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                    verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
                     original_type = item.get("type")
