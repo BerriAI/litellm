@@ -746,8 +746,6 @@ def write(rows, written):
         assert!((price - 1.5).abs() < f64::EPSILON);
     }
 
-    /// What `keys_in` and `find_key` answer after an index built over one OpenAI row sees a new row registered
-    /// and then the first row moved to Azure
     fn names_after_registrations(
         py: Python<'_>,
     ) -> PyResult<(Vec<String>, Vec<String>, Option<String>)> {
