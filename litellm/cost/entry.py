@@ -900,21 +900,22 @@ def completion_cost(
                     usage=cost_per_token_usage_object,
                     standard_built_in_tools_params=standard_built_in_tools_params,
                     custom_llm_provider=custom_llm_provider,
-                ) + (
-                    0.0
-                    if custom_cost_per_second is not None and custom_cost_per_token is None
-                    else anthropic_advisor_cost(
-                        cost_per_token_usage_object,
-                        custom_llm_provider,
-                        lambda advisor_usage: sum(
-                            request_rates(
-                                prompt_tokens=advisor_usage.prompt_tokens,
-                                completion_tokens=advisor_usage.completion_tokens,
-                                usage_object=advisor_usage,
-                            )
-                        ),
-                        custom_pricing=custom_pricing is True or custom_cost_per_token is not None,
-                    )
+                ) + anthropic_advisor_cost(
+                    cost_per_token_usage_object,
+                    custom_llm_provider,
+                    lambda advisor_usage: sum(
+                        request_rates(
+                            prompt_tokens=advisor_usage.prompt_tokens,
+                            completion_tokens=advisor_usage.completion_tokens,
+                            usage_object=advisor_usage,
+                            response_time_ms=0.0,
+                        )
+                    ),
+                    custom_pricing=(
+                        custom_pricing is True
+                        or custom_cost_per_token is not None
+                        or custom_cost_per_second is not None
+                    ),
                 )
                 _final_cost += cost_for_built_in_tools
                 if additional_costs:
