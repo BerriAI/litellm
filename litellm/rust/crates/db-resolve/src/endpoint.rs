@@ -1,17 +1,16 @@
 use std::{iter, path::PathBuf};
 
-use litellm_db::{ClientIdentity, Endpoint, PoolLimits, SslMode};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_python_compat::number;
 
 use crate::{
     Error, Expected, Ignored,
     location::Location,
-    params::{Params, SslModeText},
+    query::{Key, Query, SslModeText},
 };
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
-const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
 const STRICT: &str = "strict";
 /// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
@@ -47,20 +46,6 @@ pub struct Overlay {
     pub client_identity: Option<ClientIdentity>,
 }
 
-struct Pinned<'a> {
-    key: &'static str,
-    text: Option<&'a str>,
-}
-
-macro_rules! pinned {
-    ($params:expr, $field:ident) => {
-        Pinned {
-            key: stringify!($field),
-            text: $params.$field.as_deref(),
-        }
-    };
-}
-
 struct Tls<'a> {
     mode: SslModeText,
     strict: bool,
@@ -68,17 +53,16 @@ struct Tls<'a> {
 }
 
 impl<'a> Tls<'a> {
-    fn read(params: &'a Params) -> Self {
-        let mode = params.ssl_mode();
+    fn read(query: &'a Query) -> Self {
+        let mode = query.ssl_mode();
         let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
-        let libpq = verifies || params.sslrootcert.is_some();
+        let root_cert = query.get(Key::Sslrootcert);
         Self {
             mode,
-            strict: params
-                .sslaccept
-                .as_deref()
-                .map_or(libpq, |accept| accept == STRICT),
-            root_cert: params.sslcert.as_deref().or(params.sslrootcert.as_deref()),
+            strict: query
+                .get(Key::Sslaccept)
+                .map_or(verifies || root_cert.is_some(), |accept| accept == STRICT),
+            root_cert: query.get(Key::Sslcert).or(root_cert),
         }
     }
 
@@ -109,112 +93,103 @@ impl<'a> Tls<'a> {
 }
 
 pub(crate) fn needs_tls_probe(location: &Location) -> bool {
-    Tls::read(&location.params).needs_probe() && location.params.host.is_none()
+    Tls::read(&location.query).needs_probe() && location.query.get(Key::Host).is_none()
 }
 
 pub(crate) fn endpoint(
     location: &Location,
     overlay: &Overlay,
     tls_offered: bool,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
-    let params = &location.params;
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    let query = &location.query;
     let limits = &overlay.limits;
-    let (ssl_mode, ssl_root_cert) = Tls::read(params).ssl(tls_offered);
-    let (options, unsent) = session_options(params, &overlay.session_timeouts);
-    let connection_limit = pinned!(params, connection_limit);
-    let max_connections = match (limits.max_connections, connection_limit.text) {
+    let (ssl_mode, ssl_root_cert) = Tls::read(query).ssl(tls_offered);
+    let (options, unsent) = session_options(query, &overlay.session_timeouts);
+    let max_connections = match (limits.max_connections, query.get(Key::ConnectionLimit)) {
         (Rule::UnderUrl(_), Some(text)) => text
             .parse::<u32>()
             .ok()
             .filter(|limit| *limit > 0)
-            .ok_or_else(|| invalid(location, connection_limit.key, Expected::PositiveInteger))?,
+            .ok_or_else(|| invalid(location, Key::ConnectionLimit, Expected::PositiveInteger))?,
         (Rule::OverUrl(limit) | Rule::UnderUrl(limit), _) => limit,
     };
-    let unnamed = overlay.unnamed_statements || params.pgbouncer.as_deref() == Some(ENABLED);
-    let cache_size = pinned!(params, statement_cache_size);
-    let statement_cache_capacity = match (unnamed, cache_size.text) {
+    let unnamed = overlay.unnamed_statements || query.get(Key::Pgbouncer) == Some(ENABLED);
+    let statement_cache_capacity = match (unnamed, query.get(Key::StatementCacheSize)) {
         (true, _) => 0,
-        (false, Some(text)) => text
-            .parse::<usize>()
-            .map_err(|_| invalid(location, cache_size.key, Expected::NonNegativeInteger))?,
+        (false, Some(text)) => text.parse::<usize>().map_err(|_| {
+            invalid(
+                location,
+                Key::StatementCacheSize,
+                Expected::NonNegativeInteger,
+            )
+        })?,
         (false, None) => DEFAULT_STATEMENT_CACHE_SIZE,
     };
     let uses_tls = ssl_mode != SslMode::Disable;
     let ssl_client = overlay.client_identity.clone().filter(|_| uses_tls);
-    let identity = pinned!(params, sslidentity);
-    let unsent_identity = (identity.text.is_some() && uses_tls && ssl_client.is_none()).then(|| Ignored {
-        setting: format!("{} ?{}", location.source, identity.key),
+    let pins_identity = query.get(Key::Sslidentity).is_some();
+    let unsent_identity = (pins_identity && uses_tls && ssl_client.is_none()).then(|| Ignored {
+        setting: format!("{} ?{}", location.source, Key::Sslidentity),
         consequence: "the native pool sends no client certificate, so a server that requires one refuses its connections",
     });
-    let options_key = pinned!(params, options).key;
     let ignored = unsent
         .into_iter()
         .map(|token| Ignored {
-            setting: format!("{} {options_key} {token}", location.source),
+            setting: format!("{} {} {token}", location.source, Key::Options),
             consequence: "only -c name=value settings can be sent at startup",
         })
         .chain(unsent_identity)
         .collect();
-    let endpoint = Endpoint {
+    let endpoint = ConnectOptions {
         host: location.host.clone(),
         port: location.port,
-        socket: params.host.as_deref().map(PathBuf::from),
+        socket: query.get(Key::Host).map(PathBuf::from),
         username: location.username.clone(),
         password: location.password.clone(),
         database: location.database.clone(),
         ssl_mode,
         ssl_root_cert,
         ssl_client,
-        application_name: Some(match params.application_name.as_deref() {
+        application_name: Some(match query.get(Key::ApplicationName) {
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
+        schema: query.get(Key::Schema).map(str::to_owned),
         options,
         statement_cache_capacity,
         pool: PoolLimits {
             max_connections,
-            acquire_timeout_seconds: seconds(
-                location,
-                pinned!(params, pool_timeout),
-                limits.acquire_timeout,
-            )?,
+            acquire_timeout_seconds: seconds(location, Key::PoolTimeout, limits.acquire_timeout)?,
             connect_timeout_seconds: seconds(
                 location,
-                pinned!(params, connect_timeout),
+                Key::ConnectTimeout,
                 limits.connect_timeout,
             )?,
             idle_timeout_seconds: seconds(
                 location,
-                pinned!(params, max_idle_connection_lifetime),
+                Key::MaxIdleConnectionLifetime,
                 limits.idle_timeout,
             )?,
-            socket_timeout_seconds: seconds(
-                location,
-                pinned!(params, socket_timeout),
-                limits.socket_timeout,
-            )?,
+            socket_timeout_seconds: seconds(location, Key::SocketTimeout, limits.socket_timeout)?,
         },
     };
     Ok((endpoint, ignored))
 }
 
-fn invalid(location: &Location, key: &str, expected: Expected) -> Error {
+fn invalid(location: &Location, key: Key, expected: Expected) -> Error {
     Error::Invalid {
         setting: format!("{} ?{key}", location.source),
         expected,
     }
 }
 
-fn seconds(
-    location: &Location,
-    pinned: Pinned<'_>,
-    rule: Rule<Option<f64>>,
-) -> Result<Option<f64>, Error> {
+fn seconds(location: &Location, key: Key, rule: Rule<Option<f64>>) -> Result<Option<f64>, Error> {
     let read = || {
-        pinned
-            .text
+        location
+            .query
+            .get(key)
             .map(|text| {
-                number::float(text).ok_or_else(|| invalid(location, pinned.key, Expected::Seconds))
+                number::float(text).ok_or_else(|| invalid(location, key, Expected::Seconds))
             })
             .transpose()
     };
@@ -227,15 +202,10 @@ fn seconds(
 }
 
 fn session_options(
-    params: &Params,
+    query: &Query,
     timeouts: &[(&'static str, i64)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let search_path = params
-        .schema
-        .as_deref()
-        .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| ("search_path".to_owned(), format!("\"{schema}\"")));
-    let pinned = params.options.as_deref().unwrap_or_default();
+    let pinned = query.get(Key::Options).unwrap_or_default();
     let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
         Some(tokens) => {
             let folded = fold(&tokens);
@@ -255,12 +225,7 @@ fn session_options(
         .filter(|timeout| !settings.iter().any(|(name, _)| name.as_str() == timeout.0))
         .map(|(name, milliseconds)| ((*name).to_owned(), milliseconds.to_string()))
         .collect();
-    let options = search_path
-        .into_iter()
-        .chain(settings)
-        .chain(configured)
-        .collect();
-    (options, unsent)
+    (settings.into_iter().chain(configured).collect(), unsent)
 }
 
 fn fold(tokens: &[String]) -> Vec<String> {

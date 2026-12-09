@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.chat.providers.anthropic import advisor_iterations
 from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
@@ -100,6 +101,8 @@ def rust_priced_cost(
     if not (hidden_region is None or isinstance(hidden_region, str)):
         return None
     if _reports_web_search_another_way(response, usage):
+        return None
+    if advisor_iterations(usage):
         return None
     if any(isinstance(name, str) and is_azure_model_router(name) for name in hidden_models):
         return None
