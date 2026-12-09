@@ -10,6 +10,7 @@ import LanguageField from "./LanguageField";
 import { emitLocalStorageChange, removeLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { navAccountDisplayName } from "@/components/Navbar/navDisplayName";
 import CopyButton from "@/components/shared/CopyButton";
+import { useLensService } from "@/components/lens/LensProductLink";
 import { LensPrivacyPreference } from "@/components/lens/LensPrivacyPreference";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -112,7 +113,8 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
   const disableShowNewBadge = useDisableShowNewBadge();
   const [disableLiteAdmin, setDisableLiteAdmin] = useDisableLiteAdmin(userId);
   const canUseLiteAdmin = userId && !isViewOnly && isProxyAdminRole(role);
-  const lensPrivacyUserId = open && accessToken ? userId : null;
+  const lensService = useLensService(open && Boolean(accessToken));
+  const lensPrivacyUserId = open && accessToken && lensService.data?.connected ? userId : null;
 
   const setFlag = (key: string, checked: boolean) => {
     if (checked) {

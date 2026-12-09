@@ -20,7 +20,6 @@ import { Label } from "@/components/ui/label";
 import PageVisibilitySettings from "./PageVisibilitySettings";
 import BackgroundChatSettings from "./BackgroundChatSettings";
 import { productNames } from "@/i18n/untranslated/productNames";
-import { isProxyAdminRole } from "@/utils/roles";
 
 const ariaAccessValues = ["none", "own_usage", "own_and_team_usage"] as const;
 
@@ -67,7 +66,7 @@ function moyaiStatusLabel(t: TFunction, isEnabled: boolean, url: string | null):
 export default function UISettings() {
   const { t } = useTranslation();
   const term = useTerminology();
-  const { accessToken, userRole, isViewOnly } = useAuthorized();
+  const { accessToken } = useAuthorized();
   const { data, isLoading, isError, error } = useUISettings();
   const { mutate: updateSettings, isPending: isUpdating, error: updateError } = useUpdateUISettings(accessToken);
 
@@ -335,25 +334,6 @@ export default function UISettings() {
                 <AlertTitle>{t("adminPanel.uiSettings.errors.updateFailed")}</AlertTitle>
                 {updateError instanceof Error && <AlertDescription>{updateError.message}</AlertDescription>}
               </Alert>
-            )}
-
-            {isProxyAdminRole(userRole) && !isViewOnly && (
-              <SettingRow
-                ariaLabel={t("lensPrivacy.allowSelfOptOut")}
-                label={t("lensPrivacy.allowSelfOptOut")}
-                description={t("lensPrivacy.allowSelfOptOutDescription")}
-                checked={values.allow_lens_self_opt_out === true}
-                disabled={isUpdating}
-                onCheckedChange={(checked) =>
-                  updateSettings(
-                    { allow_lens_self_opt_out: checked },
-                    {
-                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
-                      onError: (error) => toast.fromError(error),
-                    },
-                  )
-                }
-              />
             )}
 
             <div className="space-y-2">

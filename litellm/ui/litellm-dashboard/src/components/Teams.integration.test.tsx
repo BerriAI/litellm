@@ -26,7 +26,8 @@ const responseFor = (url: string): object | object[] => {
   if (url.includes("/policies/list")) return { policies: [] };
   if (url.includes("/organization/list")) return { organizations: [] };
   if (url.includes("/team/new")) return { team_id: "new-team-1" };
-  if (url.includes("/lens/service")) return { configured: true };
+  if (url.includes("/lens/service")) return { configured: true, connected: true };
+  if (url.includes("/lens/collection")) return { mode: "selected" };
   if (url.includes("/default")) return { values: {} };
   if (url.includes("/litellm-ui-config")) return { server_root_path: "", proxy_base_url: "" };
   return {};
@@ -50,12 +51,11 @@ afterEach(() => {
 });
 
 describe("Teams creation integration", () => {
-  it("defaults Lens tracing on without stamping a team override", async () => {
+  it("inherits gateway collection without setting a team override", async () => {
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
-    const toggle = screen.getByRole("switch", { name: "Lens" });
-    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
-    expect(toggle).toBeChecked();
+    const toggle = await screen.findByRole("switch", { name: "Override Lens collection for this resource" });
+    expect(toggle).not.toBeChecked();
     fireEvent.change(screen.getByLabelText(/team name/i), { target: { value: "Tracing team" } });
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i }).at(-1)!);
     await waitFor(() =>
@@ -66,20 +66,33 @@ describe("Teams creation integration", () => {
     expect(payload.metadata).toBeUndefined();
   });
 
-  it("sends an explicit Lens tracing opt-out in team metadata", async () => {
+  it("saves an administrator’s explicit off rule for a team", async () => {
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
-    const toggle = screen.getByRole("switch", { name: "Lens" });
-    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
-    fireEvent.click(toggle);
+    const toggle = await screen.findByRole("switch", { name: "Override Lens collection for this resource" });
+    const user = userEvent.setup();
+    await user.click(toggle);
+    await user.click(screen.getByRole("combobox", { name: "Collection rule" }));
+    await user.click(await screen.findByRole("option", { name: "Off" }));
     fireEvent.change(screen.getByLabelText(/team name/i), { target: { value: "Tracing off team" } });
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i }).at(-1)!);
     await waitFor(() =>
       expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/team/new"))).toBe(true),
     );
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/team/new"));
-    const payload = JSON.parse(String(request?.[1]?.body)) as { metadata: Record<string, unknown> };
-    expect(payload.metadata.lens_enabled).toBe(false);
+    const payload = JSON.parse(String(request?.[1]?.body)) as { metadata?: Record<string, unknown> };
+    expect(payload.metadata).toBeUndefined();
+    await waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([input]) => input instanceof Request && input.url.includes("/rules/")),
+      ).toBe(true),
+    );
+    const saved = vi
+      .mocked(fetch)
+      .mock.calls.map(([input]) => input)
+      .find((input): input is Request => input instanceof Request && input.url.includes("/rules/"));
+    expect(new URL(saved!.url).pathname).toBe("/lens/collection/rules/team/new-team-1");
+    expect(await saved!.clone().json()).toEqual({ enabled: false });
   });
 
   it("sends the prompt storage restriction in team metadata", async () => {

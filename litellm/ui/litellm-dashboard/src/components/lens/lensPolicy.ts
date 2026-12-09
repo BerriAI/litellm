@@ -11,14 +11,6 @@ export function effectiveLensEnabled(policy: LensPolicy, teamPolicy: LensPolicy,
   return configured;
 }
 
-export function lensCreationMetadata(
-  metadata: Readonly<Record<string, unknown>>,
-  policy: LensPolicy | undefined,
-): Record<string, unknown> {
-  if (policy === null || policy === undefined) return { ...metadata };
-  return { ...metadata, lens_enabled: policy };
-}
-
 export function readLensPolicyJson(metadata: unknown): LensPolicy {
   if (typeof metadata !== "string" || !metadata) return null;
   try {
