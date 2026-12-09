@@ -51,7 +51,7 @@ mod tests {
     use super::{Reachability, health_check};
     use crate::{
         ErrorKind, Pools,
-        test_support::{database_endpoint, local_endpoint},
+        test_support::{database_connect_options, local_connect_options},
         within,
     };
 
@@ -59,7 +59,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn answers_when_the_database_is_up() -> Result<(), Box<dyn StdError>> {
-        let reachability = health_check(&Pools::new(&database_endpoint()?, None)?).await?;
+        let reachability = health_check(&Pools::new(&database_connect_options()?, None)?).await?;
 
         assert_eq!(reachability, Reachability::Pinged);
         Ok(())
@@ -70,7 +70,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_saturated_writer_answers_busy_without_waiting_for_a_connection()
     -> Result<(), Box<dyn StdError>> {
-        let endpoint = database_endpoint()?;
+        let endpoint = database_connect_options()?;
         let pools = Pools::new(&endpoint, None)?;
         let mut held = Vec::new();
         for _ in 0..endpoint.pool.max_connections {
@@ -100,7 +100,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_connection_still_opening_when_the_caller_gives_up_joins_the_pool()
     -> Result<(), Box<dyn StdError>> {
-        let pools = Pools::new(&database_endpoint()?, None)?;
+        let pools = Pools::new(&database_connect_options()?, None)?;
 
         let gave_up = health_check(&pools).now_or_never().is_none();
         let joined = tokio::time::timeout(Duration::from_secs(5), async {
@@ -133,7 +133,7 @@ mod tests {
                 silent.push(stream);
             }
         });
-        let mut endpoint = local_endpoint(port);
+        let mut endpoint = local_connect_options(port);
         endpoint.pool.max_connections = 4;
         let pools = Pools::new(&endpoint, None)?;
 
@@ -155,7 +155,7 @@ mod tests {
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
-        let pools = Pools::new(&local_endpoint(closed_port), None)?;
+        let pools = Pools::new(&local_connect_options(closed_port), None)?;
         let started = Instant::now();
 
         let error = health_check(&pools)
