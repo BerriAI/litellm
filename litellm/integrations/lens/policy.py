@@ -77,7 +77,9 @@ def keeping_lens_switch(
     """The metadata a write stores when it leaves the Lens switch out, on a gateway that manages collection: the
     stored switch stays, so replacing the other metadata does not count as changing it."""
     kept: Final = _enabled_override(stored)
-    if saved_collection() is None or kept is None or requested is None or LENS_ENABLED_METADATA_KEY in requested:
+    if requested is None or LENS_ENABLED_METADATA_KEY in requested:
+        return requested
+    if saved_collection() is None or kept is None:
         return requested
     return {**requested, LENS_ENABLED_METADATA_KEY: kept}
 
