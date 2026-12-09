@@ -4183,13 +4183,12 @@ dependencies = [
  "litellm-secrets",
  "percent-encoding",
  "rstest",
- "serde",
- "serde_json",
  "shlex 2.0.1",
  "strum",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "veil",
 ]
 
 [[package]]
@@ -5217,6 +5216,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "litellm-auth-types",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-secret-value",
  "rstest",
