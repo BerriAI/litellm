@@ -309,6 +309,13 @@ class LoggingWorker:
         if on_discard is not None:
             on_discard()
 
+    def _discard_pending_enqueues(self) -> int:
+        rejected: Final = tuple(self._pending_enqueues.values())
+        self._pending_enqueues.clear()
+        for task in rejected:
+            self._discard(task)
+        return len(rejected)
+
     def _enqueue_task(self, task: LoggingTask) -> None:
         if self._queue is None:
             return
@@ -516,12 +523,9 @@ class LoggingWorker:
         self._emit_timeout_summary()
 
         if discard_pending:
-            rejected: Final = tuple(self._pending_enqueues.values())
-            self._pending_enqueues.clear()
-            for task in rejected:
-                self._discard(task)
+            rejected: Final = self._discard_pending_enqueues()
             if rejected:
-                verbose_logger.warning("LoggingWorker shutdown: %d overflow callbacks discarded", len(rejected))
+                verbose_logger.warning("LoggingWorker shutdown: %d overflow callbacks discarded", rejected)
 
         tasks_to_cancel: Final = (
             *self._running_tasks,
@@ -661,6 +665,7 @@ class LoggingWorker:
             self._safe_log("debug", "[LoggingWorker] atexit: No queue initialized")
             return
 
+        self._discard_pending_enqueues()
         unstarted_dequeued: Final = self._unstarted_dequeued_tasks()
         if self._queue.empty() and not unstarted_dequeued:
             self._safe_log("debug", "[LoggingWorker] atexit: Queue is empty")

@@ -414,7 +414,7 @@ class PrefixBlockHashes(CustomLogger):
         return {
             **kwargs,
             "litellm_params": _with_prefix_hash_result(litellm_params, outcome),
-            **_logging_payload_with_hash_result(kwargs, outcome),
+            **_logging_payload_with_hash_result(kwargs, outcome if isinstance(hash_result, _HashResult) else {}),
         }, result
 
     def reads_messages_before_masking(self, call_type: str) -> bool:

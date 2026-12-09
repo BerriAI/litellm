@@ -224,6 +224,26 @@ def test_a_callback_that_overflows_the_queue_outside_an_event_loop_reports_its_d
     overflow_discarded.assert_called_once_with()
 
 
+def test_the_exit_flush_tells_the_owner_of_a_callback_still_waiting_for_queue_space() -> None:
+    worker: Final = LoggingWorker(max_queue_size=1)
+    queued_discarded: Final = Mock()
+    waiting_discarded: Final = Mock()
+
+    async def callback() -> None:
+        return None
+
+    async def main() -> None:
+        worker._queue = asyncio.Queue(maxsize=1)
+        worker.enqueue(callback(), on_discard=queued_discarded)
+        worker.enqueue(callback(), on_discard=waiting_discarded)
+
+    asyncio.run(main())
+    worker._flush_on_exit()
+
+    queued_discarded.assert_not_called()
+    waiting_discarded.assert_called_once_with()
+
+
 def test_the_exit_flush_tells_the_owner_of_each_callback_it_leaves_behind() -> None:
     worker: Final = LoggingWorker(max_queue_size=MAX_ITERATIONS_TO_CLEAR_QUEUE + 1)
     worker._queue = asyncio.Queue(maxsize=MAX_ITERATIONS_TO_CLEAR_QUEUE + 1)

@@ -521,7 +521,7 @@ async def test_busy_hash_workers_wait_in_success_logging_and_preserve_every_hash
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ("queue_full", "deadline_exceeded"))
-async def test_hash_admission_pressure_is_visible_in_spend_metadata(
+async def test_hash_admission_pressure_is_visible_in_spend_metadata_but_not_sent_to_integrations(
     status: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admission: Final = threading.BoundedSemaphore(1)
@@ -542,7 +542,7 @@ async def test_hash_admission_pressure_is_visible_in_spend_metadata(
     logged: Final = TypeAdapter(dict[str, object]).validate_python(updated["standard_logging_object"])
     logged_metadata: Final = TypeAdapter(dict[str, object]).validate_python(logged["metadata"])
     assert metadata["spend_logs_metadata"] == {"existing": 3, "prefix_block_hashes_status": status}
-    assert logged_metadata["spend_logs_metadata"] == metadata["spend_logs_metadata"]
+    assert logged_metadata["spend_logs_metadata"] == {"existing": 3}
 
 
 @pytest.mark.asyncio
