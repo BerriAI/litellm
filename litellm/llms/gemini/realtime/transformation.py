@@ -1506,6 +1506,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             }
         )
 
+    @staticmethod
+    def _ends_turn_without_answer(server_content: Mapping[str, object]) -> bool:
+        return (
+            "turnComplete" in server_content
+            and "modelTurn" not in server_content
+            and server_content.get("interactionStatus") != "IN_PROGRESS"
+        )
+
     def _note_user_turn(self) -> None:
         if self._in_progress_response_id is not None and not self._held_answer_started:
             self._user_turn_in_thinking_pause = True
@@ -1952,6 +1960,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
         returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
+        if current_response_id is None and self._ends_turn_without_answer(
+            as_str_mapping(server_frame.get("serverContent")) or {}
+        ):
+            self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
             # Live Avatar video flows continuously, outside any turn: a video-only model
