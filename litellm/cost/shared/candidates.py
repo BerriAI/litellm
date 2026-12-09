@@ -73,6 +73,27 @@ def _token_counts(request: CostRequest, model: str | None) -> ResponseTokenCount
     )
 
 
+def raise_unless_a_candidate_counts_tokens(request: CostRequest, *, requires_model: bool) -> None:
+    """A2A and MCP calls bill a flat fee, and still raise what token counting raises when no candidate gets through it."""
+    for candidate in request.candidates:
+        try:
+            _ = _token_counts(request, candidate.model)
+            if requires_model and candidate.model is None:
+                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+        except Exception:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
+            if candidate.is_last or (candidate.is_last_primary and request.custom_llm_provider != "ai21_chat"):
+                raise
+        else:
+            return
+    raise _no_candidate_priced_error(request)
+
+
+def _no_candidate_priced_error(request: CostRequest) -> Exception:
+    return Exception(  # noqa: TRY002  # callers have always seen a plain Exception when no candidate exists
+        f"Unable to calculate cost for received potential model names - {tuple((c.model, c.pricing_provider) for c in request.candidates if not c.is_catalog_fallback)}"
+    )
+
+
 def _response_stated_provider(
     request: CostRequest, hidden_params: object, custom_llm_provider: str | None
 ) -> str | None:
@@ -137,6 +158,4 @@ def first_priced_candidate_cost(
             verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", candidate.model, e)
             if candidate.is_last or (candidate.is_last_primary and custom_llm_provider != "ai21_chat"):
                 raise
-    raise Exception(  # noqa: TRY002  # callers have always seen a plain Exception when no candidate exists
-        f"Unable to calculate cost for received potential model names - {tuple((c.model, c.pricing_provider) for c in request.candidates if not c.is_catalog_fallback)}"
-    )
+    raise _no_candidate_priced_error(request)
