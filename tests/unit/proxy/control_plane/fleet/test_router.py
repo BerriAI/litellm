@@ -11,14 +11,19 @@ from litellm.proxy.control_plane.auth.rbac import (
     build_principal,
     default_policy,
 )
+from litellm.proxy.control_plane.common.fanout import Failure
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.credentials import Caller, OidcTokenExchange, ServiceTokenImpersonation
 from litellm.proxy.control_plane.dataplanes.identity import USER_INFO_PATH
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
+from litellm.proxy.control_plane.fleet.access import RegionalUnreachable
+from litellm.proxy.control_plane.fleet.keys import _status as _key_status
 from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare
 from litellm.proxy.control_plane.fleet.models import _status
 from litellm.proxy.control_plane.fleet.service import fetch_teams
+from litellm.proxy.control_plane.store.fleet_keys import MappedKey
 from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
+from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits
 from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison
 from tests.unit.proxy.control_plane.support import MASTER_KEY, RoutedTransport, response, rig
 
@@ -48,6 +53,39 @@ def test_live_model_comparison_supersedes_stale_reconcile_error(exists: bool, st
     )
     observed: Final = _status(target, ModelComparison(exists=exists))
     assert (observed.state, observed.last_error) == (state, None)
+
+
+@pytest.mark.parametrize(
+    ("drifted", "failure", "state", "error"),
+    [
+        (False, None, "applied", None),
+        (True, None, "drifted", None),
+        (None, None, "unreachable", "Stored reconcile failure."),
+        (None, Failure("Key missing."), "error", "Key missing."),
+        (None, RegionalUnreachable("Live read timed out."), "unreachable", "Live read timed out."),
+    ],
+)
+def test_fleet_key_status_prefers_live_observation(
+    drifted: bool | None, failure: Failure | None, state: str, error: str | None
+) -> None:
+    target: Final = MappedKey(
+        fleet_key_id="fleet-key",
+        dataplane_id="eu",
+        dataplane_url="https://eu.test",
+        key_id="regional-key",
+        key_alias="example",
+        desired=FleetKeyLimits(rpm_limit=42),
+        revision="revision",
+        updated_by="operator",
+        managed=True,
+        applied_revision="revision",
+        attempted_revision="revision",
+        last_error="Stored reconcile failure.",
+        unreachable=True,
+    )
+
+    observed: Final = _key_status(target, failure=failure, drifted=drifted)
+    assert (observed.state, observed.last_error) == (state, error)
 
 
 @pytest.mark.asyncio
@@ -98,6 +136,14 @@ async def test_fleet_team_model_rename_sends_team_id_with_public_name() -> None:
 def test_managed_model_reads_require_fleet_read(suffix: str) -> None:
     client, transport, minter = rig({})
     result: Final = client.get(f"/api/v1/fleet/models/{suffix}", headers=minter.headers(role=USAGE_VIEWER_ROLE))
+    assert result.status_code == 403, result.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("suffix", ["", "/" + "a" * 32 + "/desired"])
+def test_managed_key_reads_require_fleet_read(suffix: str) -> None:
+    client, transport, minter = rig({})
+    result: Final = client.get(f"/api/v1/fleet/keys{suffix}", headers=minter.headers(role=USAGE_VIEWER_ROLE))
     assert result.status_code == 403, result.text
     assert transport.calls == []
 
@@ -196,6 +242,49 @@ def test_fleet_model_allows_credential_references_but_requires_runtime_storage()
     }
     denied: Final = client.put(path, headers=minter.headers("eu", role=EDITOR_ROLE), json=body)
     unavailable: Final = client.put(path, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=body)
+    assert denied.status_code == 403, denied.text
+    assert unavailable.status_code == 503, unavailable.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {"tpm_limit": True},
+        {"rpm_limit": -1},
+        {"max_budget": "10"},
+        {"models": None},
+        {"key": "literal-forbidden-credential", "rpm_limit": 2},
+        {"token": "literal-forbidden-credential", "rpm_limit": 2},
+        {},
+    ),
+)
+def test_fleet_key_update_rejects_invalid_or_unmanaged_fields_without_echoing_them(payload: dict[str, object]) -> None:
+    client, transport, _ = rig({})
+    result: Final = client.put(
+        "/api/v1/fleet/keys/" + "a" * 32,
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        json={"dataplanes": ["eu"], **payload},
+    )
+    assert result.status_code == 422, result.text
+    assert "literal-forbidden-credential" not in result.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    (
+        ("POST", "/adopt", {"key_alias": "finance", "dataplanes": ["eu"]}),
+        ("PUT", "/" + "a" * 32, {"tpm_limit": 0, "models": [], "max_budget": None, "dataplanes": ["eu"]}),
+    ),
+)
+def test_fleet_key_writes_require_fleet_write_and_runtime_storage(
+    method: str, path: str, payload: dict[str, object]
+) -> None:
+    client, transport, minter = rig({})
+    url: Final = f"/api/v1/fleet/keys{path}"
+    denied: Final = client.request(method, url, headers=minter.headers(role="viewer"), json=payload)
+    unavailable: Final = client.request(method, url, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=payload)
     assert denied.status_code == 403, denied.text
     assert unavailable.status_code == 503, unavailable.text
     assert transport.calls == []
