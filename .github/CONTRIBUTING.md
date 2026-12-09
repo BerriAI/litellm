@@ -253,13 +253,13 @@ If `make test-unit` fails:
 
 Tests are required, but they do not prove that your change works for a user. In "Screenshots / Proof of Fix," show the exact commands and output from a real run through the affected entry point. Use a live proxy for affected endpoints. For SDK-only paths, call the affected LiteLLM SDK entry point and include the client code you ran. Use real provider APIs where applicable, without mocks. `pytest` output does not count as proof. A PR that changes only docs or CI shows the rendered page or the CI run instead
 
-For bug fixes, show the reported failure at the merge base and the fix on your branch. Include both commit hashes. For LLM translation changes, follow the [provider coverage and baseline instructions in AGENTS.md](../AGENTS.md) before editing
+For bug fixes, show the reported failure at the merge base and the fix at the tested commit. Include both commit hashes. For LLM translation changes, follow the [provider coverage and baseline instructions in AGENTS.md](../AGENTS.md) before editing and run the after leg at the latest product commit
 
 For proxy PRs, a good proof looks like this:
 
 1. Install the proxy dependencies with `make install-proxy-dev`, then start the proxy from your branch with a config that has the model you changed, `uv run litellm --config your_config.yaml --detailed_debug`
 2. Send the request a user would send with `curl`, and paste both the command and the response. When cost or routing is involved, include the response headers, since `x-litellm-response-cost` is what the user sees
-3. For a bug fix, do this twice, once at the merge base with BerriAI/litellm's main (`git merge-base origin/main HEAD`, with your remote for BerriAI/litellm in place of `origin` in a fork clone) to show the bug and once at your branch's latest commit to show the fix. Name both commit hashes
+3. For a bug fix, do this twice using the before and after revisions above. Find the merge base with `git merge-base origin/main HEAD`, substituting your remote for BerriAI/litellm in a fork clone
 4. If your change is reachable from more than one endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`), show each one
 5. If the request can stream, show a `"stream": true` run too, because streaming builds usage and cost on a different path. A stream sends its headers before its usage exists, so show the `usage.cost` on the last chunk, which `/v1/chat/completions` sends when the request has `"stream_options": {"include_usage": true}` and other endpoints send with `include_cost_in_streaming_usage: true` under `litellm_settings`, or, when the proxy has a database, the request's row on the Admin UI's Logs page or `GET /spend/logs`
 6. For UI changes, add before and after screenshots and name the page
