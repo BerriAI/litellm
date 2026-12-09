@@ -129,7 +129,7 @@ def _regex_flags(flags: int | str) -> int:
     letters: Final = frozenset(flags.lower())
     unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
     if unknown:
-        raise re.error(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'aimsx'")
+        raise ValueError(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'aimsx'")
     return sum(_REGEX_FLAG_LETTERS[letter] for letter in letters)
 
 

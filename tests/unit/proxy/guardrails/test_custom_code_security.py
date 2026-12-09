@@ -165,22 +165,27 @@ async def test_regex_primitives_accept_letter_flags() -> None:
     assert result.get("texts") == ["aigateway\nROUTES", "True", "True", "LiteLLM"]
 
 
-async def test_regex_primitives_treat_unknown_letter_flags_like_an_invalid_pattern() -> None:
+@pytest.mark.parametrize(
+    "call",
+    [
+        'regex_replace(text, r"litellm", "aigateway", flags="iq")',
+        'str(regex_match(text, r"litellm", flags="q"))',
+        'str(regex_match_all(text, r"litellm", flags="q"))',
+        '",".join(regex_find_all(text, r"litellm", flags="q"))',
+    ],
+)
+async def test_regex_primitives_fail_the_guardrail_on_unknown_letter_flags(call: str) -> None:
     code: Final = (
         "def apply_guardrail(inputs, request_data, input_type):\n"
         '    text = inputs["texts"][0]\n'
-        "    return modify(texts=[\n"
-        '        regex_replace(text, r"litellm", "aigateway", flags="iq"),\n'
-        '        str(regex_match(text, r"litellm", flags="q")),\n'
-        '        str(len(regex_find_all(text, r"litellm", flags="q"))),\n'
-        "    ])\n"
+        f"    return modify(texts=[{call}])\n"
     )
-    result: Final = await _compile(code).apply_guardrail(
-        inputs=GenericGuardrailAPIInputs(texts=["litellm"]),
-        request_data={},
-        input_type="request",
-    )
-    assert result.get("texts") == ["litellm", "False", "0"]
+    with pytest.raises(CustomCodeExecutionError, match="unknown regex flags 'q'"):
+        await _compile(code).apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["litellm"]),
+            request_data={},
+            input_type="request",
+        )
 
 
 @pytest.mark.asyncio
@@ -634,9 +639,7 @@ async def test_caller_headers_pass_through_untouched_when_url_validation_is_disa
 @pytest.mark.parametrize(("method", "body"), [("PUT", "put"), ("DELETE", "deleted"), ("PATCH", "patched")])
 async def test_http_request_other_methods_reach_an_allowlisted_host(local_server, monkeypatch, method, body):
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [f"127.0.0.1:{local_server.port}"])
-    guardrail = _reporting_guardrail(
-        f'http_request("http://127.0.0.1:{local_server.port}/marker", method="{method}")'
-    )
+    guardrail = _reporting_guardrail(f'http_request("http://127.0.0.1:{local_server.port}/marker", method="{method}")')
 
     reason = await _block_reason(guardrail)
 
