@@ -2087,6 +2087,19 @@ def test_route_for_request_ignores_dropped_params(local_cost_map):
     assert bedrock_route_for_request(model, params, ["guardrailConfig", "response_format"]) == "chat_completions"
 
 
+@pytest.mark.parametrize("malformed", [5, None])
+def test_route_for_request_skips_non_string_drop_entries(local_cost_map: None, malformed: object) -> None:
+    params: Final = {
+        "tools": [GET_WEATHER_TOOL],
+        "reasoning_effort": "high",
+        "extra_body": {"performanceConfig": {"latency": "standard"}},
+    }
+    model: Final = "chat_completions/us.moonshotai.kimi-k3.1"
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    drops: Final = [malformed, "extra_body.performanceConfig"]
+    assert bedrock_route_for_request(model, params, drops, model_info) == "chat_completions"
+
+
 def test_gpt_oss_response_format_goes_to_converse_with_json_tool_call(local_cost_map, fake_aws_env):
     requests, client = _recording_client(json=CONVERSE_JSON)
     litellm.completion(

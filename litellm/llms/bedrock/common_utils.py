@@ -1644,7 +1644,7 @@ def _chat_completions_unless_converse_needed(
 def bedrock_route_for_request(
     model: str,
     request_params: Mapping[str, object],
-    additional_drop_params: Sequence[str] | None,
+    additional_drop_params: Sequence[object] | None,
     model_info: Mapping[str, object] | None = None,
 ) -> BedrockRoute:
     """The route for one request, decided from the caller's raw params before any provider mapping.
@@ -1655,7 +1655,9 @@ def bedrock_route_for_request(
     dropped: Final = frozenset(additional_drop_params or ())
     extra_body: Final = as_str_mapping(request_params.get("extra_body")) if "extra_body" not in dropped else None
     nested_drops: Final = tuple(
-        path.removeprefix("extra_body.") for path in (additional_drop_params or ()) if path.startswith("extra_body.")
+        path.removeprefix("extra_body.")
+        for path in (additional_drop_params or ())
+        if isinstance(path, str) and path.startswith("extra_body.")
     )
     kept_extra_body: Final = (
         delete_nested_values(extra_body, nested_drops) if extra_body is not None and nested_drops else extra_body
