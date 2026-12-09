@@ -472,6 +472,21 @@ async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("carrier", ["metadata", "litellm_metadata"])
+async def test_a_chat_request_claiming_an_already_recorded_batch_cost_is_still_charged(carrier: str):
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    chat_event: Final = _event("acompletion", CHAT_COST)
+    chat_event["litellm_params"][carrier] = {
+        **chat_event["litellm_params"].get(carrier, {}),
+        UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"cost": CHAT_COST},
+    }
+
+    await _log_success(limiter, chat_event, response_obj=None)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
 async def test_a_second_batch_and_chat_requests_still_charge_the_budget():
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
 
