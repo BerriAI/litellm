@@ -4856,7 +4856,7 @@ _DENY_TEST_REGISTERED_ROUTES: Final = {
 
 def _check_route_with_registered_routes(
     route: str, valid_token: UserAPIKeyAuth, user_role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER
-) -> None:
+) -> bool:
     request: Final = MagicMock(spec=Request)
     request.method = "POST"
     with (
@@ -4867,7 +4867,7 @@ def _check_route_with_registered_routes(
         ),
     ):
         env.delenv("SERVER_ROOT_PATH", raising=False)
-        _is_api_route_allowed(
+        return _is_api_route_allowed(
             route=route,
             request=request,
             request_data={},
@@ -5175,6 +5175,86 @@ def test_dot_dot_out_of_a_denied_route_is_checked_as_the_route_it_forwards_to() 
     )
 
     _check_route_with_registered_routes(route="/svc/admin/../public", valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/svc/public/%2e%2e/admin/users",
+        "/svc/public/%252e%252e/admin/users",
+        "/svc/public/..\\admin/users",
+        "/svc/public/%2e%2e%5Cadmin/users",
+    ],
+    ids=[
+        "double-encoded-dot-dot",
+        "triple-encoded-dot-dot",
+        "backslash-separator",
+        "double-encoded-dot-dot-and-backslash",
+    ],
+)
+def test_a_path_the_upstream_may_decode_or_split_further_cannot_reach_a_denied_route(route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+    assert exc_info.value.status_code == 403
+    assert "Matched `/svc/admin` in `denied_passthrough_routes`" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/svc/public/%2e%2e/admin", "/svc/public/%252e%252e/admin", "/svc/public/..\\admin", "/svc/public/%2e%2e%5Cadmin"],
+    ids=["double-encoded-dot-dot", "triple-encoded-dot-dot", "backslash-separator", "double-encoded-backslash"],
+)
+def test_a_path_the_upstream_may_decode_or_split_further_cannot_leave_the_allowed_route(route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc/public"]},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+    assert exc_info.value.status_code == 403
+    assert "not allowed to access passthrough route" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/svc/public/a%20b", "/svc/public/a%2Fb", "/svc/public/a\\b", "/svc/public/100%", "/svc/public/x/%2e%2e/y"],
+    ids=["double-encoded-space", "double-encoded-slash", "backslash", "bare-percent", "dot-dot-inside-allowed"],
+)
+def test_an_encoded_path_that_stays_inside_the_allowed_route_is_still_allowed(route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc/public"], "denied_passthrough_routes": ["/svc/admin"]},
+    )
+
+    assert _check_route_with_registered_routes(route=route, valid_token=valid_token) is True
+
+
+def test_a_path_still_encoded_after_the_decode_limit_is_refused() -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+    )
+    over_encoded: Final = "%" + "25" * 12 + "2e"
+
+    with pytest.raises(HTTPException) as exc_info:
+        _check_route_with_registered_routes(
+            route=f"/svc/public/{over_encoded}{over_encoded}/admin", valid_token=valid_token
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "The request path is percent-encoded too many times"
 
 
 @pytest.mark.parametrize("denied_route", ["/", "//"])

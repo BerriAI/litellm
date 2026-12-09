@@ -867,31 +867,41 @@ class RouteChecks:
 
     @staticmethod
     def _proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
-        """
-        ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
-        further decoding of it, since the upstream may decode an escape the forwarder left in place.
-        """
-        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
-            HttpPassThroughEndpointHelpers,
-        )
-
         prefix: Final = next(
             (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
         )
         if prefix is None:
             return (route,)
+        return RouteChecks.forwarded_subpath_routes(prefix=prefix, subpath=route[len(prefix) :])
+
+    @staticmethod
+    def forwarded_subpath_routes(prefix: str, subpath: str) -> tuple[str, ...]:
+        """
+        ``subpath`` under the pass-through ``prefix`` as it is forwarded, percent-decoded then resolved, plus
+        every further decoding of it and every reading of ``\\`` as ``/``, since the upstream may decode an
+        escape or split on a separator the forwarder left in place.
+        """
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            HttpPassThroughEndpointHelpers,
+        )
+
         decodings: Final = tuple(
             accumulate(
                 range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda subpath, _: _url_path(subpath),
-                initial=_url_path(route[len(prefix) :]),
+                lambda decoded, _: _url_path(decoded),
+                initial=_url_path(subpath),
             )
         )
+        if _url_path(decodings[-1]) != decodings[-1]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
+            )
+        readings: Final = tuple(dict.fromkeys((*decodings, *(decoded.replace("\\", "/") for decoded in decodings))))
         resolved: Final = tuple(
-            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(reading)}" for reading in readings
         )
-        unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
-        return (*resolved, *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None))
+        unclamped: Final = (_unclamped_subpath(reading) for reading in readings)
+        return (*resolved, *(f"{prefix}/{reading}" for reading in unclamped if reading is not None))
 
     @staticmethod
     def matching_denied_passthrough_route(

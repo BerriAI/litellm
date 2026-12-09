@@ -79,6 +79,9 @@ def test_denied_subpath_is_blocked_even_when_allowed_while_its_sibling_still_rea
     "subpath",
     [
         "public/%2e%2e/admin/users",
+        "public/%252e%252e/admin/users",
+        "public/%25252e%25252e/admin/users",
+        "public/..%5Cadmin/users",
         "/admin/users",
         "admin%3F",
         "admin%3F/users",
@@ -89,6 +92,9 @@ def test_denied_subpath_is_blocked_even_when_allowed_while_its_sibling_still_rea
     ],
     ids=[
         "encoded_dot_dot_segment",
+        "double_encoded_dot_dot_segment",
+        "triple_encoded_dot_dot_segment",
+        "encoded_backslash_separator",
         "empty_segment",
         "encoded_query_mark",
         "encoded_query_mark_then_subpath",
