@@ -145,14 +145,18 @@ def token_cost(
         custom_llm_provider=custom_llm_provider,
     ) + anthropic_advisor_cost(
         request.usage,
-        custom_llm_provider,
+        candidate_provider,
         lambda advisor_usage, advisor: sum(
             request_rates(
                 prompt_tokens=advisor_usage.prompt_tokens,
                 completion_tokens=advisor_usage.completion_tokens,
                 usage_object=advisor_usage,
                 response_time_ms=0.0,
-                **({} if advisor is None else {"model": advisor, "requested_model_info_override": None}),
+                **(
+                    {}
+                    if advisor is None
+                    else {"model": advisor, "requested_model_info_override": None, "bedrock_model_info": None}
+                ),
             )
         ),
         custom_pricing=(
