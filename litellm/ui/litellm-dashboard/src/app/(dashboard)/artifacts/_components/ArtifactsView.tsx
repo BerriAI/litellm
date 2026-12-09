@@ -33,7 +33,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
   const [sharing, setSharing] = useState<Artifact | null>(null);
-  const [deleting, setDeleting] = useState<Artifact | null>(null);
+  const [artifactToDelete, setArtifactToDelete] = useState<Artifact | null>(null);
 
   const queryClient = useQueryClient();
   const listQuery = {
@@ -69,16 +69,17 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (artifact: Artifact) => deleteArtifact(artifact.artifact_id).then(() => artifact),
-    onSuccess: (artifact) => {
+    mutationFn: (artifact: Artifact) => deleteArtifact(artifact.artifact_id),
+    onSuccess: (_, artifact) => {
       toast.success(t("artifacts.view.toasts.deleted", { name: artifact.title }));
-      setDeleting(null);
+      setArtifactToDelete(null);
       invalidateList();
     },
     onError: (error: Error) => {
       toast.error(t("artifacts.view.toasts.deleteFailed", { error: error.message }));
     },
   });
+  const deleting = deleteMutation.isPending;
 
   const rows = useMemo(() => {
     const wanted = search.trim().toLowerCase();
@@ -115,7 +116,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
             searchValue={search}
             onSearchChange={setSearch}
             onShareClick={setSharing}
-            onDeleteClick={setDeleting}
+            onDeleteClick={setArtifactToDelete}
           />
         )}
         {hasNextPage && (
@@ -142,26 +143,28 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
       />
 
       <DeleteResourceModal
-        isOpen={!!deleting}
+        isOpen={!!artifactToDelete}
         title={t("artifacts.view.deleteModal.title")}
         message={t("artifacts.view.deleteModal.message")}
         resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
         resourceInformation={
-          deleting
+          artifactToDelete
             ? [
-                { label: t("artifacts.view.deleteModal.fields.title"), value: deleting.title },
-                { label: t("artifacts.view.deleteModal.fields.artifactId"), value: deleting.artifact_id, code: true },
-                { label: t("artifacts.view.deleteModal.fields.owner"), value: deleting.owner_user_id, code: true },
+                { label: t("artifacts.view.deleteModal.fields.title"), value: artifactToDelete.title },
+                {
+                  label: t("artifacts.view.deleteModal.fields.artifactId"),
+                  value: artifactToDelete.artifact_id,
+                  code: true,
+                },
+                { label: t("artifacts.view.deleteModal.fields.owner"), value: artifactToDelete.owner_user_id, code: true },
               ]
             : []
         }
-        onCancel={() => {
-          if (!deleteMutation.isPending) setDeleting(null);
-        }}
+        onCancel={() => setArtifactToDelete(null)}
         onOk={() => {
-          if (deleting) deleteMutation.mutate(deleting);
+          if (artifactToDelete) deleteMutation.mutate(artifactToDelete);
         }}
-        confirmLoading={deleteMutation.isPending}
+        confirmLoading={deleting}
       />
     </>
   );

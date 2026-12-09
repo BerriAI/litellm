@@ -194,7 +194,15 @@ describe("Artifacts page", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(userSearchRefusal);
   });
 
-  it("deletes an artifact after the confirmation", async () => {
+  it("shows a pending confirmation until the artifact deletion completes", async () => {
+    const deletion = Promise.withResolvers<void>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => {
+        if (request.method === "DELETE") await deletion.promise;
+        return respond(request);
+      }),
+    );
     const user = userEvent.setup();
     renderPage();
 
@@ -202,7 +210,11 @@ describe("Artifacts page", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
     await user.click(await screen.findByRole("button", { name: "Delete" }));
 
-    await waitFor(() => expect(requests("DELETE").map((request) => request.path)).toEqual(["/artifact/art-1"]));
+    expect(await screen.findByRole("button", { name: "Deleting..." })).toBeDisabled();
+    deletion.resolve();
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests("DELETE").map((request) => request.path)).toEqual(["/artifact/art-1"]);
   });
 
   it("loads the next page after the rows already shown", async () => {
