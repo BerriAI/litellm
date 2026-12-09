@@ -111,15 +111,26 @@ async def test_step_is_skipped_when_another_worker_holds_the_lock():
 
 
 @pytest.mark.asyncio
-async def test_a_failed_step_stays_pending_and_the_next_tick_retries_it():
+async def test_a_failed_step_stays_pending_and_is_retried_once_the_backoff_has_passed():
     db = _Db(fail_statement=STEP.statements[0])
-    contracts = DeferredContracts(steps=(STEP,))
+    contracts = DeferredContracts(steps=(STEP,), retry_after_failure_seconds=0)
     await contracts.tick(_Prisma(db))
     assert contracts.contract_pending(STEP.name)
     db.fail_statement = None
     await contracts.tick(_Prisma(db))
     assert _applied(db) == list(STEP.statements)
     assert not contracts.contract_pending(STEP.name)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_step_is_not_run_again_on_the_next_heartbeat():
+    db = _Db(fail_statement=STEP.statements[0])
+    contracts = DeferredContracts(steps=(STEP,))
+    await contracts.tick(_Prisma(db))
+    db.fail_statement = None
+    await contracts.tick(_Prisma(db))
+    assert _applied(db) == []
+    assert contracts.contract_pending(STEP.name)
 
 
 @pytest.mark.asyncio

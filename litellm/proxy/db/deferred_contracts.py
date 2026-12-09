@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 CONTRACT_ADVISORY_LOCK_KEY: Final = 7_265_114_001
 DEFAULT_QUIET_SECONDS: Final = 86_400
 CONTRACT_TRANSACTION_TIMEOUT: Final = timedelta(minutes=10)
+FAILED_STEP_RETRY_SECONDS: Final = 3600
 
 CENSUS_SQL: Final = """
 SELECT
@@ -86,10 +87,16 @@ def is_conflict_key_mismatch(error: Exception) -> bool:
 
 
 class DeferredContracts:
-    def __init__(self, steps: tuple[ContractStep, ...] = CONTRACT_STEPS) -> None:
+    def __init__(
+        self,
+        steps: tuple[ContractStep, ...] = CONTRACT_STEPS,
+        retry_after_failure_seconds: float = FAILED_STEP_RETRY_SECONDS,
+    ) -> None:
         self.steps: Final = steps
+        self.retry_after_failure_seconds: Final = retry_after_failure_seconds
         self._pending: frozenset[str] = frozenset()
         self._finished = False
+        self._retry_not_before = 0.0
 
     def contract_pending(self, name: str) -> bool:
         return name in self._pending
@@ -120,14 +127,22 @@ class DeferredContracts:
         return self._pending
 
     async def tick(self, prisma_client: PrismaClient) -> None:
-        """Refresh, apply whatever is now safe, and refresh again if anything was applied."""
+        """Refresh, apply whatever is now safe, and refresh again if anything was applied.
+
+        A step that fails holds its locks until it rolls back, so this worker waits before trying it again.
+        """
         if not await self.refresh(prisma_client) or not automatic_contracts_enabled():
+            return
+        if time.monotonic() < self._retry_not_before:
             return
         try:
             if await self._apply_safe_steps(prisma_client):
                 _ = await self.refresh(prisma_client)
-        except Exception as apply_err:  # noqa: BLE001  # the step stays pending and the next tick retries it
-            verbose_proxy_logger.warning("Contract step failed and will be retried: %s", apply_err)
+        except Exception as apply_err:  # noqa: BLE001  # the step stays pending and is retried after the backoff
+            self._retry_not_before = time.monotonic() + self.retry_after_failure_seconds
+            verbose_proxy_logger.warning(
+                "Contract step failed and will be retried in %ds: %s", self.retry_after_failure_seconds, apply_err
+            )
 
     async def _apply_safe_steps(self, prisma_client: PrismaClient) -> bool:
         """Apply the first pending step if the census allows it. One step per tick keeps each lock short."""
