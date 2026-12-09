@@ -18,6 +18,7 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
     ManagedObjectRow,
     creator_billing_started_at,
     creator_team_auth_started_at,
+    creator_team_provisioned_at,
     creator_used_oauth2_introspection,
     row_metadata,
 )
@@ -1165,7 +1166,9 @@ class CheckBatchCost:
                 await _token_table(self.prisma_client).find_unique(where={"token": api_key}) if has_key_row else None
             )
             team_row: Final = await self._creator_attribution.live_team_row(
-                team_id, creator_team_auth_started_at(job) or (job.created_at if hasattr(job, "created_at") else None)
+                team_id,
+                creator_team_auth_started_at(job) or (job.created_at if hasattr(job, "created_at") else None),
+                provisioned_at=creator_team_provisioned_at(job),
             )
         except Exception as error:
             verbose_proxy_logger.error(

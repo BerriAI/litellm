@@ -3767,7 +3767,12 @@ async def _find_team_retrying_a_lost_connection(
 
 
 async def _get_team_db_check(
-    team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
+    team_id: str,
+    prisma_client: PrismaClient,
+    team_id_upsert: bool | None = None,
+    *,
+    use_writer: bool = False,
+    on_team_created: Callable[[str, datetime], None] | None = None,
 ) -> LiteLLM_TeamTableCachedObj | None:
     response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
@@ -3787,6 +3792,8 @@ async def _get_team_db_check(
             user_api_key_dict=system_admin_user,
         )
         response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+        if on_team_created is not None and response.created_at is not None:
+            on_team_created(response.team_id, response.created_at)
     return response
 
 
@@ -3800,6 +3807,7 @@ async def _get_team_object_from_user_api_key_cache(
     key: str,
     team_id_upsert: bool | None = None,
     use_writer: bool = False,
+    on_team_created: Callable[[str, datetime], None] | None = None,
 ) -> LiteLLM_TeamTableCachedObj:
     db_access_time_key: Final = key
     should_check_db: Final = _should_check_db(
@@ -3809,7 +3817,11 @@ async def _get_team_object_from_user_api_key_cache(
     )
     if should_check_db:
         response = await _get_team_db_check(
-            team_id=team_id, prisma_client=prisma_client, team_id_upsert=team_id_upsert, use_writer=use_writer
+            team_id=team_id,
+            prisma_client=prisma_client,
+            team_id_upsert=team_id_upsert,
+            use_writer=use_writer,
+            on_team_created=on_team_created,
         )
         # The database answered and the row is not there. Distinct from every
         # other failure here, which leaves the team's grant unknown.
@@ -3901,6 +3913,7 @@ async def read_team(
     *,
     for_auth: bool = False,
     auth_user_id: str | None = None,
+    on_team_created: Callable[[str, datetime], None] | None = None,
 ) -> LiteLLM_TeamTableCachedObj | TeamReadFailed:
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -3938,6 +3951,7 @@ async def read_team(
             key=key.key,
             team_id_upsert=team_id_upsert,
             use_writer=bool(check_db_only),
+            on_team_created=on_team_created,
         )
         if not for_auth:
             return team

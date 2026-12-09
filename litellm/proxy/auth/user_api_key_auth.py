@@ -2417,6 +2417,10 @@ async def user_api_key_auth_builder(
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
+        team_id: Final = authenticated.team_id
+        provisioned_at: Final = rust_host.created_teams.get(team_id) if team_id is not None else None
+        if team_id is not None and provisioned_at is not None:
+            authenticated.auth_provisioned_team = (team_id, provisioned_at)
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated

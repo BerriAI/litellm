@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -218,6 +218,10 @@ class PythonAuthHost:
     http_handler: HTTPHandler
     shared_fetches: SharedFetches
     api_key: str | None
+    created_teams: dict[str, datetime] = field(default_factory=dict)  # mutable-ok: rows created by this auth call
+
+    def _record_team_creation(self, team_id: str, created_at: datetime) -> None:
+        self.created_teams[team_id] = created_at
 
     def call(self) -> HttpCall:
         if self.http is None:
@@ -611,6 +615,7 @@ class PythonAuthHost:
                 proxy_logging_obj=self.proxy_logging_obj,
                 check_db_only=check_db_only or None,
                 team_id_upsert=upsert,
+                on_team_created=self._record_team_creation if upsert else None,
             )
         except TeamNotFoundError:
             return TeamMissing.ABSENT

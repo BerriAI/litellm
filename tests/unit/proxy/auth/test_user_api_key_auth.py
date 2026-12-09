@@ -7,6 +7,8 @@ import json
 import logging
 import time
 import warnings
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Dict, Final, List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2060,6 +2062,65 @@ async def test_jwt_non_admin_team_route_access(monkeypatch: pytest.MonkeyPatch) 
         await user_api_key_auth(request=request, api_key=f"Bearer {token}")
 
     assert "Only proxy admin can be used to generate" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+@pytest.mark.parametrize("replacement", [False, True], ids=["provisioned-team", "reused-team-id"])
+async def test_batch_logging_uses_the_team_provisioned_by_jwt_auth(
+    monkeypatch: pytest.MonkeyPatch, replacement: bool
+) -> None:
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+    from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
+
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    server: Final = litellm.proxy.proxy_server
+    team_id: Final = f"batch-jwt-team-{replacement}"
+    started_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    provisioned_at: Final = started_at + timedelta(seconds=1)
+    _serve_jwks(monkeypatch, LiteLLM_JWTAuth(team_id_jwt_field="cid", team_id_upsert=True))
+    prisma: Final = prisma_with_empty_config()
+    monkeypatch.setattr(server, "prisma_client", prisma)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(
+        team_endpoints, "new_team", AsyncMock(return_value={"team_id": team_id, "created_at": provisioned_at})
+    )
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": "/v1/batches", "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"{}", "more_body": False}),
+    )
+    request.state.litellm_received_at = started_at
+    auth: Final = await user_api_key_auth(request=request, api_key=f"Bearer {_signed_jwt({'cid': team_id})}")
+    assert auth.team_id == team_id
+
+    prisma.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            created_at=provisioned_at + timedelta(seconds=int(replacement)),
+            metadata={
+                "logging": [
+                    {
+                        "callback_name": "s3_v2",
+                        "callback_type": "success",
+                        "callback_vars": {"turn_off_message_logging": "false"},
+                    }
+                ]
+            },
+        )
+    )
+    job: Final = SimpleNamespace(
+        id="job-1",
+        api_key=None,
+        team_id=team_id,
+        created_at=started_at + timedelta(seconds=3),
+        creator_billing_context=creator_billing_context(auth),
+    )
+    poller: Final = CheckBatchCost(proxy_logging_obj=MagicMock(), prisma_client=prisma, llm_router=MagicMock())
+
+    assert await poller._creator_turned_off_message_logging(job) is replacement
 
 
 @pytest.mark.asyncio

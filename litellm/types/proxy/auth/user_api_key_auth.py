@@ -298,6 +298,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         ),
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
+    auth_provisioned_team: tuple[str, datetime] | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
     budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
@@ -335,6 +336,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_admitted_user_subject", None)
         values.pop("requires_fresh_policy", None)
         values.pop("customer_hierarchy_started_at", None)
+        values.pop("auth_provisioned_team", None)
         values.pop("mcp_explicit_grants_only", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)

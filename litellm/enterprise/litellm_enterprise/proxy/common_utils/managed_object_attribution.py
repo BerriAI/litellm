@@ -148,9 +148,15 @@ _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
     request_started_at: Final = auth.customer_hierarchy_started_at
+    provisioned_team: Final = auth.auth_provisioned_team
     creator_context: Final[Mapping[str, object]] = {
         **({"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}),
         **({"team_auth_started_at": request_started_at.isoformat()} if auth.team_id and request_started_at else {}),
+        **(
+            {"team_provisioned_at": provisioned_team[1].isoformat()}
+            if provisioned_team is not None and provisioned_team[0] == auth.team_id
+            else {}
+        ),
     }
     if auth.customer_hierarchy is None:
         return creator_context or None
@@ -173,6 +179,11 @@ def creator_used_oauth2_introspection(job: ManagedObjectRow) -> bool:
 
 def creator_team_auth_started_at(job: ManagedObjectRow) -> datetime | None:
     value: Final = _billing_context(job).get("team_auth_started_at")
+    return _CONTEXT_TIME.validate_python(value) if value is not None else None
+
+
+def creator_team_provisioned_at(job: ManagedObjectRow) -> datetime | None:
+    value: Final = _billing_context(job).get("team_provisioned_at")
     return _CONTEXT_TIME.validate_python(value) if value is not None else None
 
 
@@ -385,12 +396,14 @@ class ManagedObjectCreatorAttribution:
             return None
 
     async def live_team_row(
-        self, team_id: str | None, created_before: datetime | None = None
+        self, team_id: str | None, created_before: datetime | None = None, *, provisioned_at: datetime | None = None
     ) -> prisma_models.LiteLLM_TeamTable | None:
         if not team_id:
             return None
         team: Final = await _team_table(self._prisma_client).find_unique(where={"team_id": team_id})
         created_at: Final = team.created_at if team is not None and hasattr(team, "created_at") else None
+        if provisioned_at is not None:
+            return team if created_at == provisioned_at else None
         if created_at is not None and created_before is not None and created_at > created_before:
             return None
         return team
