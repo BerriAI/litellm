@@ -251,17 +251,15 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
-    let caller_unsigned_thinking = unsigned_thinking_block_count(&trimmed.messages);
+    let transform_context = MessagesTransformContext {
+        caller_unsigned_thinking_blocks: unsigned_thinking_block_count(&trimmed.messages),
+        ..transform_context
+    };
     let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
         &transform_context,
     )?;
-    let transform_context = MessagesTransformContext {
-        stripped_unsigned_thinking: caller_unsigned_thinking > 0
-            && unsigned_thinking_block_count(&transformed.messages) < caller_unsigned_thinking,
-        ..transform_context
-    };
 
     let url = config.get_complete_url(
         api_base.as_deref(),

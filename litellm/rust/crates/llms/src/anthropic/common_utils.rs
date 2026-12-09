@@ -1460,6 +1460,17 @@ pub fn unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize 
         .sum()
 }
 
+pub fn raw_unsigned_thinking_block_count(messages: Option<&Value>) -> usize {
+    messages
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get(CONTENT).and_then(Value::as_array))
+        .flatten()
+        .filter(|block| is_raw_unsigned_thinking_block(block))
+        .count()
+}
+
 pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {
     error_text.contains("must start with a thinking block")
 }

@@ -263,6 +263,27 @@ fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> Message
     }
 }
 
+const BEDROCK_OPUS_4_1: &str =
+    "bedrock/invoke/us-east-1/us.anthropic.claude-opus-4-1-20250805-v1:0";
+
+fn on_anthropic(call: MessagesCall) -> MessagesCall {
+    call
+}
+
+fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        api_key: None,
+        custom_llm_provider: None,
+        litellm_params: serde_json::from_value(json!({
+            "model": BEDROCK_OPUS_4_1,
+            "aws_access_key_id": "AKIARETRYTEST",
+            "aws_secret_access_key": "retry-test-secret",
+        }))
+        .unwrap(),
+        ..with_model(call, BEDROCK_OPUS_4_1)
+    }
+}
+
 #[rstest]
 #[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
 #[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
@@ -270,13 +291,14 @@ fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> Message
 async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
     call: MessagesCall,
     #[case] unsigned: Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
-    let host = RecordingCall::<Messages>::new(thinking_on(
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
         call,
         upstream.uri(),
         weather_round(Some(unsigned)),
-    ));
+    )));
 
     execute(&host).await.expect("the retry succeeds");
 
@@ -305,9 +327,11 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
 async fn a_final_turn_the_caller_sent_without_thinking_reaches_the_caller_without_a_retry(
     call: MessagesCall,
     #[case] messages: Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
-    let host = RecordingCall::<Messages>::new(thinking_on(call, upstream.uri(), messages.clone()));
+    let host =
+        RecordingCall::<Messages>::new(route(thinking_on(call, upstream.uri(), messages.clone())));
 
     let error = execute(&host).await.err().expect("the call fails");
 

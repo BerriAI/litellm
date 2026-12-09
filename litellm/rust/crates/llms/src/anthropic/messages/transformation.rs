@@ -43,7 +43,7 @@ use crate::{
         is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
         is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
         minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
+        raw_unsigned_thinking_block_count, requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
@@ -307,8 +307,10 @@ pub fn should_retry_anthropic_messages_on_http_error(
     let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    let lost_leading_thinking_to_the_strip = context.stripped_unsigned_thinking
-        && is_anthropic_missing_leading_thinking_error(error_text);
+    let lost_leading_thinking_to_the_strip =
+        is_anthropic_missing_leading_thinking_error(error_text)
+            && raw_unsigned_thinking_block_count(request_body.get("messages"))
+                < context.caller_unsigned_thinking_blocks;
     !caller_requested_this_error
         && (is_anthropic_invalid_thinking_block_error(error_text)
             || lost_leading_thinking_to_the_strip)
@@ -1892,7 +1894,7 @@ mod tests {
                     global_drop_params: false,
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
-                    stripped_unsigned_thinking: false,
+                    caller_unsigned_thinking_blocks: 0,
                 }
             );
             return;
@@ -2626,19 +2628,17 @@ mod tests {
         let mismatched: Vec<&str> = cases
             .iter()
             .filter(|case| {
-                let unsigned_thinking = |messages: &Value| {
-                    unsigned_thinking_block_count(
-                        &serde_json::from_value::<Vec<Recognized<Message>>>(messages.clone())
-                            .unwrap(),
-                    )
-                };
                 let mut sent = table["request"].clone();
                 sent["messages"] = case["messages"].clone();
                 let mut body = sent.clone();
                 body["thinking"] = table["thinking"].clone();
                 let context = MessagesTransformContext {
-                    stripped_unsigned_thinking: unsigned_thinking(&case["messages"])
-                        < unsigned_thinking(&case["caller_messages"]),
+                    caller_unsigned_thinking_blocks: unsigned_thinking_block_count(
+                        &serde_json::from_value::<Vec<Recognized<Message>>>(
+                            case["caller_messages"].clone(),
+                        )
+                        .unwrap(),
+                    ),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(
