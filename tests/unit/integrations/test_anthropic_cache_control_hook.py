@@ -6097,76 +6097,165 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
 
 
 @pytest.mark.parametrize(
-    ("model", "marked_message", "placed"),
+    ("model", "modify_params", "marked_message", "placed"),
     [
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "developer", "content": "Be brief.", "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
             id="anthropic-developer-message-mark-does-not-order",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
-            {"role": "developer", "content": [{"type": "text", "text": "Be brief.", "cache_control": _ONE_HOUR}]},
+            False,
+            {"role": "developer", "content": [_ONE_HOUR_BLOCK]},
             _ONE_HOUR,
             id="anthropic-developer-block-mark-orders",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "user", "content": "three", "cache_control": _ONE_HOUR},
             _ONE_HOUR,
             id="anthropic-user-string-mark-orders",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
-            {"type": "ephemeral"},
-            id="anthropic-blank-user-string-mark-does-not-order",
+            _ONE_HOUR,
+            id="anthropic-blank-user-string-mark-orders",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
+            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            _ONE_HOUR,
+            id="anthropic-blank-user-block-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "system", "content": "", "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
             id="anthropic-empty-system-string-mark-does-not-order",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
-            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
-            {"type": "ephemeral"},
-            id="anthropic-blank-text-block-mark-does-not-order",
-        ),
-        pytest.param(
-            _CONVERSE_SONNET,
-            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
-            {"type": "ephemeral"},
-            id="converse-blank-text-block-mark-does-not-order",
+            False,
+            {"role": "system", "content": [_BLANK_ONE_HOUR_BLOCK]},
+            _ONE_HOUR,
+            id="anthropic-blank-system-block-mark-orders",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
+            {"role": "assistant", "content": [_BLANK_ONE_HOUR_BLOCK]},
+            _ONE_HOUR,
+            id="anthropic-blank-assistant-block-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "assistant", "content": None, "tool_calls": [_TOOL_CALL], "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
             id="anthropic-textless-assistant-tool-call-mark-does-not-order",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
-            {"role": "assistant", "content": "three", "cache_control": _ONE_HOUR},
-            _ONE_HOUR,
-            id="anthropic-assistant-string-mark-orders",
+            False,
+            {"role": "assistant", "content": [_BLANK_ONE_HOUR_BLOCK], "tool_calls": [_TOOL_CALL]},
+            {"type": "ephemeral"},
+            id="anthropic-blank-assistant-tool-call-block-mark-does-not-order",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
+            {"role": "assistant", "content": "three", "tool_calls": [_TOOL_CALL], "cache_control": _ONE_HOUR},
+            _ONE_HOUR,
+            id="anthropic-assistant-tool-call-string-mark-orders",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            False,
+            {"role": "function", "name": "lookup", "content": "three", "cache_control": _ONE_HOUR},
+            _ONE_HOUR,
+            id="anthropic-function-message-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
             {"role": "function", "name": "lookup", "content": "three", "cache_control": _ONE_HOUR},
             {"type": "ephemeral"},
-            id="anthropic-function-message-mark-does-not-order",
+            id="converse-function-message-mark-does-not-order",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
-            {"role": "tool", "tool_call_id": "call_1", "content": "three", "cache_control": _ONE_HOUR},
+            False,
+            {"role": "tool", "tool_call_id": "call_1", "content": "", "cache_control": _ONE_HOUR},
             _ONE_HOUR,
-            id="anthropic-tool-message-mark-orders",
+            id="anthropic-blank-tool-message-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            {"type": "ephemeral"},
+            id="converse-blank-user-block-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            True,
+            {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
+            _ONE_HOUR,
+            id="converse-blank-user-block-mark-under-modify-params-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
+            _ONE_HOUR,
+            id="converse-whitespace-user-string-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            True,
+            {"role": "user", "content": " ", "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="converse-whitespace-user-string-mark-under-modify-params-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "user", "content": "", "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="converse-empty-user-string-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "assistant", "content": [_BLANK_ONE_HOUR_BLOCK]},
+            {"type": "ephemeral"},
+            id="converse-blank-assistant-block-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "system", "content": [_BLANK_ONE_HOUR_BLOCK]},
+            {"type": "ephemeral"},
+            id="converse-blank-system-block-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            True,
+            {"role": "system", "content": [_BLANK_ONE_HOUR_BLOCK]},
+            _ONE_HOUR,
+            id="converse-blank-system-block-mark-under-modify-params-orders",
         ),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
+            False,
             {
                 "role": "user",
                 "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
@@ -6176,6 +6265,7 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
         ),
         pytest.param(
             _CONVERSE_SONNET,
+            False,
             {
                 "role": "user",
                 "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
@@ -6185,6 +6275,7 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
         ),
         pytest.param(
             _CONVERSE_SONNET,
+            False,
             {
                 "role": "user",
                 "content": [
@@ -6197,8 +6288,13 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
     ],
 )
 def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_receives(
-    model: str, marked_message: dict[str, object], placed: ChatCompletionCachedContent
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    modify_params: bool,
+    marked_message: dict[str, object],
+    placed: ChatCompletionCachedContent,
 ) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
     _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
         model=model,
         messages=[
