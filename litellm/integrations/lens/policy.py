@@ -1,5 +1,7 @@
 import asyncio
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeVar
 
@@ -108,9 +110,22 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     policy: Final = params.get(LENS_LOGGING_POLICY_PARAM)
     if isinstance(policy, LensLoggingPolicy):
         return policy
-    metadata: Final = as_str_mapping(params.get("metadata")) or {}
-    metadata_policy: Final = metadata.get(LENS_LOGGING_POLICY_PARAM)
-    return metadata_policy if isinstance(metadata_policy, LensLoggingPolicy) else _unowned_policy()
+    caller: Final = _INTERNAL_CALL_OWNER.get()
+    return lens_policy_for_auth(caller) if caller is not None else _unowned_policy()
+
+
+_INTERNAL_CALL_OWNER: Final[ContextVar[UserAPIKeyAuth | None]] = ContextVar("lens_internal_call_owner", default=None)
+
+
+@contextmanager
+def lens_calls_owned_by(auth: UserAPIKeyAuth) -> Iterator[None]:
+    """Model calls the gateway makes on a caller's behalf inside this block follow that caller's Lens policy.
+    The owner travels in the task context, which logging callbacks inherit, so no callback sees it in the request."""
+    token: Final = _INTERNAL_CALL_OWNER.set(auth)
+    try:
+        yield
+    finally:
+        _INTERNAL_CALL_OWNER.reset(token)
 
 
 def _unowned_policy() -> LensLoggingPolicy:

@@ -10,6 +10,7 @@ from typing import Final, Literal, Protocol, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
@@ -132,22 +133,31 @@ class CollectionState:
         self.sleep: Final = sleep
         self.settings: CollectionSettings | None = None
         self.announced = False
+        self.failing = False
         self.task: asyncio.Task[None] | None = None
 
     def apply(self, settings: CollectionSettings) -> None:
         self.settings = settings
         if settings.mode is not None and not self.announced:
-            self.announced = True
             self.on_configured()
+            self.announced = True
 
     async def refresh(self) -> None:
         try:
             settings: Final = await asyncio.wait_for(
                 read_settings(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS
             )
-        except Exception:  # noqa: BLE001  # A failed read keeps the last settings and is retried.
+            self.apply(settings)
+        except Exception as error:  # noqa: BLE001  # A failed read or announcement keeps the last state and is retried.
+            if not self.failing:
+                verbose_proxy_logger.warning(
+                    "Lens collection settings could not be applied, retrying. Until they are, this worker keeps "
+                    "the last settings it read, and sends nothing to Lens if it has read none: %r",
+                    error,
+                )
+            self.failing = True
             return
-        self.apply(settings)
+        self.failing = False
 
     async def _run(self) -> None:
         while True:
