@@ -242,6 +242,7 @@ async def _dispatch_search(
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth,
     data: Mapping[str, object],
+    allow_fetch: bool = False,
 ) -> object:
     from litellm.proxy.auth.auth_checks import can_token_call_search_tool
     from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
@@ -258,6 +259,15 @@ async def _dispatch_search(
         user_temperature,
         version,
     )
+
+    if not allow_fetch and data.get("fetch_url") is not None:
+        # A Search request must not reach the Fetch operation: keys can be allowed Search routes and denied Fetch routes.
+        raise ProxyException(
+            message="fetch_url is only accepted by the Fetch endpoints, such as /v1/fetch and /v1/tools/fetch.",
+            type="invalid_request_error",
+            param="fetch_url",
+            code=400,
+        )
 
     routed_search_tool_name: Final = data.get("search_tool_name") or resolve_inference_model(
         data.get("model"), general_settings, user_model
@@ -356,6 +366,7 @@ async def fetch_page(
         fastapi_response=fastapi_response,
         user_api_key_dict=user_api_key_dict,
         data=_fetch_data(body, search_tool_name),
+        allow_fetch=True,
     )
 
 

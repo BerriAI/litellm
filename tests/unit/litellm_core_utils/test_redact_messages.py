@@ -2280,6 +2280,19 @@ def test_redaction_removes_the_image_from_the_provider_request_copy() -> None:
     assert details["additional_args"]["complete_input_dict"]["knowledgeBaseId"] == "kb"
 
 
+def test_redaction_removes_a_fetch_url_from_every_logged_copy() -> None:
+    url: Final = f"https://example.com/private?token={SECRET}"
+    details: Final[dict[str, object]] = {
+        "optional_params": {"fetch_url": url},
+        "additional_args": {"complete_input_dict": {"url": url}},
+        "litellm_params": {"proxy_server_request": {"body": {"fetch_url": url}}},
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+
+
 def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None:
     details: Final = _vector_store_search_details({"type": "base64", "media_type": "image/jpeg", "data": SECRET})
 

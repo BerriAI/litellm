@@ -7,6 +7,7 @@ Docs: https://api-docs.deepseek.com/guides/search/
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Mapping, Sequence
 from typing import Final
 from urllib.parse import urlsplit
@@ -148,6 +149,20 @@ def _fetch_url(optional_params: Mapping[str, object]) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
+_NON_PUBLIC_HOST_SUFFIXES: Final = (".localhost", ".local", ".localdomain", ".internal", ".lan", ".home.arpa")
+
+
+def _is_non_public_host(hostname: str) -> bool:
+    """True for a host that is never a public page: localhost, an internal name, or a non-global IP address."""
+    host: Final = hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(_NON_PUBLIC_HOST_SUFFIXES) or "." not in host and ":" not in host:
+        return True
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
 def _checked_fetch_url(url: str) -> str:
     parsed: Final = urlsplit(url)
     if (
@@ -162,6 +177,15 @@ def _checked_fetch_url(url: str) -> str:
             message=(
                 "DeepSeek Fetch needs an http or https URL with a host, no username or password, "
                 f"and at most {DEEPSEEK_FETCH_MAX_URL_CHARS} characters."
+            ),
+            model="deepseek/fetch",
+            llm_provider="deepseek",
+        )
+    if _is_non_public_host(parsed.hostname):
+        raise BadRequestError(
+            message=(
+                "DeepSeek Fetch only fetches public pages. localhost, internal host names and "
+                "loopback, private or link-local addresses are refused."
             ),
             model="deepseek/fetch",
             llm_provider="deepseek",

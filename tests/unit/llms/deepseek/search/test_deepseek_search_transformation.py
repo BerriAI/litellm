@@ -171,6 +171,37 @@ def test_fetch_rejects_a_url_deepseek_will_not_accept(url):
         DeepSeekSearchConfig().transform_search_request(query=url, optional_params={"fetch_url": url})
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost/admin",
+        "http://LOCALHOST./admin",
+        "http://app.localhost/a",
+        "http://127.0.0.1:8080/a",
+        "http://10.0.0.5/a",
+        "http://192.168.1.10/a",
+        "http://172.16.0.1/a",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]/a",
+        "http://[fe80::1]/a",
+        "http://0.0.0.0/a",
+        "http://intranet/a",
+        "http://db.internal/a",
+        "http://printer.local/a",
+    ],
+)
+def test_fetch_refuses_localhost_internal_names_and_non_public_addresses(url):
+    with pytest.raises(litellm.BadRequestError, match="only fetches public pages"):
+        DeepSeekSearchConfig().transform_search_request(query=url, optional_params={"fetch_url": url})
+
+
+@pytest.mark.parametrize("url", ["https://example.com/a", "http://8.8.8.8/a", "https://docs.example.co.uk/x?y=1"])
+def test_fetch_accepts_public_hosts(url):
+    body = DeepSeekSearchConfig().transform_search_request(query=url, optional_params={"fetch_url": url})
+
+    assert body == {"url": url}
+
+
 def test_fetch_from_a_chat_style_api_base_uses_the_fetch_route(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_BASE", raising=False)
     url: Final = DeepSeekSearchConfig().get_complete_url(

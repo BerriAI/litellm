@@ -450,6 +450,21 @@ def test_fetch_on_a_non_deepseek_tool_is_rejected_before_the_call(monkeypatch, c
     assert tavily.call_count == 0
 
 
+@pytest.mark.parametrize("path", ["/v1/search/deepseek-web", "/search/deepseek-web", "/v1/tools/search/deepseek-web"])
+def test_search_routes_do_not_accept_fetch_url(deepseek_http: respx.MockRouter, path: str) -> None:
+    fetch: Final = deepseek_http.post("https://api.deepseek.com/v1/tools/fetch").respond(
+        200, json={"title": "Example article", "content": "# Example article"}
+    )
+
+    response: Final = _client(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)).post(
+        path, json={"query": "litellm", "fetch_url": "https://example.com/article"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "fetch_url"
+    assert fetch.call_count == 0
+
+
 def test_fetch_routes_count_as_llm_api_routes() -> None:
     from litellm.proxy.auth.route_checks import RouteChecks
 
