@@ -432,6 +432,9 @@ async def test_handle_budget_for_entity_updates_with_existing_budget_id_in_reque
         (
             ({"max_budget": 5, "budget_duration": "30d"}, True),
             ({"max_budget": 5}, False),
+            ({"max_budget": 5, "budget_duration": "2mo"}, False),
+            ({"max_budget": 5, "budget_duration": "abc"}, False),
+            ({"max_budget": 5, "budget_duration": "0d"}, False),
         ),
     ),
 )

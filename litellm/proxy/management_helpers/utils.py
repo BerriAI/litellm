@@ -51,7 +51,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
-from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, get_budget_window_reset_fields
+from litellm.proxy.common_utils.timezone_utils import (
+    budget_duration_error,
+    get_budget_reset_time,
+    get_budget_window_reset_fields,
+)
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories.budget_repository import BudgetRepository
@@ -385,7 +389,7 @@ async def handle_budget_for_entity(
             budget_row: Final = LiteLLM_BudgetTable.model_validate(dict(_budget_data))
             reset: Final = (
                 {"budget_reset_at": get_budget_reset_time(budget_duration=budget_row.budget_duration)}
-                if budget_row.budget_duration is not None
+                if budget_row.budget_duration is not None and budget_duration_error(budget_row.budget_duration) is None
                 else {}
             )
             new_budget_data: Final = prisma_client.jsonify_object({**budget_row.model_dump(exclude_none=True), **reset})
