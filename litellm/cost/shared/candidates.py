@@ -89,7 +89,7 @@ def raise_unless_a_candidate_counts_tokens(request: CostRequest, *, requires_mod
 
 
 def _no_candidate_priced_error(request: CostRequest) -> Exception:
-    return Exception(  # noqa: TRY002  # callers have always seen a plain Exception when no candidate exists
+    return Exception(
         f"Unable to calculate cost for received potential model names - {tuple((c.model, c.pricing_provider) for c in request.candidates if not c.is_catalog_fallback)}"
     )
 

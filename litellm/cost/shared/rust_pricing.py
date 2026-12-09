@@ -61,12 +61,13 @@ def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> 
 def rust_priced_request_cost(request: CostRequest) -> float | None:
     """``rust_priced_cost`` of a ``completion_cost`` request, or ``None`` when the caller or the deployment set the
     prices or the pricing provider, which Python prices."""
-    if (
-        request.pricing_provider_override is not None
-        or request.custom_cost_per_token is not None
-        or request.custom_cost_per_second is not None
-        or request.model_info_override is not None
-    ):
+    python_priced: Final = (
+        request.pricing_provider_override,
+        request.custom_cost_per_token,
+        request.custom_cost_per_second,
+        request.model_info_override,
+    )
+    if any(setting is not None for setting in python_priced):
         return None
     return rust_priced_cost(
         completion_response=request.completion_response,
