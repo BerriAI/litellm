@@ -383,7 +383,12 @@ async def handle_budget_for_entity(
         elif _budget_data:
             # Create a new budget with the provided fields
             budget_row: Final = LiteLLM_BudgetTable.model_validate(dict(_budget_data))
-            new_budget_data: Final = prisma_client.jsonify_object(budget_row.model_dump(exclude_none=True))
+            reset: Final = (
+                {"budget_reset_at": get_budget_reset_time(budget_duration=budget_row.budget_duration)}
+                if budget_row.budget_duration is not None
+                else {}
+            )
+            new_budget_data: Final = prisma_client.jsonify_object({**budget_row.model_dump(exclude_none=True), **reset})
 
             _budget: Final[_PrismaBudgetRecord] = await BudgetRepository(prisma_client).table.create(
                 data={
