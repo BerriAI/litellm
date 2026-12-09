@@ -23,7 +23,7 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.requests import Request
@@ -134,41 +134,6 @@ def test_mapped_pass_through_route_authenticates_the_litellm_user_api_key_header
     assert pass_through_key(request, route, None, "provider-key") == "sk-proxy"
 
 
-@pytest.mark.parametrize("include_subpath", [False, True])
-@pytest.mark.asyncio
-async def test_a_pass_through_on_a_built_in_path_leaves_that_path_to_the_built_in_authorization(
-    include_subpath: bool,
-) -> None:
-    from litellm.proxy.auth.route_checks import RouteChecks
-    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
-
-    app: Final = FastAPI()
-    app.add_api_route("/built-in/admin/reset", lambda: {"built_in": True}, methods=["POST"])
-    endpoint: Final = PassThroughGenericEndpoint(
-        id="collides-with-built-in",
-        path="/built-in/admin/reset",
-        target="https://example.com",
-        auth=True,
-        include_subpath=include_subpath,
-    )
-
-    try:
-        await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
-        classified: Final = (
-            RouteChecks.is_auth_enforced_pass_through_route("/built-in/admin/reset", "POST"),
-            RouteChecks.is_llm_api_route("/built-in/admin/reset"),
-            InitPassThroughEndpointHelpers.is_registered_pass_through_route("/built-in/admin/reset"),
-        )
-    finally:
-        InitPassThroughEndpointHelpers.remove_endpoint_routes("collides-with-built-in")
-        InitPassThroughEndpointHelpers.drop_llm_api_routes(
-            frozenset({"/built-in/admin/reset", "/built-in/admin/reset/*"})
-        )
-
-    assert classified == (False, False, False), classified
-    assert [route.path for route in app.routes if isinstance(route, APIRoute)] == ["/built-in/admin/reset"]
-
-
 def _dispatched_request(app: FastAPI, method: str, path: str) -> Request:
     scope: Final = {"type": "http", "method": method, "path": path, "headers": [], "query_string": b""}
     matched: Final = next(
@@ -177,6 +142,53 @@ def _dispatched_request(app: FastAPI, method: str, path: str) -> Request:
         if match is Match.FULL
     )
     return Request({**scope, **matched})
+
+
+@pytest.mark.parametrize(
+    ("path", "served_by_pass_through"),
+    [("/built-in/models", False), ("/built-in/models/child", True)],
+)
+@pytest.mark.asyncio
+async def test_a_pass_through_on_a_built_in_path_still_forwards_the_subpaths_no_built_in_route_serves(
+    path: str, served_by_pass_through: bool
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    app: Final = FastAPI()
+    app.add_api_route("/built-in/models", lambda: {"built_in": True}, methods=["GET"])
+    endpoint: Final = PassThroughGenericEndpoint(
+        id="collides-with-built-in",
+        path="/built-in/models",
+        target="https://example.com",
+        auth=True,
+        include_subpath=True,
+    )
+    key_limited_to_inference_routes: Final = UserAPIKeyAuth(allowed_routes=["openai_routes"])
+
+    try:
+        await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
+        request: Final = _dispatched_request(app, "GET", path)
+        served_by_builtin_handler: Final = RouteChecks.served_by_builtin_handler(request)
+        classified: Final = (
+            RouteChecks.is_auth_enforced_pass_through_route(
+                path, "GET", served_by_builtin_handler=served_by_builtin_handler
+            ),
+            RouteChecks.is_llm_api_route(path, served_by_builtin_handler=served_by_builtin_handler),
+        )
+        try:
+            inference_route_group_grants_it = RouteChecks.assert_key_allowed_routes_grant(
+                route=path, valid_token=key_limited_to_inference_routes, request=request
+            )
+        except HTTPException:
+            inference_route_group_grants_it = False
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes("collides-with-built-in")
+        InitPassThroughEndpointHelpers.drop_llm_api_routes(frozenset({"/built-in/models", "/built-in/models/*"}))
+
+    assert classified == (served_by_pass_through,) * 2, classified
+    assert served_by_pass_through or inference_route_group_grants_it is False
 
 
 @pytest.mark.parametrize(

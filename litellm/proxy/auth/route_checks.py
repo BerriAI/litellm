@@ -227,7 +227,9 @@ class RouteChecks:
                 if allowed_route in LiteLLMRoutes._member_names_:
                     if RouteChecks.check_route_access(
                         route=route,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        allowed_routes=_BUILTIN_OPENAI_ROUTES
+                        if served_by_builtin_handler and allowed_route == LiteLLMRoutes.openai_routes.name
+                        else LiteLLMRoutes[allowed_route].value,
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
