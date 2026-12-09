@@ -468,7 +468,7 @@ class CustomGuardrail(CustomLogger):
     def __init__(
         self,
         guardrail_name: str | None = None,
-        supported_event_hooks: list[GuardrailEventHooks] | None = None,
+        supported_event_hooks: Sequence[GuardrailEventHooks] | None = None,
         event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None = None,
         default_on: bool = False,
         mask_request_content: bool = False,
@@ -920,7 +920,7 @@ class CustomGuardrail(CustomLogger):
     def _validate_event_hook(
         self,
         event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None,
-        supported_event_hooks: list[GuardrailEventHooks],
+        supported_event_hooks: Sequence[GuardrailEventHooks],
     ) -> None:
         allowed_hooks: Final = frozenset(supported_event_hooks) | (
             frozenset((GuardrailEventHooks.logging_only,)) if self.accepts_logging_only_mode() else frozenset()
