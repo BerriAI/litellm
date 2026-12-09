@@ -1494,6 +1494,45 @@ def test_wildcard_that_sets_base_url_discovers_models_from_that_gateway(
     assert gateway.call_count == 1
 
 
+@pytest.mark.parametrize("endpoint_field", ["api_base", "base_url"])
+@pytest.mark.parametrize(
+    ("provider", "versioned_base", "models_url", "listing"),
+    [
+        ("xai", "https://api.x.ai/v1", "https://api.x.ai/v1/models", {"data": [{"id": "provider-model-v"}]}),
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"models": [{"name": "models/provider-model-v"}]},
+        ),
+    ],
+)
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_wildcard_at_the_versioned_base_chat_calls_discovers_the_provider_models(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_field: str,
+    provider: str,
+    versioned_base: str,
+    models_url: str,
+    listing: Mapping[str, object],
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    for env_var in ("XAI_API_BASE", "GEMINI_API_BASE"):
+        monkeypatch.delenv(env_var, raising=False)
+    catalog: Final = respx.get(models_url).mock(return_value=httpx.Response(200, json=listing))
+
+    listed: Final = get_known_models_from_wildcard(
+        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="provider-key", **{endpoint_field: versioned_base})
+    )
+
+    assert listed == [f"{provider}/provider-model-v"]
+    assert catalog.call_count == 1
+
+
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @respx.mock
 def test_undeployed_litellm_proxy_wildcard_does_not_list_the_environment_gateway(
