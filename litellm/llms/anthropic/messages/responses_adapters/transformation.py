@@ -679,11 +679,13 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @staticmethod
     def _assistant_block_group_key(indexed_block: tuple[int, Mapping[str, object]]) -> str:
-        """Group a run of thinking blocks; keep every other block alone."""
+        """Group a run of thinking blocks, and a run of text blocks; keep every other block alone."""
         index, block = indexed_block
         match block.get("type"):
             case "thinking" | "redacted_thinking":
                 return "thinking"
+            case "text":
+                return "text"
             case _:
                 return f"block:{index}"
 
@@ -729,7 +731,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 {
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": first.get("text", "")}],
+                    "content": [{"type": "output_text", "text": block.get("text", "")} for block in group],
                 },
             )
         if btype == "mcp_tool_use":

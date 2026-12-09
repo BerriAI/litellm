@@ -1015,6 +1015,55 @@ class TestTranslateMessagesToResponsesInput:
             "content": [{"type": "output_text", "text": "(after)"}],
         }
 
+    def test_adjacent_assistant_text_blocks_share_one_message(self):
+        """A run of adjacent text blocks stays one assistant message with one part per block."""
+        messages: Final = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "First part."},
+                    {"type": "text", "text": "Second part."},
+                ],
+            }
+        ]
+        result: Final = _translate_messages(messages)
+        assert result == [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "First part."},
+                    {"type": "output_text", "text": "Second part."},
+                ],
+            }
+        ]
+
+    def test_adjacent_text_blocks_around_tool_use_keep_order(self):
+        """Adjacent text runs merge, but text on either side of a tool_use stays on its own side."""
+        messages: Final = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Before one."},
+                    {"type": "text", "text": "Before two."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_9",
+                        "name": "get_weather",
+                        "input": {"city": "Paris"},
+                    },
+                    {"type": "text", "text": "After."},
+                ],
+            }
+        ]
+        result: Final = _translate_messages(messages)
+        assert [item["type"] for item in result] == ["message", "function_call", "message"]
+        assert result[0]["content"] == [
+            {"type": "output_text", "text": "Before one."},
+            {"type": "output_text", "text": "Before two."},
+        ]
+        assert result[2]["content"] == [{"type": "output_text", "text": "After."}]
+
     def test_thinking_and_text_stay_separate(self):
         """The visible answer stays the only thing in the assistant message."""
         messages = [
