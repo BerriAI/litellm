@@ -443,6 +443,7 @@ class _PendingToolCalls:
         self._call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._default_id_by_call: Final = dict[str, str]()
         self._first_call_by_function: Final = dict[str, str]()
+        self._functions_called_this_turn: Final = set[str]()
         self._taken_ids: Final = set[str]()
         self._settled: Final = set[str]()
 
@@ -450,7 +451,7 @@ class _PendingToolCalls:
         self._unmatched.clear()
         self._queues.clear()
         self._first_call_by_explicit_id.clear()
-        self._first_call_by_function.clear()
+        self._functions_called_this_turn.clear()
         self._taken_ids.clear()
 
     def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
@@ -458,7 +459,9 @@ class _PendingToolCalls:
         self._default_id_by_call[_unsigned_tool_call_id(call_id)] = default_id
         self.take(call_id)
         self._queues[default_id, None].append(call_id)
-        self._first_call_by_function.setdefault(default_id, call_id)
+        if default_id not in self._functions_called_this_turn:
+            self._functions_called_this_turn.add(default_id)
+            self._first_call_by_function[default_id] = call_id
         if explicit_id is not None:
             self._queues[default_id, explicit_id].append(call_id)
             self._call_by_explicit_id[default_id, explicit_id] = self._first_call_by_explicit_id.setdefault(

@@ -2451,6 +2451,46 @@ def test_native_reply_with_no_waiting_call_goes_upstream_on_a_call_of_its_functi
     assert _tool_results_answering_no_preceding_call(messages) == ()
 
 
+def _calls_made_by(call_ids: frozenset[str | None], msg: AllMessageValues) -> frozenset[str | None]:
+    if msg["role"] != "assistant":
+        return call_ids
+    return call_ids | frozenset(call["id"] for call in msg.get("tool_calls") or ())
+
+
+def _tool_results_answering_no_earlier_call(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+    calls_made: Final = tuple(accumulate(messages, _calls_made_by, initial=frozenset[str | None]()))[1:]
+    return tuple(
+        msg["tool_call_id"]
+        for msg, call_ids in zip(messages, calls_made, strict=True)
+        if msg["role"] == "tool" and msg["tool_call_id"] not in call_ids
+    )
+
+
+@pytest.mark.parametrize("leftover_id", [pytest.param("a.b", id="new_id"), pytest.param(None, id="no_id")])
+def test_native_leftover_reply_to_a_function_only_an_earlier_turn_called_goes_upstream_on_that_call(
+    leftover_id: str | None,
+) -> None:
+    leftover: Final = {"name": "get_weather", "response": {"result": "18C retry"}} | (
+        {"id": leftover_id} if leftover_id else {}
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris, then the time there?"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "w1", "name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "w1", "name": "get_weather", "response": {"result": "18C"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "t1", "name": "get_time", "args": {"city": "Paris"}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "t1", "name": "get_time", "response": {"result": "14:05"}}},
+                {"functionResponse": leftover},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert len(_tool_response_ids(messages)) == 3
+    assert _tool_results_answering_no_earlier_call(messages) == ()
+
+
 def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, object]:
     return {"functionResponse": {"id": response_id, "name": name, "response": {"city": city}}}
 
