@@ -5,7 +5,7 @@ use std::{
 
 use axum::{body::Body, http::Request};
 use litellm_config::{Config, Environment};
-use litellm_db::{Endpoint, PoolLimits, Pools, SslMode};
+use litellm_db::{ConnectOptions, PoolLimits, Pools, SslMode};
 use litellm_gateway::{AppState, Inference, RedisClients, Resources};
 use litellm_gateway_inference::Error;
 use litellm_http::ClientVariant;
@@ -247,7 +247,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
-    let unreachable = Endpoint {
+    let unreachable = ConnectOptions {
         host: "127.0.0.1".to_owned(),
         port: closed_port,
         socket: None,

@@ -4741,6 +4741,50 @@ class TestCreatorTurnedOffMessageLogging:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("job_days", "team_days", "expected"),
+        [(0, 1, True), (0, 0, False), (0, -1, False), (None, 1, False), (0, None, False)],
+        ids=["replacement-team", "same-time", "original-team", "missing-job-time", "missing-team-time"],
+    )
+    async def test_only_a_team_that_existed_when_the_batch_was_created_sets_logging(
+        self, monkeypatch: pytest.MonkeyPatch, job_days: int | None, team_days: int | None, expected: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        job: Final = self._job(api_key=None, team_id="team-alpha")
+        job.created_at = start + timedelta(days=job_days) if job_days is not None else None
+        team_row: Final = SimpleNamespace(
+            metadata=self._logging("false"),
+            created_at=start + timedelta(days=team_days) if team_days is not None else None,
+        )
+        instance: Final = self._instance(team_row=team_row)
+
+        assert await instance._creator_turned_off_message_logging(job) is expected
+
+    @pytest.mark.asyncio
+    async def test_a_team_replaced_during_batch_creation_cannot_reenable_body_logging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
+
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        started_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        auth: Final = UserAPIKeyAuth(team_id="team-alpha")
+        auth.customer_hierarchy_started_at = started_at
+        job: Final = self._job(
+            api_key=None, team_id=auth.team_id, creator_billing_context=creator_billing_context(auth)
+        )
+        job.created_at = started_at + timedelta(seconds=2)
+        replacement: Final = SimpleNamespace(
+            metadata=self._logging("false"), created_at=started_at + timedelta(seconds=1)
+        )
+        instance: Final = self._instance(team_row=replacement)
+
+        assert await instance._creator_turned_off_message_logging(job) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("api_key", "creator_billing_context"),
         [
             pytest.param(None, None, id="jwt"),

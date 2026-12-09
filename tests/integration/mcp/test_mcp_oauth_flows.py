@@ -2799,8 +2799,15 @@ def test_expired_access_with_a_transient_refresh_failure_preserves_the_grant_and
         assert _user_credential_row_count(user_id, identity) == 1
 
 
-def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_for_reauth(gateway: Gateway) -> None:
-    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+@pytest.mark.parametrize("invalid_grant_status", [400, 403])
+def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_for_reauth(
+    gateway: Gateway, invalid_grant_status: int
+) -> None:
+    with (
+        oauth_server(invalid_grant_status=invalid_grant_status) as auth,
+        _live_token_enforcing_peer(auth) as (peer, wire),
+        gateway.scenario() as scenario,
+    ):
         alias: Final = "dead" + uuid.uuid4().hex[:8]
         user_id: Final = scenario.user()
         identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)

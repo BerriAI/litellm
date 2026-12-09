@@ -1,6 +1,6 @@
 # Database crate
 
-The connection side of the Rust database layer: `Endpoint`, `Pools`, error classification, `observe`, `within`, `Statements` and `health_check`. It holds no queries. Every static query, its row type and its tests live in `crates/repositories`, one folder per repository, and run only through that repository. Read `crates/repositories/README.md` before adding a query. Rust does not create or migrate the database
+The connection side of the Rust database layer: `ConnectOptions`, `Pools`, error classification, `observe`, `within`, `Statements` and `health_check`. It holds no queries. Every static query, its row type and its tests live in `crates/repositories`, one folder per repository, and run only through that repository. Read `crates/repositories/README.md` before adding a query. Rust does not create or migrate the database
 
 - Never add a query, a row type or a `.sql` file here. A query needs a repository, so it goes in `crates/repositories`
 - Keep tests inline in their owning module and reuse the database fixture in `test_support`
@@ -11,7 +11,7 @@ Database integration tests are ignored by default, but still compile in workspac
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
 ```
 
-A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/repositories/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`. Run it after a sqlx bump or a change to `connect_options`:
+A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/repositories/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`. Run it after a sqlx bump or a change to `PgConnectOptions::from(&ConnectOptions)`:
 
 ```sh
 cargo test -p litellm-repositories --test pooler --locked
@@ -26,19 +26,19 @@ The Python gateway and the Rust gateway both host this crate during the migratio
 
 # Parity with the Python Prisma stack
 
-Python and SQLx run side by side until every repository operation is native, so the SQLx pool must honor every database setting Python honors. Both hosts resolve `Endpoint` with `db-resolve`: the Python host hands its final `DATABASE_URL` to `interpret` through `DatabaseEndpoint.resolve`, and the Rust gateway reads its settings with `resolve`. This crate never reads `DATABASE_*` env vars or parses a URL. When `litellm/proxy/db/` gains a setting or behavior, add it here
+Python and SQLx run side by side until every repository operation is native, so the SQLx pool must honor every database setting Python honors. Both hosts resolve `ConnectOptions` with `db-resolve`: the Python host hands its final `DATABASE_URL` to `interpret` through `DatabaseEndpoint.resolve`, and the Rust gateway reads its settings with `resolve`. This crate never reads `DATABASE_*` env vars or parses a URL. When `litellm/proxy/db/` gains a setting or behavior, add it here
 
 | Python behavior | Where | Native status |
 | --- | --- | --- |
 | URL assembled from `DATABASE_*`, token minted, libpq TLS translated | `db_url_settings.py` | Inherited: the native endpoint reads the final URL |
-| `host` Unix socket directory | URL param | `Endpoint::socket` |
+| `host` Unix socket directory | URL param | `ConnectOptions::socket` |
 | `sslmode`, `sslaccept=strict`, `sslcert` | `db_url_settings.py` | `strict` is `verify-full` with `sslcert` as the root, or `verify-ca` when the url asked for libpq's `verify-ca` (kept as `libpq_sslmode=verify-ca` through the Prisma rewrite); without it nothing is verified, so `sslcert` is dropped. `prefer` + `strict` asks the server once at startup and pins `verify-full` or `disable` |
 | `sslidentity`, `sslpassword` | URL params | Python opens the PKCS#12 file and hands the client certificate and key over as PEM |
 | `connection_limit` | `proxy_cli.py`, `connection_budget.py` | Split, not added: `ConnectionBudget.split` gives the Rust pool the hard-coded `RUST_RESERVED_CONNECTIONS` and Prisma the rest, so an upgrade never grows the budget. No setting names Rust, SQLx or Prisma. The reserve is 2, for the auth reads the Rust stores answer on a cache miss, and the writer's grows by `SPEND_LOG_WRITER_RESERVED_CONNECTIONS` (2) for the Rust spend log writer while it runs (the spend logs ledger on). Prisma connections are tagged `application_name=litellm-prisma` and native ones `litellm-native` |
 | `pool_timeout`, `max_idle_connection_lifetime` | `proxy_cli.py`, `db_url_settings.py` | `PoolLimits`, with Prisma's 10s default. `pool_timeout=0` waits forever |
 | `socket_timeout` | `proxy_cli.py` | `PoolLimits::socket_timeout_seconds`, a deadline on each native operation |
 | `connect_timeout` | `proxy_cli.py` | `PoolLimits::connect_timeout_seconds`, with Prisma's 5s default. `connect_timeout=0` never times out. SQLx has no per-connect timeout, so an acquire that has waited 100ms dials the server on a socket of its own, like the refusal check, and fails as unreachable when the TCP handshake is not answered within the timeout. A server that answers TCP and then stalls TLS or startup still fails at `pool_timeout`, until sqlx bounds its own connect |
-| `options` (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) | `proxy_cli.py` | `Endpoint::options`, sent as startup `-c` settings. Tokens that are not `-c name=value` are logged at boot and dropped |
+| `options` (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) | `proxy_cli.py` | `ConnectOptions::options`, sent as startup `-c` settings. Tokens that are not `-c name=value` are logged at boot and dropped |
 | `schema` | URL param | `search_path` startup setting when not `public`; a custom schema behind PgBouncer is rejected by PgBouncer |
 | `statement_cache_size`, `pgbouncer=true`, `DATABASE_DISABLE_PREPARED_STATEMENTS` | URL params, `db_url_settings.py` | `statement_cache_capacity`: `statement_cache_size` (Prisma's default 100), 0 under `pgbouncer=true`. Repositories run every query through `Statements::new(executor, endpoint.names_statements())`, via `Session::executor`, so a 0 capacity sends unnamed statements like Prisma, until a sqlx release carries transact-rs/sqlx#4337 |
 | `application_name` | URL param | A value the operator set is used on both pools; Prisma's `litellm-prisma` default becomes `litellm-native` |
