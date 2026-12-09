@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -3695,17 +3696,48 @@ def test_only_a_model_stated_to_read_pdfs_but_see_no_images_prices_pages_as_text
     assert _pdf_cost("bedrock/my-pdf-model", _pdf_base64(("",))) == blank_page_cost
 
 
-def test_a_model_name_with_thousands_of_leading_segments_still_finds_its_cost_map_row_in_linear_time():
-    """The count routes take the model name from the caller, and a 32 KiB name used to take seconds to look up."""
-    prefix: Final = "a/" * 32_768
-    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-    expected_text_count: Final = token_counter_new(model="gpt-4o", messages=messages)
-    expected_pdf_cost: Final = _text_cost(_BEDROCK_DEEPSEEK_R1_MODELS[0], _REVENUE_LINE)
-    started: Final = time.monotonic()
+@dataclass(frozen=True, slots=True)
+class _ReadCountingCostMap(Mapping[str, object]):
+    rows: Mapping[str, object]
+    reads: SimpleQueue[str]
 
-    assert token_counter_new(model=prefix + "gpt-4o", messages=messages) == expected_text_count
-    assert _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))) == expected_pdf_cost
-    assert time.monotonic() - started < 1
+    def __getitem__(self, key: str) -> object:
+        self.reads.put(key)
+        return self.rows[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+_HI: Final = ({"role": "user", "content": [{"type": "text", "text": "hi"}]},)
+
+
+def _counts_and_cost_map_reads_behind(monkeypatch: pytest.MonkeyPatch, prefix: str) -> tuple[tuple[int, int], int]:
+    reads: Final = SimpleQueue[str]()
+    with monkeypatch.context() as patched:
+        patched.setattr(litellm, "model_cost", _ReadCountingCostMap(litellm.model_cost, reads))
+        counts: Final = (
+            token_counter_new(model=f"{prefix}gpt-4o", messages=list(_HI)),
+            _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))),
+        )
+    return counts, reads.qsize()
+
+
+def test_a_model_name_with_thousands_of_leading_segments_reads_no_more_cost_map_rows_than_a_shorter_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    expected: Final = (
+        token_counter_new(model="gpt-4o", messages=list(_HI)),
+        _text_cost(_BEDROCK_DEEPSEEK_R1_MODELS[0], _REVENUE_LINE),
+    )
+    shorter_counts, shorter_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 1_024)
+    longer_counts, longer_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 32_768)
+
+    assert shorter_counts == longer_counts == expected
+    assert longer_reads <= shorter_reads
 
 
 def test_every_cost_map_row_is_still_found_behind_a_routing_prefix():
