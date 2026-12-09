@@ -89,8 +89,11 @@ vi.mock("@/contexts/ThemeContext", () => ({
 }));
 
 // Version tag + logout target come from network hooks; keep them inert in unit tests.
+let mockVersion: string | undefined;
 vi.mock("@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails", () => ({
-  useHealthReadinessDetails: () => ({ data: undefined }),
+  useHealthReadinessDetails: () => ({
+    data: mockVersion ? { litellm_version: mockVersion } : undefined,
+  }),
 }));
 vi.mock("@/app/(dashboard)/hooks/useLogout", () => ({
   useLogout: () => vi.fn(),
@@ -148,6 +151,7 @@ describe("Sidebar (leftnav)", () => {
       error: null,
     });
     mockUseThemeImpl = unbrandedTheme;
+    mockVersion = undefined;
     navState.pathname = "/ui/api-keys";
   });
 
@@ -155,6 +159,15 @@ describe("Sidebar (leftnav)", () => {
     renderWithProviders(<Sidebar {...defaultProps} />);
 
     expect(screen.getByRole("link", { name: /litellm home/i })).toHaveAttribute("href", "/ui");
+  });
+
+  it("exposes the full enterprise version on its release notes link", () => {
+    mockVersion = "1.108.23+enterprise.12";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+
+    const releaseNotes = screen.getByRole("link", { name: "v1.108.23+enterprise.12" });
+    expect(releaseNotes).toHaveAttribute("title", "v1.108.23+enterprise.12");
+    expect(releaseNotes).toHaveAttribute("href", "https://docs.litellm.ai/release_notes");
   });
 
   it("pairs the logo with a dark-mode variant that swaps on the dark class", () => {
