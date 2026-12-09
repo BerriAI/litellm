@@ -176,16 +176,37 @@ def _ordered_claim(kept: Sequence[int], candidates: Sequence[int]) -> tuple[int,
     return tuple(candidates[: len(kept)])
 
 
+Forward: TypeAlias = Callable[[Tool], str]
+Forwarded: TypeAlias = Callable[[int, int], str]
+Interchangeable: TypeAlias = Callable[[Sequence[int], Sequence[int]], bool]
+
+
+def _forwarded_view(forwards: Sequence[Forward], kept_tools: Sequence[Tool], kept: int, candidate: int) -> str:
+    return forwards[candidate](kept_tools[kept])
+
+
+def _forwarded_the_same(forwarded: Forwarded, candidates: Sequence[int], kept: int) -> bool:
+    return len({forwarded(kept, candidate) for candidate in candidates}) == 1
+
+
 def _look_alike(originals: Sequence[Tool], candidates: Sequence[int]) -> bool:
     return len({_view(originals[candidate], with_description=True) for candidate in candidates}) == 1
+
+
+def _interchangeable(
+    originals: Sequence[Tool], forwarded: Forwarded | None, kept: Sequence[int], candidates: Sequence[int]
+) -> bool:
+    if _look_alike(originals, candidates):
+        return True
+    return forwarded is not None and all(_forwarded_the_same(forwarded, candidates, index) for index in kept)
 
 
 def _class_resolution(
     kept: tuple[int, ...],
     candidates: tuple[int, ...],
-    originals: Sequence[Tool],
     rebuildable: Sequence[Tool | None],
     claim: Claim,
+    interchangeable: Interchangeable,
 ) -> _Resolution | None:
     if not kept or len(kept) >= len(candidates):
         return _Resolution(
@@ -193,7 +214,7 @@ def _class_resolution(
             passed=kept[len(candidates) :],
             remaining=candidates[len(kept) :],
         )
-    if any(rebuildable[candidate] is None for candidate in candidates) and not _look_alike(originals, candidates):
+    if any(rebuildable[candidate] is None for candidate in candidates) and not interchangeable(kept, candidates):
         return None
     rebuilt: Final = any(rebuildable[candidate] != rebuildable[candidates[0]] for candidate in candidates)
     claimed: Final = claim(kept, candidates)
@@ -217,13 +238,14 @@ def _round(
     rebuildable: Sequence[Tool | None],
     previous: _Resolution,
     claim: Claim,
+    interchangeable: Interchangeable,
     *,
     with_description: bool,
 ) -> _Resolution | None:
     candidate_classes: Final = _classes(originals, previous.remaining, with_description=with_description)
     kept_classes: Final = _classes(guardrailed, previous.passed, with_description=with_description)
     resolved: Final = tuple(
-        _class_resolution(kept, candidate_classes.get(view, ()), originals, rebuildable, claim)
+        _class_resolution(kept, candidate_classes.get(view, ()), rebuildable, claim, interchangeable)
         for view, kept in kept_classes.items()
     )
     if any(resolution is None for resolution in resolved):
@@ -242,15 +264,16 @@ def _content_matches(
     guardrailed: Sequence[Tool],
     rebuildable: Sequence[Tool | None],
     claim: Claim,
+    interchangeable: Interchangeable,
 ) -> tuple[_Match | None, ...] | None:
     start: Final = _Resolution(passed=tuple(range(len(guardrailed))), remaining=tuple(range(len(originals))))
-    exact: Final = _round(originals, guardrailed, rebuildable, start, claim, with_description=True)
+    exact: Final = _round(originals, guardrailed, rebuildable, start, claim, interchangeable, with_description=True)
     if exact is None:
         return None
-    loose: Final = _round(originals, guardrailed, rebuildable, exact, claim, with_description=False)
+    loose: Final = _round(originals, guardrailed, rebuildable, exact, claim, interchangeable, with_description=False)
     if loose is None:
         return None
-    leftover: Final = _class_resolution(loose.passed, loose.remaining, originals, rebuildable, claim)
+    leftover: Final = _class_resolution(loose.passed, loose.remaining, rebuildable, claim, interchangeable)
     if leftover is None:
         return None
     match_by_index: Final = MappingProxyType(dict(chain(loose.pairs, leftover.pairs)))
@@ -263,6 +286,7 @@ def _positioned_matches(
     flattened_positions: Sequence[int],
     guardrailed_positions: Sequence[int],
     rebuildable_originals: Mapping[int, Tool],
+    forwards: Sequence[Forward],
     anchors: Sequence[Anchor],
     *,
     scored: bool,
@@ -275,8 +299,15 @@ def _positioned_matches(
         if scored
         else _ordered_claim
     )
+    forwarded: Final = (
+        partial(_forwarded_view, tuple(map(forwards.__getitem__, flattened_positions)), kept_tools) if scored else None
+    )
     matches: Final = _content_matches(
-        originals, kept_tools, tuple(map(rebuildable_originals.get, flattened_positions)), claim
+        originals,
+        kept_tools,
+        tuple(map(rebuildable_originals.get, flattened_positions)),
+        claim,
+        partial(_interchangeable, originals, forwarded),
     )
     if matches is None:
         return None
@@ -318,6 +349,7 @@ def _guardrailed_keys(
     flattened_positions: Mapping[str, tuple[int, ...]],
     guardrailed: Sequence[Tool],
     rebuildable_originals: Mapping[int, Tool],
+    forwards: Sequence[Forward],
 ) -> _GuardrailedKeys | None:
     keys: Final = tuple(map(_chat_tool_key, guardrailed))
     positions: Final = _key_positions(keys)
@@ -335,6 +367,7 @@ def _guardrailed_keys(
             flattened_positions[key],
             kept,
             rebuildable_originals,
+            forwards,
             anchors,
             scored=key in scored_keys,
         )
@@ -436,6 +469,10 @@ def _rebuilt_namespace(
     return ({**original, "tools": list(rebuilt_members)},)
 
 
+def _members_line_up(members: Sequence[Tool], flattened_group: Sequence[Tool]) -> bool:
+    return sum(map(_has_chat_tool, members)) == len(flattened_group)
+
+
 def _merged_original(
     original: Tool,
     flattened_group: Sequence[Tool],
@@ -449,7 +486,7 @@ def _merged_original(
     if guardrailed_group == tuple(flattened_group) and rebuilt_keys.isdisjoint(group_keys):
         return (original,)
     members: Final = _namespace_members(original) if original.get("type") == "namespace" else ()
-    if members and sum(map(_has_chat_tool, members)) == len(flattened_group):
+    if _members_line_up(members, flattened_group):
         return _rebuilt_namespace(original, members, flattened_group, group_keys, guardrailed_by_key)
     if not guardrailed_group:
         return ()
@@ -472,6 +509,37 @@ def _rebuildable_originals(
     return MappingProxyType({position: original for position, original in enumerate(owners) if original is not None})
 
 
+def _forwarded_member(owner: int, member: Tool, flattened: Tool, namespace_description: str, guardrailed: Tool) -> str:
+    rebuilt: Final = _rebuilt_member(member, flattened, guardrailed, namespace_description)
+    return json.dumps([owner, rebuilt], sort_keys=True, default=str)
+
+
+def _forwarded_from_chat(guardrailed: Tool) -> str:
+    return json.dumps(guardrailed, sort_keys=True, default=str)
+
+
+def _group_forwards(owner: int, original: Tool, group: Sequence[Tool]) -> tuple[Forward, ...]:
+    members: Final = _namespace_members(original) if original.get("type") == "namespace" else ()
+    if not _members_line_up(members, group):
+        return tuple(repeat(_forwarded_from_chat, len(group)))
+    namespace_description: Final = str(original.get("description") or "")
+    return tuple(
+        partial(_forwarded_member, owner, member, flattened, namespace_description)
+        for member, flattened in zip(filter(_has_chat_tool, members), group)
+    )
+
+
+def _flattened_forwards(
+    original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]
+) -> tuple[Forward, ...]:
+    return tuple(
+        chain.from_iterable(
+            _group_forwards(owner, original, group)
+            for owner, (original, group) in enumerate(zip(original_tools, flattened_groups))
+        )
+    )
+
+
 def merge_guardrailed_tools(
     original_tools: Sequence[Tool],
     flattened_groups: Sequence[Sequence[Tool]],
@@ -483,7 +551,11 @@ def merge_guardrailed_tools(
     flattened_positions: Final = _key_positions(flattened_names)
     flattened_keys: Final = _indexed_keys(flattened_names, flattened_positions)
     realigned: Final = _guardrailed_keys(
-        flattened, flattened_positions, guardrailed, _rebuildable_originals(original_tools, flattened_groups)
+        flattened,
+        flattened_positions,
+        guardrailed,
+        _rebuildable_originals(original_tools, flattened_groups),
+        _flattened_forwards(original_tools, flattened_groups),
     )
     if realigned is None:
         return None

@@ -281,6 +281,96 @@ def test_dropping_one_of_two_identical_custom_tools_keeps_the_other_original():
     assert merge_guardrailed_tools(original, groups, flat[1:]) == (custom,)
 
 
+def _scanned(chat_tool):
+    function = chat_tool["function"]
+    return {**chat_tool, "function": {**function, "description": f"{function['description']} (scanned)"}}
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_editing_the_kept_one_of_two_namespace_members_that_differ_only_in_description_applies_the_edit(dropped):
+    members = [_function("lookup", "Look up a record"), _function("lookup", "Fetch a record")]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    kept = 1 - dropped
+
+    merged = merge_guardrailed_tools(original, groups, [_scanned(flat[kept]), flat[2]])
+
+    edited_member = {**members[kept], "description": f"{members[kept]['description']} (scanned)"}
+    assert merged == ({**namespace, "tools": [edited_member]}, original[1])
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_editing_the_kept_one_of_two_namespace_members_that_also_differ_in_a_hidden_field_is_refused(dropped):
+    members = [
+        {**_function("lookup", "Look up a record"), "output_schema": {"type": "object"}},
+        _function("lookup", "Fetch a record"),
+    ]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools(original, groups, [_scanned(flat[1 - dropped]), flat[2]]) is None
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_editing_the_kept_one_of_two_custom_tools_with_different_descriptions_matches_sending_only_that_one(dropped):
+    customs = [
+        {"type": "custom", "name": "grep", "description": "Grep files", "format": {"type": "text"}},
+        {"type": "custom", "name": "grep", "description": "Search files", "format": {"type": "text"}},
+    ]
+    kept = customs[1 - dropped]
+    edited = _scanned(_flat(_groups([kept]))[0])
+
+    merged = merge_guardrailed_tools(customs, _groups(customs), [edited])
+
+    assert merged is not None
+    assert merged == merge_guardrailed_tools([kept], _groups([kept]), [edited])
+
+
+def test_an_edited_member_is_never_moved_into_another_namespace_with_the_same_name():
+    first = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]}
+    second = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Fetch")]}
+    original = [first, _function("other"), second]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools(original, groups, [flat[1], _scanned(flat[2])]) is None
+
+
+def test_a_kept_member_whose_description_the_guardrail_removed_is_refused_when_its_original_is_ambiguous():
+    members = [_function("lookup", "Look up"), _function("lookup", "Fetch"), _function("lookup", "Find")]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    undescribed = {**flat[1], "function": {k: v for k, v in flat[1]["function"].items() if k != "description"}}
+
+    assert merge_guardrailed_tools([namespace], groups, [_scanned(flat[0]), undescribed]) is None
+
+
+def test_editing_half_of_many_same_named_namespace_members_reads_each_tool_a_bounded_number_of_times() -> None:
+    reads: Final[Counter[int]] = Counter()
+
+    class CountingTool(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            reads[id(self)] += 1
+            return super().get(key, default)
+
+    namespace: Final = {
+        "type": "namespace",
+        "name": "crm",
+        "tools": [_function("search", f"Search shard {index}") for index in range(400)],
+    }
+    groups: Final = [[CountingTool(tool) for tool in group] for group in _groups([namespace])]
+    returned: Final = [_scanned(tool) for index, tool in enumerate(_flat(_groups([namespace]))) if index % 2 == 0]
+
+    merge_guardrailed_tools([namespace], groups, returned)
+
+    assert max(reads.values()) <= 8
+
+
 def test_merging_many_tools_reads_each_tool_a_bounded_number_of_times():
     reads = []
 
