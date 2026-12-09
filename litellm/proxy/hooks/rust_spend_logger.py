@@ -46,7 +46,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._native import NativeSpendCounters, RustSpendLog, RustSpendLogWriter
+from litellm.rust_bridge._rust import RustSpendLog, RustSpendLogWriter, SpendCounters
 from litellm.rust_bridge.execution import Execution
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
@@ -199,6 +199,7 @@ class SpendLogHost:
 
     async def accounting_context(self, request: Mapping[str, object]) -> Mapping[str, object]:
         from litellm.proxy.proxy_server import accounting_window_keys, customer_accounting_counters
+        from litellm.proxy.spend_tracking.budget_scopes import scope_accounting_counters
 
         kwargs: Final = _row_kwargs(request.get("position"))
         built: Final = request.get("built")
@@ -232,7 +233,7 @@ class SpendLogHost:
                     "window_duration": counter.window_duration,
                     "window_start": None if counter.window_start is None else counter.window_start.isoformat(),
                 }
-                for counter in customer_counters
+                for counter in (*customer_counters, *scope_accounting_counters(kwargs))
             ],
             "committed_tracked": await _committed_tracked(request),
             "savings": None if row is None else _savings(row),
@@ -412,7 +413,7 @@ class _OnRequestBatch:
         )
 
 
-def spend_logger(writer: RustSpendLogWriter, spend_counters: NativeSpendCounters) -> RustLogger:
+def spend_logger(writer: RustSpendLogWriter, spend_counters: SpendCounters) -> RustLogger:
     spend_log: Final = RustSpendLog(writer, spend_counters, _token_redactor())
     return rust_logger(
         _OnRequestBatch(spend_log, spend_log.callback()),
@@ -427,7 +428,7 @@ def rust_spend_loggers(prisma_client: object) -> RustLogger | None:
 
     writer: Final = rust_spend_log_writer(prisma_client)
     handle: Final = spend_counter_store.handle
-    if writer is None or not isinstance(handle, NativeSpendCounters):
+    if writer is None or not isinstance(handle, SpendCounters):
         verbose_proxy_logger.debug("Spend tracking - no Rust spend log writer, keeping the Python cost callback")
         return None
     return spend_logger(writer, handle)

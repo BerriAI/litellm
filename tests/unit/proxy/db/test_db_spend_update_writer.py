@@ -1350,11 +1350,7 @@ async def test_commit_spend_updates_to_db_increments_every_customer_hierarchy_ta
     ):
         update_many = getattr(mock_batcher, table).update_many
         update_many.assert_called_once_with(where={column: entity_id}, data={"spend": {"increment": 0.5}})
-    assert committed[-3:] == [
-        "customer_org_list_transactions",
-        "customer_team_list_transactions",
-        "customer_member_list_transactions",
-    ]
+    assert tuple(committed) == _SPEND_TABLE_COMMIT_ORDER
 
 
 @pytest.mark.parametrize("scope", ("org", "team", "member"))
@@ -5611,11 +5607,12 @@ async def test_update_database_charges_each_deployments_video_though_their_provi
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_reports_no_cost():
+async def test_update_database_keeps_a_video_poll_that_reports_no_cost_off_the_create_row():
     """
     Built-in video providers charge at create and report nothing on the status poll, so those
-    polls keep the ordinary queued write under the create row's id and still count as requests
-    in the daily rollups, leaving the video with its one create row.
+    polls keep the ordinary queued write and still count as requests in the daily rollups. They
+    share one row of their own, since a poll written under the create's id drops the create row
+    whenever the poll is flushed first (#55740).
     """
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
@@ -5632,7 +5629,8 @@ async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_re
     assert db_writer._batch_database_updates.await_count == 2
     rows = prisma.db.litellm_spendlogs.rows
     assert {request_id: (row["call_type"], row["spend"]) for request_id, row in rows.items()} == {
-        "video_abc": ("avideo_generation", 0.3)
+        "video_abc": ("avideo_generation", 0.3),
+        "video_abc_video_status": ("avideo_status", 0.0),
     }
 
 

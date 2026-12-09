@@ -1,8 +1,8 @@
 import base64
 import io
 import json
-from pathlib import Path
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Final, cast
 from unittest.mock import Mock
 
@@ -12,9 +12,9 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.cost.video.pricing import video_generation_cost
 from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.llms.volcengine.videos.transformation import VolcEngineVideoConfig, VolcEngineVideoError
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams

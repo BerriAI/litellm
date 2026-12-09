@@ -9,7 +9,7 @@ from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypeAlias
+from typing import Any, Final, Literal, NoReturn, Protocol, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
@@ -140,7 +140,7 @@ def mark_invalid_virtual_key_error(exception: ProxyException, is_invalid_virtual
 def bearer_credential(authorization: str) -> str | None:
     scheme, _, credential = authorization.partition(" ")
     token: Final = credential.strip()
-    return token if scheme.lower() == "bearer" and token else None
+    return token if scheme.lower() in ("bearer", "dpop") and token else None
 
 
 def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = False) -> str | None:
@@ -983,6 +983,10 @@ def router_fallback_model_names(
     )
     _, reached = next(hop for hop in hops if not hop[0])
     return reached - {model}
+
+
+def model_name_holds_a_newline(name: object) -> bool:
+    return isinstance(name, str) and "\n" in name
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
@@ -2001,6 +2005,16 @@ _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+def _admin_only_metadata_keys(entity: Literal["key", "team", "project"]) -> tuple[str, ...]:
+    match entity:
+        case "project":
+            return (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,)
+        case "team":
+            return (*_ADMIN_ONLY_METADATA_KEYS, MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY)
+        case "key":
+            return _ADMIN_ONLY_METADATA_KEYS
+
+
 def enforce_batch_limits_are_admin_only(
     data: BatchLimitRequest,
     existing_metadata: Mapping[str, object] | None,
@@ -2013,8 +2027,9 @@ def enforce_batch_limits_are_admin_only(
     may do with batches, so a holder-writable copy would let a caller lift their
     own quota, and the S3 bucket list grants access to buckets with the proxy's
     own credentials. A project only enforces ``model_batch_enqueued_token_limit``,
-    so that is the one key gated there. Gated on the resulting value rather than
-    on presence, so a form resending the stored value stays a no-op.
+    so that is the one key gated there, and a team also gates it next to the rest.
+    Gated on the resulting value rather than on presence, so a form resending the
+    stored value stays a no-op.
     """
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return
@@ -2022,9 +2037,7 @@ def enforce_batch_limits_are_admin_only(
     requested: Final[Mapping[str, object]] = (
         (data.metadata or EMPTY_MAPPING) if "metadata" in data.model_fields_set else stored
     )
-    admin_only_keys: Final[tuple[str, ...]] = (
-        (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,) if entity == "project" else _ADMIN_ONLY_METADATA_KEYS
-    )
+    admin_only_keys: Final[tuple[str, ...]] = _admin_only_metadata_keys(entity)
     changed: Final = next(
         (key for key in admin_only_keys if requested.get(key) != stored.get(key)),
         None,
@@ -2038,6 +2051,60 @@ def enforce_batch_limits_are_admin_only(
         status_code=403,
         detail={"error": f"Only proxy admins can set {changed} on a {entity}. {reason}"},
     )
+
+
+class BudgetThrottleRequest(BatchLimitRequest, Protocol):
+    @property
+    def throttle_on_budget_exceeded(self) -> bool | None: ...
+
+
+BUDGET_THROTTLE_METADATA_KEY: Final = "throttle_on_budget_exceeded"
+
+
+def _is_budget_throttle_change_allowed(stored_throttle: object, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value or stored_throttle is True
+
+
+def _requests_budget_throttle_in_metadata(data: BatchLimitRequest) -> bool:
+    return (
+        "metadata" in data.model_fields_set
+        and (data.metadata or EMPTY_MAPPING).get(BUDGET_THROTTLE_METADATA_KEY) is True
+    )
+
+
+def _raise_budget_throttle_is_admin_only() -> NoReturn:
+    raise HTTPException(
+        status_code=403,
+        detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
+    )
+
+
+def enforce_budget_throttle_is_admin_only(
+    data: BudgetThrottleRequest,
+    stored_throttle: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Only a proxy admin may turn on throttle_on_budget_exceeded, as a request field or inside metadata.
+
+    The flag keeps an over-budget key serving at a reduced rate instead of blocking it, so a
+    holder-writable copy would let a caller spend past the key's budget.
+    """
+    if _is_budget_throttle_change_allowed(stored_throttle, user_api_key_dict):
+        return
+    if data.throttle_on_budget_exceeded is True or _requests_budget_throttle_in_metadata(data):
+        _raise_budget_throttle_is_admin_only()
+
+
+def enforce_budget_throttle_metadata_is_admin_only(
+    data: BatchLimitRequest,
+    stored_throttle: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """The same rule for requests that can only carry the flag inside metadata, like /user/new."""
+    if _is_budget_throttle_change_allowed(stored_throttle, user_api_key_dict):
+        return
+    if _requests_budget_throttle_in_metadata(data):
+        _raise_budget_throttle_is_admin_only()
 
 
 VECTOR_STORE_INDEX_GRANTS_METADATA_KEY: Final = "allowed_vector_store_indexes"
@@ -2937,6 +3004,19 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
     (re.compile(r"^/openai/deployments/(.+)/images/generations$"), "model", "image_generation"),
     (re.compile(r"^/openai/deployments/(.+)/images/edits$"), "model", "image_edit"),
 )
+
+
+GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
+_GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
+    r"^(?:/v1beta)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+)
+
+
+def google_native_path_model(request: Request, route: str) -> str | None:
+    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+        return None
+    model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
+    return model if isinstance(model, str) and model else None
 
 
 def _handler_selected_model(

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
 
 from pydantic import BaseModel
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER, EMPTY_MAPPING
@@ -64,6 +65,12 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
     r"data:(?:application|image|audio|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
     re.MULTILINE,
 )
+
+
+class _TruncatedPayloadFields(TypedDict, total=False):
+    error_str: ReadOnly[str]
+    messages: ReadOnly[str]
+    response: ReadOnly[str]
 
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
@@ -693,7 +700,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     # AGENTIC LOOP HOOKS (for litellm.messages + future completion support)
     #########################################################
 
-    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str) -> bool:
+    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
         return False
 
     async def async_should_run_agentic_loop(
@@ -944,12 +951,19 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         the original fields.
         """
         max_str_length: Final = 10_000
-        candidates: Final = {
-            field: self._truncate_field(field_value=standard_logging_object.get(field), max_length=max_str_length)
-            for field in ("error_str", "messages", "response")
-        }
-        truncated_fields: Final = {field: text for field, text in candidates.items() if text is not None}
-        return {**standard_logging_object, **truncated_fields}
+        error_str: Final = self._truncate_field(
+            field_value=standard_logging_object.get("error_str"), max_length=max_str_length
+        )
+        messages: Final = self._truncate_field(
+            field_value=standard_logging_object.get("messages"), max_length=max_str_length
+        )
+        response: Final = self._truncate_field(
+            field_value=standard_logging_object.get("response"), max_length=max_str_length
+        )
+        truncated_error_str: Final[_TruncatedPayloadFields] = {"error_str": error_str} if error_str is not None else {}
+        truncated_messages: Final[_TruncatedPayloadFields] = {"messages": messages} if messages is not None else {}
+        truncated_response: Final[_TruncatedPayloadFields] = {"response": response} if response is not None else {}
+        return {**standard_logging_object, **truncated_error_str, **truncated_messages, **truncated_response}
 
     def _truncate_field(self, field_value: object, max_length: int) -> str | None:
         """
@@ -1102,7 +1116,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:
@@ -1134,7 +1148,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:

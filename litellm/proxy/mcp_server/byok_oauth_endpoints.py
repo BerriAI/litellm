@@ -191,8 +191,7 @@ async def _session_key_is_live(session_key: str | None) -> bool:
     return True
 
 
-async def live_browser_session(request: Request) -> tuple[str, str | None] | None:
-    """``(cookie user_id, session key user_id)`` when the dashboard cookie's session key is still live, else None."""
+async def live_browser_session_key(request: Request) -> tuple[str, UserAPIKeyAuth] | None:
     from datetime import datetime, timezone
 
     from pydantic import TypeAdapter, ValidationError
@@ -225,7 +224,13 @@ async def live_browser_session(request: Request) -> tuple[str, str | None] | Non
     except ValidationError:
         return None
     expires: Final = expiration.replace(tzinfo=timezone.utc) if expiration.tzinfo is None else expiration
-    return (user_id, auth.user_id) if expires > datetime.now(timezone.utc) else None
+    return (user_id, auth) if expires > datetime.now(timezone.utc) else None
+
+
+async def live_browser_session(request: Request) -> tuple[str, str | None] | None:
+    """``(cookie user_id, session key user_id)`` when the dashboard cookie's session key is still live, else None."""
+    session: Final = await live_browser_session_key(request)
+    return None if session is None else (session[0], session[1].user_id)
 
 
 async def get_authenticated_browser_user_id(request: Request) -> str | None:

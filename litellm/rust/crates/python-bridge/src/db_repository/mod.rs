@@ -1,10 +1,11 @@
-//! Python handles on the Rust repositories. Each wraps one repository built over a `NativeDatabase`'s pools and
+//! Python handles on the Rust repositories. Each wraps one repository built over a `RustDatabase`'s pools and
 //! hands its answers to Python as plain values or JSON text for `model_validate_json`.
 
 mod access_group;
 mod agent_identity;
 mod audit_log;
 mod budget;
+mod budget_scope;
 mod end_user;
 mod jwt_key_mapping;
 mod key;
@@ -23,6 +24,7 @@ pub(crate) use access_group::RustAccessGroupRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
 pub(crate) use audit_log::RustAuditLogRepository;
 pub(crate) use budget::RustBudgetRepository;
+pub(crate) use budget_scope::RustBudgetScopeRepository;
 pub(crate) use end_user::RustEndUserRepository;
 pub(crate) use jwt_key_mapping::RustJwtKeyMappingRepository;
 pub(crate) use key::RustKeyRepository;

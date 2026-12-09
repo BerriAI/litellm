@@ -59,8 +59,8 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
+    RustDatabaseFailure,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -1013,7 +1013,7 @@ async def test_rust_repository_reads_fail_at_the_db_lookup_deadline(
 
 
 class _StalledTagStore:
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1177,10 +1177,10 @@ class _StallableRegistryScanStore(FakeModelAccessGroupStore):
     scan_started: asyncio.Event = field(default_factory=asyncio.Event)
     scan_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self.scans += 1
         if not self.stalled:
-            return await super().names(limit)
+            return await super().find_names(limit)
         self.scan_started.set()
         try:
             await asyncio.Event().wait()
@@ -2210,7 +2210,7 @@ async def test_a_team_read_that_loses_its_connection_twice_raises_the_retry_fail
     )
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is retry_failure, reads.await_count) == (True, 2)
@@ -2225,7 +2225,7 @@ async def test_a_team_read_that_fails_with_its_connection_intact_is_not_retried(
     reads: Final = AsyncMock(side_effect=[failure, _team_json(team_id="team-a")])
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is failure, reads.await_count) == (True, 1)
@@ -4441,9 +4441,9 @@ class _YieldingTagStore:
     def __init__(self, store):
         self._store = store
 
-    async def names(self, limit):
+    async def find_names(self, limit):
         await asyncio.sleep(0)
-        return await self._store.names(limit)
+        return await self._store.find_names(limit)
 
     async def find_many_with_budgets(self, tag_names):
         return await self._store.find_many_with_budgets(tag_names)
@@ -10600,6 +10600,52 @@ async def test_get_object_permission_db_fetch_returns_validated_permission(rust_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grants", [None, {}, {"server": "Build"}])
+async def test_a_grant_column_read_uses_the_writer_and_is_reused_until_eviction(
+    rust_auth_stores: RustAuthStores, grants: Mapping[str, str] | None
+) -> None:
+    cache: Final = UserApiKeyCache()
+    prisma: Final = MagicMock()
+    key: Final = AuthObject.object_permission("linked")
+    rows: Final = rust_auth_stores.object_permission
+    rows.writer["linked"] = LiteLLM_ObjectPermissionTable(object_permission_id="linked", mcp_auth_profiles=grants)
+    await cache.async_set_cache(key, LiteLLM_ObjectPermissionTable(object_permission_id="linked"))
+
+    for fresh in (True, False):
+        row = await auth_checks.get_object_permission(
+            "linked", prisma, cache, check_db_only=fresh, require_profile_grants=True
+        )
+        assert row is not None and "mcp_auth_profiles" in row.model_fields_set
+        assert (row.mcp_auth_profiles or {}) == (grants or {})
+    assert rows.lookups == [("linked", True)]
+
+    await cache.async_delete_cache(key.key)
+    rows.writer["linked"] = LiteLLM_ObjectPermissionTable(object_permission_id="linked", mcp_auth_profiles={"s": "Ops"})
+    current: Final = await auth_checks.get_object_permission("linked", prisma, cache, require_profile_grants=True)
+    assert current is not None and current.mcp_auth_profiles == {"s": "Ops"}
+
+
+@pytest.mark.asyncio
+async def test_permission_read_finishing_after_eviction_leaves_the_cache_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = UserApiKeyCache()
+    key: Final = AuthObject.object_permission("fixture")
+
+    async def read_fixture(object_permission_id: str, *, use_writer: bool) -> str:
+        await cache.async_delete_cache(key.key)
+        return LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id).model_dump_json()
+
+    def repository(kind: object) -> SimpleNamespace | None:
+        if kind is RustObjectPermissionRepository:
+            return SimpleNamespace(find_by_object_permission_id=read_fixture)
+        return None
+
+    monkeypatch.setattr(rust_database, "repository", repository)
+    row: Final = await auth_checks.get_object_permission("fixture", MagicMock(), cache, require_profile_grants=True)
+    assert row is not None and row.object_permission_id == "fixture"
+    assert cache.get_local(key) is None
+
+
+@pytest.mark.asyncio
 async def test_get_managed_vector_store_rows_by_uuids_db_fetch_validates_rows():
     from litellm.proxy._types import LiteLLM_ManagedVectorStoresTable
     from litellm.proxy.auth.auth_checks import get_managed_vector_store_rows_by_uuids
@@ -12194,7 +12240,9 @@ async def test_team_member_budget_check_temp_budget_increase_extends_cap(rust_au
     [
         (0.4, timedelta(hours=1), 1.0, None),
         (0.4, timedelta(hours=-1), 1.0, 0.4),
-        (0.0, timedelta(hours=1), 1.0, None),
+        (0.0, timedelta(hours=1), 0.5, None),
+        (0.0, timedelta(hours=1), 1.0, 1.0),
+        (0.0, timedelta(hours=-1), 0.0, 0.0),
     ],
 )
 async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
@@ -12202,7 +12250,7 @@ async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
 ):
     """A member row that carries only the temporary pair inherits the team default
     cap live: the increase is added to it while active, the default alone applies
-    once it expires, and a zero default stays uncapped."""
+    once it expires, and under a zero default the increase alone is the cap."""
     from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.utils import ProxyLogging
 
@@ -12687,10 +12735,11 @@ def _client_tag_rejection(route, data, request):
 async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_it(
     route, client_tags, client_slot, baggage
 ):
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, strip_caller_system_tags
 
     unmapped_request = _client_tag_request(client_tags, baggage=False)
     unmapped = _client_tag_body(client_tags, client_slot)
+    strip_caller_system_tags(unmapped)
     LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(unmapped, route)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
         unmapped_request, unmapped, UserAPIKeyAuth(api_key="qa-key")
@@ -12706,6 +12755,7 @@ async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_
         None,
         MagicMock(),
     )
+    strip_caller_system_tags(mapped)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(mapped_request, mapped, UserAPIKeyAuth(api_key="qa-key"))
 
     assert _client_tag_rejection(route, mapped, mapped_request) == _client_tag_rejection(

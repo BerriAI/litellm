@@ -9,7 +9,9 @@ from fastapi import HTTPException
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
 from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy.mcp_server.auth_profile_selection import strip_auth_headers
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
+from litellm.proxy.mcp_server.lens import BuiltinLensServer, lens_upstream_auth
 from litellm.proxy.mcp_server.mcp_debug import record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import resolve_mcp_auth, resolved_token_header
 from litellm.proxy.mcp_server.outbound_credentials import Error, Ok, UpstreamCredentialProvider
@@ -115,6 +117,14 @@ async def resolve_upstream_auth(
             auth: Final = credential.auth
             # NoOpAuth has no header_name and so never conflicts.
             header_name: Final[str | None] = getattr(auth, "header_name", None)
+            if server.uses_auth_profile:
+                cleaned_headers: Final = (
+                    dict(strip_auth_headers(extra_headers, server, extra_stripped=header_name))
+                    if extra_headers
+                    else extra_headers
+                )
+                record_auth_resolution(server.server_id, credential.source)
+                return auth, cleaned_headers or None
             if header_name is None or not extra_headers:
                 source: Final = (
                     AuthResolution.extra_headers
@@ -210,12 +220,23 @@ async def prepare_upstream_client(
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
 ) -> MCPClient:
+    if isinstance(server, BuiltinLensServer):
+        auth: Final = await lens_upstream_auth(server, user_api_key_auth)
+        record_auth_resolution(server.server_id, AuthResolution.per_request_header)
+        return MCPClient(
+            server_url=server.url or "",
+            transport_type=MCPTransport.http,
+            protocol_version=protocol_version,
+            resolved_auth=auth,
+            upstream_transport=upstream_transport,
+        )
     transport: Final[MCPTransportType] = server.transport or MCPTransport.sse
     server_spec: Final = None if transport == MCPTransport.stdio else to_server_spec_fail_closed(server)
     spec: Final = (
         None
         if server_spec is not None
         and mcp_auth_header
+        and not server.uses_auth_profile
         and not isinstance(
             server_spec.config, (AuthorizationCodeConfig, IdJagConfig, PassthroughConfig, TokenExchangeConfig)
         )

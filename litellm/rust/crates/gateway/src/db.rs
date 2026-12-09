@@ -57,7 +57,7 @@ pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result
     };
     for ignored in &database.ignored {
         tracing::warn!(
-            "Database setting {} is ignored by the native pool: {}",
+            "Database setting {} is ignored by the Rust pool: {}",
             ignored.setting,
             ignored.consequence
         );
@@ -67,7 +67,7 @@ pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result
         && database
             .reader
             .as_ref()
-            .is_none_or(litellm_db::Endpoint::names_statements);
+            .is_none_or(litellm_db::ConnectOptions::names_statements);
     let repositories = Database::new(
         pools.clone(),
         Arc::new(Logged),

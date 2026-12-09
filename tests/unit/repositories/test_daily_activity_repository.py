@@ -1,12 +1,15 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
 from litellm import constants
+from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.repositories.daily_activity_repository import DailyActivityRepository
 from litellm.repositories.daily_activity_sql import (
     ExportCursor,
@@ -580,6 +583,37 @@ async def test_key_metadata_propagates_active_token_lookup_failures() -> None:
         await repository.key_metadata(frozenset(("active",)), None)
 
     assert database.litellm_deletedverificationtoken.find_many_calls == []
+
+
+@pytest.mark.asyncio
+async def test_empty_report_keeps_independent_query_events_when_guardrail_read_fails() -> None:
+    from prisma.errors import PrismaError
+
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
+    transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
+    client: Final = MagicMock()
+    client.read_db.tx.return_value.__aenter__.return_value = transaction
+    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+    repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
+        snapshot: Final = await repository.report_snapshot(
+            _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=True
+        )
+        await asyncio.sleep(0)
+
+    assert not snapshot.groups.pages
+    assert snapshot.entities is not None and not snapshot.entities.pages
+    assert snapshot.guardrails is None
+    events: Final = tuple(call.kwargs["event_metadata"] for call in hooks.async_service_success_hook.await_args_list)
+    assert tuple(event for event in events if "table_name" in event) == (
+        {"table_name": "LiteLLM_DailyUserSpend"},
+        {"table_name": "LiteLLM_DailyUserSpend"},
+    )
+    hooks.async_service_failure_hook.assert_awaited_once()
+    assert hooks.async_service_failure_hook.await_args.kwargs["event_metadata"] == {
+        "table_name": "LiteLLM_DailyGuardrailUsageUnits"
+    }
 
 
 @pytest.mark.asyncio

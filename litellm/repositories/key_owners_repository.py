@@ -6,7 +6,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustKeyOwnersRepository
+from litellm.rust_bridge._rust import RustKeyOwnersRepository
 
 _Rows: Final = TypeAdapter(dict[str, object])
 

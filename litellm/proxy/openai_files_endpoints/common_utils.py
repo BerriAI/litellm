@@ -22,11 +22,13 @@ from typing import (
 )
 from urllib.parse import unquote, urlparse
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.constants import MAX_FILE_LIST_LIMIT
-from litellm.litellm_core_utils.batch_utils import batch_cost_is_final
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
+from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -41,18 +43,20 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.repositories.managed_file_repository import ManagedFileRepository
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
     from opentelemetry.trace import Span
-    from prisma.models import LiteLLM_ManagedObjectTable
+    from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
@@ -2054,23 +2058,122 @@ def batch_cost_poller_is_active() -> bool:
     invisible to it. Defaulting to False until the poller confirms support keeps the
     retrieve path accounting in exactly the cases the poller would drop the batch.
     """
+    return _active_batch_cost_poller() is not None
+
+
+def _active_batch_cost_poller() -> object | None:
     from litellm.constants import PROXY_BATCH_POLLING_ENABLED
 
     if not PROXY_BATCH_POLLING_ENABLED:
-        return False
+        return None
     try:
         import litellm.proxy.proxy_server as proxy_server_module
 
         scheduler: Final[_BatchCostJobScheduler | None] = getattr(proxy_server_module, "scheduler", None)
         if scheduler is None:
-            return False
+            return None
         job: Final = scheduler.get_job("check_batch_cost_job")
         if job is None:
-            return False
-        poller = getattr(getattr(job, "func", None), "__self__", None)
-        return getattr(poller, "batch_processed_support_confirmed", False) is True
+            return None
+        poller: Final[object] = getattr(getattr(job, "func", None), "__self__", None)
+        return poller if getattr(poller, "batch_processed_support_confirmed", False) is True else None
     except Exception:  # noqa: BLE001  # scheduler backends raise varied types from get_job; an unreadable scheduler means the poller cannot be relied on
+        return None
+
+
+@runtime_checkable
+class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
+    def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
         return False
+    if not poller.tracks_unmanaged_batch_cost:
+        return False
+    try:
+        batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
+        return False
+    return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+class _CostRowBreakdown(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_cost: float | None = None
+    output_cost: float | None = None
+
+
+class _CostRowMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    usage_object: Mapping[str, object] | None = None
+    batch_successful_requests: int | None = None
+    batch_failed_requests: int | None = None
+
+
+def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost | None:
+    row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
+    surcharges: Final = row_metadata.model_extra or {}
+    cost_breakdown: Final = _CostRowBreakdown.model_validate(surcharges.get("cost_breakdown") or {})
+    batch_cost: Final = (
+        cost_row.spend
+        - customer_margin_share_of_spend(surcharges, cost_row.spend)
+        - guardrail_share_of_spend(surcharges, cost_row.spend)
+    )
+    if batch_cost <= 0:
+        return None
+    return RecordedBatchCost(
+        cost=batch_cost,
+        model=cost_row.model,
+        prompt_tokens=cost_row.prompt_tokens,
+        completion_tokens=cost_row.completion_tokens,
+        total_tokens=cost_row.total_tokens,
+        usage_object=row_metadata.usage_object or None,
+        successful_requests=row_metadata.batch_successful_requests,
+        failed_requests=row_metadata.batch_failed_requests,
+        prompt_cost=cost_breakdown.input_cost,
+        completion_cost=cost_breakdown.output_cost,
+    )
+
+
+async def recorded_unmanaged_batch_cost(
+    batch_id: str, prisma_client: "PrismaClient | None", team_id: str | None
+) -> RecordedBatchCost | None:
+    if prisma_client is None:
+        return None
+    try:
+        cost_row: Final = await SpendLogsRepository(prisma_client).table.find_unique(
+            where={"request_id": f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to price the batch as before
+        verbose_proxy_logger.warning(
+            "Could not read the batch cost row, so its retrieve prices it (%s)", type(e).__name__
+        )
+        return None
+    if cost_row is None or cost_row.call_type != CallTypes.aretrieve_batch.value or cost_row.status != "success":
+        return None
+    if cost_row.model == "" or cost_row.total_tokens <= 0:
+        return None
+    if (cost_row.team_id or None) != (team_id or None):
+        return None
+    try:
+        return _charge_held_by_cost_row(cost_row)
+    except ValidationError as e:
+        verbose_proxy_logger.warning(
+            "Could not read the cost row metadata of batch %s, so its retrieve prices it (%d validation errors)",
+            batch_id,
+            e.error_count(),
+        )
+        return None
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

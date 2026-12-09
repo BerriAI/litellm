@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_BudgetScope\"\nWHERE scope_id = ANY($1)\nRETURNING match AS \"matches: Json<ScopeMatch>\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matches: Json<ScopeMatch>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_BudgetScope\"",
+            "name": "match"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "31d8e77e236015cc1435b09ad4922f0fe0dd984d5fe186445b96a2daf52ee406"
+}

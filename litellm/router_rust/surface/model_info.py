@@ -35,7 +35,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import unpriced_bedrock_arn
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -75,7 +75,7 @@ from litellm.utils import get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _ModelInfoSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes
