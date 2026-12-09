@@ -308,8 +308,10 @@ def _should_skip_for_redaction(kwargs: Mapping[str, object], litellm_params: Map
 
 def _metadata_with_hash_result(value: object, outcome: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(value) or {}
-    spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
-    retained: Final = {key: item for key, item in spend_metadata.items() if key not in _HASH_METADATA_KEYS}
+    spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata"))
+    if spend_metadata is None and not outcome:
+        return metadata
+    retained: Final = {key: item for key, item in (spend_metadata or {}).items() if key not in _HASH_METADATA_KEYS}
     return {**metadata, "spend_logs_metadata": {**retained, **outcome}}
 
 

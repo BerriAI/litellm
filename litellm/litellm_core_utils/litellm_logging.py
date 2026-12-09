@@ -6409,7 +6409,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if held is None:
             return
         self._held_sync_success = None
-        self._submit_sync_success_for_async_call(*held)
+        prepared_payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
+        self._submit_sync_success_for_async_call(*held, standard_logging_object=prepared_payload)
 
     def _submit_sync_success_for_async_call(
         self,
@@ -6417,13 +6418,29 @@ class Logging(LiteLLMLoggingBaseClass):
         start_time: datetime.datetime,
         end_time: datetime.datetime,
         cache_hit: bool | None,
+        standard_logging_object: StandardLoggingPayload | None = None,
     ) -> None:
         if not self.claim_sync_success_log():
             return
         try:
-            executor.submit(self.success_handler, result, start_time, end_time, cache_hit, for_async_request=True)
+            executor.submit(
+                self.success_handler,
+                result,
+                start_time,
+                end_time,
+                cache_hit,
+                for_async_request=True,
+                standard_logging_object=standard_logging_object,
+            )
         except RuntimeError:
-            self.success_handler(result, start_time, end_time, cache_hit, for_async_request=True)
+            self.success_handler(
+                result,
+                start_time,
+                end_time,
+                cache_hit,
+                for_async_request=True,
+                standard_logging_object=standard_logging_object,
+            )
 
     def handle_sync_cache_hit_success_callbacks(
         self,

@@ -528,21 +528,36 @@ async def test_hash_admission_pressure_is_visible_in_spend_metadata_but_not_sent
     monkeypatch.setattr(prefix_block_hashes, "_MAX_HASH_CALLBACK_SECONDS", 0.05)
     if status == "queue_full":
         monkeypatch.setattr(prefix_block_hashes, "_ADMISSION_WAITERS", threading.BoundedSemaphore(0))
-    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=admission)
-    kwargs: Final = {
-        **_logging_kwargs(
-            {"messages": [{"role": "user", "content": "hello"}], "metadata": {"spend_logs_metadata": {"existing": 3}}}
-        ),
-        "standard_logging_object": {"metadata": {"spend_logs_metadata": {"existing": 3}}},
-    }
+    recorder: Final = _SuccessRecorder()
+    sync_recorder: Final = _SyncSuccessRecorder()
+    monkeypatch.setattr(
+        litellm,
+        "_async_success_callback",
+        [PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=admission), recorder],
+    )
+    monkeypatch.setattr(litellm, "success_callback", [sync_recorder])
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = _async_chat_logging("acompletion", "hello", f"pressure-{status}")
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+
     with admission:
-        updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
-    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
-    metadata: Final = TypeAdapter(dict[str, object]).validate_python(params["metadata"])
-    logged: Final = TypeAdapter(dict[str, object]).validate_python(updated["standard_logging_object"])
-    logged_metadata: Final = TypeAdapter(dict[str, object]).validate_python(logged["metadata"])
-    assert metadata["spend_logs_metadata"] == {"existing": 3, "prefix_block_hashes_status": status}
-    assert logged_metadata["spend_logs_metadata"] == {"existing": 3}
+        logging.handle_sync_success_callbacks_for_async_calls(result=response, start_time=timestamp, end_time=timestamp)
+        await logging.async_success_handler(result=response, start_time=timestamp, end_time=timestamp)
+
+    payload: Final = get_logging_payload(logging.model_call_details, response, timestamp, timestamp)
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
+    assert stored["spend_logs_metadata"] == {"prefix_block_hashes_status": status}
+    delivered: Final = (
+        recorder.received.get_nowait(),
+        await asyncio.to_thread(sync_recorder.received.get, timeout=10),
+    )
+    logged_metadata: Final = tuple(
+        TypeAdapter(dict[str, object]).validate_python(
+            TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])["metadata"]
+        )
+        for kwargs in delivered
+    )
+    assert [metadata["spend_logs_metadata"] for metadata in logged_metadata] == [None, None]
 
 
 @pytest.mark.asyncio

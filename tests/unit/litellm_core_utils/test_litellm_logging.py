@@ -5337,6 +5337,61 @@ async def test_sync_callbacks_of_an_async_call_still_run_when_the_async_log_stop
     assert await asyncio.to_thread(delivered.get, timeout=10) is poll
 
 
+@pytest.mark.asyncio
+async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_executor_has_shut_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            return {**kwargs, "standard_logging_object": {**payload, "trace_id": "prepared"}}, result
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put_nowait(kwargs)
+
+    stopped: Final = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+    monkeypatch.setattr(litellm_logging, "executor", stopped)
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="executor-shut-down",
+        function_id="executor-shut-down",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    logged: Final = TypeAdapter(dict[str, object]).validate_python(delivered.get_nowait()["standard_logging_object"])
+    assert logged["trace_id"] == "prepared"
+    assert delivered.empty()
+
+
 _EXITS_RIGHT_AFTER_ACOMPLETION: Final = """
 import asyncio
 
