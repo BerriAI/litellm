@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_tool_id, is_system_tag
@@ -60,3 +62,13 @@ def test_ai_tool_budget_tags_name_the_tool_team_and_member(
 )
 def test_only_litellm_prefixed_tags_are_reserved(tag: object, reserved: bool) -> None:
     assert is_system_tag(tag) is reserved
+
+
+def test_ai_tool_budget_tags_cannot_collide_across_teams_through_separators_in_ids() -> None:
+    member_tag: Final = ai_tool_budget_tags("Cursor/1.0", "platform", "alice")[1]
+    spoofing_team_tags: Final = ai_tool_budget_tags("Cursor/1.0", "platform:user:alice", None)
+    encoded_lookalike_tags: Final = ai_tool_budget_tags("Cursor/1.0", "platform%3Auser%3Aalice", None)
+
+    assert member_tag == "LITELLM_AI_TOOL:cursor:team:platform:user:alice"
+    assert spoofing_team_tags == ("LITELLM_AI_TOOL:cursor:team:platform%3Auser%3Aalice",)
+    assert len({member_tag, *spoofing_team_tags, *encoded_lookalike_tags}) == 3

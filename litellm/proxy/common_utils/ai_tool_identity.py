@@ -30,12 +30,16 @@ def ai_tool_id(user_agent: str | None) -> str | None:
     return f"user-agent:{product.group(1).lower()}" if product else None
 
 
+def _tag_component(value: str) -> str:
+    return value.replace("%", "%25").replace(":", "%3A")
+
+
 def ai_tool_budget_tags(user_agent: str | None, team_id: str | None, user_id: str | None) -> tuple[str, ...]:
     tool: Final = ai_tool_id(user_agent)
     if tool is None or not team_id:
         return ()
-    team_tag: Final = f"{AI_TOOL_TAG_PREFIX}{tool}:team:{team_id}"
-    return (team_tag, f"{team_tag}:user:{user_id}") if user_id else (team_tag,)
+    team_tag: Final = f"{AI_TOOL_TAG_PREFIX}{tool}:team:{_tag_component(team_id)}"
+    return (team_tag, f"{team_tag}:user:{_tag_component(user_id)}") if user_id else (team_tag,)
 
 
 def is_system_tag(value: object) -> bool:

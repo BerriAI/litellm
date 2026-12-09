@@ -3682,7 +3682,8 @@ async def add_litellm_data_to_request(
     ai_tool_tags: Final[object] = getattr(request.state, "litellm_ai_tool_budget_tags", ())
     if isinstance(ai_tool_tags, tuple) and ai_tool_tags:
         LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
-            trusted_metadata, tuple(tag for tag in ai_tool_tags if isinstance(tag, str))
+            trusted_metadata,
+            tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(list(ai_tool_tags)) if isinstance(tag, str)),
         )
 
     data.update(
