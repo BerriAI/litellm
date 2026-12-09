@@ -29,6 +29,7 @@ class ToolPart(Record):
     output: str
     step: int
     failed: bool = False
+    mcp_server_id: str | None = None
 
 
 MessagePart: TypeAlias = TextPart | SourcePart | ToolPart
@@ -134,5 +135,6 @@ class ChatEvent(Record):
     delta: str | None = None
     title: str | None = None
     tool_name: str | None = None
+    mcp_server_id: str | None = None
     model: ModelAttribution | None = None
     finish_reason: str | None = None

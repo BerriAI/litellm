@@ -29,6 +29,7 @@ class MCPTool:
     description: str
     input_schema: Mapping[str, object]
     call: Callable[[str, Mapping[str, JsonValue]], Awaitable[object]]
+    server_id: str | None = None
 
     @property
     def name(self) -> str:

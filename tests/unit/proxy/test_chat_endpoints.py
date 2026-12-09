@@ -66,16 +66,27 @@ def test_chat_mcp_lists_only_granted_registered_servers(monkeypatch: pytest.Monk
     from litellm.proxy.mcp_server import rest_endpoints as mcp
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    server: Final = MCPServer(server_id="granted", name="Lookup", transport="http")
+    server: Final = MCPServer(
+        server_id="granted", name="Lookup", transport="http", mcp_info={"logo_url": "https://example.com/lookup.svg"}
+    )
+    without_logo: Final = MCPServer(server_id="other", name="Other", transport="http")
+    ungranted: Final = server.model_copy(update={"server_id": "ungranted"})
     manager: Final = mcp.global_mcp_server_manager
-    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["granted"]))
-    monkeypatch.setattr(manager, "get_mcp_server_by_id", {"granted": server}.get)
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["granted", "other"]))
+    monkeypatch.setattr(
+        manager,
+        "get_mcp_server_by_id",
+        {"granted": server, "other": without_logo, "ungranted": ungranted}.get,
+    )
     auth = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
     app: Final = FastAPI()
     app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
     app.include_router(chat_endpoints.router)
     with TestClient(app) as client:
-        assert client.get("/mcp-servers").json() == [{"id": "granted", "name": "Lookup"}]
+        assert client.get("/mcp-servers").json() == [
+            {"id": "granted", "name": "Lookup", "logo_url": "https://example.com/lookup.svg"},
+            {"id": "other", "name": "Other", "logo_url": None},
+        ]
 
 
 @pytest.mark.asyncio

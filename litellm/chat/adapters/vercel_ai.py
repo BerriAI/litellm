@@ -72,6 +72,11 @@ def _part(event: ChatEvent, version: AISDKVersion) -> Mapping[str, object]:
                 "toolName": event.tool_name,
                 "dynamic": True,
                 "providerExecuted": True,
+                **(
+                    {"providerMetadata": {"litellm": {"mcpServerId": event.mcp_server_id}}}
+                    if event.mcp_server_id
+                    else {}
+                ),
                 **({"input": {}} if kind == "tool-input-available" else {}),
             }
         case "tool-output-available":
@@ -107,6 +112,7 @@ def _ui_part(part: TextPart | SourcePart | ToolPart) -> Mapping[str, object]:
         "providerExecuted": True,
         "toolCallId": part.id,
         "toolName": part.name,
+        **({"callProviderMetadata": {"litellm": {"mcpServerId": part.mcp_server_id}}} if part.mcp_server_id else {}),
         "input": {},
         **(
             {"state": "output-error", "errorText": "Tool execution failed"}

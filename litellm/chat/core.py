@@ -11,6 +11,7 @@ import anyio
 import litellm
 from litellm.types.utils import ChatCompletionDeltaToolCall, ModelResponse, ModelResponseStream
 
+from .mcp import MCPTool
 from .models import (
     DEFAULT_CHAT_TITLE,
     ChatDraft,
@@ -320,13 +321,22 @@ class Chat:
             }
         )
         for call in calls:
-            yield ChatEvent(type="tool-input-start", id=call.id, tool_name=call.name)
-            yield ChatEvent(type="tool-input-available", id=call.id, tool_name=call.name)
             tool = tools.get(call.name)
+            server_id = tool.server_id if isinstance(tool, MCPTool) else None
+            yield ChatEvent(type="tool-input-start", id=call.id, tool_name=call.name, mcp_server_id=server_id)
+            yield ChatEvent(type="tool-input-available", id=call.id, tool_name=call.name, mcp_server_id=server_id)
             arguments = "".join(call.arguments)
             output, failed = await _execute(tool, arguments)
             parts.append(
-                ToolPart(id=call.id, name=call.name, arguments=arguments, output=output, step=step, failed=failed)
+                ToolPart(
+                    id=call.id,
+                    name=call.name,
+                    arguments=arguments,
+                    output=output,
+                    step=step,
+                    failed=failed,
+                    mcp_server_id=server_id,
+                )
             )
             messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
             yield ChatEvent(

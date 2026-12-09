@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.chat import A2AChat, Chat, ChatTool, ChatToolset, MCPTool
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
+from litellm.chat.models import Record
 from litellm.chat.tools import ChatCompletionToolParam
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
@@ -171,7 +172,13 @@ class _RegisteredToolset:
         return await self.load()
 
 
-async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[str, str]:
+class _ChatMCPServer(Record):
+    id: str
+    name: str
+    logo_url: str | None = None
+
+
+async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[str, _ChatMCPServer]:
     from litellm.proxy.mcp_server import rest_endpoints as mcp
 
     if not mcp.MCP_AVAILABLE:
@@ -185,7 +192,11 @@ async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[s
     async with mcp.global_mcp_server_manager.catalog.operation():
         ids, _ = await mcp.permitted_mcp_server_ids(request, await mcp.acting_user_auth(auth))
         return {
-            server.server_id: server.alias or server.server_name or server.name
+            server.server_id: _ChatMCPServer(
+                id=server.server_id,
+                name=server.alias or server.server_name or server.name,
+                logo_url=(server.mcp_info or {}).get("logo_url"),
+            )
             for server_id in ids
             if (server := mcp.global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
         }
@@ -229,7 +240,7 @@ async def _registered_toolsets(
                 raise RuntimeError("MCP catalog unavailable")
             definitions: Final = TypeAdapter(tuple[Tool, ...]).validate_python(listed.get("tools"))
             return tuple(
-                MCPTool(servers[server_id], tool.name, tool.description or "", tool.input_schema, call)
+                MCPTool(servers[server_id].name, tool.name, tool.description or "", tool.input_schema, call, server_id)
                 for tool in definitions
                 if tool.name not in VIRTUAL_TOOL_NAMES
             )
@@ -349,7 +360,5 @@ async def list_chat_agents(auth: _Auth) -> Sequence[Mapping[str, str]]:
 
 
 @router.get("/mcp-servers")
-async def list_chat_mcp_servers(request: Request, auth: _Auth) -> Sequence[Mapping[str, str]]:
-    return tuple(
-        {"id": server_id, "name": name} for server_id, name in (await _chat_mcp_servers(request, auth)).items()
-    )
+async def list_chat_mcp_servers(request: Request, auth: _Auth) -> Sequence[_ChatMCPServer]:
+    return tuple((await _chat_mcp_servers(request, auth)).values())

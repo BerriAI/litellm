@@ -12,12 +12,32 @@ from httpx import ASGITransport, AsyncClient, Response
 
 import litellm
 from litellm.chat import A2AChat, Chat
-from litellm.chat.adapters.vercel_ai import AISDKVersion, ChatRouterBackend, create_chat_router
-from litellm.chat.models import ChatDraft, TextPart
+from litellm.chat.adapters.vercel_ai import (
+    AISDKVersion,
+    ChatRouterBackend,
+    _ui_part,
+    create_chat_router,
+    stream_ui_messages,
+)
+from litellm.chat.models import ChatDraft, ChatEvent, TextPart, ToolPart
 from litellm.chat.stores import InMemoryChatStore
 from litellm.types.utils import ModelResponseStream
 
 from .conftest import ProviderStream
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_server_id_is_available_in_live_and_saved_ui_parts() -> None:
+    async def events() -> AsyncGenerator[ChatEvent, None]:
+        yield ChatEvent(type="tool-input-start", id="call", tool_name="qualified_name", mcp_server_id="server-id")
+
+    stream: Final = [line async for line in stream_ui_messages(events())]
+    assert json.loads(stream[0].removeprefix("data: "))["providerMetadata"] == {"litellm": {"mcpServerId": "server-id"}}
+    stored: Final = ToolPart(
+        id="call", name="qualified_name", arguments="{}", output="ok", step=0, mcp_server_id="server-id"
+    )
+    restored: Final = ToolPart.model_validate_json(stored.model_dump_json())
+    assert _ui_part(restored)["callProviderMetadata"] == {"litellm": {"mcpServerId": "server-id"}}
 
 
 def test_a2a_binding_resumes_remote_context_and_remains_readable_after_revocation() -> None:

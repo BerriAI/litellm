@@ -16,6 +16,7 @@ import {
   Square,
 } from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -51,6 +52,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { resolveLogoSrc } from "@/lib/assetPaths";
 import { ApiError, createApiClient, type HttpMethod } from "@/lib/http/client";
 import { uiHref } from "@/utils/uiHref";
 import "./chat-glass.css";
@@ -59,7 +61,8 @@ type Summary = { id: string; title: string; default_model: string | null; a2a_ag
 type Conversation = Summary & { messages: UIMessage[] };
 type Choice = { id: string; name: string };
 type ModelChoice = Choice & { provider?: string };
-type Catalog = { models: ModelChoice[]; agents: Choice[]; mcpServers: Choice[] };
+type MCPServerChoice = Choice & { logo_url?: string | null };
+type Catalog = { models: ModelChoice[]; agents: Choice[]; mcpServers: MCPServerChoice[] };
 type LoadState = { items: Summary[]; next_cursor: string | null };
 
 const excludedMarkdownElements = ["pre", "code", "img"];
@@ -163,38 +166,67 @@ function BackendPicker({
   );
 }
 
+function MCPServerIcon({ server }: { server?: MCPServerChoice }) {
+  const { t } = useTranslation();
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const src = resolveLogoSrc(server?.logo_url);
+  return server && src && src !== failedSrc ? (
+    <Image
+      aria-hidden
+      src={src}
+      alt={t("shell.logo.alt", { name: server.name })}
+      width={16}
+      height={16}
+      unoptimized
+      className="size-4 shrink-0 rounded-sm object-contain"
+      referrerPolicy="no-referrer"
+      onError={() => setFailedSrc(src)}
+    />
+  ) : (
+    <Plug aria-hidden size={16} className="shrink-0" data-testid="mcp-plug" />
+  );
+}
+
 function ToolsPicker({
   servers,
   selected,
   onChange,
   disabled,
 }: {
-  servers: Choice[];
+  servers: MCPServerChoice[];
   selected: string[];
   onChange: (ids: string[]) => void;
   disabled: boolean;
 }) {
   const { t } = useTranslation();
   if (!servers.length) return null;
+  const selectedServers = servers.filter(({ id }) => selected.includes(id));
   return (
     <DropdownMenu>
       <DropdownMenuTrigger className="chat-picker-trigger" aria-label={t("conversationChat.tools")} disabled={disabled}>
-        <Plug size={16} />
+        {selectedServers.length ? (
+          <span className="flex max-w-24 flex-wrap gap-1">
+            {selectedServers.map((server) => <MCPServerIcon key={server.id} server={server} />)}
+          </span>
+        ) : (
+          <MCPServerIcon />
+        )}
         {t("conversationChat.tools")}
         {selected.length > 0 && ` (${selected.length})`}
         <ChevronDown size={14} />
       </DropdownMenuTrigger>
       <DropdownMenuContent className="chat-picker-popup" side="top">
-        {servers.map(({ id, name }) => (
+        {servers.map((server) => (
           <DropdownMenuCheckboxItem
-            key={id}
-            checked={selected.includes(id)}
-            disabled={!selected.includes(id) && selected.length >= 16}
+            key={server.id}
+            checked={selected.includes(server.id)}
+            disabled={!selected.includes(server.id) && selected.length >= 16}
             onCheckedChange={(checked) =>
-              onChange(checked ? [...selected, id] : selected.filter((item) => item !== id))
+              onChange(checked ? [...selected, server.id] : selected.filter((item) => item !== server.id))
             }
           >
-            {name}
+            <MCPServerIcon server={server} />
+            {server.name}
           </DropdownMenuCheckboxItem>
         ))}
       </DropdownMenuContent>
@@ -301,9 +333,10 @@ function Thread({
                   let statusLabel = t("conversationChat.toolRunning");
                   if (part.state === "output-available") statusLabel = t("conversationChat.toolDone");
                   if (part.state === "output-error") statusLabel = t("conversationChat.toolFailed");
+                  const server = catalog.mcpServers.find(({ id }) => id === part.callProviderMetadata?.litellm?.mcpServerId);
                   return (
                     <div key={part.toolCallId} className="chat-picker-trigger w-fit max-w-full text-xs" role="status">
-                      <Plug size={14} />
+                      <MCPServerIcon server={server} />
                       <span className="truncate">{part.toolName}</span>
                       <span>{statusLabel}</span>
                     </div>
@@ -424,7 +457,7 @@ function Conversations() {
         if (cause instanceof ApiError && cause.status === 403) return [];
         throw cause;
       }),
-      gateway.request<Choice[]>(`${prefix}/mcp-servers`).catch(() => []),
+      gateway.request<MCPServerChoice[]>(`${prefix}/mcp-servers`).catch(() => []),
     ])
       .then(([conversations, modelList, agents, mcpServers]) => {
         if (!active) return;

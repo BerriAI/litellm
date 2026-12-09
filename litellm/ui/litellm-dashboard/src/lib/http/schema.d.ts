@@ -57515,6 +57515,15 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** _ChatMCPServer */
+        _ChatMCPServer: {
+            /** Id */
+            id: string;
+            /** Logo Url */
+            logo_url?: string | null;
+            /** Name */
+            name: string;
+        };
         /** _IncomingMessage */
         _IncomingMessage: {
             /** Id */
@@ -92376,9 +92385,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: string;
-                    }[];
+                    "application/json": components["schemas"]["_ChatMCPServer"][];
                 };
             };
         };

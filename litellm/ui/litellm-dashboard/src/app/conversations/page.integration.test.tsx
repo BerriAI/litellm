@@ -55,7 +55,12 @@ it.each([
   const fetchGateway = vi.fn(async (input: string | Request | URL, init?: RequestInit) => {
     const path = new URL(input instanceof Request ? input.url : input).pathname;
     if (path === "/v1/models") return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
-    if (path === `${prefix}/mcp-servers`) return Response.json([{ id: "lookup", name: "Lookup" }]);
+    if (path === `${prefix}/mcp-servers`) {
+      return Response.json([
+        { id: "lookup", name: "Lookup", logo_url: "https://example.com/lookup.svg" },
+        { id: "no-logo", name: "No logo" },
+      ]);
+    }
     if (path === `${prefix}/a2a-agents`) {
       return model.model
         ? Response.json({ detail: "Agents disabled" }, { status: 403 })
@@ -79,6 +84,7 @@ it.each([
               type: "tool-input-available",
               toolCallId: "tool-one",
               toolName: "lookup__search",
+              providerMetadata: { litellm: { mcpServerId: "lookup" } },
               input: {},
               dynamic: true,
               providerExecuted: true,
@@ -117,8 +123,15 @@ it.each([
   fireEvent.click(option);
   if (model.model) {
     fireEvent.click(screen.getByRole("button", { name: "Tools" }));
-    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Lookup" }));
+    const lookup = await screen.findByRole("menuitemcheckbox", { name: "Lookup" });
+    expect(within(lookup).getByAltText(/Lookup/)).toHaveAttribute("src", "https://example.com/lookup.svg");
+    expect(within(screen.getByRole("menuitemcheckbox", { name: "No logo" })).getByTestId("mcp-plug")).toBeVisible();
+    fireEvent.click(lookup);
     fireEvent.keyDown(screen.getByRole("menuitemcheckbox", { name: "Lookup" }), { key: "Escape" });
+    expect(within(screen.getByRole("button", { name: "Tools" })).getByAltText(/Lookup/)).toHaveAttribute(
+      "src",
+      "https://example.com/lookup.svg",
+    );
   } else {
     expect(screen.queryByRole("button", { name: "Tools" })).not.toBeInTheDocument();
   }
@@ -135,6 +148,13 @@ it.each([
     expect(screen.queryByRole("button", { name: "Tools" })).not.toBeInTheDocument();
   } else {
     expect(within(transcript).getByRole("status")).toHaveTextContent("lookup__searchDone");
+    expect(within(within(transcript).getByRole("status")).getByAltText(/Lookup/)).toHaveAttribute(
+      "src",
+      "https://example.com/lookup.svg",
+    );
+    const row = within(within(transcript).getByRole("status"));
+    fireEvent.error(row.getByAltText(/Lookup/));
+    expect(row.getByTestId("mcp-plug")).toBeVisible();
   }
   const [bullets, numbered] = within(transcript).getAllByRole("list");
   expect(bullets.tagName).toBe("UL");
@@ -171,4 +191,52 @@ it.each([
       expect.objectContaining({ role: "user", parts: [{ type: "text", text: "Another\nquestion" }] }),
     ]),
   });
+});
+
+it("restores the catalog logo on a saved tool call even when the tool name does not identify the server", async () => {
+  const fetchGateway = vi.fn(async (input: string | Request | URL) => {
+    const path = new URL(input instanceof Request ? input.url : input).pathname;
+    if (path === "/v1/models") return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+    if (path.endsWith("/mcp-servers")) {
+      return Response.json([{ id: "lookup", name: "Lookup", logo_url: "https://example.com/lookup.svg" }]);
+    }
+    if (path.endsWith("/a2a-agents")) return Response.json([]);
+    if (path.endsWith("/conversations")) return Response.json({ items: [], next_cursor: null });
+    if (!path.endsWith("/conversations/saved")) throw new Error(`Unexpected request: ${path}`);
+    const conversation = {
+      id: "saved",
+      title: "Saved tool call",
+      default_model: "gpt-5.6-sol",
+      a2a_agent_id: null,
+      messages: [
+        {
+          id: "reply",
+          role: "assistant",
+          parts: [
+            {
+              type: "dynamic-tool",
+              toolCallId: "tool-one",
+              toolName: "provider_safe_name",
+              callProviderMetadata: { litellm: { mcpServerId: "lookup" } },
+              state: "output-available",
+              input: {},
+              output: {},
+            },
+          ],
+        },
+      ],
+    };
+    return Response.json(conversation);
+  });
+  vi.stubGlobal("fetch", fetchGateway);
+
+  render(
+    <NuqsTestingAdapter searchParams="?conversation=saved">
+      <ConversationsPage />
+    </NuqsTestingAdapter>,
+  );
+
+  const row = await screen.findByRole("status");
+  expect(row).toHaveTextContent("provider_safe_nameDone");
+  expect(within(row).getByAltText(/Lookup/)).toHaveAttribute("src", "https://example.com/lookup.svg");
 });
