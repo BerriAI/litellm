@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from secrets import token_hex
 from types import SimpleNamespace
 from typing import Final
 
@@ -74,6 +75,42 @@ def test_lens_callback_without_credentials_is_not_registered(
 
     assert callback is None
     assert "Set LENS_URL and LENS_TRACING_KEY to use the Lens callback" in caplog.text
+
+
+def test_gateway_lens_export_preserves_authenticated_prompt_team(
+    monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker
+) -> None:
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", token_hex(32))
+    monkeypatch.setenv("LENS_URL", "https://gateway.example")
+    monkeypatch.setenv("LENS_TRACING_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", False)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    endpoint = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback = build_custom_logger_compatible_class("lens", internal_usage_cache=None, llm_router=None)
+    assert isinstance(callback, LensLogger)
+    key_hash = "a" * 64
+    with callback.tracer.start_as_current_span("managed completion") as span:
+        callback.set_attributes(
+            span,
+            {
+                "standard_logging_object": {"metadata": {"user_api_key_team_id": "other-team"}},
+                "litellm_params": {
+                    "metadata": {
+                        "user_api_key_auth": UserAPIKeyAuth(api_key=key_hash, team_id="payments-team"),
+                        "lens.config.id": "agent-config/cGF5bWVudHMtdGVhbQ/Y2FyZC1kZWxpdmVyeQ",
+                        "lens.config.version": 2,
+                    }
+                },
+            },
+            None,
+        )
+    assert callback._tracer_provider.force_flush()
+    (exported,) = _spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body))
+    attributes = {attribute.key: attribute.value for attribute in exported.attributes}
+    assert attributes["litellm.team.id"].string_value == "payments-team"
+    assert attributes["litellm.api_key.hash"].string_value == key_hash
+    assert attributes["lens.config.version"].int_value == 2
 
 
 @pytest.mark.parametrize(("setting", "value"), (("message_logging", False), ("turn_off_message_logging", True)))

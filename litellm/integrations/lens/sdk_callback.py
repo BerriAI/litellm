@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
@@ -10,17 +11,20 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from weakref import WeakValueDictionary
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.lens.policy import (
     LensLoggingPolicy,
+    lens_auth_for_call,
     lens_export_allowed,
     lens_policy_for_auth,
     lens_policy_for_call,
 )
+from litellm.integrations.lens.remote import LensConnection
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 from litellm.types.utils import LLMResponseTypes
 
 if TYPE_CHECKING:
@@ -28,6 +32,12 @@ if TYPE_CHECKING:
 
 
 def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
+    try:
+        service = LensConnection.from_env()
+    except ValueError:
+        service = None
+    if service is not None:
+        return LensLogger(service.url, service.token, settings, service_export=True)
     url: Final = os.getenv("LENS_URL", "").rstrip("/")
     key: Final = os.getenv("LENS_TRACING_KEY")
     if not url or not key:
@@ -37,7 +47,10 @@ def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
 
 
 class LensLogger(OpenTelemetry):
-    def __init__(self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({})) -> None:
+    def __init__(
+        self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({}), *, service_export: bool = False
+    ) -> None:
+        self._service_export: Final = service_export
         self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
             WeakValueDictionary()
         )
@@ -92,6 +105,16 @@ class LensLogger(OpenTelemetry):
             ):
                 span.set_attribute("lens.config.id", config_id)
                 span.set_attribute("lens.config.version", version)
+                if self._service_export and litellm.redact_user_api_key_info is not True:
+                    auth = lens_auth_for_call(kwargs)
+                    if auth is not None and auth.api_key and auth.team_id:
+                        key_hash = (
+                            auth.api_key
+                            if re.fullmatch(r"(?:hashed-jwt-)?[0-9a-f]{64}", auth.api_key)
+                            else hash_token(auth.api_key)
+                        )
+                        span.set_attribute("litellm.api_key.hash", key_hash)
+                        span.set_attribute("litellm.team.id", auth.team_id)
                 return
         header_id: Final = headers.get("x-litellm-lens-config-id")
         if (
