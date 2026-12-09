@@ -1,8 +1,9 @@
 //! A url cut at RFC 3986's delimiters, each part kept exactly as the operator wrote it. The programs that read
-//! one url do not agree on how to decode it, so a url handed to another program carries this text and only
-//! `DatabaseUrl` holds decoded fields.
+//! one url do not agree on how to decode it, so a url handed to another program carries this text.
 
-use std::fmt;
+use std::{fmt, net::Ipv6Addr};
+
+use crate::source::{DEFAULT_PORT, Query};
 
 #[derive(Clone, veil::Redact)]
 struct Authority {
@@ -60,11 +61,36 @@ impl WrittenUrl {
         self.query.as_deref().unwrap_or_default()
     }
 
+    /// The url with another query. An empty query or fragment is left out, with its delimiter.
+    pub(crate) fn with_query(self, query: &Query) -> Self {
+        Self {
+            query: Some(query.encoded()).filter(|text| !text.is_empty()),
+            fragment: self.fragment.filter(|text| !text.is_empty()),
+            ..self
+        }
+    }
+
     /// The host and port as written, empty where the url leaves them out.
     pub(crate) fn server(&self) -> &str {
         self.authority
             .as_ref()
             .map_or("", |authority| authority.server.as_str())
+    }
+
+    /// The server a CA is pinned against, `None` when its port or its brackets cannot be read. A list with no port,
+    /// such as `a,b`, counts as one name.
+    pub(crate) fn host_and_port(&self) -> Option<(String, u16)> {
+        let server = HostPort::read(self.server())?;
+        if self.server().starts_with('[') && !is_bracketed_address(server.host) {
+            return None;
+        }
+        let (host, zone) = cut_zone(server.host);
+        let port = match server.port {
+            WrittenPort::Default | WrittenPort::Number(0) => DEFAULT_PORT,
+            WrittenPort::Number(port) => port,
+            WrittenPort::NotANumber => return None,
+        };
+        Some((host.to_lowercase() + zone, port))
     }
 
     /// A url with no authority has no server to replace and stays as written.
@@ -75,6 +101,62 @@ impl WrittenUrl {
                 ..authority
             }),
             ..self
+        }
+    }
+}
+
+/// The characters Unicode normalization turns into one of `@:/?#`. A server that holds one is a login or a path
+/// that was cut in the wrong place, so what looks like its host or port may be a password.
+const DELIMITER_LOOKALIKES: &str = "℀℁℅℆⁇⁈⁉⩴︓︖﹕﹖﹟﹫＃／：？＠";
+
+/// One server as a url writes it.
+struct HostPort<'a> {
+    /// Without its brackets.
+    host: &'a str,
+    port: WrittenPort,
+}
+
+enum WrittenPort {
+    Default,
+    Number(u16),
+    NotANumber,
+}
+
+impl<'a> HostPort<'a> {
+    /// `host[:port]` with no bracket, or `[host][:port]`, `None` for anything else and for a delimiter lookalike.
+    fn read(text: &'a str) -> Option<Self> {
+        if text.contains(|character| DELIMITER_LOOKALIKES.contains(character)) {
+            return None;
+        }
+        let (host, port) = match text.strip_prefix('[') {
+            Some(rest) => {
+                let (address, after) = rest.split_once(']')?;
+                (!address.is_empty()).then_some(())?;
+                let port = match after {
+                    "" => "",
+                    after => after.strip_prefix(':')?,
+                };
+                (address, port)
+            }
+            None if text.contains(['[', ']']) => return None,
+            None => text.split_once(':').unwrap_or((text, "")),
+        };
+        Some(Self {
+            host,
+            port: WrittenPort::read(port),
+        })
+    }
+}
+
+impl WrittenPort {
+    /// Digits only, since `u16` also reads a sign.
+    fn read(text: &str) -> Self {
+        match text {
+            "" => Self::Default,
+            text if text.bytes().all(|byte| byte.is_ascii_digit()) => {
+                text.parse().map_or(Self::NotANumber, Self::Number)
+            }
+            _ => Self::NotANumber,
         }
     }
 }
@@ -97,6 +179,24 @@ fn is_scheme(text: &str) -> bool {
         && text
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "+-.".contains(character))
+}
+
+/// An IPv6 address, or `v`, a hex version, and a dot, RFC 3986's form for a later one.
+fn is_bracketed_address(text: &str) -> bool {
+    let is_later_version = text
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(version, address)| {
+            !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !address.is_empty()
+        });
+    is_later_version || cut_zone(text).0.parse::<Ipv6Addr>().is_ok()
+}
+
+/// An address and its zone, which starts with a `%`.
+fn cut_zone(host: &str) -> (&str, &str) {
+    host.split_at(host.find('%').unwrap_or(host.len()))
 }
 
 fn cut_at(text: &str, delimiter: char) -> (&str, Option<&str>) {
