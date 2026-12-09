@@ -62,6 +62,42 @@ it("marks the connected frame for bearer auth without adding to the dashboard qu
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
 });
 
+it("forwards dashboard tab changes to the mounted Lens frame without echoing frame navigation", async () => {
+  function DashboardTab() {
+    const [, setTab] = useQueryState("tab");
+    return <button onClick={() => void setTab("agents", { history: "push" })}>Open Lens Agents</button>;
+  }
+
+  ready();
+  renderWithBrowserUrl(<DashboardTab />);
+  const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  const child = frame.contentWindow!;
+  const postMessage = vi.spyOn(child, "postMessage").mockImplementation(() => {});
+
+  await userEvent.click(screen.getByRole("button", { name: "Open Lens Agents" }));
+  await waitFor(() =>
+    expect(postMessage).toHaveBeenCalledWith(
+      { channel: "litellm-lens:v1", command: { type: "tab", value: "agents" } },
+      window.location.origin,
+    ),
+  );
+  expect(screen.getByTitle("Lens")).toBe(frame);
+  expect(frame).toHaveAttribute("src", `${window.location.origin}/lens/ui/?tab=traces`);
+  postMessage.mockClear();
+
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: child,
+        origin: window.location.origin,
+        data: { channel: "litellm-lens:v1", type: "location", search: "tab=traces&trace=example-run" },
+      }),
+    );
+  });
+  await waitFor(() => expect(window.location.search).toBe("?tab=traces&trace=example-run"));
+  expect(messagesOtherThanTheme(postMessage)).toEqual([]);
+});
+
 it.each([
   ["opportunities", "skill_date=2024-04-03"],
   ["insights", "start=2024-04-03&end=2024-04-09"],
