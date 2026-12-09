@@ -95,7 +95,10 @@ class HostLogging(LiteLLMLogging):
         await bound[0].log_async(bound[1], None, result)
 
     def dispatch_attempt_failure_handlers(
-        self, exception: Exception, traceback_exception: str
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        surfaced_as: Callable[[Exception], Exception] | None = None,
     ) -> Coroutine[None, None, None]:
         bound: Final = self._bound()
 

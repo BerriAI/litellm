@@ -126,7 +126,12 @@ def logged_like_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
 def streams_log_off_the_loop(monkeypatch: pytest.MonkeyPatch, logged_like_litellm: None) -> None:
     """``dispatch_failure_handlers``: a stream's sync callbacks run in ``executor.submit``, off the loop."""
 
-    def dispatch(logging: HostLogging, exception: Exception, _traceback: str) -> Coroutine[None, None, None]:
+    def dispatch(
+        logging: HostLogging,
+        exception: Exception,
+        _traceback: str,
+        surfaced_as: Callable[[Exception], Exception] | None = None,
+    ) -> Coroutine[None, None, None]:
         async def run() -> None:
             await asyncio.to_thread(logging.failure_handler, exception)
 

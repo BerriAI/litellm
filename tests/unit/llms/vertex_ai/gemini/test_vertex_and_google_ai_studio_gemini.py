@@ -5574,7 +5574,12 @@ async def test_vertex_ai_streaming_bad_request_is_not_wrapped():
         async def dispatch_failure_handlers(self, *args, **kwargs):
             return None
 
-        async def dispatch_attempt_failure_handlers(self, exception: Exception, traceback_exception: str) -> None:
+        async def dispatch_attempt_failure_handlers(
+            self,
+            exception: Exception,
+            traceback_exception: str,
+            surfaced_as: Callable[[Exception], Exception] | None = None,
+        ) -> None:
             return None
 
         def attempt_scoped_copy(self) -> "DummyLogging":

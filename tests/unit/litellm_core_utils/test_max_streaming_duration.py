@@ -7,6 +7,7 @@ Covers:
 """
 
 import time
+from collections.abc import Callable, Coroutine
 from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -73,7 +74,14 @@ class TestCustomStreamWrapperMaxDuration:
         async def _noop() -> None:
             return None
 
-        wrapper.logging_obj.dispatch_attempt_failure_handlers = MagicMock(side_effect=lambda *_: _noop())
+        def _dispatch(
+            exception: Exception,
+            traceback_exception: str,
+            surfaced_as: Callable[[Exception], Exception] | None = None,
+        ) -> Coroutine[None, None, None]:
+            return _noop()
+
+        wrapper.logging_obj.dispatch_attempt_failure_handlers = MagicMock(side_effect=_dispatch)
         wrapper._stream_created_time = time.time() - 20
         with patch("litellm.constants.LITELLM_MAX_STREAMING_DURATION_SECONDS", 10.0):
             with pytest.raises(litellm.Timeout):
