@@ -981,10 +981,8 @@ def _payload_type(payload: object) -> str | None:
         return None
 
 
-def _opens_non_reasoning_item(chunk: _StreamEvent) -> bool:
-    if _responses_event_type(chunk) != ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value:
-        return False
-    return _payload_type(chunk.get("item")) != "reasoning"
+def _shows_answer_or_tool_call(chunk: ModelResponseStream) -> bool:
+    return any(choice.delta.content or choice.delta.tool_calls for choice in chunk.choices)
 
 
 def _is_message_item_done(chunk: _StreamEvent) -> bool:
@@ -2906,7 +2904,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
-        if reasoning_chunk is not None or (self._streams_reasoning_signatures and _opens_non_reasoning_item(event)):
+        if reasoning_chunk is not None or (
+            self._streams_reasoning_signatures and _shows_answer_or_tool_call(translated)
+        ):
             self._reasoning_summary_streamed = False
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
 

@@ -4823,6 +4823,19 @@ _SUMMARY_JOIN_LAYOUTS: Final = MappingProxyType(
         "reasoning_then_answer": ("reasoning", "reasoning", "message"),
         "reasoning_between_answers": ("reasoning", "message", "reasoning", "message"),
         "reasoning_only_incomplete": ("reasoning", "reasoning"),
+        "reasoning_around_web_search": ("reasoning", "web_search_call", "reasoning", "message"),
+        "reasoning_between_tool_calls": ("reasoning", "function_call", "reasoning", "function_call"),
+    }
+)
+_SUMMARY_JOIN_FINISH_REASONS: Final = MappingProxyType(
+    {"message": "stop", "function_call": "tool_calls", "reasoning": "length"}
+)
+_SUMMARY_JOIN_UNSTARTED_FIELDS: Final = MappingProxyType(
+    {
+        "reasoning": {"summary": []},
+        "message": {"content": []},
+        "web_search_call": {"status": "in_progress"},
+        "function_call": {"arguments": "", "status": "in_progress"},
     }
 )
 
@@ -4836,6 +4849,22 @@ def _summary_join_output_item(output_index: int, kind: str, encrypted: bool) -> 
             "status": "completed",
             "content": [{"type": "output_text", "text": f"Answer {output_index}.", "annotations": []}],
         }
+    if kind == "web_search_call":
+        return {
+            "type": "web_search_call",
+            "id": f"ws_{output_index}",
+            "status": "completed",
+            "action": {"type": "search", "query": "permutation cases"},
+        }
+    if kind == "function_call":
+        return {
+            "type": "function_call",
+            "id": f"fc_{output_index}",
+            "call_id": f"call_{output_index}",
+            "name": "check_case",
+            "arguments": f'{{"case": {output_index}}}',
+            "status": "completed",
+        }
     parts: Final = (f"**Planning {output_index}**\n\nList the cases.", f"**Checking {output_index}**\n\nTest each case.")
     return {
         "type": "reasoning",
@@ -4846,12 +4875,19 @@ def _summary_join_output_item(output_index: int, kind: str, encrypted: bool) -> 
 
 
 def _summary_join_stream_events(output_index: int, item: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    added_item: Final = {**item, "summary": []} if item["type"] == "reasoning" else {**item, "content": []}
+    added_item: Final = {**item, **_SUMMARY_JOIN_UNSTARTED_FIELDS[item["type"]]}
     yield {"type": "response.output_item.added", "output_index": output_index, "item": added_item}
     if item["type"] == "message":
         text: Final = item["content"][0]["text"]
         yield {"type": "response.output_text.delta", "output_index": output_index, "content_index": 0, "delta": text}
         yield {"type": "response.output_text.done", "output_index": output_index, "content_index": 0, "text": text}
+    if item["type"] == "web_search_call":
+        for stage in ("in_progress", "searching", "completed"):
+            yield {"type": f"response.web_search_call.{stage}", "output_index": output_index, "item_id": item["id"]}
+    if item["type"] == "function_call":
+        located_call: Final = {"item_id": item["id"], "output_index": output_index}
+        yield {**located_call, "type": "response.function_call_arguments.delta", "delta": item["arguments"]}
+        yield {**located_call, "type": "response.function_call_arguments.done", "arguments": item["arguments"]}
     for summary_index, part in enumerate(item.get("summary", ())):
         located: Final = {"item_id": item["id"], "output_index": output_index, "summary_index": summary_index}
         yield {**located, "type": "response.reasoning_summary_part.added", "part": {"type": "summary_text", "text": ""}}
@@ -4898,6 +4934,18 @@ def _streamed_thinking_blocks(items: Sequence[Mapping[str, object]], finish_reas
     )
 
 
+def _summary_join_response_item(item: Mapping[str, object]) -> "ResponseOutputItem":
+    from openai.types.responses import ResponseFunctionWebSearch
+
+    if item["type"] == "reasoning":
+        return ResponseReasoningItem.model_validate(item)
+    if item["type"] == "web_search_call":
+        return ResponseFunctionWebSearch.model_validate(item)
+    if item["type"] == "function_call":
+        return ResponseFunctionToolCall.model_validate(item)
+    return ResponseOutputMessage.model_validate(item)
+
+
 def _non_streamed_thinking_blocks(items: Sequence[Mapping[str, object]], incomplete: bool) -> tuple[str, ...]:
     from openai.types.responses.response import IncompleteDetails
 
@@ -4910,12 +4958,7 @@ def _non_streamed_thinking_blocks(items: Sequence[Mapping[str, object]], incompl
         error=None,
         incomplete_details=IncompleteDetails(reason="max_output_tokens") if incomplete else None,
         model=_SUMMARY_JOIN_MODEL,
-        output=[
-            ResponseReasoningItem.model_validate(item)
-            if item["type"] == "reasoning"
-            else ResponseOutputMessage.model_validate(item)
-            for item in items
-        ],
+        output=[_summary_join_response_item(item) for item in items],
         status="incomplete" if incomplete else "completed",
         usage=None,
     )
@@ -4942,16 +4985,40 @@ def test_messages_clients_get_the_same_thinking_text_streamed_and_non_streamed(l
     items: Final = tuple(
         _summary_join_output_item(i, kind, encrypted) for i, kind in enumerate(_SUMMARY_JOIN_LAYOUTS[layout])
     )
-    incomplete: Final = "message" not in _SUMMARY_JOIN_LAYOUTS[layout]
+    finish_reason: Final = _SUMMARY_JOIN_FINISH_REASONS[_SUMMARY_JOIN_LAYOUTS[layout][-1]]
+    incomplete: Final = finish_reason == "length"
     summary_parts: Final = tuple(
         part["text"] for part in itertools.chain.from_iterable(item.get("summary", ()) for item in items)
     )
 
-    streamed: Final = _streamed_thinking_blocks(items, "length" if incomplete else "stop")
+    streamed: Final = _streamed_thinking_blocks(items, finish_reason)
     non_streamed: Final = _non_streamed_thinking_blocks(items, incomplete)
 
     assert "\n\n".join(streamed) == "\n\n".join(non_streamed) == "\n\n".join(summary_parts)
     assert [block for block in (*streamed, *non_streamed) if block != block.strip()] == []
+
+
+@pytest.mark.parametrize("layout", list(_SUMMARY_JOIN_LAYOUTS), ids=list(_SUMMARY_JOIN_LAYOUTS))
+def test_chat_completions_clients_keep_one_space_between_streamed_summary_parts(layout: str):
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    items: Final = tuple(
+        _summary_join_output_item(i, kind, encrypted=True) for i, kind in enumerate(_SUMMARY_JOIN_LAYOUTS[layout])
+    )
+    summary_parts: Final = tuple(
+        part["text"] for part in itertools.chain.from_iterable(item.get("summary", ()) for item in items)
+    )
+    parser: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    events: Final = itertools.chain.from_iterable(_summary_join_stream_events(i, item) for i, item in enumerate(items))
+    chunks: Final = tuple(parser.chunk_parser(event) for event in events)
+
+    streamed: Final = "".join(
+        getattr(chunk.choices[0].delta, "reasoning_content", None) or "" for chunk in chunks if chunk.choices
+    )
+
+    assert streamed == " ".join(summary_parts)
 
 
 def test_reasoning_item_repeated_at_stream_end_reaches_messages_clients_once():
