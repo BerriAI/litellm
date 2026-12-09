@@ -6404,6 +6404,50 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
     assert "id" not in reasoning_item
 
 
+@pytest.mark.parametrize("signature", ["", "sig1"])
+@pytest.mark.parametrize("tool_calls", [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]])
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(signature, tool_calls):
+    handler = LiteLLMResponsesTransformationHandler()
+    messages = [
+        {"role": "user", "content": "What is the weather in Denver?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": signature},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            **({"tool_calls": tool_calls} if tool_calls else {}),
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items[1:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content():
+    handler = LiteLLMResponsesTransformationHandler()
+    block = {"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig1"}
+    messages = [
+        {
+            "role": "assistant",
+            "content": [block, {"type": "text", "text": "Denver is sunny."}],
+            "thinking_blocks": [block],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
 def test_thinking_only_assistant_turn_still_sends_its_reasoning():
     """An assistant turn can be pure reasoning, with no visible text and no tool call."""
     handler = LiteLLMResponsesTransformationHandler()
