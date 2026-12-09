@@ -2587,6 +2587,8 @@
         "noPrompts": "No prompts specified",
         "allowedRoutes": "Allowed Routes",
         "allRoutesAllowed": "All routes allowed",
+        "allowedIps": "Allowed IPs",
+        "allIpsAllowed": "All IPs allowed",
         "allowedPassThroughRoutes": "Allowed Pass-Through Routes",
         "noPassThroughRoutes": "No pass-through routes specified",
         "disableGlobalGuardrails": "Disable Global Guardrails",
@@ -2658,6 +2660,8 @@
         "allowedRoutes": "Allowed Routes",
         "allowedRoutesHint": "List of allowed routes for the key (comma-separated). Can be specific routes (e.g., '/chat/completions') or route patterns (e.g., 'llm_api_routes', 'management_routes', '/keys/*'). Leave empty to allow all routes.",
         "allowedRoutesPlaceholder": "Enter allowed routes (comma-separated). Special values: llm_api_routes, management_routes. Examples: llm_api_routes, /chat/completions, /keys/*. Leave empty to allow all routes",
+        "allowedIps": "Allowed IPs",
+        "allowedIpsPlaceholder": "Comma-separated IPs or CIDRs. Leave empty to allow all IPs",
         "maxBudget": "Max Budget (USD)",
         "maxBudgetPlaceholder": "Enter a numerical value",
         "softBudget": "Soft Budget (USD)",
@@ -12044,6 +12048,9 @@
         },
         "reco": {
           "description": "Reco AI agent security. Checks every prompt against your Reco policies before the model call, blocking prompt injection and sensitive data leaks."
+        },
+        "crowdstrikeAidr": {
+          "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
         }
       },
       "subcategories": {

@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 
+import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
@@ -124,6 +125,54 @@ async def test_new_user_omits_unset_json_budget_windows(
         assert datetime.fromisoformat(persisted[0]["reset_at"]).tzinfo is not None
     else:
         assert "budget_limits" not in stored
+
+
+@pytest.mark.asyncio
+async def test_new_user_rejects_a_malformed_default_key_allowlist_before_writing(mocker: MockerFixture) -> None:
+    table: Final = SimpleNamespace(find_first=AsyncMock(return_value=None), count=AsyncMock(return_value=0))
+    database: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=table), insert_data=AsyncMock())
+    mocker.patch.object(proxy_server, "prisma_client", database)
+    mocker.patch.object(litellm, "default_internal_user_params", {"allowed_ips": "192.0.2.0/24"})
+
+    with pytest.raises(ProxyException) as caught:
+        await new_user(
+            data=NewUserRequest(user_role=LitellmUserRoles.INTERNAL_USER),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    assert str(caught.value.code) == "400"
+    assert "allowed_ips must be a list" in caught.value.message
+    database.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_ips", "expected"),
+    [(None, ["192.0.2.0/24"]), (["192.0.2.7"], ["192.0.2.7"]), ([], None), (["198.51.100.7"], None)],
+)
+async def test_new_user_default_key_respects_org_admin_allowlist(
+    mocker: MockerFixture, default_ips: list[str] | None, expected: list[str] | None
+) -> None:
+    table: Final = SimpleNamespace(find_first=AsyncMock(return_value=None), count=AsyncMock(return_value=0))
+    database: Final = SimpleNamespace(
+        db=SimpleNamespace(litellm_usertable=table),
+        insert_data=AsyncMock(
+            side_effect=[LiteLLM_UserTable(user_id="new-user"), SimpleNamespace(token=None)],
+        ),
+    )
+    mocker.patch.object(proxy_server, "prisma_client", database)
+    mocker.patch.object(litellm, "default_internal_user_params", {"allowed_ips": default_ips})
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN, allowed_ips=["192.0.2.0/24"])
+    request: Final = NewUserRequest(user_role=LitellmUserRoles.INTERNAL_USER)
+
+    if expected is None:
+        with pytest.raises(ProxyException) as caught:
+            await new_user(data=request, user_api_key_dict=caller)
+        assert str(caught.value.code) == "403"
+        database.insert_data.assert_not_awaited()
+    else:
+        response: Final = await new_user(data=request, user_api_key_dict=caller)
+        assert response.key
+        assert database.insert_data.await_args.kwargs["data"]["allowed_ips"] == expected
 
 
 @pytest.mark.asyncio
