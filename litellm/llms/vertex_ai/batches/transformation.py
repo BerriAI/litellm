@@ -119,13 +119,18 @@ class NativeVertexBatchRowStats:
 
 def reports_negative_tokens(reported_usage: object) -> bool:
     """Whether the usage a provider reported for a batch row holds a negative count at any depth."""
-    listed: Final = as_object_list(reported_usage)
-    if listed is not None:
-        return any(reports_negative_tokens(count) for count in listed)
-    nested: Final = as_json_object(reported_usage)
-    if nested is not None:
-        return any(reports_negative_tokens(count) for count in nested.values())
-    return isinstance(reported_usage, (int, float)) and reported_usage < 0
+    pending: Final = [reported_usage]
+    while pending:
+        value = pending.pop()
+        listed = as_object_list(value)
+        nested = as_json_object(value)
+        if listed is not None:
+            pending.extend(listed)
+        elif nested is not None:
+            pending.extend(nested.values())
+        elif isinstance(value, (int, float)) and value < 0:
+            return True
+    return False
 
 
 def _native_vertex_row_usage(
