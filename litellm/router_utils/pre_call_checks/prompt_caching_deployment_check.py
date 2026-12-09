@@ -19,6 +19,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
 from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported, bedrock_capability_model
+from litellm.router_utils.router_callbacks.track_deployment_metrics import billed_deployment_tokens
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.utils import (
@@ -140,6 +141,17 @@ class PromptCachingDeploymentCheck(CustomLogger):
 
     def exempt_from_message_redaction(self) -> bool:
         return True
+
+    async def async_log_failure_event(
+        self,
+        kwargs: _PromptCachingSuccessEventKwargs,
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        if billed_deployment_tokens(kwargs) is None:
+            return
+        await self.async_log_success_event(kwargs, response_obj, start_time, end_time)
 
     async def async_log_success_event(
         self,
