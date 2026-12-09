@@ -5731,16 +5731,6 @@ async def test_embedding_header_forwarding_with_model_group():
     This test verifies the fix for embedding endpoints not forwarding headers
     similar to how chat completion endpoints do.
     """
-    import importlib
-
-    import litellm.proxy.litellm_pre_call_utils as pre_call_utils_module
-
-    # Reload the module to ensure it has a fresh reference to litellm
-    # This is necessary because conftest.py reloads litellm at module scope,
-    # which can cause the module's litellm reference to become stale
-    importlib.reload(pre_call_utils_module)
-
-    # Re-import the function after reload to get the fresh version
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
     # Setup mock request for embeddings
