@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use litellm_config::{Config, GeneralSettings};
 use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_db_resolve::{
-    Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
+    Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting,
     interpret,
 };
 use litellm_secret_value::SecretValue;
@@ -231,20 +231,136 @@ async fn a_replica_host_takes_the_writer_fields_it_does_not_set() {
             ("DATABASE_USER", "app"),
             ("DATABASE_PASSWORD", "secret"),
             ("DATABASE_NAME", "proxy"),
+            ("DATABASE_SSLMODE", "verify-ca"),
+            ("DATABASE_SSLROOTCERT", "/ca.pem"),
             ("DATABASE_HOST_READ_REPLICA", "replica.internal"),
             ("DATABASE_PASSWORD_READ_REPLICA", "other"),
         ],
     )
     .await;
 
-    assert_eq!(database.writer, endpoint());
+    let writer = ConnectOptions {
+        ssl_mode: SslMode::VerifyCa,
+        ssl_root_cert: Some(PathBuf::from("/ca.pem")),
+        ..endpoint()
+    };
+    assert_eq!(database.writer, writer);
     assert_eq!(
         database.reader,
         Some(ConnectOptions {
             host: "replica.internal".to_owned(),
             password: Some(SecretValue::new("other")),
-            ..endpoint()
+            ..writer
         })
+    );
+}
+
+#[rstest]
+#[case::the_config_file(
+    "general_settings:\n  database_url: db.internal",
+    &[("DATABASE_URL", WRITER)],
+    "general_settings.database_url is not a URL the database pool can read"
+)]
+#[case::the_writer_fields(
+    "model_list: []",
+    &[("DATABASE_HOST", "db"), ("DATABASE_USER", "u"), ("DATABASE_NAME", "x"), ("DATABASE_PORT", "x")],
+    "invalid database setting DATABASE_HOST port: expected a port number"
+)]
+#[case::the_replica_fields(
+    "general_settings:\n  database_url: postgresql://u@db/x",
+    &[
+        ("DATABASE_USER", "u"),
+        ("DATABASE_NAME", "x"),
+        ("DATABASE_HOST_READ_REPLICA", "db"),
+        ("DATABASE_PORT_READ_REPLICA", "x"),
+    ],
+    "invalid database setting DATABASE_HOST_READ_REPLICA port: expected a port number"
+)]
+#[tokio::test]
+async fn an_error_names_the_setting_to_fix(
+    #[case] yaml: &str,
+    #[case] variables: &[(&str, &str)],
+    #[case] message: &str,
+) {
+    let error = try_resolve(yaml, variables).await.unwrap_err();
+
+    assert_eq!(error.to_string(), message);
+}
+
+#[tokio::test]
+async fn a_url_wins_over_the_separate_variables() {
+    let database = resolve(
+        "general_settings:\n  database_url: \"\"",
+        &[
+            ("DATABASE_URL", WRITER),
+            (
+                "DATABASE_URL_READ_REPLICA",
+                "postgresql://app@replica.internal/proxy",
+            ),
+            ("DATABASE_HOST", "elsewhere"),
+            ("DATABASE_HOST_READ_REPLICA", "elsewhere"),
+            ("DATABASE_USER", "app"),
+            ("DATABASE_NAME", "proxy"),
+        ],
+    )
+    .await;
+
+    assert_eq!(database.writer.host, "db.internal");
+    assert_eq!(database.reader.unwrap().host, "replica.internal");
+}
+
+#[rstest]
+#[case::a_root_cert_verifies(&[("DATABASE_SSLROOTCERT", "/ca.pem")], SslMode::VerifyFull, Some("/ca.pem"))]
+#[case::no_root_cert(&[], SslMode::Require, None)]
+#[tokio::test]
+async fn a_mode_variable_requires_tls(
+    #[case] root_cert_variable: &[(&str, &str)],
+    #[case] ssl_mode: SslMode,
+    #[case] root_cert: Option<&str>,
+) {
+    let variables = [
+        &[
+            ("DATABASE_HOST", "db"),
+            ("DATABASE_USER", "app"),
+            ("DATABASE_NAME", "proxy"),
+            ("DATABASE_SSLMODE", "require"),
+        ],
+        root_cert_variable,
+    ]
+    .concat();
+
+    let database = resolve("model_list: []", &variables).await;
+
+    assert_eq!(database.writer.ssl_mode, ssl_mode);
+    assert_eq!(database.writer.ssl_root_cert, root_cert.map(PathBuf::from));
+}
+
+#[tokio::test]
+async fn a_root_cert_variable_verifies_without_asking_the_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"N").await.unwrap();
+    });
+
+    let database = resolve(
+        "model_list: []",
+        &[
+            ("DATABASE_HOST", "127.0.0.1"),
+            ("DATABASE_PORT", &port),
+            ("DATABASE_USER", "app"),
+            ("DATABASE_NAME", "proxy"),
+            ("DATABASE_SSLROOTCERT", "/ca.pem"),
+        ],
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(database.writer.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        database.writer.ssl_root_cert,
+        Some(PathBuf::from("/ca.pem"))
     );
 }
 
@@ -570,6 +686,17 @@ async fn nothing_configured_is_no_database() {
 }
 
 #[rstest]
+#[case::the_name(&[("DATABASE_HOST", "db"), ("DATABASE_USER", "u"), ("DATABASE_NAME", "")])]
+#[case::the_user(&[("DATABASE_HOST", "db"), ("DATABASE_NAME", "x")])]
+#[tokio::test]
+async fn a_host_without_its_name_or_user_is_no_database(#[case] variables: &[(&str, &str)]) {
+    assert!(matches!(
+        try_resolve("model_list: []", variables).await,
+        Ok(None)
+    ));
+}
+
+#[rstest]
 #[case::iam("IAM_TOKEN_DB_AUTH")]
 #[case::entra("AZURE_POSTGRESQL_AUTH")]
 #[tokio::test]
@@ -729,6 +856,21 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
+#[case::a_dollar_in_the_database("postgresql://u@db/a$b", ConnectOptions { database: "a$b".to_owned(), ..budgeted_endpoint() })]
+#[case::the_database_is_decoded_once("postgresql://u@db/a%2524b", ConnectOptions { database: "a%24b".to_owned(), ..budgeted_endpoint() })]
+#[case::a_trailing_space_in_the_database("postgresql://u@db/x%20", ConnectOptions { database: "x ".to_owned(), ..budgeted_endpoint() })]
+#[case::the_short_scheme("postgres://u@db/proxy", budgeted_endpoint())]
+#[case::a_socket_keeps_the_urls_server(
+    "postgresql://App@db:6543/proxy?host=/run/pg",
+    ConnectOptions {
+        port: 6543,
+        username: "App".to_owned(),
+        socket: Some(PathBuf::from("/run/pg")),
+        ..budgeted_endpoint()
+    }
+)]
+#[case::an_ipv6_host("postgresql://u@[::1]:5433/proxy", ConnectOptions { host: "::1".to_owned(), port: 5433, ..budgeted_endpoint() })]
+#[case::no_database("postgresql://u@db", ConnectOptions { database: "postgres".to_owned(), ..budgeted_endpoint() })]
 #[case::a_socket_verifies_as_if_the_server_offered_tls(
     "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
     ConnectOptions {
@@ -744,10 +886,34 @@ async fn a_final_url_is_read_under_what_the_host_sets(
     #[case] url: &str,
     #[case] expected: ConnectOptions,
 ) {
-    let (endpoint, ignored) = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap();
+    let (endpoint, ignored) = interpret(Setting::DatabaseUrl, url, &budgeted(2))
+        .await
+        .unwrap();
 
     assert_eq!(endpoint, expected);
     assert_eq!(ignored, Vec::new());
+}
+
+#[tokio::test]
+async fn a_login_is_decoded_once() {
+    let userinfo = ["U%2541+%20", "a%2541+%20"].join(":");
+
+    let (endpoint, _) = interpret(
+        Setting::DatabaseUrl,
+        &format!("postgresql://{userinfo}@db/proxy"),
+        &budgeted(2),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        endpoint,
+        ConnectOptions {
+            username: "U%41+ ".to_owned(),
+            password: Some(SecretValue::new("a%41+ ")),
+            ..budgeted_endpoint()
+        }
+    );
 }
 
 #[rstest]
@@ -769,7 +935,9 @@ async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
         options.replace(' ', "%20")
     );
 
-    let (endpoint, ignored) = interpret(WRITER_URL, &url, &budgeted(2)).await.unwrap();
+    let (endpoint, ignored) = interpret(Setting::DatabaseUrl, &url, &budgeted(2))
+        .await
+        .unwrap();
 
     assert_eq!(
         endpoint.options,
@@ -789,13 +957,50 @@ async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
 #[rstest]
 #[case::no_user("postgresql://db.internal/proxy")]
 #[case::no_host_and_no_socket("postgresql://u@/proxy")]
+#[case::a_socket_without_the_slashes("postgresql:u@db/proxy?host=/run/pg")]
 #[tokio::test]
 async fn a_url_without_a_host_or_a_user_is_refused_by_name(#[case] url: &str) {
-    let refused = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap_err();
+    let refused = interpret(Setting::DatabaseUrl, url, &budgeted(2))
+        .await
+        .unwrap_err();
 
     assert_eq!(
         refused.to_string(),
         "DATABASE_URL must name a host and a user"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_url_the_pool_cannot_read_is_refused_without_the_url(
+    #[values(
+        "postgresql://u@a:1,b:2/x",
+        "postgresql://u@[fe80::1%25eth0]/x",
+        "postgresql://u@db:54%33/x",
+        "//u@db/x"
+    )]
+    url: &str,
+) {
+    let refused = interpret(Setting::DatabaseUrl, url, &budgeted(2))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        refused.to_string(),
+        "DATABASE_URL is not a URL the database pool can read"
+    );
+}
+
+#[tokio::test]
+async fn an_error_printed_for_debugging_names_the_setting_as_the_operator_wrote_it() {
+    let yaml = "general_settings:\n  database_url: db.internal";
+
+    let refused = try_resolve(yaml, &[]).await.unwrap_err();
+
+    let shown = format!("{refused:?}");
+    assert!(
+        shown.contains("\"general_settings.database_url\""),
+        "{shown}"
     );
 }
 
@@ -814,7 +1019,7 @@ async fn a_hosts_client_identity_is_sent_only_over_tls(#[case] query: &str, #[ca
     };
 
     let (endpoint, ignored) = interpret(
-        WRITER_URL,
+        Setting::DatabaseUrl,
         &format!("postgresql://u@db/proxy{query}"),
         &overlay,
     )
