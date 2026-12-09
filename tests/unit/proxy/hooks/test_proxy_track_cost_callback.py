@@ -4053,6 +4053,46 @@ async def test_async_log_success_event_hands_the_sidecar_a_compact_event_and_ski
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("collector_took_the_success", [True, False], ids=["handed_off", "never_succeeded"])
+async def test_a_failure_after_the_collector_took_the_success_leaves_the_reservation_to_the_collector(
+    socket_path: Path, collector_took_the_success: bool
+) -> None:
+    handler: Final = _RecordingHandler()
+    consumer: Final = SpendEventConsumer(handler)
+    address: Final = UnixAddress(path=str(socket_path))
+    server: Final = await consumer.serve(address)
+    producer: Final = SpendEventProducer(
+        address=address, on_unavailable="fallback", buffer_size=10, connect_timeout=1.0, fallback=_no_fallback
+    )
+    kwargs: Final = _offload_kwargs()
+    user_api_key_dict: Final = kwargs["litellm_params"]["metadata"]["user_api_key_auth"]
+    assert isinstance(user_api_key_dict, UserAPIKeyAuth)
+    logger: Final = ProxyDBLogger(producer)
+
+    if collector_took_the_success:
+        await logger.async_log_success_event(kwargs, _offload_response(), datetime.now(), datetime.now())
+    await producer.close(drain_timeout=5.0)
+    server.close()
+    assert await consumer.drain(timeout=5.0) == 0
+    with patch(  # test-quality-ok: reconcile calls the module-level settlement import, the hook takes no seam for it
+        "litellm.proxy.spend_tracking.budget_reservation.settle_native_reservation",
+        new_callable=AsyncMock,
+        return_value=(),
+    ) as settle:
+        await logger.async_post_call_failure_hook(
+            request_data={},
+            original_exception=HTTPException(status_code=400, detail="blocked"),
+            user_api_key_dict=user_api_key_dict,
+        )
+
+    assert settle.await_count == (0 if collector_took_the_success else 1)
+    if collector_took_the_success:
+        event: Final = decode_spend_event(handler.lines[0])
+        assert not isinstance(event, SpendEventDecodeError)
+        assert event.litellm_params["metadata"]["user_api_key_budget_reservation"].get("finalized") is not True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tenant_metadata", "stored"),
     [

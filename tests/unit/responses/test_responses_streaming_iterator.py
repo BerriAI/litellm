@@ -883,6 +883,26 @@ async def test_a_drained_response_whose_success_logging_raises_stays_billable_wi
     assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (1200, 900, 2100)
 
 
+@pytest.mark.asyncio
+async def test_a_refused_stream_drained_after_its_consumer_left_reports_no_success_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _UpstreamThatReasonsUntilReleased()
+    iterator, recorder = _recorded_stream(monkeypatch, upstream)
+    iterator.outlive_consumer_until_settled()
+    existing_tasks: Final = asyncio.all_tasks()
+
+    await _cancel_the_consumer_while_the_provider_is_reasoning(iterator)
+    iterator.logging_obj.refuse_stream_success()
+    upstream.released.set()
+    drained: Final = await iterator.settle_after_consumer_left(drain=True)
+    await iterator._await_pending_logging()
+    await _await_tasks_spawned_since(existing_tasks)
+
+    assert drained is False, "True has the proxy skip the slot release for a success event that never ran"
+    assert recorder.success_payloads == ()
+
+
 @pytest.mark.parametrize("loop_turns_before_the_cancel", range(6))
 @pytest.mark.asyncio
 async def test_a_consumer_cancelled_just_as_the_terminal_event_arrives_still_bills_the_usage_the_provider_reports(

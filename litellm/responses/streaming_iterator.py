@@ -752,6 +752,7 @@ class BaseResponsesAPIStreamingIterator:
                 )
             else:
                 logging_coroutine.close()
+                return
         else:
             run_async_function(
                 async_function=self.logging_obj.async_success_handler,
