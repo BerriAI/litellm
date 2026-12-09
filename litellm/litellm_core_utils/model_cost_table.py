@@ -43,13 +43,16 @@ class ModelCostVersion:
 
 
 class _Writes:
-    __slots__ = ("count",)
+    __slots__ = ("count", "scheduled")
 
     def __init__(self) -> None:
         self.count: int = 0
+        self.scheduled: int = 0
 
-    def record(self) -> None:
+    def record(self, *, affects_scheduled_pricing: bool = True) -> None:
         self.count += 1
+        if affects_scheduled_pricing:
+            self.scheduled += 1
 
 
 _WRITES: Final = _Writes()
@@ -166,15 +169,15 @@ def _rate_block_changes_billability(current: object, value: object) -> bool:
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
-    """Once per UTC hour and per table write, moves every due ``scheduled_pricing`` price onto its row."""
+    """Once per UTC hour and per scheduled-pricing change, moves every due ``scheduled_pricing`` price onto its row."""
     seconds: Final = time.time()
     hour: Final = int(seconds // _SCHEDULE_CHECK_SECONDS)
-    if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
+    if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.scheduled):
         return
     with _SCHEDULE_CHECK.lock:
         size: Final = len(table)
-        writes: Final = _WRITES.count
-        if _SCHEDULE_CHECK.checked == (hour, id(table), size, writes):
+        scheduled_writes: Final = _WRITES.scheduled
+        if _SCHEDULE_CHECK.checked == (hour, id(table), size, scheduled_writes):
             return
         now: Final = datetime.fromtimestamp(seconds, timezone.utc)
         scheduled: Final = {  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
@@ -192,11 +195,11 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
         )
         _SCHEDULE_CHECK.listeners = tuple(listener for listener, _ in alive)
         if moved:
-            _WRITES.record()
+            _WRITES.record(affects_scheduled_pricing=False)
             for _, drop_cached_prices in alive:
                 drop_cached_prices()
-        # A write that lands during this scan leaves the live version past this one, so the next lookup scans again.
-        _SCHEDULE_CHECK.checked = (hour, id(table), size, writes + (1 if moved else 0))
+        # A scheduled-pricing write during this scan leaves _WRITES.scheduled past scheduled_writes.
+        _SCHEDULE_CHECK.checked = (hour, id(table), size, scheduled_writes)
 
 
 class ScheduleCheckedCache(Generic[P, R, Info]):
@@ -222,15 +225,44 @@ def publish(table: dict[str, object]) -> None:
     _WRITES.record()
 
 
+def _has_scheduled_pricing(row: object) -> bool:
+    return isinstance(row, dict) and SCHEDULED_PRICING in row
+
+
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
+    affects_scheduled: Final = type(rows) is not dict or any(
+        _has_scheduled_pricing(row) or _has_scheduled_pricing(rows.get(key)) for key, row in written.items()
+    )
+    size_before: Final = len(rows)
     rows.update(written)
-    record_write()
+    record_write(id(rows), size_before, len(rows), affects_scheduled)
 
 
-def record_write() -> None:
+def record_write(
+    table_id: int | None = None,
+    size_before: int | None = None,
+    size_after: int | None = None,
+    affects_scheduled_pricing: bool = True,
+) -> None:
     """Moves the table version after a registration write."""
-    _WRITES.record()
+    _WRITES.record(affects_scheduled_pricing=affects_scheduled_pricing)
+    if affects_scheduled_pricing or table_id is None or size_before is None or size_after is None:
+        return
+    if size_before == size_after:
+        return
+    checked: Final = _SCHEDULE_CHECK.checked
+    if checked is None or checked[1] != table_id or checked[2] != size_before:
+        return
+    with _SCHEDULE_CHECK.lock:
+        locked: Final = _SCHEDULE_CHECK.checked
+        if (
+            locked is not None
+            and locked[1] == table_id
+            and locked[2] == size_before
+            and locked[3] == _WRITES.scheduled
+        ):
+            _SCHEDULE_CHECK.checked = (locked[0], table_id, size_after, locked[3])
 
 
 def changed_in_place() -> None:

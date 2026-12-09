@@ -133,6 +133,13 @@ pub(crate) fn row_group(row: &Bound<'_, PyAny>) -> Option<String> {
         .ok()
 }
 
+pub(crate) fn row_has_scheduled_pricing(row: &Bound<'_, PyAny>) -> bool {
+    row.cast::<PyDict>()
+        .ok()
+        .and_then(|dict| dict.contains(intern!(row.py(), "scheduled_pricing")).ok())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use litellm_model_catalog::Store;

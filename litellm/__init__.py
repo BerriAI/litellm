@@ -1090,30 +1090,55 @@ def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: 
     all_embedding_models.update(embeddings)
 
 
-def add_known_models(
-    model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None,
-    *,
-    skip_unchanged: bool = False,
-) -> None:
-    """Fold `model_cost_map` (defaults to `litellm.model_cost`) into the per-provider model sets,
-    then refresh `models_by_provider`, `model_list`, `model_list_set` and `all_embedding_models` from those
-    sets so the additions and retirements reach wildcard expansion and provider inference. Each is updated in
-    place, so references captured before a reload stay live. A later cost map install never retires what this adds.
-    During router replay, `skip_unchanged` records additions without rebuilding lists whose memberships stayed the same.
-    """
-    lists: Final = _provider_model_lists(model_cost_map if model_cost_map is not None else model_cost)
-    for listing, names in lists.listed.items():
-        _ProviderModelSources.added[listing].update(names)
-    if skip_unchanged:
-        sets: Final = _provider_model_sets()
-        if all(names <= sets[listing] for listing, names in lists.listed.items()) and all(
-            sets[listing].isdisjoint(names) for listing, names in lists.retired.items()
-        ):
-            return
+def _refresh_provider_models(lists: _ProviderModelLists) -> None:
     known_before: Final = _known_models()
     embeddings_before: Final = _known_embedding_models()
     _write_provider_model_sets(lists)
     _refresh_known_model_lists(known_before, embeddings_before)
+
+
+def _add_known_models_incrementally(lists: _ProviderModelLists) -> None:
+    sets: Final = _provider_model_sets()
+    for listing, names in lists.listed.items():
+        target = sets[listing]
+        added = names - target
+        if not added:
+            continue
+        target.update(added)
+        for provider in _PROVIDERS_BY_LISTING.get(listing, ()):
+            current = models_by_provider.get(provider)
+            if current is target:
+                continue
+            if isinstance(current, set):
+                current.update(added)
+            elif current is not None:
+                models_by_provider[provider] = {*current, *added}
+        if listing in _KNOWN_MODEL_LISTINGS:
+            new_known = added - model_list_set
+            if new_known:
+                model_list.extend(new_known)
+                model_list_set.update(new_known)
+        if listing in _EMBEDDING_MODEL_LISTINGS:
+            all_embedding_models.update(added)
+
+
+def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None) -> None:
+    """Fold `model_cost_map` (defaults to `litellm.model_cost`) into the per-provider model sets,
+    then refresh `models_by_provider`, `model_list`, `model_list_set` and `all_embedding_models` from those
+    sets so the additions and retirements reach wildcard expansion and provider inference. Each is updated in
+    place, so references captured before a reload stay live. A later cost map install never retires what this adds.
+    """
+    lists: Final = _provider_model_lists(model_cost_map if model_cost_map is not None else model_cost)
+    for listing, names in lists.listed.items():
+        _ProviderModelSources.added[listing].update(names)
+    if model_cost_map is None or not model_cost_map:
+        _refresh_provider_models(lists)
+        return
+    sets: Final = _provider_model_sets()
+    if any(not sets[listing].isdisjoint(names) for listing, names in lists.retired.items()):
+        _refresh_provider_models(lists)
+        return
+    _add_known_models_incrementally(lists)
 
 
 def install_known_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
@@ -1155,128 +1180,171 @@ ollama_models = ["llama2"]
 maritalk_models = ["maritalk"]
 
 
-def _known_models() -> frozenset[str]:
-    return frozenset(
-        open_ai_chat_completion_models
-        | open_ai_text_completion_models
-        | cohere_models
-        | cohere_chat_models
-        | anthropic_models
-        | set(replicate_models)
-        | openrouter_models
-        | datarobot_models
-        | set(huggingface_models)
-        | vertex_chat_models
-        | vertex_text_models
-        | ai21_models
-        | ai21_chat_models
-        | set(together_ai_models)
-        | set(baseten_models)
-        | aleph_alpha_models
-        | nlp_cloud_models
-        | set(ollama_models)
-        | bedrock_models
-        | deepinfra_models
-        | clf_ai_gateway_models
-        | perplexity_models
-        | set(maritalk_models)
-        | runwayml_models
-        | vertex_language_models
-        | watsonx_models
-        | gemini_models
-        | text_completion_codestral_models
-        | text_completion_inception_models
-        | xai_models
-        | zai_models
-        | bigmodel_models
-        | fal_ai_models
-        | deepseek_models
-        | modelscope_models
-        | azure_ai_models
-        | voyage_models
-        | infinity_models
-        | databricks_models
-        | cloudflare_models
-        | codestral_models
-        | friendliai_models
-        | palm_models
-        | groq_models
-        | azure_models
-        | azure_anthropic_models
-        | anyscale_models
-        | cerebras_models
-        | nadir_models
-        | galadriel_models
-        | nvidia_nim_models
-        | nvidia_riva_models
-        | gnani_models
-        | soniox_models
-        | zoom_ai_models
-        | sambanova_models
-        | scaledown_models
-        | azure_text_models
-        | novita_models
-        | assemblyai_models
-        | jina_ai_models
-        | snowflake_models
-        | gradient_ai_models
-        | llama_models
-        | featherless_ai_models
-        | nscale_models
-        | deepgram_models
-        | elevenlabs_models
-        | gradium_models
-        | dashscope_models
-        | qwencloud_models
-        | qwen_ai_platform_models
-        | moonshot_models
-        | publicai_models
-        | darkbloom_models
-        | openinfer_models
-        | kyma_models
-        | streamlake_models
-        | resetdata_models
-        | wally_models
-        | huawei_maas_models
-        | lyceum_models
-        | zerogpu_models
-        | v0_models
-        | vispark_models
-        | morph_models
-        | opencode_go_models
-        | lambda_ai_models
-        | inception_models
-        | black_forest_labs_models
-        | recraft_models
-        | cometapi_models
-        | oci_models
-        | heroku_models
-        | vercel_ai_gateway_models
-        | edenai_models
-        | volcengine_models
-        | wandb_models
-        | ovhcloud_models
-        | lemonade_models
-        | docker_model_runner_models
-        | reducto_models
-        | nace_models
-        | bedrock_mantle_models
-        | coralbricks_models
-        | perplexity_orchestrator_models
-        | aiand_models
-        | set(clarifai_models)
+def _known_model_collections() -> tuple[Collection[str], ...]:
+    return (
+        open_ai_chat_completion_models,
+        open_ai_text_completion_models,
+        cohere_models,
+        cohere_chat_models,
+        anthropic_models,
+        replicate_models,
+        openrouter_models,
+        datarobot_models,
+        huggingface_models,
+        vertex_chat_models,
+        vertex_text_models,
+        ai21_models,
+        ai21_chat_models,
+        together_ai_models,
+        baseten_models,
+        aleph_alpha_models,
+        nlp_cloud_models,
+        ollama_models,
+        bedrock_models,
+        deepinfra_models,
+        clf_ai_gateway_models,
+        perplexity_models,
+        maritalk_models,
+        runwayml_models,
+        vertex_language_models,
+        watsonx_models,
+        gemini_models,
+        text_completion_codestral_models,
+        text_completion_inception_models,
+        xai_models,
+        zai_models,
+        bigmodel_models,
+        fal_ai_models,
+        deepseek_models,
+        modelscope_models,
+        azure_ai_models,
+        voyage_models,
+        infinity_models,
+        databricks_models,
+        cloudflare_models,
+        codestral_models,
+        friendliai_models,
+        palm_models,
+        groq_models,
+        azure_models,
+        azure_anthropic_models,
+        anyscale_models,
+        cerebras_models,
+        nadir_models,
+        galadriel_models,
+        nvidia_nim_models,
+        nvidia_riva_models,
+        gnani_models,
+        soniox_models,
+        zoom_ai_models,
+        sambanova_models,
+        scaledown_models,
+        azure_text_models,
+        novita_models,
+        assemblyai_models,
+        jina_ai_models,
+        snowflake_models,
+        gradient_ai_models,
+        llama_models,
+        featherless_ai_models,
+        nscale_models,
+        deepgram_models,
+        elevenlabs_models,
+        gradium_models,
+        dashscope_models,
+        qwencloud_models,
+        qwen_ai_platform_models,
+        moonshot_models,
+        publicai_models,
+        darkbloom_models,
+        openinfer_models,
+        kyma_models,
+        streamlake_models,
+        resetdata_models,
+        wally_models,
+        huawei_maas_models,
+        lyceum_models,
+        zerogpu_models,
+        v0_models,
+        vispark_models,
+        morph_models,
+        opencode_go_models,
+        lambda_ai_models,
+        inception_models,
+        black_forest_labs_models,
+        recraft_models,
+        cometapi_models,
+        oci_models,
+        heroku_models,
+        vercel_ai_gateway_models,
+        edenai_models,
+        volcengine_models,
+        wandb_models,
+        ovhcloud_models,
+        lemonade_models,
+        docker_model_runner_models,
+        reducto_models,
+        nace_models,
+        bedrock_mantle_models,
+        coralbricks_models,
+        perplexity_orchestrator_models,
+        aiand_models,
+        clarifai_models,
     )
+
+
+def _known_models() -> frozenset[str]:
+    return frozenset[str]().union(*_known_model_collections())
 
 
 model_list = list(_known_models())
 model_list_set = set(model_list)
 
 
+def _provider_union_collections() -> Mapping[str, tuple[Collection[str], ...]]:
+    return MappingProxyType(
+        {
+            "openai": (open_ai_chat_completion_models, open_ai_text_completion_models),
+            "cohere": (cohere_models, cohere_chat_models),
+            "vertex_ai": (
+                vertex_chat_models,
+                vertex_code_chat_models,
+                vertex_text_models,
+                vertex_code_text_models,
+                vertex_anthropic_models,
+                vertex_vision_models,
+                vertex_language_models,
+                vertex_deepseek_models,
+                vertex_minimax_models,
+                vertex_moonshot_models,
+                vertex_zai_models,
+                vertex_qwen_models,
+                vertex_mistral_models,
+                vertex_llama3_models,
+                vertex_ai_ai21_models,
+                vertex_openai_models,
+                vertex_ai_image_models,
+                vertex_ai_video_models,
+                vertex_embedding_models,
+                vertex_ai_models,
+            ),
+            "ai21": (ai21_models, ai21_chat_models),
+            "bedrock": (bedrock_models, bedrock_converse_models),
+            "fireworks_ai": (fireworks_ai_models, fireworks_ai_embedding_models),
+            "azure": (azure_models, azure_text_models),
+            "sambanova": (sambanova_models, sambanova_embedding_models),
+            "nebius": (nebius_models, nebius_embedding_models),
+            "ovhcloud": (ovhcloud_models, ovhcloud_embedding_models),
+        }
+    )
+
+
 def _build_models_by_provider() -> dict[str, Collection[str]]:
+    unions: Final = _provider_union_collections()
     return {
-        "openai": open_ai_chat_completion_models | open_ai_text_completion_models,
+        "openai": set[str]().union(*unions["openai"]),
         "text-completion-openai": open_ai_text_completion_models,
-        "cohere": cohere_models | cohere_chat_models,
+        "cohere": set[str]().union(*unions["cohere"]),
         "cohere_chat": cohere_chat_models,
         "anthropic": anthropic_models,
         "replicate": replicate_models,
@@ -1287,28 +1355,9 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "vercel_ai_gateway": vercel_ai_gateway_models,
         "edenai": edenai_models,
         "datarobot": datarobot_models,
-        "vertex_ai": vertex_chat_models
-        | vertex_code_chat_models
-        | vertex_text_models
-        | vertex_code_text_models
-        | vertex_anthropic_models
-        | vertex_vision_models
-        | vertex_language_models
-        | vertex_deepseek_models
-        | vertex_minimax_models
-        | vertex_moonshot_models
-        | vertex_zai_models
-        | vertex_qwen_models
-        | vertex_mistral_models
-        | vertex_llama3_models
-        | vertex_ai_ai21_models
-        | vertex_openai_models
-        | vertex_ai_image_models
-        | vertex_ai_video_models
-        | vertex_embedding_models
-        | vertex_ai_models,
-        "ai21": ai21_models | ai21_chat_models,
-        "bedrock": bedrock_models | bedrock_converse_models,
+        "vertex_ai": set[str]().union(*unions["vertex_ai"]),
+        "ai21": set[str]().union(*unions["ai21"]),
+        "bedrock": set[str]().union(*unions["bedrock"]),
         "petals": petals_models,
         "ollama": ollama_models,
         "ollama_chat": ollama_models,
@@ -1318,7 +1367,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "maritalk": maritalk_models,
         "watsonx": watsonx_models,
         "gemini": gemini_models,
-        "fireworks_ai": fireworks_ai_models | fireworks_ai_embedding_models,
+        "fireworks_ai": set[str]().union(*unions["fireworks_ai"]),
         "aleph_alpha": aleph_alpha_models,
         "text-completion-codestral": text_completion_codestral_models,
         "text-completion-inception": text_completion_inception_models,
@@ -1340,7 +1389,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "friendliai": friendliai_models,
         "palm": palm_models,
         "groq": groq_models,
-        "azure": azure_models | azure_text_models,
+        "azure": set[str]().union(*unions["azure"]),
         "azure_anthropic": azure_anthropic_models,
         "azure_text": azure_text_models,
         "anyscale": anyscale_models,
@@ -1352,10 +1401,10 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "gnani": gnani_models,
         "soniox": soniox_models,
         "zoom_ai": zoom_ai_models,
-        "sambanova": sambanova_models | sambanova_embedding_models,
+        "sambanova": set[str]().union(*unions["sambanova"]),
         "scaledown": scaledown_models,
         "novita": novita_models,
-        "nebius": nebius_models | nebius_embedding_models,
+        "nebius": set[str]().union(*unions["nebius"]),
         "aiml": aiml_models,
         "assemblyai": assemblyai_models,
         "jina_ai": jina_ai_models,
@@ -1396,7 +1445,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "oci": oci_models,
         "volcengine": volcengine_models,
         "wandb": wandb_models,
-        "ovhcloud": ovhcloud_models | ovhcloud_embedding_models,
+        "ovhcloud": set[str]().union(*unions["ovhcloud"]),
         "lemonade": lemonade_models,
         "clarifai": clarifai_models,
         "amazon_nova": amazon_nova_models,
@@ -1445,20 +1494,51 @@ longer_context_model_fallback_dict: dict[str, str] = {
 ####### EMBEDDING MODELS ###################
 
 
-def _known_embedding_models() -> frozenset[str]:
-    return frozenset(
-        open_ai_embedding_models
-        | set(cohere_embedding_models)
-        | set(bedrock_embedding_models)
-        | vertex_embedding_models
-        | fireworks_ai_embedding_models
-        | nebius_embedding_models
-        | sambanova_embedding_models
-        | ovhcloud_embedding_models
+def _known_embedding_model_collections() -> tuple[Collection[str], ...]:
+    return (
+        open_ai_embedding_models,
+        cohere_embedding_models,
+        bedrock_embedding_models,
+        vertex_embedding_models,
+        fireworks_ai_embedding_models,
+        nebius_embedding_models,
+        sambanova_embedding_models,
+        ovhcloud_embedding_models,
     )
 
 
+def _known_embedding_models() -> frozenset[str]:
+    return frozenset[str]().union(*_known_embedding_model_collections())
+
+
 all_embedding_models = set(_known_embedding_models())
+
+
+def _derive_providers_by_listing() -> Mapping[str, tuple[str, ...]]:
+    sets: Final = _provider_model_sets()
+    unions: Final = _provider_union_collections()
+    union_ids: Final = MappingProxyType({provider: frozenset(id(part) for part in parts) for provider, parts in unions.items()})
+    return MappingProxyType(
+        {
+            listing: tuple(
+                provider
+                for provider, collection in models_by_provider.items()
+                if collection is target or id(target) in union_ids.get(provider, ())
+            )
+            for listing, target in sets.items()
+        }
+    )
+
+
+_KNOWN_MODEL_SET_IDS: Final = frozenset(id(collection) for collection in _known_model_collections())
+_EMBEDDING_MODEL_SET_IDS: Final = frozenset(id(collection) for collection in _known_embedding_model_collections())
+_KNOWN_MODEL_LISTINGS: Final = frozenset(
+    listing for listing, target in _provider_model_sets().items() if id(target) in _KNOWN_MODEL_SET_IDS
+)
+_EMBEDDING_MODEL_LISTINGS: Final = frozenset(
+    listing for listing, target in _provider_model_sets().items() if id(target) in _EMBEDDING_MODEL_SET_IDS
+)
+_PROVIDERS_BY_LISTING: Final = _derive_providers_by_listing()
 
 ####### IMAGE GENERATION MODELS ###################
 

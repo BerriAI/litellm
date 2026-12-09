@@ -12,7 +12,7 @@ use pyo3::types::PyDict;
 use serde_json::Value;
 
 use super::host::{self, Landing};
-use super::live::{LiveDict, row_group};
+use super::live::{LiveDict, row_group, row_has_scheduled_pricing};
 
 const ALIASES: &str = "aliases";
 
@@ -174,16 +174,27 @@ pub(crate) fn write<'py>(
     // The dict update and index change must stay together under the GIL. A Python host call can release it.
     let previous = rows.get_item(&landing.key)?;
     let group = row_group(&row);
+    let size_before = rows.len();
+    let affects_scheduled = row_has_scheduled_pricing(&row)
+        || previous.as_ref().is_some_and(row_has_scheduled_pricing)
+        || current.as_ref().is_some_and(row_has_scheduled_pricing);
     let append = (previous.is_none() && written.len() == 1).then(|| index.rows().stamp());
     let same_group = previous
         .as_ref()
         .zip(current.as_ref())
         .is_some_and(|(previous, current)| previous.is(current) && row_group(previous) == group);
     rows.update(written.as_mapping())?;
+    let size_after = rows.len();
     if let Some(before) = append {
         index.record_append(before, index.rows().stamp(), &landing.key, group.as_deref());
     } else if !same_group {
         index.invalidate();
     }
-    host::record_write(rows.py())
+    host::record_write(
+        rows.py(),
+        rows.as_ptr() as usize,
+        size_before,
+        size_after,
+        affects_scheduled,
+    )
 }

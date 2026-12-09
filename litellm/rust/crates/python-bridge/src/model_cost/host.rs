@@ -128,6 +128,17 @@ pub(crate) fn write(rows: &Bound<'_, PyDict>, written: &Bound<'_, PyDict>) -> Py
     call(rows.py(), "write", (rows, written)).map(drop)
 }
 
-pub(crate) fn record_write(py: Python<'_>) -> PyResult<()> {
-    call(py, "record_write", ()).map(drop)
+pub(crate) fn record_write(
+    py: Python<'_>,
+    table_id: usize,
+    size_before: usize,
+    size_after: usize,
+    affects_scheduled_pricing: bool,
+) -> PyResult<()> {
+    call(
+        py,
+        "record_write",
+        (table_id, size_before, size_after, affects_scheduled_pricing),
+    )
+    .map(drop)
 }

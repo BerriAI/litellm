@@ -692,7 +692,7 @@ def merged(current, base, registration):
 def write(rows, written):
     rows.update(written)
 
-def record_write():
+def record_write(table_id=None, size_before=None, size_after=None, affects_scheduled_pricing=True):
     pass
 "#
     );
@@ -798,7 +798,10 @@ def merged(current, base, registration):
 def write(rows, written):
     rows.update(written)
 
-def record_write():
+recorded_writes = []
+
+def record_write(table_id=None, size_before=None, size_after=None, affects_scheduled_pricing=True):
+    recorded_writes.append((table_id, size_before, size_after, affects_scheduled_pricing))
     if fail_write:
         raise RuntimeError("write notification failed")
 
@@ -883,6 +886,53 @@ def known_names():
             let row = rows.get_item("Model")?.expect("the write landed");
             assert_eq!(row.get_item("input_cost_per_token")?.extract::<u32>()?, 7);
             assert!(!Arc::ptr_eq(&before, &cost_map.cost_snapshot(py)?));
+            Ok(())
+        })
+    }
+
+    #[rstest]
+    #[case::plain_append(false, false, false, false)]
+    #[case::plain_update(true, false, false, false)]
+    #[case::adds_schedule(false, false, true, true)]
+    #[case::updates_scheduled_row(true, true, false, true)]
+    fn registration_reports_whether_it_touched_scheduled_pricing(
+        #[case] existing: bool,
+        #[case] existing_scheduled: bool,
+        #[case] registered_scheduled: bool,
+        #[case] expected_affects_scheduled: bool,
+    ) -> PyResult<()> {
+        with_model_cost_host(REGISTRATION_HOST, |py, cost_map, host| {
+            let rows = host
+                .getattr("fixture")?
+                .call1((existing, Some("vendor"), false))?
+                .cast_into::<PyDict>()?;
+            if existing && existing_scheduled {
+                rows.get_item("Model")?
+                    .expect("the fixture added Model")
+                    .set_item("scheduled_pricing", pyo3::types::PyList::empty(py))?;
+            }
+            let values = PyDict::new(py);
+            values.set_item("input_cost_per_token", 7)?;
+            if registered_scheduled {
+                values.set_item("scheduled_pricing", pyo3::types::PyList::empty(py))?;
+            }
+            let registrations = PyDict::new(py);
+            registrations.set_item("Model", values)?;
+            let size_before = rows.len();
+
+            cost_map.register(py, Some(&rows), &registrations, false, None)?;
+
+            let recorded: Vec<(usize, usize, usize, bool)> =
+                host.getattr("recorded_writes")?.extract()?;
+            assert_eq!(
+                recorded,
+                [(
+                    rows.as_ptr() as usize,
+                    size_before,
+                    rows.len(),
+                    expected_affects_scheduled
+                )]
+            );
             Ok(())
         })
     }

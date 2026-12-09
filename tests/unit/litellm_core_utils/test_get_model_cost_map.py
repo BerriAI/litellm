@@ -280,6 +280,101 @@ def test_a_reload_refreshes_the_public_model_list_once_for_known_deployments(
     assert model_list.scans == 1
 
 
+@pytest.mark.usefixtures("own_model_cost")
+def test_add_known_models_updates_new_models_incrementally_without_rebuilding_model_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_list: Final = _CountedModelList(litellm.model_list)
+    monkeypatch.setattr(litellm, "model_list", model_list)
+    new_openai: Final = "lit-incremental-openai"
+    new_embed: Final = "lit-incremental-vertex-embed"
+    new_openrouter: Final = "lit-incremental-openrouter"
+    new_aiand: Final = "aiand/lit-incremental-retiring"
+
+    try:
+        litellm.add_known_models({new_openai: {"litellm_provider": "openai", "mode": "chat"}})
+        litellm.add_known_models({new_embed: {"litellm_provider": "vertex_ai-embedding-models", "mode": "embedding"}})
+        litellm.add_known_models({new_aiand: {"litellm_provider": "aiand", "mode": "chat"}})
+        litellm.register_model(
+            {f"openrouter/{new_openrouter}": {"litellm_provider": "openrouter", "mode": "chat"}},
+            persist_across_reloads=False,
+        )
+
+        assert model_list.scans == 0
+        assert new_openai in litellm.open_ai_chat_completion_models
+        assert new_openai in litellm.models_by_provider["openai"]
+        assert new_openai in litellm.model_list_set
+        assert model_list.count(new_openai) == 1
+        assert new_embed in litellm.vertex_embedding_models
+        assert new_embed in litellm.models_by_provider["vertex_ai"]
+        assert new_embed in litellm.all_embedding_models
+        assert new_embed not in litellm.model_list_set
+        assert new_openrouter in litellm.openrouter_models
+        assert new_openrouter in litellm.models_by_provider["openrouter"]
+        assert new_openrouter in litellm.model_list_set
+        assert new_aiand in litellm.model_list_set
+
+        litellm.add_known_models(
+            {new_aiand: {"litellm_provider": "aiand", "mode": "chat", "deprecation_date": "2000-01-01"}}
+        )
+
+        assert new_aiand not in litellm.model_list_set
+        assert new_aiand not in litellm.models_by_provider["aiand"]
+    finally:
+        litellm.open_ai_chat_completion_models.discard(new_openai)
+        litellm.vertex_embedding_models.discard(new_embed)
+        litellm.openrouter_models.discard(new_openrouter)
+        litellm.openrouter_models.discard(f"openrouter/{new_openrouter}")
+        litellm.aiand_models.discard(new_aiand)
+        litellm.add_known_models(model_cost_map={})
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_reload_skips_duplicate_empty_backend_writes_and_keeps_shared_overrides() -> None:
+    from litellm.litellm_core_utils import model_cost_table
+
+    rates: Final = (
+        ("lit-dedup-1", 1e-6),
+        ("lit-dedup-2", 2e-6),
+        ("lit-dedup-3", 3e-6),
+        ("lit-dedup-4", 4e-6),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            *(
+                {
+                    "model_name": name,
+                    "model_info": {"id": name},
+                    "litellm_params": {"model": "openai/gpt-4o", "input_cost_per_token": rate},
+                }
+                for name, rate in rates
+            ),
+            {
+                "model_name": "lit-dedup-shared",
+                "model_info": {"id": "lit-dedup-shared", "supports_response_schema": True},
+                "litellm_params": {"model": "openai/gpt-4o", "input_cost_per_token": 5e-6},
+            },
+            {
+                "model_name": "lit-dedup-custom",
+                "model_info": {"id": "lit-dedup-custom"},
+                "litellm_params": {"model": "openai/custom-unmapped-replay-backend", "input_cost_per_token": 6e-6},
+            },
+        ]
+    )
+    writes_before: Final = model_cost_table.model_cost_version().writes
+
+    assert isinstance(install_model_cost_map(_BUNDLED), ModelCostMapReloaded)
+
+    writes_delta: Final = model_cost_table.model_cost_version().writes - writes_before
+    assert len(router.registry().all()) == 6
+    assert tuple((name, litellm.model_cost[name]["input_cost_per_token"]) for name, _ in rates) == rates
+    assert litellm.model_cost["lit-dedup-shared"]["input_cost_per_token"] == 5e-6
+    assert litellm.model_cost["gpt-4o"]["supports_response_schema"] is True
+    assert "openai/custom-unmapped-replay-backend" in litellm.model_cost
+    # 1 publish + 6 deployment ids + 3 backend writes (first gpt-4o, shared override, custom backend) = 10 (< 13 unbatched)
+    assert writes_delta <= 10
+
+
 def _known_as_openai(model: str) -> tuple[bool, bool, bool, str]:
     return (
         model in litellm.open_ai_chat_completion_models,

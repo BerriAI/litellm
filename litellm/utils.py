@@ -5011,9 +5011,6 @@ class _LiveDeploymentReplay:
     extra: tuple[Callable[[], None], ...] = ()
 
 
-_REPLAYING_DEPLOYMENT_PRICING: Final[ContextVar[bool]] = ContextVar("_REPLAYING_DEPLOYMENT_PRICING", default=False)
-
-
 def add_live_deployment_replay(replay: Callable[[], None]) -> None:
     """Add a callback that re-asserts another router core's live deployments after a refresh."""
     _LiveDeploymentReplay.extra = (*_LiveDeploymentReplay.extra, replay)
@@ -5048,14 +5045,10 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    replay_token: Final = _REPLAYING_DEPLOYMENT_PRICING.set(True)
-    try:
-        if _LiveDeploymentReplay.callback is not None:
-            _LiveDeploymentReplay.callback()
-        for extra_replay in _LiveDeploymentReplay.extra:
-            extra_replay()
-    finally:
-        _REPLAYING_DEPLOYMENT_PRICING.reset(replay_token)
+    if _LiveDeploymentReplay.callback is not None:
+        _LiveDeploymentReplay.callback()
+    for extra_replay in _LiveDeploymentReplay.extra:
+        extra_replay()
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)
@@ -5133,13 +5126,13 @@ def register_model(
         openrouter_names: Final = frozenset(
             key.split("/", 1)[-1] for key, value in entries.items() if value.get("litellm_provider") == "openrouter"
         )
-        skip_unchanged: Final = (
-            _REPLAYING_DEPLOYMENT_PRICING.get()
-            and openrouter_names <= litellm.openrouter_models
-            and openrouter_names <= litellm.model_list_set
-        )
-        litellm.openrouter_models.update(openrouter_names)
-        litellm.add_known_models(loaded_model_cost, skip_unchanged=skip_unchanged)
+        if openrouter_names:
+            litellm.openrouter_models.update(openrouter_names)
+            new_openrouter: Final = openrouter_names - litellm.model_list_set
+            if new_openrouter:
+                litellm.model_list.extend(new_openrouter)
+                litellm.model_list_set.update(new_openrouter)
+        litellm.add_known_models(loaded_model_cost)
     return model_cost
 
 

@@ -327,16 +327,12 @@ def test_get_llm_provider_vertex_ai_image_models(monkeypatch):
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-@pytest.mark.parametrize("skip_unchanged", [False, True])
-def test_add_known_models_adds_a_new_model_to_the_model_list_and_its_set_in_place(skip_unchanged: bool):
+def test_add_known_models_adds_a_new_model_to_the_model_list_and_its_set_in_place():
     model: Final = "lit-model-list-follows-a-reload"
     model_list: Final = litellm.model_list
     model_list_set: Final = litellm.model_list_set
 
-    litellm.add_known_models(
-        model_cost_map={model: {"litellm_provider": "openai", "mode": "chat"}},
-        skip_unchanged=skip_unchanged,
-    )
+    litellm.add_known_models(model_cost_map={model: {"litellm_provider": "openai", "mode": "chat"}})
     assert (model_list.count(model), model in model_list_set) == (1, True)
 
     litellm.add_known_models(model_cost_map={})
@@ -345,8 +341,7 @@ def test_add_known_models_adds_a_new_model_to_the_model_list_and_its_set_in_plac
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-@pytest.mark.parametrize("skip_unchanged", [False, True])
-def test_add_known_models_drops_a_model_a_reload_retires_and_keeps_names_the_caller_added(skip_unchanged: bool):
+def test_add_known_models_drops_a_model_a_reload_retires_and_keeps_names_the_caller_added():
     model: Final = "aiand/lit-model-list-retires-on-a-reload"
     caller_model: Final = "lit-caller-added-model"
     model_list: Final = litellm.model_list
@@ -359,8 +354,7 @@ def test_add_known_models_drops_a_model_a_reload_retires_and_keeps_names_the_cal
     assert (model in model_list, model in model_list_set) == (True, True)
 
     litellm.add_known_models(
-        model_cost_map={model: {"litellm_provider": "aiand", "mode": "chat", "deprecation_date": "2000-01-01"}},
-        skip_unchanged=skip_unchanged,
+        model_cost_map={model: {"litellm_provider": "aiand", "mode": "chat", "deprecation_date": "2000-01-01"}}
     )
 
     assert (model in model_list, model in model_list_set) == (False, False)

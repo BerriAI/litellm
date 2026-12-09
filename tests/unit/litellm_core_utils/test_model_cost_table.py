@@ -830,3 +830,60 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, _REGULAR)
+
+
+def test_registrations_without_scheduled_pricing_skip_full_table_schedule_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import model_cost_table
+
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row({"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token": _REGULAR}),
+        }
+    )
+    due_calls: list[int] = []
+    real_due_prices: Final = model_cost_table._due_prices
+
+    def counted_due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:
+        due_calls.append(1)
+        return real_due_prices(row, now)
+
+    monkeypatch.setattr(model_cost_table, "_due_prices", counted_due_prices)
+
+    with time_machine.travel(_SWITCH, tick=False):
+        initial_version: Final = model_cost_table.model_cost_version()
+        scans_after_initial: Final = len(due_calls)
+        assert scans_after_initial >= 1
+
+        litellm.register_model(
+            {"lit-unscheduled-append": _row(5.0)},
+            persist_across_reloads=False,
+            add_to_provider_model_sets=False,
+        )
+        after_append: Final = model_cost_table.model_cost_version()
+
+        litellm.register_model(
+            {"lit-unscheduled-append": _row(6.0)},
+            persist_across_reloads=False,
+            add_to_provider_model_sets=False,
+        )
+        after_update: Final = model_cost_table.model_cost_version()
+
+        assert len(due_calls) == scans_after_initial
+        assert after_append.writes > initial_version.writes
+        assert after_update.writes > after_append.writes
+
+        litellm.model_cost["lit-direct-scheduled"] = _scheduled_row(
+            {"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 9.0}
+        )
+        litellm.register_model(
+            {"lit-unscheduled-after-direct": _row(7.0)},
+            persist_across_reloads=False,
+            add_to_provider_model_sets=False,
+        )
+        _ = model_cost_table.model_cost_version()
+
+        assert litellm.model_cost["lit-direct-scheduled"]["input_cost_per_token"] == 9.0
+        assert len(due_calls) > scans_after_initial
