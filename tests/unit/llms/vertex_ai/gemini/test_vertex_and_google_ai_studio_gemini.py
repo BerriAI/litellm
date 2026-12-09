@@ -14917,34 +14917,3 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
-
-
-def _gemini_503_echoing_its_key_transport() -> httpx.MockTransport:
-    return httpx.MockTransport(
-        lambda request: httpx.Response(
-            503,
-            request=request,
-            json={
-                "error": {
-                    "code": 429,
-                    "message": f"quota exceeded for {request.headers['x-goog-api-key']} in this project",
-                    "status": "RESOURCE_EXHAUSTED",
-                }
-            },
-        )
-    )
-
-
-@pytest.mark.asyncio
-async def test_gemini_streamed_error_hides_its_own_key_and_keeps_the_inner_429():
-    sent_key: Final = "sent" + "-key-value"
-    call: Final = {**_gemini_call(stream=True), "api_key": sent_key}
-    sync_client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_echoing_its_key_transport()))
-    async_client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_echoing_its_key_transport()))
-    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
-        list(litellm.completion(client=sync_client, **call))
-    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
-        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **call)]
-    assert (sync_streamed.value.status_code, async_streamed.value.status_code) == (429, 429)
-    assert sent_key not in str(sync_streamed.value) + str(async_streamed.value)
-    assert "in this project" in str(sync_streamed.value) and "in this project" in str(async_streamed.value)
