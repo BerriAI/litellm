@@ -31,6 +31,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache, LimitedSizeOrderedDict
 from litellm.constants import (
     CLI_JWT_EXPIRATION_HOURS,
+    CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
     DEFAULT_ACCESS_GROUP_CACHE_TTL,
@@ -4340,6 +4341,7 @@ class ExperimentalUIJWTToken:
         expires_in_seconds: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        refresh_family: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4357,6 +4359,8 @@ class ExperimentalUIJWTToken:
                 ``allowed_routes`` on every route; None leaves every route the role allows
             expires_in_seconds: Lifetime of this token; None uses the configured CLI lifetime
             dpop_jkt: Thumbprint of the client key every request with this token must prove (RFC 9449)
+            refresh_family: Rotation chain of the refresh token issued alongside, whose revocation
+                ends this token on its next request
 
         Returns:
             Encrypted JWT token string
@@ -4406,7 +4410,14 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
-            metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
+            metadata={
+                key: value
+                for key, value in (
+                    (DPOP_JKT_METADATA_KEY, dpop_jkt),
+                    (CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY, refresh_family),
+                )
+                if value is not None
+            },
             agent_id=agent.agent_id if agent is not None else None,
             agent_binding_revision=agent.binding_revision if agent is not None else None,
         )

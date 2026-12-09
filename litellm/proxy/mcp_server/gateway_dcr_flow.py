@@ -141,6 +141,7 @@ _USED_REFRESH_CACHE_PREFIX: Final = "mcp_gateway_dcr_refresh_used:"
 _REFRESH_REPLAYED_DESCRIPTION: Final = "the refresh token was already used"
 _REVOKED_REFRESH_FAMILY_CACHE_PREFIX: Final = "mcp_gateway_dcr_refresh_family_revoked:"
 _REFRESH_FAMILY_REVOKED_DESCRIPTION: Final = "the refresh token was revoked"
+_LOCAL_PROXY_SIGN_IN_AGAIN: Final = "This local proxy sign-in has ended. Run lite local-proxy to sign in again."
 
 MAX_REDIRECT_URIS: Final = 4
 MAX_REDIRECT_URI_LENGTH: Final = 256
@@ -227,6 +228,7 @@ class MintProxyCredential(Protocol):
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        refresh_family: str | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -333,6 +335,7 @@ async def _refuse_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    refresh_family: str | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -1872,7 +1875,8 @@ class _ProxyCredentialIssuer:
         ended: Final = await _family_refusal(guard, family)
         if ended is not None:
             return ended
-        minted: Final = await self._mint(principal)
+        chain: Final = secrets.token_urlsafe(16) if inference_grant and family is None else family
+        minted: Final = await self._mint(principal, chain)
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         claimed: Final = await guard.claim(claim_key, claim_ttl_seconds)
@@ -1887,15 +1891,18 @@ class _ProxyCredentialIssuer:
         )
         if refusal is not None:
             return refusal
-        return proxy_credential_response(minted, principal, self._signing, family=family)
+        return proxy_credential_response(minted, principal, self._signing, family=chain)
 
-    async def _mint(self, principal: SessionPrincipal) -> MintedProxyCredential | ProxyCredentialMintFailure:
+    async def _mint(
+        self, principal: SessionPrincipal, family: str | None
+    ) -> MintedProxyCredential | ProxyCredentialMintFailure:
         if principal.audience == PROXY_INFERENCE_AUDIENCE:
             return await self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
                 allowed_routes=(CLI_LOCAL_PROXY_ROUTE_GRANT,),
                 expires_in=CLI_LOCAL_PROXY_TOKEN_TTL,
+                refresh_family=family,
             )
         if principal.dpop_jkt is not None:
             return await self._mint_proxy_credential(
@@ -2139,6 +2146,24 @@ async def require_dpop_proof(
         detail="This credential is bound to a client key: send a fresh DPoP proof for this request",
         headers={"WWW-Authenticate": f'DPoP error="invalid_dpop_proof", algs="{DPOP_ALGORITHM}"'},
     )
+
+
+async def require_unrevoked_refresh_family(family: object, cache: DualCache) -> None:
+    """Refuse a local proxy credential once ``lite logout`` or detected reuse ended the refresh
+    chain it was issued with, instead of letting it run out its lifetime. A credential with no
+    chain, or a shared backend that cannot answer, is refused too."""
+    if not isinstance(family, str) or not family:
+        raise HTTPException(status_code=401, detail=_LOCAL_PROXY_SIGN_IN_AGAIN)
+    peeked: Final = await _SingleUseGuard(cache, require_shared=True).peek(_refresh_family_key(family))
+    match peeked:
+        case "unclaimed":
+            return
+        case "claimed":
+            raise HTTPException(status_code=401, detail=_LOCAL_PROXY_SIGN_IN_AGAIN)
+        case "unavailable":
+            raise HTTPException(status_code=503, detail=_CLAIM_UNAVAILABLE_DESCRIPTION)
+        case _:
+            assert_never(peeked)
 
 
 def _open_presented_refresh_token(

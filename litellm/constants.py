@@ -2002,6 +2002,7 @@ CLI_SESSION_KEY_PREFIX: Final = "cli-session"
 CLI_LOCAL_PROXY_RESOURCE_PATH: Final = "/v1/inference"
 CLI_LOCAL_PROXY_TOKEN_TTL: Final = 600
 CLI_LOCAL_PROXY_ROUTE_GRANT: Final = "cli_local_proxy_inference"
+CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY: Final = "cli_local_proxy_refresh_family"
 CLI_LOCAL_PROXY_ROUTE_METHODS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "/v1/chat/completions": "POST",

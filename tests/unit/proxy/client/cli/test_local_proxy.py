@@ -72,13 +72,13 @@ def test_local_relay_listener_requires_tls_or_explicit_http() -> None:
 
     assert result.exit_code == 2
     assert "Pass --tls-cert and --tls-key" in result.output
-    assert "--allow-http-listener" in result.output
+    assert "--disable-tls-required" in result.output
 
 
 def test_local_relay_refuses_windows_before_signing_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(local_proxy, "sys", SimpleNamespace(platform="win32"))
 
-    result = CliRunner().invoke(cli, ["local-proxy", "--allow-http-listener"])
+    result = CliRunner().invoke(cli, ["local-proxy", "--disable-tls-required"])
 
     assert result.exit_code == 1
     assert "The local proxy requires macOS or Linux with an OS keychain." in result.output
@@ -540,7 +540,7 @@ def test_local_proxy_refuses_untrusted_state_directory(
     assert not relay.state.requests
 
     runner: Final = CliRunner()
-    started: Final = runner.invoke(cli, ["local-proxy", "--allow-http-listener"])
+    started: Final = runner.invoke(cli, ["local-proxy", "--disable-tls-required"])
     signed_out: Final = runner.invoke(logout)
     assert started.exit_code == signed_out.exit_code == 1
     assert "private directory owned by the current user" in started.output
@@ -698,7 +698,7 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     assert not token_file.exists()
     assert not settings.exists()
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
-    restart: Final = CliRunner().invoke(local_proxy.local_proxy, ["--allow-http-listener"])
+    restart: Final = CliRunner().invoke(local_proxy.local_proxy, ["--disable-tls-required"])
     assert restart.exit_code == 1
     assert "Run lite logout, then restart lite local-proxy" in restart.output
     assert state.vault.blob is not None
@@ -740,7 +740,7 @@ def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_re
         state.vault.write("{bad-json")
     discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
     old_revocation: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
-    args: Final = ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
+    args: Final = ["--base-url", replacement, "local-proxy", "--disable-tls-required", "--recover-login"]
 
     assert CliRunner().invoke(cli, args).exit_code == 1
     assert not discovery.called
@@ -778,7 +778,7 @@ def test_local_proxy_rotates_a_leftover_editor_key_before_new_sign_in(relay: _Re
 
     state.oauth.get(f"{_BASE}{CLI_AUTH_DISCOVERY_PATH}", status_code=404, text=missing_discovery)
 
-    result: Final = CliRunner().invoke(cli, ["--base-url", _BASE, "local-proxy", "--allow-http-listener"])
+    result: Final = CliRunner().invoke(cli, ["--base-url", _BASE, "local-proxy", "--disable-tls-required"])
 
     assert result.exit_code == 1
     assert "Gateway sign-in failed" in result.output
@@ -823,7 +823,7 @@ def test_logout_retries_previous_revocation_even_when_current_gateway_fails(rela
     assert CliRunner().invoke(logout).exit_code == 1
     replacement: Final = "https://replacement.example"
     state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
-    CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"])
+    CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--disable-tls-required", "--recover-login"])
     current: Final = {
         **state.record,
         "base_url": replacement,
@@ -855,7 +855,7 @@ def test_recovery_keeps_revocation_retryable_without_an_access_expiry(relay: _Re
     assert CliRunner().invoke(logout).exit_code == 1
 
     result: Final = CliRunner().invoke(
-        cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
+        cli, ["--base-url", replacement, "local-proxy", "--disable-tls-required", "--recover-login"]
     )
 
     assert discovery.call_count == 1, result.output
@@ -881,7 +881,7 @@ def test_recovery_retains_refresh_token_with_unusable_revocation_details(
     assert CliRunner().invoke(logout).exit_code == 1
 
     result: Final = CliRunner().invoke(
-        cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
+        cli, ["--base-url", replacement, "local-proxy", "--disable-tls-required", "--recover-login"]
     )
 
     assert discovery.call_count == 1, result.output
@@ -905,7 +905,7 @@ def test_recovery_leaves_saved_login_when_a_pending_revocation_cannot_be_saved(r
         "--base-url",
         "https://replacement.example",
         "local-proxy",
-        "--allow-http-listener",
+        "--disable-tls-required",
         "--recover-login",
     ]
 
@@ -1113,7 +1113,7 @@ def test_failed_relay_start_does_not_strand_an_empty_keychain(
         path.mkdir(mode=0o700)
         (path / "run.lock").touch()
         local_proxy._logout_complete_marker().touch()
-    args: Final = ["--base-url", _BASE, "local-proxy", "--allow-http-listener"]
+    args: Final = ["--base-url", _BASE, "local-proxy", "--disable-tls-required"]
     runner: Final = CliRunner()
     discovery: Final = requests_mock.get(f"{_BASE}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
     with monkeypatch.context() as disabled:

@@ -8,7 +8,11 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.constants import CLI_JWT_EXPIRATION_HOURS
+from litellm.constants import (
+    CLI_JWT_EXPIRATION_HOURS,
+    CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY,
+    CLI_LOCAL_PROXY_ROUTE_GRANT,
+)
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
@@ -349,6 +353,19 @@ async def test_mint_for_a_server_held_grant_is_short_lived_and_bound_to_the_clie
     unbound = await mint_proxy_credential("u1", "team-a")
     assert isinstance(unbound, MintedProxyCredential)
     assert (unbound.expires_in, _decoded(unbound).metadata) == (CLI_JWT_EXPIRATION_HOURS * 3600, {})
+
+
+@pytest.mark.asyncio
+async def test_mint_for_a_local_proxy_grant_carries_the_sign_in_that_logout_revokes(load_user, fetch_teams):
+    minted = await mint_proxy_credential(
+        "u1",
+        "team-a",
+        allowed_routes=(CLI_LOCAL_PROXY_ROUTE_GRANT,),
+        expires_in=600,
+        refresh_family="relay-family",
+    )
+    assert isinstance(minted, MintedProxyCredential)
+    assert _decoded(minted).metadata == {CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY: "relay-family"}
 
 
 @pytest.mark.asyncio

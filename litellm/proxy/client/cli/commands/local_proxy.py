@@ -62,6 +62,10 @@ _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in aga
 _RECOVER: Final = "To recover sign-in, run lite --base-url URL local-proxy --recover-login --show-key."
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
+_TEMPORARY_NOTICE: Final = (
+    "lite local-proxy is temporary. It will be deprecated and then unsupported once "
+    "your client can refresh gateway credentials on its own."
+)
 _RESTORE_KEYCHAIN: Final = "Unlock or restore the OS keychain used to sign in."
 _PRIVATE_STATE: Final = "The local proxy state must be a private directory owned by the current user, without symlinks."
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
@@ -777,7 +781,11 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
 @click.option("--port", type=click.IntRange(1024, 65535), default=8766, show_default=True)
 @click.option("--show-key", is_flag=True, help="Show the local API key to paste into your client.")
 @click.option("--recover-login", is_flag=True, help="Sign in again after logout could not revoke.")
-@click.option("--allow-http-listener", is_flag=True, help="Allow an HTTP listener on a trusted single-user machine.")
+@click.option(
+    "--disable-tls-required",
+    is_flag=True,
+    help="Serve the local endpoint without TLS on a trusted single-user machine.",
+)
 @click.option(
     "--tls-cert",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -794,11 +802,15 @@ def local_proxy(
     port: int,
     show_key: bool,
     recover_login: bool,
-    allow_http_listener: bool,
+    disable_tls_required: bool,
     tls_cert: Path | None,
     tls_key: Path | None,
 ) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
+
+    This command is temporary. It exists for clients such as Copilot Desktop
+    that only accept a static API key, and it will be deprecated and then
+    unsupported once those clients can refresh gateway credentials on their own.
 
     Before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true, upgrade all gateway
     replicas and use shared Redis with no eviction. Redis persistence and
@@ -810,9 +822,10 @@ def local_proxy(
     running while you use it.
 
     Pass --tls-cert and --tls-key and configure the editor to trust the
-    certificate. On a trusted single-user machine, --allow-http-listener
-    allows an HTTP listener. For a trusted local development gateway, set
-    LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY=1 for startup and logout.
+    certificate. On a trusted single-user machine, --disable-tls-required
+    serves the local endpoint without TLS. For a trusted local development
+    gateway, set LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY=1 for startup and
+    logout.
 
     The gateway uses the account and team you approve in the browser.
     The local key stays the same through token renewal and relay restarts.
@@ -827,8 +840,8 @@ def local_proxy(
         raise click.ClickException("The local proxy requires macOS or Linux with an OS keychain.")
     options: Final = cli_context_obj(ctx)
     listener_tls: Final = _listener_tls(tls_cert, tls_key)
-    if listener_tls is None and not allow_http_listener:
-        raise click.UsageError("Pass --tls-cert and --tls-key, or use --allow-http-listener on a trusted machine.")
+    if listener_tls is None and not disable_tls_required:
+        raise click.UsageError("Pass --tls-cert and --tls-key, or use --disable-tls-required on a trusted machine.")
     if recover_login and (
         ctx.find_root().get_parameter_source("base_url") != ParameterSource.COMMANDLINE
         or not _gateway_url_allowed(options["base_url"])
@@ -878,6 +891,7 @@ def local_proxy(
                 ssl.create_default_context(),
                 listener_tls=listener_tls,
             ) as server:
+                click.echo(_TEMPORARY_NOTICE, err=True)
                 if listener_tls is None:
                     click.echo("Use HTTP only on a trusted single-user machine.", err=True)
                 scheme: Final = "http" if listener_tls is None else "https"

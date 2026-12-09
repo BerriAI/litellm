@@ -163,7 +163,7 @@ def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object
     return (metadata or {}).get("allowed_passthrough_routes")
 
 
-def _is_cli_inference_session(token: UserAPIKeyAuth) -> bool:
+def is_cli_inference_session(token: UserAPIKeyAuth) -> bool:
     routes: Final = cast(  # cast-ok: the Pydantic field validates the list container but leaves its items untyped
         "Collection[object] | None",
         token.allowed_routes,
@@ -238,7 +238,7 @@ class RouteChecks:
         # Inference routes can dispatch gateway MCP tools without calling an MCP route.
         if (
             request_data is not None
-            and _is_cli_inference_session(valid_token)
+            and is_cli_inference_session(valid_token)
             and _includes_mcp_configuration(request_data)
         ):
             raise HTTPException(
@@ -259,7 +259,7 @@ class RouteChecks:
         """
         if (
             route in LiteLLMRoutes.own_spend_log_routes.value
-            and not _is_cli_inference_session(valid_token)
+            and not is_cli_inference_session(valid_token)
             and not RouteChecks.password_reset_required(valid_token)
         ):
             return True
@@ -282,7 +282,7 @@ class RouteChecks:
         valid_token: UserAPIKeyAuth,
         request: Request | None = None,
     ) -> bool:
-        if _is_cli_inference_session(valid_token):
+        if is_cli_inference_session(valid_token):
             method: Final = CLI_LOCAL_PROXY_ROUTE_METHODS.get(route)
             if (
                 method is not None

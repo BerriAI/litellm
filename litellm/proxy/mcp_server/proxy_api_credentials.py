@@ -56,6 +56,7 @@ async def mint_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    refresh_family: str | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -73,7 +74,8 @@ async def mint_proxy_credential(
     narrows the credential to those route groups, the way a virtual key's ``allowed_routes`` does,
     for a grant whose scope asked for less than the full credential. ``expires_in`` shortens the
     credential's lifetime and ``dpop_jkt`` binds it to a client key every request must prove, for one
-    that will live on a server instead of the user's machine."""
+    that will live on a server instead of the user's machine. ``refresh_family`` ties it to the refresh
+    token's rotation chain, so revoking that chain also ends this credential."""
     user: Final = await load_active_user_by_id(user_id, source="database")
     if isinstance(user, str):
         return user
@@ -98,6 +100,7 @@ async def mint_proxy_credential(
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
         agent=agent,
+        refresh_family=refresh_family,
     )
     return MintedProxyCredential(
         key=key,

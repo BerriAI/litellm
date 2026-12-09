@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import warnings
+from datetime import datetime, timezone
 from typing import Dict, Final, List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -670,6 +671,77 @@ async def test_user_access_group_rules_are_enforced_at_central_authorization(
             await _authorize_authenticated_request(
                 principal, request, {"model": model}, "/chat/completions", "synthetic", force_virtual_key_checks=True
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refresh_family", "signed_out"),
+    (("relay-family", False), ("relay-family", True), (None, False)),
+    ids=("signed in", "signed out", "no sign-in recorded"),
+)
+async def test_local_proxy_credential_stops_working_as_soon_as_its_sign_in_ends(
+    monkeypatch: pytest.MonkeyPatch, refresh_family: str | None, signed_out: bool
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.constants import CLI_LOCAL_PROXY_ROUTE_GRANT
+    from litellm.proxy.mcp_server.gateway_dcr_flow import revoke_session_refresh_token
+    from litellm.proxy.mcp_server.outbound_credentials.session_credentials import session_keys_from_master_key
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+        SessionPrincipal,
+        mint_session_refresh_token,
+    )
+
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-local-proxy-sign-out-tests")
+    written: Final[dict[str, int]] = {}
+
+    async def increment(key: str, value: int, **_: object) -> int:
+        written[key] = written.get(key, 0) + value
+        return written[key]
+
+    async def read(key: str) -> int | None:
+        return written.get(key)
+
+    shared: Final = DualCache()
+    shared.redis_cache = MagicMock()
+    shared.redis_cache.async_increment = increment
+    shared.redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    shared.redis_cache.init_async_client.return_value.get = read
+    monkeypatch.setattr(server, "mcp_state_cache", shared)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    if signed_out:
+        master_key: Final = "sk-local-proxy-master"
+        principal: Final = SessionPrincipal(user_id="u1", client_id="relay", audience="proxy_inference")
+        refresh: Final = mint_session_refresh_token(
+            principal, session_keys_from_master_key(master_key), datetime.now(timezone.utc), family=refresh_family
+        )
+        revoked: Final = await revoke_session_refresh_token(
+            refresh.token.get_secret_value(), "relay", master_key, shared
+        )
+        assert revoked.status_code == 200
+    session_key: Final = auth_checks.ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user"),
+        allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT],
+        expires_in_seconds=600,
+        refresh_family=refresh_family,
+    )
+    identity: Final = auth_checks.ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(session_key)
+    assert identity is not None
+    request: Final = StarletteRequest({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+    authorize: Final = _authorize_authenticated_request(
+        identity, request, {"model": "any-model", "messages": []}, "/v1/chat/completions", session_key
+    )
+    if refresh_family is not None and not signed_out:
+        assert await authorize is None
+        return
+    with pytest.raises(HTTPException) as refused:
+        await authorize
+    assert refused.value.status_code == 401
+    assert "sign in again" in refused.value.detail
 
 
 @pytest.mark.parametrize(

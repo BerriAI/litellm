@@ -17,6 +17,7 @@ import jwt
 import pytest
 import time_machine
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -66,6 +67,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     open_gateway_dcr_client,
     register_aggregate_client,
     require_dpop_proof,
+    require_unrevoked_refresh_family,
     revoke_refresh_token,
     supported_grant_types,
 )
@@ -1800,6 +1802,7 @@ class _Minter:
         self.allowed_routes: Final[list[Sequence[str] | None]] = []
         self.server_held: Final[list[tuple[int | None, str | None]]] = []
         self.agents: Final[list[AgentStamp | None]] = []
+        self.refresh_families: Final[list[str | None]] = []
         self.result: Final = result
 
     async def __call__(
@@ -1810,11 +1813,13 @@ class _Minter:
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        refresh_family: str | None = None,
     ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
         self.agents.append(agent)
+        self.refresh_families.append(refresh_family)
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
@@ -2828,6 +2833,59 @@ async def test_local_proxy_detected_reuse_retries_family_revocation_in_shared_re
         current = mint_session_refresh_token(principal, keys, now, family=family).token.get_secret_value()
         other_worker = _redis_that(redis.async_increment, redis.get)
         assert await _introspect(current, cache=other_worker) == (200, {"active": False})
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_logout_ends_the_gateway_credentials_already_issued(monkeypatch):
+    """Revoking the relay's refresh token must refuse every gateway credential minted along that
+    rotation chain on its next request, instead of leaving each one usable for its ten minutes."""
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    redis = _SharedRedis()
+    cache, minter = _redis_that(redis.async_increment, redis.get), _Minter()
+    consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    redeemed = await _redeem_native(_code_from(approved), client_id, minter, cache=cache, resource=resource)
+    renewed = await _refresh_native(
+        json.loads(redeemed.body)["refresh_token"], client_id, minter, cache, resource=resource
+    )
+    second_consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    second_sign_in = await _complete_consent(second_consent, cache=cache, decision="approve", team_id="team-b")
+    other_chain = await _redeem_native(_code_from(second_sign_in), client_id, minter, cache=cache, resource=resource)
+    assert (redeemed.status_code, renewed.status_code, other_chain.status_code) == (200, 200, 200)
+    first_family, renewed_family, other_family = minter.refresh_families
+    assert first_family is not None and first_family == renewed_family != other_family
+    for family in minter.refresh_families:
+        await require_unrevoked_refresh_family(family, cache)
+
+    revoked = await revoke_refresh_token(
+        token=json.loads(renewed.body)["refresh_token"], client_id=client_id, master_key=MASTER_KEY, cache=cache
+    )
+    assert revoked.status_code == 200
+    for family in (first_family, renewed_family):
+        with pytest.raises(HTTPException) as refused:
+            await require_unrevoked_refresh_family(family, cache)
+        assert refused.value.status_code == 401
+    await require_unrevoked_refresh_family(other_family, cache)
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_credential_is_refused_when_its_sign_in_cannot_be_checked():
+    from unittest.mock import AsyncMock
+
+    redis = _SharedRedis()
+    with pytest.raises(HTTPException) as unbound:
+        await require_unrevoked_refresh_family(None, _redis_that(redis.async_increment, redis.get))
+    assert unbound.value.status_code == 401
+    with pytest.raises(HTTPException) as no_redis:
+        await require_unrevoked_refresh_family("family", DualCache())
+    assert no_redis.value.status_code == 503
+    with pytest.raises(HTTPException) as redis_down:
+        await require_unrevoked_refresh_family(
+            "family", _redis_that(redis.async_increment, AsyncMock(side_effect=ConnectionError("redis down")))
+        )
+    assert redis_down.value.status_code == 503
 
 
 @pytest.mark.asyncio
