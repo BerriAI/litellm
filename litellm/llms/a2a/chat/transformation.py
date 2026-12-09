@@ -56,17 +56,29 @@ def _resolve_registry_header_value(value: object) -> object:
     return value
 
 
-def _registry_headers(agent_litellm_params: Mapping[str, object]) -> dict[str, object] | None:
+def _registry_headers(
+    agent_litellm_params: Mapping[str, object],
+    logging_obj: "LiteLLMLoggingObj | None" = None,
+) -> dict[str, object] | None:
     stored_headers: Final = agent_litellm_params.get("headers")
     if not isinstance(stored_headers, Mapping):
         return None
     entra_owns_authorization: Final = _agent_authenticates_with_entra(agent_litellm_params)
-    return {
-        name: resolved
+    resolved_headers: Final = {
+        str(name): resolved
         for name, value in stored_headers.items()
         if not (entra_owns_authorization and str(name).lower() == "authorization")
         and (resolved := _resolve_registry_header_value(value)) is not None
     }
+    if logging_obj is not None:
+        env_backed_names: Final = frozenset(
+            str(name).lower()
+            for name, value in stored_headers.items()
+            if isinstance(value, str) and value.startswith("os.environ/") and str(name) in resolved_headers
+        )
+        if env_backed_names:
+            logging_obj.model_call_details["sensitive_header_names"] = env_backed_names
+    return resolved_headers or None
 
 
 class A2AConfig(BaseConfig):
@@ -83,6 +95,7 @@ class A2AConfig(BaseConfig):
         api_key: str | None,
         headers: dict[str, object] | None,
         optional_params: dict[str, object],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> tuple[str | None, str | None, dict[str, object] | None]:
         """
         Resolve agent configuration from the registry for a registered agent.
@@ -95,12 +108,16 @@ class A2AConfig(BaseConfig):
             api_key: Explicit api_key (takes precedence over registry)
             headers: Explicit headers (takes precedence over registry)
             optional_params: Dict to merge additional litellm_params into
+            logging_obj: Active request logging object (used to detect preview mode and
+                mark environment-backed headers for log redaction)
 
         Returns:
             Tuple of (api_base, api_key, headers) with registry values filled in
         """
         if not agent_name or (api_base is not None and api_key is not None and headers):
             return api_base, api_key, headers
+
+        is_preview: Final = bool(getattr(logging_obj, "raw_request_only", False))
 
         # Try registry lookup (only available in proxy context)
         try:
@@ -111,18 +128,27 @@ class A2AConfig(BaseConfig):
             agent: Final = global_agent_registry.get_agent_by_name(agent_name)
             if agent:
                 card_url: Final = agent.agent_card_params.get("url") if agent.agent_card_params else None
-                # Get api_base from agent card URL
-                if api_base is None and isinstance(card_url, str):
-                    api_base = card_url
+                effective_api_base: Final = (
+                    card_url if api_base is None and isinstance(card_url, str) else api_base
+                )
 
-                # Attach stored credentials only when targeting the registered agent URL
-                target_matches_registry: Final = not isinstance(card_url, str) or api_base == card_url
-                if agent.litellm_params and target_matches_registry:
-                    if api_key is None:
-                        api_key = _registry_api_key(agent.litellm_params)
-
-                    if not headers:
-                        headers = _registry_headers(agent.litellm_params) or headers
+                # Attach stored credentials only on live calls targeting the registered agent URL
+                target_matches_registry: Final = not isinstance(card_url, str) or effective_api_base == card_url
+                attach_credentials: Final = bool(agent.litellm_params and target_matches_registry and not is_preview)
+                effective_api_key: Final = (
+                    _registry_api_key(agent.litellm_params)
+                    if attach_credentials and agent.litellm_params and api_key is None
+                    else api_key
+                )
+                effective_headers: Final = (
+                    (_registry_headers(agent.litellm_params, logging_obj) or headers)
+                    if attach_credentials and agent.litellm_params and not headers
+                    else (
+                        {k: v for k, v in headers.items() if str(k).lower() != "host"}
+                        if attach_credentials and headers
+                        else headers
+                    )
+                )
 
                 # Merge other litellm_params (timeout, max_retries, etc.)
                 registry_params: Final = tuple(
@@ -136,6 +162,7 @@ class A2AConfig(BaseConfig):
                     else ()
                 )
                 optional_params.update((*registry_params, *streaming_fallback))
+                return effective_api_base, effective_api_key, effective_headers
         except ImportError:
             pass  # Registry not available (not running in proxy context)
 

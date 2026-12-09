@@ -2486,7 +2486,18 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Masks the headers of the request sent from LiteLLM
         """
-        return get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        extra_sensitive: Final = self.model_call_details.get("sensitive_header_names")
+        if not ignore_sensitive_headers and isinstance(extra_sensitive, frozenset) and extra_sensitive:
+            return {
+                k: (
+                    get_masked_values({"secret": headers.get(k, masked_val)})["secret"]
+                    if str(k).lower() in extra_sensitive
+                    else masked_val
+                )
+                for k, masked_val in masked.items()
+            }
+        return masked
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):
         # Log the exact result from the LLM API, for streaming - log the type of response received

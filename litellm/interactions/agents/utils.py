@@ -64,7 +64,9 @@ def merge_agent_headers(
     merged: dict[str, str] = {}
 
     if dynamic_headers:
-        merged.update({str(k): str(v) for k, v in dynamic_headers.items()})
+        merged.update(
+            {str(k): str(v) for k, v in dynamic_headers.items() if str(k).lower() != "host"}
+        )
 
     if static_headers:
         static_lower: Final = {str(k).lower() for k in iter_items(static_headers)}
