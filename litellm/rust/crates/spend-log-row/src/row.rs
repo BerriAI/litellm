@@ -70,8 +70,6 @@ pub struct SpendLogRow {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub request_tags: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_tool: Option<String>,
     pub end_user: String,
     pub api_base: String,
     pub model_group: String,
@@ -753,7 +751,6 @@ pub(crate) fn build(
         prompt_tokens,
         completion_tokens: usage_token_count("completion_tokens"),
         request_tags,
-        ai_tool: input.ai_tool.clone(),
         end_user: end_user_id.unwrap_or_default(),
         api_base,
         model_group: first_non_empty(Some(persisted_model_group.as_str()), || {
