@@ -791,8 +791,8 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "sglang":
         # SGLang is OpenAI compatible.
         (
-            api_base,  # rebind-ok: resolved base/key are what this function returns, like every branch
-            dynamic_api_key,  # rebind-ok: see above
+            api_base,  # rebind-ok: mirrors sibling branches
+            dynamic_api_key,  # rebind-ok: mirrors sibling branches
         ) = litellm.SGLangChatConfig().get_openai_compatible_provider_info(api_base, api_key)
     elif custom_llm_provider == "llamafile":
         # llamafile is OpenAI compatible.
