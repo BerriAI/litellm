@@ -848,8 +848,10 @@ def test_openai_compatible_422_is_a_bad_request_whatever_text_it_echoes(echoed_t
         ("invalid_tool", litellm.BadRequestError),
     ],
 )
-def test_openai_compatible_422_is_a_content_policy_violation_only_by_its_error_code(code, expected):
-    original_exception = OpenAIError(
+def test_openai_compatible_422_is_a_content_policy_violation_only_by_its_error_code(
+    code: str, expected: type[litellm.BadRequestError]
+) -> None:
+    original_exception: Final = OpenAIError(
         status_code=422,
         message="Rejected the prompt: invalid_request_error content_policy_violation",
         headers={},
