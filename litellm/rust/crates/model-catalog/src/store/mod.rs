@@ -84,8 +84,11 @@ impl<R: Rows> Store<R> {
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Updates a warm index after appending one row, with no other key or group changes between the two stamps
+    /// Updates a warm index after an append advances the stamp, with no other key or group changes
     pub fn record_append(&self, before: R::Stamp, after: R::Stamp, key: &str, group: Option<&str>) {
+        if before == after {
+            return;
+        }
         let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(built) = index.as_mut().filter(|built| built.stamp == before) {
             built.names.append::<R>(key, group);
@@ -385,6 +388,17 @@ mod tests {
         assert_eq!(store.find_key("gpt-4o").as_deref(), Some("gpt-4o"));
         assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro", "GPT-4o"]);
         assert_eq!(model_cost.scans.get(), if warm { 1 } else { 2 });
+    }
+
+    #[rstest]
+    fn an_append_without_a_stamp_change_keeps_provider_keys_unique(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
+        let stamp = store.rows().stamp();
+
+        store.record_append(stamp, stamp, "gpt-4o", Some("openai"));
+
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
     }
 
     #[rstest]

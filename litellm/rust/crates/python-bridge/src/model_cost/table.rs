@@ -166,9 +166,9 @@ pub(crate) fn write<'py>(
         .try_for_each(|name| written.set_item(name, &row))?;
 
     if !rows.is_exact_instance_of::<PyDict>() {
-        host::write(rows, &written)?;
+        let update = host::write(rows, &written);
         index.invalidate();
-        return Ok(());
+        return update;
     }
 
     // The dict update and index change must stay together under the GIL. A Python host call can release it.

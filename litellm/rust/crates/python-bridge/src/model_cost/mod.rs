@@ -586,8 +586,9 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
             Some(rows) => rows.clone(),
             None => host::find_published_table(registration.py())?,
         };
-        table::write(&rows, &self.map.index_over(&rows), &landing, registration)?;
+        let written = table::write(&rows, &self.map.index_over(&rows), &landing, registration);
         self.map.snapshots.forget();
+        written?;
         Ok(Some(Placed {
             key: landing.key,
             matched_builtin: landing.matched_builtin,
@@ -767,6 +768,125 @@ def write(key, row):
 "#
     );
 
+    const REGISTRATION_HOST: &std::ffi::CStr = c_str!(
+        r#"
+from types import SimpleNamespace
+
+class Row(dict):
+    names = ("Model", "Alias")
+
+class ObservedDict(dict):
+    updates = 0
+
+    def update(self, other):
+        self.updates += 1
+        super().update(other)
+
+def fixture(existing, provider, subclass):
+    rows = (ObservedDict if subclass else dict)({"Base": {}})
+    if existing:
+        row = Row(input_cost_per_token=3, litellm_provider=provider)
+        rows["Model"] = rows["Alias"] = row
+    return rows
+
+def resolve(rows, key, registration, custom_llm_provider):
+    return SimpleNamespace(key=key, base={}, matched_builtin=True)
+
+def merged(current, base, registration):
+    return Row({**(current or {}), **registration})
+
+def write(rows, written):
+    rows.update(written)
+
+def record_write():
+    if fail_write:
+        raise RuntimeError("write notification failed")
+
+fail_write = False
+
+def generation():
+    return rows, (id(rows), len(rows), 0, 0), ({}, {}, [])
+
+def known_names():
+    return frozenset({"vendor"}), frozenset()
+"#
+    );
+
+    #[rstest]
+    #[case::append(false, None, Some("vendor"), false, 0)]
+    #[case::price_edit_with_alias(true, Some("vendor"), Some("vendor"), false, 0)]
+    #[case::add_provider(true, None, Some("vendor"), false, 1)]
+    #[case::remove_provider(true, Some("vendor"), None, false, 1)]
+    #[case::dict_subclass(true, Some("vendor"), Some("vendor"), true, 1)]
+    fn registration_keeps_lookup_work_bounded(
+        #[case] existing: bool,
+        #[case] before: Option<&str>,
+        #[case] after: Option<&str>,
+        #[case] subclass: bool,
+        #[case] expected_scans: usize,
+    ) -> PyResult<()> {
+        with_model_cost_host(REGISTRATION_HOST, |py, cost_map, host| {
+            let rows = host
+                .getattr("fixture")?
+                .call1((existing, before, subclass))?
+                .cast_into::<PyDict>()?;
+            assert_eq!(cost_map.find_key(&rows, "BASE").as_deref(), Some("Base"));
+            let scans_before = live::ROW_SCANS.get();
+            let values = PyDict::new(py);
+            values.set_item("input_cost_per_token", 7)?;
+            values.set_item("litellm_provider", after)?;
+            let registrations = PyDict::new(py);
+            registrations.set_item("Model", values)?;
+            cost_map.register(py, Some(&rows), &registrations, false, None)?;
+
+            assert_eq!(cost_map.find_key(&rows, "MODEL").as_deref(), Some("Model"));
+            let indexed = cost_map.keys_in(&rows, "vendor");
+            let expected = match (after, existing) {
+                (Some(_), true) => &["Model", "Alias"][..],
+                (Some(_), false) => &["Model"][..],
+                (None, _) => &[],
+            };
+            assert_eq!(indexed, expected);
+            assert_eq!(live::ROW_SCANS.get() - scans_before, expected_scans);
+            let row = rows.get_item("Model")?.expect("the registration landed");
+            assert_eq!(row.get_item("input_cost_per_token")?.extract::<u32>()?, 7);
+            if existing {
+                assert!(row.is(&rows.get_item("Alias")?.expect("the alias survived")));
+            }
+            if subclass {
+                assert_eq!(rows.getattr("updates")?.extract::<u32>()?, 1);
+            }
+            Ok(())
+        })
+    }
+
+    #[rstest]
+    fn a_failed_write_notification_drops_the_pricing_snapshot() -> PyResult<()> {
+        with_model_cost_host(REGISTRATION_HOST, |py, cost_map, host| {
+            let rows = host
+                .getattr("fixture")?
+                .call1((true, "vendor", false))?
+                .cast_into::<PyDict>()?;
+            host.setattr("rows", &rows)?;
+            host.setattr("fail_write", true)?;
+            let before = cost_map.cost_snapshot(py)?;
+            let registrations = PyDict::new(py);
+            let price = PyDict::new(py);
+            price.set_item("input_cost_per_token", 7)?;
+            registrations.set_item("Model", &price)?;
+
+            let failure = cost_map
+                .register(py, Some(&rows), &registrations, false, None)
+                .expect_err("the Python write notification failed");
+
+            assert!(failure.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py));
+            let row = rows.get_item("Model")?.expect("the write landed");
+            assert_eq!(row.get_item("input_cost_per_token")?.extract::<u32>()?, 7);
+            assert!(!Arc::ptr_eq(&before, &cost_map.cost_snapshot(py)?));
+            Ok(())
+        })
+    }
+
     /// The input rate of the first row a call to `claude-opus-5-5` on Anthropic tries, read in one call's view
     fn priced_input_rate(snapshot: &CostSnapshot) -> Option<f64> {
         let call = litellm_cost::candidates::CallIdentity {
@@ -782,24 +902,23 @@ def write(key, row):
         })
     }
 
-    /// Runs `priced` with `PRICING_HOST` installed as the host module, and removes it after
-    fn with_pricing_host<T>(
-        priced: impl FnOnce(Python<'_>, &ModelCostMap, &Bound<'_, PyModule>) -> PyResult<T>,
+    fn with_model_cost_host<T>(
+        source: &std::ffi::CStr,
+        run: impl FnOnce(Python<'_>, &ModelCostMap, &Bound<'_, PyModule>) -> PyResult<T>,
     ) -> PyResult<T> {
         let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let cost_map = ModelCostMap::from_bundled(Some(0), Some(0.0))?;
             let module_name = std::ffi::CString::new(host::MODULE).unwrap();
-            let host =
-                PyModule::from_code(py, PRICING_HOST, c_str!("host_model_cost.py"), &module_name)?;
+            let host = PyModule::from_code(py, source, c_str!("host_model_cost.py"), &module_name)?;
             let modules = py.import("sys")?.getattr("modules")?;
             let packages = ["litellm", "litellm.rust_bridge", "litellm.rust_bridge.host"];
             for package in packages {
                 modules.set_item(package, PyModule::new(py, package)?)?;
             }
             modules.set_item(host::MODULE, &host)?;
-            let outcome = priced(py, &cost_map, &host);
+            let outcome = run(py, &cost_map, &host);
             for name in [host::MODULE].into_iter().chain(packages) {
                 modules.del_item(name)?;
             }
@@ -809,23 +928,24 @@ def write(key, row):
 
     #[rstest]
     fn a_cost_snapshot_prices_the_row_python_holds_at_each_generation() {
-        let (before, after, unchanged) = with_pricing_host(|py, cost_map, host| {
-            let before = cost_map.cost_snapshot(py)?;
-            let rate_before = priced_input_rate(&before);
-            let row = host.getattr("Row")?.call(
-                (),
-                Some(&pyo3::types::IntoPyDict::into_py_dict(
-                    [("litellm_provider", "anthropic")],
-                    py,
-                )?),
-            )?;
-            row.set_item("input_cost_per_token", 2e-6)?;
-            let unchanged = Arc::ptr_eq(&before, &cost_map.cost_snapshot(py)?);
-            host.getattr("write")?.call1(("claude-opus-5-5", row))?;
-            let after = cost_map.cost_snapshot(py)?;
-            Ok((rate_before, priced_input_rate(&after), unchanged))
-        })
-        .unwrap();
+        let (before, after, unchanged) =
+            with_model_cost_host(PRICING_HOST, |py, cost_map, host| {
+                let before = cost_map.cost_snapshot(py)?;
+                let rate_before = priced_input_rate(&before);
+                let row = host.getattr("Row")?.call(
+                    (),
+                    Some(&pyo3::types::IntoPyDict::into_py_dict(
+                        [("litellm_provider", "anthropic")],
+                        py,
+                    )?),
+                )?;
+                row.set_item("input_cost_per_token", 2e-6)?;
+                let unchanged = Arc::ptr_eq(&before, &cost_map.cost_snapshot(py)?);
+                host.getattr("write")?.call1(("claude-opus-5-5", row))?;
+                let after = cost_map.cost_snapshot(py)?;
+                Ok((rate_before, priced_input_rate(&after), unchanged))
+            })
+            .unwrap();
 
         assert!(unchanged);
         assert_eq!(before, Some(1e-6));
@@ -835,20 +955,21 @@ def write(key, row):
     /// Python code can edit a row's price in place, which moves no generation. The next call prices the new rate
     #[rstest]
     fn a_price_edited_in_place_is_priced_on_the_next_call() {
-        let (before, after, same_snapshot) = with_pricing_host(|py, cost_map, host| {
-            let before = cost_map.cost_snapshot(py)?;
-            let rate_before = priced_input_rate(&before);
-            host.getattr("rows")?
-                .get_item("claude-opus-5-5")?
-                .set_item("input_cost_per_token", 3e-6)?;
-            let after = cost_map.cost_snapshot(py)?;
-            Ok((
-                rate_before,
-                priced_input_rate(&after),
-                Arc::ptr_eq(&before, &after),
-            ))
-        })
-        .unwrap();
+        let (before, after, same_snapshot) =
+            with_model_cost_host(PRICING_HOST, |py, cost_map, host| {
+                let before = cost_map.cost_snapshot(py)?;
+                let rate_before = priced_input_rate(&before);
+                host.getattr("rows")?
+                    .get_item("claude-opus-5-5")?
+                    .set_item("input_cost_per_token", 3e-6)?;
+                let after = cost_map.cost_snapshot(py)?;
+                Ok((
+                    rate_before,
+                    priced_input_rate(&after),
+                    Arc::ptr_eq(&before, &after),
+                ))
+            })
+            .unwrap();
 
         assert!(same_snapshot);
         assert_eq!(before, Some(1e-6));

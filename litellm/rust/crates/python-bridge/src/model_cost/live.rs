@@ -11,6 +11,11 @@ use pyo3::types::{PyDict, PyMapping, PyString};
 /// The dict Python last handed in as `litellm.model_cost`, read under the GIL on every query
 pub(crate) struct LiveDict(Py<PyDict>);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One row exactly as the dict holds it
 pub(crate) struct LiveRow(Py<PyAny>);
 
@@ -105,6 +110,8 @@ impl Rows for LiveDict {
 
     /// Groups each key by its row's `litellm_provider` when that is a string
     fn scan(&self, visit: &mut dyn FnMut(&str, Option<&str>)) {
+        #[cfg(test)]
+        ROW_SCANS.set(ROW_SCANS.get() + 1);
         Python::attach(|py| {
             for (key, row) in self.0.bind(py).iter() {
                 let Ok(key) = key.extract::<String>() else {
