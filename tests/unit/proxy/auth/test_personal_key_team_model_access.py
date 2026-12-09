@@ -20,7 +20,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, common_checks
-from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
+from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, reserve_chat_turn_budget
 from litellm.proxy.auth.fallback_model_access import RouterFallbackAccessCheck
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, move_guardrails_to_metadata
 from litellm.proxy.common_request_processing import (
@@ -835,6 +835,11 @@ async def test_dashboard_spend_row_and_budget_use_the_same_granting_team(
         token, request, {"model": model}, route, "dashboard-key", force_virtual_key_checks=True
     )
     billed: Final = admitted or token
+    if route == "/v1/litellm-chat/vercel-ai/chat":
+        assert billed.budget_reservation is None
+        await reserve_chat_turn_budget(
+            request, billed, {"model": model, "messages": [{"role": "user", "content": "Hello"}]}, _ROUTER
+        )
     metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(billed)
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     row: Final = get_logging_payload(
