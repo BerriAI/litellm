@@ -12,7 +12,7 @@ from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
@@ -1955,8 +1955,11 @@ _RESPONSES_BRIDGE_REPLY_FIELDS: Final = frozenset({OPENAI_RESPONSES_REPLAY_FIELD
 
 
 def _bridge_reply_fields(message: Mapping[str, object]) -> Mapping[str, object] | None:
-    fields: Final = message.get("provider_specific_fields")
-    if message.get("role") != "assistant" or not isinstance(fields, Mapping):
+    if message.get("role") != "assistant":
+        return None
+    try:
+        fields: Final = _CONTENT_PART.validate_python(message.get("provider_specific_fields"))
+    except ValidationError:
         return None
     return fields if _RESPONSES_BRIDGE_REPLY_FIELDS.intersection(fields) else None
 
@@ -1967,9 +1970,9 @@ def _without_bridge_reply_fields(message: AllMessageValues) -> AllMessageValues:
         return message
     kept: Final = {key: value for key, value in fields.items() if key not in _RESPONSES_BRIDGE_REPLY_FIELDS}
     rest: Final = {key: value for key, value in message.items() if key != "provider_specific_fields"}
-    return cast(
+    return cast(  # cast-ok: the same message with only the bridge notes removed
         AllMessageValues, {**rest, **({"provider_specific_fields": kept} if kept else {})}
-    )  # cast-ok: same message
+    )
 
 
 def drop_responses_bridge_reply_fields(
