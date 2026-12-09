@@ -708,8 +708,12 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             if self._output_index_offset:
                 _set_event_field(chunk, "output_index", output_index + self._output_index_offset)
 
-        if self.should_auto_execute and chunk_type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE:
-            return self._finish_incomplete_round(chunk)
+        if (
+            self.should_auto_execute
+            and chunk_type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+            and isinstance(incomplete_response := getattr(chunk, "response", None), ResponsesAPIResponse)
+        ):
+            return self._finish_incomplete_round(chunk, incomplete_response)
         if not (self.should_auto_execute and self._is_response_completed(chunk)):
             return chunk
 
@@ -736,18 +740,17 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return None
         return self._finish_final_round(chunk, response_obj)
 
-    def _finish_incomplete_round(self, chunk: ResponsesAPIStreamingResponse) -> ResponsesAPIStreamingResponse:
-        response_obj: Final[object] = getattr(chunk, "response", None)
-        if not isinstance(response_obj, ResponsesAPIResponse):
-            return chunk
+    def _finish_incomplete_round(
+        self, chunk: ResponsesAPIStreamingResponse, response: ResponsesAPIResponse
+    ) -> ResponsesAPIStreamingResponse:
         if self._round_billing is not None and not self._round_billed_early():
             self._round_billing.complete_round(
                 chunk,
-                response_obj,
-                (*self._composed_output, *_output_items(response_obj)),
+                response,
+                (*self._composed_output, *_output_items(response)),
                 self._restore_round_headers,
             )
-        return self._finish_final_round(chunk, response_obj)
+        return self._finish_final_round(chunk, response)
 
     def _finish_final_round(
         self, chunk: ResponsesAPIStreamingResponse, response: ResponsesAPIResponse

@@ -780,6 +780,9 @@ def _redact_prompt_derived_fields(response: object) -> None:
     redact_vertex_ai_metadata_from_logged_object(response)
 
 
+_MCP_CALL_CONTENT_FIELDS: Final = ("arguments", "output", "error")
+
+
 def _redact_responses_api_output(output_items: Iterable[object]) -> None:
     """Helper to redact ResponsesAPIResponse output items."""
     for output_item in output_items:
@@ -801,6 +804,9 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             output_item.arguments = REDACTED_BY_LITELLM
         if output_type == "custom_tool_call" and has_attributes(output_item, _HasInput, "input"):
             output_item.input = REDACTED_BY_LITELLM
+        if output_type == "mcp_call":
+            for field in _MCP_CALL_CONTENT_FIELDS:
+                _redact_field_when_present(output_item, field)
         if (
             output_type == "web_search_call"
             and has_attributes(output_item, _HasAction, "action")
@@ -859,6 +865,11 @@ def _redacted_responses_api_output_item(item: object, redacted_str: str) -> obje
         **(
             {"input": redacted_str}
             if item_mapping.get("type") == "custom_tool_call" and "input" in item_mapping
+            else {}
+        ),
+        **(
+            {field: redacted_str for field in _MCP_CALL_CONTENT_FIELDS if item_mapping.get(field) is not None}
+            if item_mapping.get("type") == "mcp_call"
             else {}
         ),
         **(
@@ -1126,15 +1137,20 @@ def perform_redaction(
         elif isinstance(_result, dict) and "output" in _result:
             return _redacted_responses_api_response(_result, redact_instructions=redact_streaming_responses)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
-            if hasattr(_result, "output"):
-                _redact_responses_api_output(_result.output)
+            output_items: Final = _RESPONSE_ITEMS.validate_python(_result.output)
+            _redact_responses_api_output(output_items)
             # Redact reasoning field in ResponsesAPIResponse
             if hasattr(_result, "reasoning") and _result.reasoning is not None:
                 _result.reasoning = None
             return _result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and _result.instructions is not None
-                else {}
+                update={
+                    "output": _redact_responses_api_output_dict(output_items, REDACTED_BY_LITELLM),
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and _result.instructions is not None
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:
