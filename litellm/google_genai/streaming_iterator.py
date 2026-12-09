@@ -4,6 +4,7 @@ import json
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from datetime import datetime
+from functools import cache
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 import httpx
@@ -258,15 +259,32 @@ def _with_prompt_tokens(usage: Mapping[str, JsonValue], prompt_tokens: int) -> M
     }
 
 
+def _modality_prompt_tokens(usage: Mapping[str, JsonValue]) -> int:
+    details: Final = usage.get("promptTokensDetails")
+    if not isinstance(details, list):
+        return 0
+    counts: Final = tuple(detail.get("tokenCount") for detail in details if isinstance(detail, dict))
+    return sum(count for count in counts if isinstance(count, int))
+
+
 def _bodies_billing_prompt_tokens(bodies: Sequence[str], count_prompt_tokens: Callable[[], int]) -> tuple[str, ...]:
-    chunks: Final = tuple(_JSON_OBJECT.validate_json(body) for body in bodies)
+    chunks: Final = tuple(_JSON_OBJECT.validate_python(json.loads(body)) for body in bodies)
     usages: Final = tuple(_usage_metadata(chunk) for chunk in chunks)
     reported: Final = tuple(usage for usage in usages if usage is not None)
     if not reported or any("promptTokenCount" in usage for usage in reported):
         return tuple(bodies)
-    prompt_tokens: Final = count_prompt_tokens()
+    estimated_prompt_tokens: Final = cache(count_prompt_tokens)
     return tuple(
-        body if usage is None else json.dumps({**chunk, "usageMetadata": _with_prompt_tokens(usage, prompt_tokens)})
+        body
+        if usage is None
+        else json.dumps(
+            {
+                **chunk,
+                "usageMetadata": _with_prompt_tokens(
+                    usage, _modality_prompt_tokens(usage) or estimated_prompt_tokens()
+                ),
+            }
+        )
         for body, chunk, usage in zip(bodies, chunks, usages)
     )
 

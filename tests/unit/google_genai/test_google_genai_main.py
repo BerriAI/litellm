@@ -1901,6 +1901,32 @@ async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bill
 
 
 @pytest.mark.asyncio
+async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bills_its_per_modality_prompt_counts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    billed: Final = await _billed_tokens(
+        monkeypatch,
+        request,
+        {**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4, "promptTokensDetails": modality_counts}},
+    )
+    assert billed == (7 + 258, 4)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_bills_a_chunk_whose_text_ends_in_a_lone_surrogate(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Booked \ud83d"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3, "totalTokenCount": 12},
+    }
+    billed: Final = await _billed_tokens(monkeypatch, {"contents": _PARIS_PROMPT}, chunk)
+    assert billed == (9, 3)
+
+
+@pytest.mark.asyncio
 async def test_custom_native_stream_without_usage_bills_plain_text_contents_like_the_same_turn_as_parts(
     native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
