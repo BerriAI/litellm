@@ -247,6 +247,9 @@ def caller_instructions(request_params: Mapping[str, object]) -> str | None:
 
 
 def sent_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    if "instructions" not in extra_body and "instructions" in drop_policy(request_params).additional_drop_params:
+        return None
     caller: Final = caller_instructions(request_params)
     if system_instructions is None:
         return caller

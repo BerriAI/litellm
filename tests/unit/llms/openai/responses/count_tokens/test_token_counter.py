@@ -124,6 +124,57 @@ async def test_count_sends_the_instructions_routed_generation_sends(
     requested: Mapping[str, JsonValue],
     system: str | None,
 ) -> None:
+    generated, counted = await _generated_and_counted(monkeypatch, configured, requested, system)
+
+    assert generated.get("instructions") is not None
+    assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested", "system"),
+    [
+        ({}, {"instructions": CALLER_RULES, "additional_drop_params": ["instructions"]}, "Be brief."),
+        ({"additional_drop_params": ["instructions"]}, {"instructions": CALLER_RULES}, "Be brief."),
+        ({"instructions": DEPLOYMENT_RULES, "additional_drop_params": ["instructions"]}, {}, None),
+        ({}, {"extra_body": {"instructions": CALLER_RULES}, "additional_drop_params": ["instructions"]}, "Be brief."),
+        (
+            {},
+            {"instructions": CALLER_RULES, "truncation": "auto", "additional_drop_params": ["instructions"]},
+            "Be brief.",
+        ),
+        (
+            {},
+            {
+                "extra_body": {"instructions": CALLER_RULES, "truncation": "auto"},
+                "additional_drop_params": ["instructions"],
+            },
+            "Be brief.",
+        ),
+        (
+            {},
+            {"extra_body": {"instructions": CALLER_RULES}, "additional_drop_params": ["extra_body.instructions"]},
+            "Be brief.",
+        ),
+    ],
+)
+async def test_count_leaves_out_the_instructions_a_drop_setting_strips_from_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+    system: str | None,
+) -> None:
+    generated, counted = await _generated_and_counted(monkeypatch, configured, requested, system)
+
+    assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
+
+
+async def _generated_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+    system: str | None,
+) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     params: Final = {"model": "openai/gpt-6.2-sol", "api_key": "sk-test", **configured}
     router: Final = litellm.Router(model_list=[{"model_name": "qa-rules", "litellm_params": params}], num_retries=0)
@@ -150,9 +201,7 @@ async def test_count_sends_the_instructions_routed_generation_sends(
             system=system,
             messages_format="anthropic",
         )
-    counted: Final = json.loads(route.calls.last.request.content)
-    assert generated.get("instructions") is not None
-    assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
+    return generated, json.loads(route.calls.last.request.content)
 
 
 async def _count(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> TokenCountResponse | None:
