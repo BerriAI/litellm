@@ -2696,6 +2696,28 @@ def _previous_response_id_from(origin: str) -> str:
     return ResponsesAPIRequestUtils._build_responses_api_response_id("openai", origin, "resp_test")
 
 
+@pytest.mark.asyncio
+async def test_stored_response_stays_on_its_origin_with_newer_foreign_reasoning():
+    router = litellm.Router(
+        model_list=[_region_deployment("region-a"), _region_deployment("region-b")],
+        optional_pre_call_checks=["responses_api_deployment_check", "encrypted_content_affinity"],
+        num_retries=0,
+    )
+    handler = AsyncMock(return_value=_build_mock_response(output_items=[]))
+    try:
+        with patch("litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler", handler):
+            response = await router.aresponses(
+                model="gpt-5.4",
+                previous_response_id=_previous_response_id_from("region-a"),
+                input=[*_reasoning_input_minted_by("region-a"), *_reasoning_input_minted_by("region-b")],
+                litellm_metadata={},
+            )
+        assert response._hidden_params["model_id"] == "region-a"
+        assert handler.await_args.kwargs["response_api_optional_request_params"]["previous_response_id"] == "resp_test"
+    finally:
+        router.discard()
+
+
 _ORIGIN_FAILED_THIS_REQUEST: Final = pytest.mark.parametrize(
     "failed_in_request",
     [{"_excluded_deployment_ids": ["region-a"]}, {"_retry_skipped_deployment_ids": ("region-a",)}],
