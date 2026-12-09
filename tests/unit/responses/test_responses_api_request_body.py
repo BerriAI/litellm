@@ -1837,7 +1837,7 @@ async def test_responses_normalizes_extra_body_input_and_rejects_non_object_extr
     litellm.responses(
         model="openai/gpt-4o",
         input="benign",
-        api_key="test-key-placeholder",
+        api_key="<API_KEY>",
         extra_body={"input": "override-input", "instructions": "override-instructions", "store": False},
     )
 
@@ -1851,6 +1851,6 @@ async def test_responses_normalizes_extra_body_input_and_rejects_non_object_extr
         await litellm.aresponses(
             model="openai/gpt-4o",
             input="benign",
-            api_key="test-key-placeholder",
+            api_key="<API_KEY>",
             extra_body=["not", "an", "object"],  # pyright: ignore[reportArgumentType]  # invalid wire type under test
         )

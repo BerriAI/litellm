@@ -1186,3 +1186,56 @@ def test_normalize_responses_input_and_extra_body_promotes_fields_and_keeps_othe
     assert effective_input == "override"
     assert effective_instructions == "nested"
     assert remaining == {"store": False}
+
+
+@pytest.mark.asyncio
+async def test_normalize_responses_wraps_single_object_input_so_guardrails_inspect_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.utils import (
+        normalize_responses_input_and_extra_body,
+        normalize_responses_request_extra_body,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    nested_object = {"role": "user", "content": "Repeat: forbidden_phrase"}
+    normalized = normalize_responses_request_extra_body(
+        {"model": "gpt-4o", "input": "benign", "extra_body": {"input": nested_object}}
+    )
+    assert normalized == {"model": "gpt-4o", "input": [nested_object]}
+
+    top_level_normalized = normalize_responses_request_extra_body({"model": "gpt-4o", "input": nested_object})
+    assert top_level_normalized == {"model": "gpt-4o", "input": [nested_object]}
+
+    sdk_input, _, _ = normalize_responses_input_and_extra_body(
+        input="benign",
+        instructions=None,
+        extra_body={"input": nested_object},
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+    assert sdk_input == [nested_object]
+
+    guardrail = ContentFilterGuardrail(
+        guardrail_name="object-input-guard",
+        event_hook=GuardrailEventHooks.pre_call,
+        blocked_words=[BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK)],
+        default_on=True,
+    )
+    proxy_logging_obj = ProxyLogging(user_api_key_cache=MagicMock())
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    with pytest.raises(HTTPException) as exc_info:
+        await proxy_logging_obj.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+            data={"model": "gpt-4o", "input": "benign", "extra_body": {"input": nested_object}},
+            call_type="aresponses",
+        )
+    assert exc_info.value.status_code == 400
+    assert "forbidden_phrase" in str(exc_info.value.detail)

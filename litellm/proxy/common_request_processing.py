@@ -266,6 +266,10 @@ _ResponseT = TypeVar("_ResponseT")
 _ChunkT = TypeVar("_ChunkT")
 _ProcessedT = TypeVar("_ProcessedT")
 
+
+def _prepare_request_data_for_setup(route_type: str, data: Mapping[str, _ProcessedT]) -> Mapping[str, _ProcessedT]:
+    return normalize_responses_request_extra_body(data) if route_type == "aresponses" else data
+
 KNOWN_PROXY_ROUTES: Final = frozenset(
     route for member in LiteLLMRoutes for route in member.value if route.startswith("/")
 )
@@ -3806,12 +3810,13 @@ class ProxyBaseLLMRequestProcessing:
             original_function=route_type,
             rules_obj=litellm.utils.Rules(),
             start_time=start_time,
-            **self.data,
+            **_prepare_request_data_for_setup(
+                route_type,
+                self.data,  # pyright: ignore[reportUnknownArgumentType]  # self.data is untyped dict on ProxyBaseLLMRequestProcessing
+            ),
         )
 
         self.data["litellm_logging_obj"] = logging_obj
-        if route_type == "aresponses":
-            self.data = normalize_responses_request_extra_body(self.data)
         raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured

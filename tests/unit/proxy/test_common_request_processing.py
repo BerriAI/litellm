@@ -12,7 +12,17 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -19342,3 +19352,45 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_logged_input_on_responses_records_extra_body_override_when_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    guardrail = ContentFilterGuardrail(
+        guardrail_name="block-override",
+        event_hook=GuardrailEventHooks.pre_call,
+        blocked_words=[BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK)],
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    processor = ProxyBaseLLMRequestProcessing(
+        data={
+            "model": "gpt-4o",
+            "input": "benign top level",
+            "extra_body": {"input": "blocked forbidden_phrase"},
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await processor.common_processing_pre_call_logic(
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+            ),
+            general_settings={},
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.INTERNAL_USER),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            proxy_config=RealProxyConfig(),
+            route_type="aresponses",
+        )
+
+    assert exc_info.value.status_code == 400
+    logging_obj = processor.data["litellm_logging_obj"]
+    assert logging_obj.model_call_details["input"] == "blocked forbidden_phrase"
