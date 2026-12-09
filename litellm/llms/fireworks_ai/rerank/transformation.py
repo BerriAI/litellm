@@ -72,7 +72,9 @@ def _prices(row: Mapping[str, object]) -> _Prices:
 def _catalog_prices(model: str) -> _Prices | None:
     """The reranker's catalog prices, read without the rows routers register for their deployments."""
     catalog: Final = catalog_with_runtime_registrations()
-    entry: Final = catalog.get(model) or catalog.get(f"fireworks_ai/{_catalog_name(model)}")
+    entries: Final = (catalog.get(name) for name in (model, f"fireworks_ai/{_catalog_name(model)}"))
+    # A row another provider registered under the same bare name is not this reranker's price.
+    entry: Final = next((row for row in entries if row and row.get("litellm_provider") == "fireworks_ai"), None)
     return _prices(entry) if entry is not None else None
 
 

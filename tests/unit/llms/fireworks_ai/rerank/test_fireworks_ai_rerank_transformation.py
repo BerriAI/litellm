@@ -564,6 +564,19 @@ def test_price_registered_for_the_reranker_name_replaces_the_catalog_price(token
     assert cost == pytest.approx(162 * token_price)
 
 
+def test_price_another_provider_registers_under_the_bare_reranker_name_does_not_change_the_fireworks_price():
+    litellm.register_model({"qwen3-reranker-8b": {"input_cost_per_token": 0.01, "litellm_provider": "openai"}})
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE),
+        model="qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        call_type="rerank",
+    )
+
+    assert cost == pytest.approx(162 * 2e-07)
+
+
 def test_deployment_with_a_query_price_keeps_query_billing_when_it_also_sets_a_token_price():
     billed_units: Final = _transform(_BILLED_RESPONSE).meta["billed_units"]
     config: Final = FireworksAIRerankConfig()
