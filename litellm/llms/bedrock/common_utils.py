@@ -57,7 +57,14 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm.litellm_core_utils.url_utils import ensure_api_route
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
+    anthropic_request_errors_on_thinking_binding_mismatch,
+    has_clear_thinking_edit,
+    is_anthropic_invalid_thinking_block_error,
+    is_anthropic_thinking_binding_mismatch_error,
+    validated_object_mapping,
+)
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -1849,6 +1856,86 @@ def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None)
     if base_model is None and "." not in get_bedrock_base_model(model):
         return False
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
+
+
+_OBJECT_SEQUENCE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+
+
+def _as_object_tuple(value: object) -> tuple[object, ...] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    return _OBJECT_SEQUENCE_ADAPTER.validate_python(value)
+
+
+def _converse_message_without_reasoning(message: object) -> tuple[object, bool] | None:
+    mapped: Final = validated_object_mapping(message)
+    if mapped is None:
+        return (message, False)
+    content: Final = _as_object_tuple(mapped.get("content"))
+    if content is None:
+        return (message, False)
+    kept: Final = tuple(
+        block
+        for block in content
+        if not ((block_map := validated_object_mapping(block)) and "reasoningContent" in block_map)
+    )
+    if len(kept) == len(content):
+        return (message, False)
+    if not kept:
+        return None
+    return ({**mapped, "content": kept}, True)
+
+
+def _converse_messages_without_reasoning(messages: object) -> tuple[tuple[object, ...], bool] | None:
+    items: Final = _as_object_tuple(messages)
+    if items is None:
+        return None
+    transformed: Final = tuple(_converse_message_without_reasoning(message) for message in items)
+    kept: Final = tuple(entry[0] for entry in transformed if entry is not None)
+    changed: Final = any(entry is None or entry[1] for entry in transformed)
+    return (kept, changed) if kept else None
+
+
+def converse_retry_without_thinking(
+    error: BedrockError,
+    request_data: Mapping[str, object],
+) -> Mapping[str, object] | None:
+    if error.status_code != 400 or error.status_code_is_synthesized:
+        return None
+    error_text: Final = str(error.message)
+    if not is_anthropic_invalid_thinking_block_error(error_text):
+        return None
+    additional_fields: Final = validated_object_mapping(request_data.get("additionalModelRequestFields"))
+    if anthropic_request_errors_on_thinking_binding_mismatch(
+        additional_fields
+    ) and is_anthropic_thinking_binding_mismatch_error(error_text):
+        return None
+
+    stripped_messages: Final = _converse_messages_without_reasoning(request_data.get("messages"))
+    if request_data.get("messages") is not None and stripped_messages is None:
+        return None
+    messages_changed: Final = stripped_messages is not None and stripped_messages[1]
+    drops_thinking: Final = (
+        additional_fields is not None
+        and "thinking" in additional_fields
+        and not has_clear_thinking_edit(additional_fields)
+    )
+    if not messages_changed and not drops_thinking:
+        return None
+
+    updated_additional: Final = (
+        {key: value for key, value in additional_fields.items() if key != "thinking"}
+        if drops_thinking and additional_fields is not None
+        else additional_fields
+    )
+    updates: Final = {
+        **({"messages": stripped_messages[0]} if stripped_messages is not None and messages_changed else {}),
+        **({"additionalModelRequestFields": updated_additional} if updated_additional else {}),
+    }
+    return {
+        **{key: value for key, value in request_data.items() if key != "additionalModelRequestFields"},
+        **updates,
+    }
 
 
 def bedrock_converse_rejects_assistant_prefill(model: str, base_model: str | None) -> bool:

@@ -6,7 +6,10 @@ AWS credential resolution is stubbed so nothing reaches STS.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import struct
+from binascii import crc32
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from itertools import chain
@@ -1126,3 +1129,357 @@ def test_converse_fallback_on_a_full_route_url_api_base_calls_converse_on_that_h
     assert [call.request.url for call in gateway.calls] == [
         httpx.URL("https://gateway.example.com/model/us.openai.gpt-6.1-sol/converse")
     ]
+
+
+_INVALID_THINKING_SIGNATURE_400: Final = json.dumps(
+    {
+        "message": "The model returned the following errors: messages.1.content.0: Invalid `signature` in `thinking` block"
+    }
+)
+_BINDING_MISMATCH_400: Final = json.dumps(
+    {
+        "message": (
+            "The model returned the following errors: messages.1.content.0: Invalid `signature` in `thinking` block. "
+            "The block is bound to a different conversation."
+        )
+    }
+)
+_CONVERSE_CLAUDE_MODEL: Final = "bedrock/converse/us.anthropic.claude-sonnet-5"
+
+
+def _converse_event_frame(event_type: str, payload: Mapping[str, object]) -> bytes:
+    header_items: Final = (
+        (":event-type", event_type),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    )
+    encoded_headers: Final = b"".join(
+        struct.pack("!B", len(name)) + name.encode() + b"\x07" + struct.pack("!H", len(val)) + val.encode()
+        for name, val in header_items
+    )
+    body: Final = json.dumps(payload).encode()
+    total_length: Final = 12 + len(encoded_headers) + len(body) + 4
+    prelude: Final = struct.pack("!II", total_length, len(encoded_headers))
+    prelude_crc: Final = crc32(prelude) & 0xFFFFFFFF
+    body_bytes: Final = prelude + struct.pack("!I", prelude_crc) + encoded_headers + body
+    return body_bytes + struct.pack("!I", crc32(body_bytes) & 0xFFFFFFFF)
+
+
+def _converse_stream_bytes(text: str) -> bytes:
+    return b"".join(
+        (
+            _converse_event_frame("messageStart", {"role": "assistant"}),
+            _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}}),
+            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            _converse_event_frame("metadata", {"usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7}}),
+        )
+    )
+
+
+def _signed_thinking_history() -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "What is 17 * 23?"},
+        {
+            "role": "assistant",
+            "content": "391",
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "17 * 23 = 391", "signature": "foreign-channel-signature"}
+            ],
+        },
+        {"role": "user", "content": "Now add 9."},
+    ]
+
+
+def _converse_answer_response(request: httpx.Request, stream: bool) -> httpx.Response:
+    if stream:
+        return httpx.Response(
+            200,
+            content=_converse_stream_bytes("400"),
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            request=request,
+        )
+    return httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "400"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+        },
+        request=request,
+    )
+
+
+def _reject_signed_thinking_then_answer(
+    seen: list[tuple[dict[str, object], str]], *, stream: bool
+) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content.decode())
+        seen.append((body, request.headers.get("authorization", "")))
+        has_reasoning: Final = any(
+            isinstance(block, dict) and "reasoningContent" in block
+            for msg in body.get("messages", [])
+            for block in msg.get("content", [])
+        )
+        if has_reasoning:
+            return httpx.Response(400, content=_INVALID_THINKING_SIGNATURE_400.encode(), request=request)
+        return _converse_answer_response(request, stream=stream)
+
+    return respond
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("stream", (False, True), ids=["non_stream", "stream"])
+def test_sync_converse_retries_once_without_thinking_on_invalid_signature_400(stream: bool) -> None:
+    seen: list[tuple[dict[str, object], str]] = []
+    caller_messages: Final = _signed_thinking_history()
+    snapshot: Final = copy.deepcopy(caller_messages)
+    client: Final = HTTPHandler(
+        client=httpx.Client(transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=stream)))
+    )
+
+    response: Final = litellm.completion(
+        model=_CONVERSE_CLAUDE_MODEL,
+        messages=caller_messages,
+        thinking={"type": "adaptive"},
+        stream=stream,
+        num_retries=0,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+    result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+
+    assert result is not None
+    assert result.choices[0].message.content == "400"
+    assert len(seen) == 2
+    first_body, first_auth = seen[0]
+    retry_body, retry_auth = seen[1]
+    assert any("reasoningContent" in block for block in first_body["messages"][1]["content"])
+    assert "thinking" in first_body.get("additionalModelRequestFields", {})
+    assert retry_body["messages"][1]["content"] == [{"text": "391"}]
+    assert "thinking" not in retry_body.get("additionalModelRequestFields", {})
+    assert retry_auth != first_auth
+    assert caller_messages == snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("stream", (False, True), ids=["non_stream", "stream"])
+async def test_async_converse_retries_once_without_thinking_on_invalid_signature_400(stream: bool) -> None:
+    seen: list[tuple[dict[str, object], str]] = []
+    caller_messages: Final = _signed_thinking_history()
+    snapshot: Final = copy.deepcopy(caller_messages)
+    client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=stream))
+    )
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE_MODEL,
+        messages=caller_messages,
+        thinking={"type": "adaptive"},
+        stream=stream,
+        num_retries=0,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+    result: Final = litellm.stream_chunk_builder([chunk async for chunk in response]) if stream else response
+
+    assert result is not None
+    assert result.choices[0].message.content == "400"
+    assert len(seen) == 2
+    first_body, first_auth = seen[0]
+    retry_body, retry_auth = seen[1]
+    assert any("reasoningContent" in block for block in first_body["messages"][1]["content"])
+    assert "thinking" in first_body.get("additionalModelRequestFields", {})
+    assert retry_body["messages"][1]["content"] == [{"text": "391"}]
+    assert "thinking" not in retry_body.get("additionalModelRequestFields", {})
+    assert retry_auth != first_auth
+    assert caller_messages == snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_converse_thinking_retry_is_bounded_to_one_attempt_when_retry_also_400s() -> None:
+    seen: list[dict[str, object]] = []
+
+    def always_reject(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode()))
+        return httpx.Response(400, content=_INVALID_THINKING_SIGNATURE_400.encode(), request=request)
+
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(always_reject))
+
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.acompletion(
+            model=_CONVERSE_CLAUDE_MODEL,
+            messages=_signed_thinking_history(),
+            thinking={"type": "adaptive"},
+            num_retries=0,
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=client,
+        )
+
+    assert len(seen) == 2
+    assert any("reasoningContent" in block for block in seen[0]["messages"][1]["content"])
+    assert seen[1]["messages"][1]["content"] == [{"text": "391"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("messages", "thinking", "error_body"),
+    [
+        (_signed_thinking_history(), {"type": "adaptive"}, _UPSTREAM_ERROR_BODY),
+        ([{"role": "user", "content": "hi"}], None, _INVALID_THINKING_SIGNATURE_400),
+        (
+            _signed_thinking_history(),
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            _BINDING_MISMATCH_400,
+        ),
+    ],
+    ids=["unrelated_400", "nothing_to_strip", "caller_requested_binding_error"],
+)
+async def test_converse_does_not_retry_when_error_or_request_is_ineligible(
+    messages: list[dict[str, object]],
+    thinking: dict[str, object] | None,
+    error_body: str,
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode()))
+        return httpx.Response(400, content=error_body.encode(), request=request)
+
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(reject))
+    kwargs: Final = {"thinking": thinking} if thinking is not None else {}
+
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.acompletion(
+            model=_CONVERSE_CLAUDE_MODEL,
+            messages=messages,
+            num_retries=0,
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=client,
+            **kwargs,
+        )
+
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_converse_retry_drops_thinking_only_turn_and_keeps_tool_use_blocks() -> None:
+    seen: list[tuple[dict[str, object], str]] = []
+    client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(_reject_signed_thinking_then_answer(seen, stream=False))
+    )
+    messages: Final = [
+        {"role": "user", "content": "Check Paris weather."},
+        {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "call tool", "signature": "foreign-sig"},
+                {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+            ],
+            "tool_calls": [
+                {
+                    "id": "toolu_01",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_01", "content": "20C sunny"},
+        {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": [{"type": "thinking", "thinking": "silent turn", "signature": "foreign-sig-2"}],
+        },
+        {"role": "user", "content": "Summarize."},
+    ]
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE_MODEL,
+        messages=messages,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        thinking={"type": "adaptive"},
+        num_retries=0,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assert response.choices[0].message.content == "400"
+    assert len(seen) == 2
+    retry_messages: Final = seen[1][0]["messages"]
+    assert all("reasoningContent" not in block for msg in retry_messages for block in msg["content"])
+    assert all(len(msg["content"]) > 0 for msg in retry_messages)
+    assert any("toolUse" in block for block in retry_messages[1]["content"])
+    assert len(retry_messages) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_anthropic_messages_to_bedrock_converse_retries_without_thinking(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    seen: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content.decode())
+        seen.append(body)
+        if any(
+            isinstance(block, dict) and "reasoningContent" in block
+            for msg in body.get("messages", [])
+            for block in msg.get("content", [])
+        ):
+            return httpx.Response(400, content=_INVALID_THINKING_SIGNATURE_400.encode(), request=request)
+        return _converse_answer_response(request, stream=False)
+
+    respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.*/converse").mock(
+        side_effect=respond
+    )
+
+    response: Final = await litellm.anthropic.messages.acreate(
+        model=_CONVERSE_CLAUDE_MODEL,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        max_tokens=2048,
+        thinking={"type": "adaptive"},
+        messages=[
+            {"role": "user", "content": "What is 17 * 23?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "17 * 23 = 391", "signature": "foreign-sig"},
+                    {"type": "text", "text": "391"},
+                ],
+            },
+            {"role": "user", "content": "Now add 9."},
+        ],
+    )
+
+    assert len(seen) == 2
+    assert any("reasoningContent" in block for block in seen[0]["messages"][1]["content"])
+    assert seen[1]["messages"][1]["content"] == [{"text": "391"}]
+    assert response["content"][0]["text"] == "400"
