@@ -962,6 +962,13 @@ def _svg_authoring_charges(
     )
 
 
+def _counters_not_in(
+    counters: tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...],
+    counted: frozenset[tuple[Litellm_EntityType, str, str]],
+) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
+    return tuple(counter for counter in counters if (counter[0], counter[1], counter[2].budget_model) not in counted)
+
+
 def budgeted_names_for(model: str, team_id: str | None) -> tuple[str, ...]:
     """`model` and every other name its delegated spend is charged under, so admission reads the budgets it draws down."""
     router: Final = _proxy_router()
@@ -1532,11 +1539,11 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         charges: Final = (
             ((model,), max(response_cost - sum(cost for _, cost in live_delegated_charges), 0.0)),
             *live_delegated_charges,
-            *_svg_authoring_charges(
-                kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
-                response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
-                _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
-            ),
+        )
+        svg_authoring_charges: Final = _svg_authoring_charges(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+            _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
         )
 
         def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
@@ -1556,7 +1563,18 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 }.values()
             )
 
-        resolved_charges: Final = tuple((_counters(budget_names), cost) for budget_names, cost in charges)
+        resolved_request_charges: Final = tuple((_counters(budget_names), cost) for budget_names, cost in charges)
+        counted_in_full: Final = frozenset(
+            (entity_type, entity_id, resolved.budget_model)
+            for entity_type, entity_id, resolved in resolved_request_charges[0][0]
+        )
+        resolved_charges: Final = (
+            *resolved_request_charges,
+            *(
+                (_counters_not_in(_counters(budget_names), counted_in_full), cost)
+                for budget_names, cost in svg_authoring_charges
+            ),
+        )
         budgeted_charges: Final = tuple(charge for charge in resolved_charges if charge[0])
         if not budgeted_charges:
             verbose_proxy_logger.debug(

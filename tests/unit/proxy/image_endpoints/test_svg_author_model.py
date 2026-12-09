@@ -3,7 +3,6 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 import pytest
-from fastapi import HTTPException
 
 import litellm
 from litellm import Router
@@ -124,7 +123,7 @@ async def test_key_without_access_to_the_svg_author_is_rejected(
 ) -> None:
     with pytest.raises(ProxyException) as denied:
         await _authorize(_request(shape, author), UserAPIKeyAuth(models=["gpt-image-2.6"]), router)
-    assert denied.value.code == "403"
+    assert (denied.value.code, denied.value.type, denied.value.param) == ("403", "key_model_access_denied", "svg.model")
 
 
 @pytest.mark.asyncio
@@ -178,9 +177,9 @@ async def test_conflicting_svg_authors_are_rejected(
     second_shape: Callable[[str], Mapping[str, object]], router: Router
 ) -> None:
     request: Final = {**_request(_svg_top_level, "my-nano"), **second_shape("restricted-chat")}
-    with pytest.raises(HTTPException) as rejected:
+    with pytest.raises(ProxyException) as rejected:
         await _authorize(request, UserAPIKeyAuth(), router)
-    assert rejected.value.status_code == 400
+    assert (rejected.value.code, rejected.value.param) == ("400", "svg.model")
 
 
 @pytest.mark.asyncio
@@ -552,9 +551,9 @@ async def test_svg_author_that_is_not_a_single_name_is_rejected(
     author_fields: Mapping[str, object], router: Router
 ) -> None:
     request: Final = {"model": "gpt-image-2.6", "prompt": "a red circle", "metadata": {}, **author_fields}
-    with pytest.raises(HTTPException) as rejected:
+    with pytest.raises(ProxyException) as rejected:
         await _authorize(request, UserAPIKeyAuth(models=["gpt-image-2.6"]), router)
-    assert rejected.value.status_code == 400
+    assert (rejected.value.code, rejected.value.param) == ("400", "svg.model")
 
 
 @pytest.mark.asyncio

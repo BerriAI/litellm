@@ -4,7 +4,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, status
+from fastapi import status
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
@@ -40,6 +40,7 @@ _SVG_FIELD: Final = "svg"
 _SVG_FORM_MODEL_FIELD: Final = "svg[model]"
 _EXTRA_BODY_FIELD: Final = "extra_body"
 _ROUTER_SETTINGS_FIELD: Final = "router_settings_override"
+_SVG_MODEL_PARAM: Final = "svg.model"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _KEY_VALUE_PAIRS: Final = TypeAdapter(list[tuple[str, object]])
 
@@ -109,6 +110,15 @@ def _author_values_in(container: Mapping[str, object]) -> Iterator[object]:
     )
 
 
+def _invalid_svg_model(message: str) -> ProxyException:
+    return ProxyException(
+        message=message,
+        type=ProxyErrorTypes.bad_request_error,
+        param=_SVG_MODEL_PARAM,
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def _svg_author_models(body: Mapping[str, object]) -> tuple[str, ...]:
     named: Final = tuple(
         name
@@ -116,9 +126,7 @@ def _svg_author_models(body: Mapping[str, object]) -> tuple[str, ...]:
         if name is not None
     )
     if not all(isinstance(name, str) and name for name in named):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="svg.model must be a single model name string"
-        )
+        raise _invalid_svg_model("svg.model must be a single model name string")
     return tuple(dict.fromkeys(name for name in named if isinstance(name, str)))
 
 
@@ -294,13 +302,32 @@ async def _check_key_owner_access(model: str, user_api_key_dict: UserAPIKeyAuth,
     )
 
 
+async def _check_author_access(model: str, valid_token: UserAPIKeyAuth, llm_router: "Router | None") -> None:
+    try:
+        await can_key_call_resolved_model(
+            model=model,
+            llm_model_list=llm_router.registry().all() if llm_router else None,
+            valid_token=valid_token,
+            llm_router=llm_router,
+        )
+        await _check_key_owner_access(model, valid_token, llm_router)
+    except ProxyException as denied:
+        raise ProxyException(
+            message=denied.message,
+            type=denied.type,
+            param=_SVG_MODEL_PARAM,
+            code=denied.code,
+            headers=denied.headers,
+        ) from denied
+
+
 async def _refuse_an_author_over_its_budget(budget_models: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
     budgeted: Final = await model_over_budget(budget_models, caller)
     if budgeted is not None:
         raise ProxyException(
             message=f"Budget exceeded for model={budgeted}, so svg.model cannot use it",
             type=ProxyErrorTypes.budget_exceeded,
-            param="svg.model",
+            param=_SVG_MODEL_PARAM,
             code=400,
         )
 
@@ -313,7 +340,7 @@ def _refuse_an_unpriced_author(served_author: str, llm_router: "Router | None") 
         raise ProxyException(
             message=_unpriced_models_block_message(unpriced),
             type=ProxyErrorTypes.model_cost_map_missing,
-            param="svg.model",
+            param=_SVG_MODEL_PARAM,
             code=status.HTTP_403_FORBIDDEN,
         )
 
@@ -352,10 +379,7 @@ async def svg_author_model_updates(
         case (author,):
             return await _authorized_author_updates(author, body, user_api_key_dict, llm_router, metadata_variable_name)
         case conflicting:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"svg.model is set more than once with different values: {', '.join(conflicting)}",
-            )
+            raise _invalid_svg_model(f"svg.model is set more than once with different values: {', '.join(conflicting)}")
 
 
 async def _authorized_author_updates(
@@ -381,13 +405,7 @@ async def _authorized_author_updates(
     sent_unchanged_author: Final = () if deployment is not None else ((author, without_key_aliases),)
     checks: Final = ((grouped_author, auth), *key_aliased_author, *sent_unchanged_author)
     for name, valid_token in checks:
-        await can_key_call_resolved_model(
-            model=name,
-            llm_model_list=llm_router.registry().all() if llm_router else None,
-            valid_token=valid_token,
-            llm_router=llm_router,
-        )
-        await _check_key_owner_access(name, valid_token, llm_router)
+        await _check_author_access(name, valid_token, llm_router)
     _refuse_an_unpriced_author(served_author, llm_router)
     budget_models: Final = tuple(dict.fromkeys((*(name for name, _ in checks), served_author)))
     await _refuse_an_author_over_its_budget(budget_models, user_api_key_dict)
