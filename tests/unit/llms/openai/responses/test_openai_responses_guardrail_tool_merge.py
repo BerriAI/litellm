@@ -432,6 +432,36 @@ def test_a_member_rewritten_beyond_recognition_stays_in_the_same_named_namespace
     assert merged == (original[1], {**second, "tools": [{**second["tools"][0], "description": "Records"}]})
 
 
+def test_edits_to_two_of_three_same_named_members_stay_on_the_members_they_were_made_to():
+    with_id = {"type": "object", "properties": {"id": {"type": "string"}}}
+    namespace = {
+        "type": "namespace",
+        "name": "crm",
+        "description": "Customer tools",
+        "tools": [
+            _function("lookup"),
+            {**_function("lookup", "Fetch a customer record"), "parameters": with_id},
+            _function("lookup", "Look up a customer record"),
+        ],
+    }
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    tightened = {**flat[0], "function": {**flat[0]["function"], "parameters": {"type": "object", "maxProperties": 1}}}
+
+    merged = merge_guardrailed_tools([namespace], groups, [tightened, _scanned(flat[2])])
+
+    members = namespace["tools"]
+    assert merged == (
+        {
+            **namespace,
+            "tools": [
+                {**members[0], "parameters": {"type": "object", "maxProperties": 1}},
+                {**members[2], "description": "Look up a customer record (scanned)"},
+            ],
+        },
+    )
+
+
 @pytest.mark.parametrize(
     "first,second",
     [
@@ -444,8 +474,17 @@ def test_a_member_rewritten_beyond_recognition_stays_in_the_same_named_namespace
             {"type": "namespace", "name": "crm", "tools": [_function("v1__lookup", "Fetch")]},
         ),
         (_function("grep", "Grep files"), {"type": "custom", "name": "grep", "description": "Search files"}),
+        (
+            {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]},
+            {"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_function("lookup", "Fetch")]},
+        ),
     ],
-    ids=["function_and_namespace_member", "members_of_differently_named_namespaces", "function_and_custom_tool"],
+    ids=[
+        "function_and_namespace_member",
+        "members_of_differently_named_namespaces",
+        "function_and_custom_tool",
+        "members_of_same_named_namespaces_with_different_descriptions",
+    ],
 )
 def test_keeping_one_of_two_same_named_tools_from_different_request_tools_unrecognizably_is_refused(first, second):
     original = [first, second]
@@ -765,6 +804,16 @@ def test_member_edit_strips_only_the_namespace_description_prefix():
     assert list(merged) == [
         {"type": "namespace", "name": "ns", "description": "NS", "tools": [_function("x", "X doc (guarded)")]}
     ]
+
+
+def test_a_member_description_cut_down_to_the_namespace_description_goes_out_empty():
+    original = [{"type": "namespace", "name": "ns", "description": "NS", "tools": [_function("x", "X doc")]}]
+    groups = _groups(original)
+    cut = {**groups[0][0], "function": {**groups[0][0]["function"], "description": "NS"}}
+
+    merged = merge_guardrailed_tools(original, groups, [cut])
+
+    assert merged == ({**original[0], "tools": [_function("x")]},)
 
 
 def test_namespace_keeps_a_non_function_member_when_a_function_member_is_edited():

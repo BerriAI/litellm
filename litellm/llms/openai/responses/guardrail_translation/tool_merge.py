@@ -107,7 +107,7 @@ def _difference(left: Tool, right: Tool) -> int:
 
 Anchor: TypeAlias = tuple[int, int]
 OrderBreaks: TypeAlias = Callable[[int, int], int]
-Distance: TypeAlias = Callable[[int, int], tuple[int, int]]
+Distance: TypeAlias = Callable[[int, int], tuple[int, int, bool]]
 
 
 def _order_breaks(
@@ -127,13 +127,17 @@ def _order_breaks(
 
 def _kept_distance(
     guardrailed: Sequence[Tool], originals: Sequence[Tool], order_breaks: OrderBreaks, kept: int, candidate: int
-) -> tuple[int, int]:
-    return (_difference(guardrailed[kept], originals[candidate]), order_breaks(kept, candidate))
+) -> tuple[int, int, bool]:
+    return (
+        _difference(guardrailed[kept], originals[candidate]),
+        order_breaks(kept, candidate),
+        candidate < kept,
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class _Source:
-    owner: tuple[object, object]
+    owner: tuple[object, object, object]
     rebuildable: Tool | None
 
 
@@ -364,19 +368,21 @@ def _function_fields(tool: Tool) -> Tool:
     return function if function is not None else MappingProxyType({})
 
 
-def _member_description(key: str, value: object, prefix: str, suffix: str) -> object:
+def _member_description(key: str, value: object, namespace_description: str, suffix: str) -> object:
     if key != "description" or not isinstance(value, str):
         return value
+    if value == namespace_description:
+        return ""
+    prefix: Final = f"{namespace_description}{NAMESPACE_DESCRIPTION_SEPARATOR}" if namespace_description else ""
     return value.replace(prefix, "", 1).replace(suffix, "", 1)
 
 
 def _rebuilt_member(member: Tool, flattened: Tool, guardrailed: Tool, namespace_description: str) -> Tool:
     flattened_function: Final = _function_fields(flattened)
-    prefix: Final = f"{namespace_description}{NAMESPACE_DESCRIPTION_SEPARATOR}" if namespace_description else ""
     suffix: Final = custom_tool_grammar_suffix(member.get("format")) if member.get("type") == "custom" else ""
     changed_function: Final = MappingProxyType(
         {
-            key: _member_description(key, value, prefix, suffix)
+            key: _member_description(key, value, namespace_description, suffix)
             for key, value in _function_fields(guardrailed).items()
             if flattened_function.get(key) != value
         }
@@ -463,7 +469,8 @@ def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:
 
 def _source(original: Tool, group: Sequence[Tool]) -> _Source:
     rebuildable: Final = original if _rebuilds_from_chat_tools(original, group) else None
-    return _Source(owner=(original.get("type"), original.get("name")), rebuildable=rebuildable)
+    namespace_description: Final = original.get("description") if original.get("type") == "namespace" else None
+    return _Source(owner=(original.get("type"), original.get("name"), namespace_description), rebuildable=rebuildable)
 
 
 def _sources(original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]) -> tuple[_Source, ...]:
