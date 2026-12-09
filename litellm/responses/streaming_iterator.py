@@ -105,7 +105,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnHistory,
     ResponsesWsTurnTokenReserver,
 )
-from litellm.types.utils import CallTypes, ModelResponse
+from litellm.types.utils import CallTypes, ModelResponse, Usage
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
@@ -710,11 +710,7 @@ class BaseResponsesAPIStreamingIterator:
             if self._completed_response_cache_hit
             else self.logging_obj.uncached_price(response)
         )
-        spend: Final = BilledRoundsSpend(
-            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
-            price.cost or 0.0,
-            price.cost_breakdown,
-        )
+        spend: Final = BilledRoundsSpend(_billable_chat_usage(response.usage), price.cost or 0.0, price.cost_breakdown)
         return BilledRoundsDispatch(logging_coroutine, spend)
 
     def _log_completed_response(self, *, is_async: bool) -> None:
@@ -2019,6 +2015,13 @@ def _detached_shallow_copy(event: BaseModel) -> BaseModel:
     if isinstance(nested, BaseModel):
         return event.model_copy(update={"response": nested.model_copy()})
     return event.model_copy()
+
+
+def _billable_chat_usage(usage: Mapping[str, object] | ResponseAPIUsage | Usage | None) -> Usage:
+    try:
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+    except ValidationError:
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(None)
 
 
 def _usage_as_model(usage: object) -> ResponseAPIUsage | None:

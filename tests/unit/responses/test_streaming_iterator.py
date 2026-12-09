@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 import websockets.exceptions
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import PydanticSerializationError
@@ -25,11 +26,13 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
 from litellm.llms.volcengine.responses.transformation import VolcEngineResponsesAPIConfig
+from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import (
     CachedResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -1657,6 +1660,89 @@ async def test_streaming_logging_copy_keeps_client_usage_when_response_fails_val
     assert isinstance(client_usage, ResponseAPIUsage)
     assert client_usage.input_tokens == 29
     assert client_usage.cost == pytest.approx(0.0001)
+
+
+class _SuccessRecordingLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.success_logged = False
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.success_logged = True
+
+
+async def _run_parked_dispatch(parked: BilledRoundsDispatch) -> None:
+    await parked.dispatch
+
+
+async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: LiteLLMLoggingObj) -> object:
+    logging_obj._on_deferred_stream_complete = _run_parked_dispatch
+    message: Final = {
+        "type": "message",
+        "id": "msg_guarded",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+    }
+    completed: Final = {
+        "id": "resp_guarded",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [message],
+        "usage": usage,
+    }
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "hello",
+                    "item_id": "msg_guarded",
+                    "output_index": 0,
+                    "content_index": 0,
+                }
+            ),
+            _sse_event({"type": "response.completed", "response": completed}),
+        ],
+        logging_obj=logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
+    events: Final = [event async for event in iterator]
+    return events[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed_tokens"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (0, 0, 0)),
+        ({"input_tokens": 12, "output_tokens": 30, "total_tokens": None}, (12, 30, 42)),
+        ({"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}, (12, 30, 42)),
+    ],
+    ids=["null_output_and_total", "null_total_only", "chat_shaped"],
+)
+async def test_guarded_stream_with_malformed_usage_completes_and_bills_the_tokens_it_can_read(
+    usage: dict[str, object], billed_tokens: tuple[int, int, int]
+):
+    recorder: Final = _SuccessRecordingLogger()
+    allowed: Final = _real_logging_obj(callbacks=(recorder,))
+    allowed_terminal: Final = await _guarded_stream_terminal_event(usage, allowed)
+
+    assert getattr(allowed_terminal, "type", None) == "response.completed"
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": allowed})
+    await _wait_until(lambda: recorder.success_logged)
+
+    blocked: Final = _real_logging_obj()
+    blocked_terminal: Final = await _guarded_stream_terminal_event(usage, blocked)
+
+    assert getattr(blocked_terminal, "type", None) == "response.completed"
+    assert ProxyLogging._discard_deferred_stream_logging_for_failure(
+        {"litellm_logging_obj": blocked}, HTTPException(status_code=400, detail="blocked by guardrail")
+    )
+    failure_usage: Final = blocked.model_call_details["combined_usage_object"]
+    assert (failure_usage.prompt_tokens, failure_usage.completion_tokens, failure_usage.total_tokens) == billed_tokens
 
 
 @pytest.mark.asyncio
