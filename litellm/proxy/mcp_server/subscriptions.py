@@ -689,7 +689,11 @@ class GatewaySubscriptions:
                     for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
                     if event_matches(requested, frozenset(), event)
                 )
-                baseline: Final = {event: await _listing(event, context) for event in requested_events}
+                server_scope: Final = (target.server.server_id,)
+                baseline: Final = {
+                    event: await _listing(event, replace(context, mcp_servers=server_scope))
+                    for event in requested_events
+                }
                 stream: Final = (
                     listen(
                         session,
@@ -709,7 +713,10 @@ class GatewaySubscriptions:
                     catalog: Final = operations.global_mcp_server_manager
                     catalog.invalidate_discovery_lists(target.server.server_id)
                     catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
-                    previous: Final = {event: await _listing(event, setup_context) for event in events}
+                    previous: Final = {
+                        event: await _listing(event, replace(setup_context, mcp_servers=server_scope))
+                        for event in events
+                    }
                     setup_changes: Final = tuple(event for event in events if baseline[event] != previous[event])
                     task_status.started(subscription.honored)
                     await bus.ready.wait()
@@ -720,7 +727,7 @@ class GatewaySubscriptions:
                         manager = operations.global_mcp_server_manager
                         manager.invalidate_discovery_lists(target.server.server_id)
                         manager._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # evict served catalogs without invalidating OAuth metadata
-                        listing = await _listing(event, fresh)
+                        listing = await _listing(event, replace(fresh, mcp_servers=server_scope))
                         if not isinstance(event, ResourceUpdated):
                             if previous.get(event) == listing:
                                 continue
