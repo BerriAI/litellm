@@ -57,6 +57,10 @@ class CompletionTimeout:
         return None if first is None or second is None else max(first, second)
 
     @staticmethod
+    def _shorter_limit(first: float | None, second: float | None) -> float | None:
+        return min((limit for limit in (first, second) if limit is not None), default=None)
+
+    @staticmethod
     def _longer(first: float | httpx.Timeout, second: float | httpx.Timeout) -> float | httpx.Timeout:
         if not isinstance(first, httpx.Timeout) and not isinstance(second, httpx.Timeout):
             return max(first, second)
@@ -166,9 +170,14 @@ class CompletionTimeout:
         any_provider_timeout: Final = resolve(fallback=fallback(global_timeout, ""))
         if not transport or timeout == any_provider_timeout:
             return timeout
+        agent_limits: Final = httpx.Timeout(timeout)
         limits: Final = httpx.Timeout(any_provider_timeout)
+        shorter: Final = CompletionTimeout._shorter_limit
         return httpx.Timeout(
-            connect=limits.connect, read=httpx.Timeout(timeout).read, write=limits.write, pool=limits.pool
+            connect=shorter(agent_limits.connect, limits.connect),
+            read=agent_limits.read,
+            write=shorter(agent_limits.write, limits.write),
+            pool=shorter(agent_limits.pool, limits.pool),
         )
 
     @staticmethod

@@ -180,6 +180,19 @@ def test_a2a_agent_called_as_a_model_keeps_a_configured_timeout(
     )
 
 
+def test_a2a_agent_default_below_the_fallback_bounds_every_phase_of_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("litellm.litellm_core_utils.completion_timeout.DEFAULT_A2A_AGENT_TIMEOUT", 20.0)
+    assert CompletionTimeout.resolve(
+        None,
+        {},
+        "a2a",
+        global_timeout=None,
+        supports_httpx_timeout=_completion_supports_httpx_timeout,
+        stream_kind=StreamKind.LIVE,
+        transport=True,
+    ) == httpx.Timeout(20.0)
+
+
 @pytest.mark.parametrize(
     "kwargs, stream_kind, expected",
     (
