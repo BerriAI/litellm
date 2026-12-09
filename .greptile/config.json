@@ -1,4 +1,7 @@
 {
+  "autoApprove": {
+    "enabled": false
+  },
   "rules": [
     {
       "id": "sql-work-budget",
