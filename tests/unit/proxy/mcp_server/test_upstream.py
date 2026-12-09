@@ -1877,3 +1877,23 @@ async def test_hook_injected_authorization_is_dropped_on_checked_tools_call(
             hook_extra_headers={"Authorization": _ACCEPTED},
         )
     assert refused.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth import jwt as proxy_jwt
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    monkeypatch.setattr(
+        proxy_jwt,
+        "verify_assertion",
+        AsyncMock(side_effect=ProxyException(message="JWKS unavailable", type="auth_error", param=None, code=503)),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await check_forwarded_token(server, "Bearer fake.jwt.token")
+    assert exc.value.status_code == 503
