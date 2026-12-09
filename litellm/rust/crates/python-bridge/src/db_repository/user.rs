@@ -124,6 +124,73 @@ impl RustUserRepository {
         )
     }
 
+    /// Whether `identity` is now linked to `user_id`.
+    fn link_identity<'py>(
+        &self,
+        py: Python<'py>,
+        identity: String,
+        user_id: String,
+        created_by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .link_identity(&identity, &user_id, &created_by)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    /// The user `identity` pointed to before its link was removed, or `None` when it had none.
+    fn unlink_identity<'py>(
+        &self,
+        py: Python<'py>,
+        identity: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .unlink_identity(&identity)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    /// The user `identity` is linked to, or `None` when it has no link.
+    fn identity_owner<'py>(
+        &self,
+        py: Python<'py>,
+        identity: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .identity_owner(&identity)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    /// The identities linked to `user_id`, in order.
+    fn identities<'py>(&self, py: Python<'py>, user_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository.identities(&user_id).await.map_err(map_error)
+            })?,
+        )
+    }
+
     /// `(created, user)`: whether this call created the user, then the user now stored. `budget_reset_at` is
     /// epoch seconds and `budget_limits` JSON text.
     #[pyo3(signature = (
