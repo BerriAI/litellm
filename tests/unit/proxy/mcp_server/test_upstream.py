@@ -13,13 +13,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.mcp_client.client import MCPClient
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.models.mcp_server import LiteLLM_MCPServerTable
+from litellm.proxy._types import LitellmUserRoles, NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache,
@@ -1056,12 +1057,28 @@ async def _from_config(manager_factory: type[MCPServerManager]) -> MCPServer:
     return next(iter(manager.config_mcp_servers.values()))
 
 
+async def _from_stored_row(manager_factory: type[MCPServerManager]) -> MCPServer:
+    return await manager_factory().build_mcp_server_from_table(
+        LiteLLM_MCPServerTable(server_id="billing", alias="billing", **_SERVER, **_CHECKED)
+    )
+
+
+async def _from_listed_row(manager_factory: type[MCPServerManager]) -> MCPServer:
+    manager: Final = manager_factory()
+    listed: Final = manager.build_mcp_server_table(await _from_config(manager_factory))
+    return await manager.build_mcp_server_from_table(listed)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    "load", [_from_config, _from_stored_row, _from_listed_row], ids=["config-yaml", "stored-row", "listed-row"]
+)
 async def test_configured_claims_survive_loading_the_server(
+    load: Callable[[type[MCPServerManager]], Awaitable[MCPServer]],
     config_only_mcp_manager_factory: type[MCPServerManager],
 ) -> None:
-    server: Final = await _from_config(config_only_mcp_manager_factory)
+    server: Final = await load(config_only_mcp_manager_factory)
 
     accepted: Final = _bearer(_token({"scp": "Billing.Read"}))
     assert await _forward_to(server, accepted) == accepted
@@ -1082,11 +1099,20 @@ async def _load_from_config_into(manager: MCPServerManager, fields: Mapping[str,
     await manager.load_servers_from_config({"billing": fields})
 
 
+async def _load_from_stored_row_into(manager: MCPServerManager, fields: Mapping[str, object]) -> None:
+    await manager.add_server(LiteLLM_MCPServerTable(server_id="billing", alias="billing", **fields))
+
+
+@pytest.mark.parametrize(
+    "load", [_load_from_config_into, _load_from_stored_row_into], ids=["config-yaml", "stored-row"]
+)
 async def test_the_scope_fields_reach_the_loaded_server(
+    load: Callable[[MCPServerManager, Mapping[str, object]], Awaitable[None]],
     config_only_mcp_manager_factory: type[MCPServerManager],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager: Final = config_only_mcp_manager_factory()
-    await _load_from_config_into(
+    await load(
         manager,
         {
             **_SERVER,
@@ -1096,14 +1122,18 @@ async def test_the_scope_fields_reach_the_loaded_server(
             "scopes_jwt_field": "realm_access.roles",
         },
     )
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.mcp_server_manager._mcp_server_reachability",
+        AsyncMock(return_value=("reachable", None)),
+    )
 
     loaded: Final = next(iter(manager.get_registry().values()))
-    assert (
-        loaded.accepted_audiences,
-        loaded.accepted_scopes,
-        loaded.required_scopes,
-        loaded.scopes_jwt_field,
-    ) == ((_AUDIENCE,), ("Billing.Admin",), ("Billing.Read",), "realm_access.roles")
+    shown: Final = manager.build_mcp_server_table(loaded)
+    with_health: Final = await manager.health_check_server(loaded.server_id)
+    assert [
+        (server.accepted_audiences, server.accepted_scopes, server.required_scopes, server.scopes_jwt_field)
+        for server in (loaded, shown, with_health)
+    ] == [((_AUDIENCE,), ("Billing.Admin",), ("Billing.Read",), "realm_access.roles")] * 3
 
 
 @pytest.mark.parametrize("field", ["accepted_scopes", "required_scopes"])
@@ -1112,9 +1142,18 @@ async def test_scope_checks_without_accepted_audiences_are_refused(
 ) -> None:
     with pytest.raises(ValueError, match="require at least one accepted_audiences"):
         await _load_from_config(config_only_mcp_manager_factory, {"billing": {**_SERVER, field: ["Billing.Read"]}})
+    with pytest.raises(ValueError, match="require at least one accepted_audiences"):
+        NewMCPServerRequest.model_validate({"server_name": "billing", **_SERVER, field: ["Billing.Read"]})
+    with pytest.raises(ValueError, match="require at least one accepted_audiences"):
+        UpdateMCPServerRequest.model_validate(
+            {"server_id": "billing", "accepted_audiences": [], field: ["Billing.Read"]}
+        )
 
 
-def test_a_blank_scopes_jwt_field_means_unset_on_mcp_server() -> None:
+@pytest.mark.parametrize(
+    "model", [MCPServer, LiteLLM_MCPServerTable, NewMCPServerRequest, UpdateMCPServerRequest], ids=lambda m: m.__name__
+)
+def test_a_blank_scopes_jwt_field_means_unset_on_every_model(model: type[BaseModel]) -> None:
     fields: Final = {
         "server_id": "billing",
         "name": "billing",
@@ -1122,7 +1161,7 @@ def test_a_blank_scopes_jwt_field_means_unset_on_mcp_server() -> None:
         "transport": "http",
         "scopes_jwt_field": "  ",
     }
-    assert MCPServer.model_validate(fields).model_dump()["scopes_jwt_field"] is None
+    assert model.model_validate(fields).model_dump()["scopes_jwt_field"] is None
 
 
 @pytest.mark.parametrize("scopes_jwt_field", [["realm_access.roles"], 7])
@@ -1142,11 +1181,21 @@ async def _load_from_config(
     await manager_factory().load_servers_from_config(servers)
 
 
+async def _load_from_stored_rows(
+    manager_factory: type[MCPServerManager], servers: Mapping[str, Mapping[str, object]]
+) -> None:
+    manager: Final = manager_factory()
+    for name, fields in servers.items():
+        await manager.build_mcp_server_from_table(LiteLLM_MCPServerTable(server_id=name, alias=name, **fields))
+
+
+@pytest.mark.parametrize("load", [_load_from_config, _load_from_stored_rows], ids=["config-yaml", "stored-row"])
 async def test_claims_on_a_server_that_forwards_no_caller_token_are_logged_as_ignored(
+    load: Callable[[type[MCPServerManager], Mapping[str, Mapping[str, object]]], Awaitable[None]],
     config_only_mcp_manager_factory: type[MCPServerManager],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    await _load_from_config(
+    await load(
         config_only_mcp_manager_factory,
         {"billing": {**_SERVER, **_CHECKED, "auth_type": "none"}, "crm": {**_SERVER, **_CHECKED}},
     )
@@ -1157,11 +1206,13 @@ async def test_claims_on_a_server_that_forwards_no_caller_token_are_logged_as_ig
     ]
 
 
+@pytest.mark.parametrize("load", [_load_from_config, _load_from_stored_rows], ids=["config-yaml", "stored-row"])
 async def test_claims_on_a_server_with_a_static_authorization_header_are_logged_as_unenforceable(
+    load: Callable[[type[MCPServerManager], Mapping[str, Mapping[str, object]]], Awaitable[None]],
     config_only_mcp_manager_factory: type[MCPServerManager],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    await _load_from_config(
+    await load(
         config_only_mcp_manager_factory,
         {"billing": {**_SERVER, **_CHECKED, "static_headers": {"Authorization": _bearer("svc")}}},
     )
@@ -1499,6 +1550,26 @@ async def test_rest_listing_of_every_server_withholds_a_token_two_servers_would_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("authorization", "reached"), [(_ACCEPTED, True), (_WRONG_AUDIENCE, False)], ids=["accepted", "wrong-audience"]
+)
+async def test_the_server_preview_runs_the_submitted_checks(authorization: str, reached: bool) -> None:
+    from litellm.proxy._types import NewMCPServerRequest as PreviewRequest
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    async def operation(client: MCPClient) -> Mapping[str, object]:
+        return {"status": "ok"}
+
+    result: Final = await rest_endpoints._execute_with_mcp_client(
+        PreviewRequest.model_validate({"server_name": "billing", **_SERVER, **_CHECKED}),
+        operation,
+        oauth2_headers={"Authorization": authorization},
+    )
+    assert (result.get("status") == "ok") is reached
+
+
+@pytest.mark.asyncio
 async def test_the_pin_route_leaves_an_unchecked_servers_upstream_refusal_as_on_main(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1630,6 +1701,89 @@ async def test_stdio_checked_server_refuses_dotted_header_env_template(monkeypat
     assert refused.value.status_code == 401
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_audiences", "stored_scopes", "update_body"),
+    [
+        pytest.param(
+            [], [], {"server_id": "s1", "accepted_scopes": ["Billing.Read"]}, id="add-scopes-without-stored-audiences"
+        ),
+        pytest.param(
+            [_AUDIENCE],
+            ["Billing.Read"],
+            {"server_id": "s1", "accepted_audiences": []},
+            id="clear-audiences-with-stored-scopes",
+        ),
+    ],
+)
+async def test_edit_mcp_server_rejects_partial_update_leaving_scopes_without_audiences(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_audiences: list[str],
+    stored_scopes: list[str],
+    update_body: dict[str, object],
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+    stored_row: Final = LiteLLM_MCPServerTable(
+        server_id="s1",
+        alias="billing",
+        url="https://mcp.example/billing",
+        transport="http",
+        auth_type="true_passthrough",
+        accepted_audiences=stored_audiences,
+        accepted_scopes=stored_scopes,
+    )
+
+    async def _fake_get_mcp_server(_prisma_client: object, _server_id: str) -> LiteLLM_MCPServerTable:
+        return stored_row
+
+    monkeypatch.setattr(mcp_management_endpoints, "get_prisma_client_or_throw", lambda _msg: object())
+    monkeypatch.setattr(mcp_management_endpoints, "get_mcp_server", _fake_get_mcp_server)
+
+    app: Final = FastAPI()
+    app.include_router(mcp_management_endpoints.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key="test-key", user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    response: Final = TestClient(app).put("/v1/mcp/server", json=update_body)
+    assert response.status_code == 400, response.text
+    assert "accepted_audiences" in response.text
+
+
+def test_update_request_accepts_null_to_clear_claim_lists() -> None:
+    req: Final = UpdateMCPServerRequest.model_validate(
+        {
+            "server_id": "s1",
+            "accepted_audiences": None,
+            "accepted_scopes": None,
+            "required_scopes": None,
+        }
+    )
+    assert (req.accepted_audiences, req.accepted_scopes, req.required_scopes) == ((), (), ())
+
+
+def test_locked_db_write_rejects_scopes_without_audiences() -> None:
+    from litellm.proxy.mcp_server.db import _validate_mcp_token_claims_write
+
+    stored: Final = LiteLLM_MCPServerTable(
+        server_id="s1",
+        alias="billing",
+        url="https://mcp.example/billing",
+        transport="http",
+        auth_type="true_passthrough",
+        accepted_audiences=[],
+        accepted_scopes=[],
+    )
+    with pytest.raises(HTTPException) as exc:
+        _validate_mcp_token_claims_write(stored, {"required_scopes": ["Billing.Read"]})
+    assert exc.value.status_code == 400
+
+
 @pytest.mark.parametrize(
     "bad_scope",
     [
@@ -1640,9 +1794,24 @@ async def test_stdio_checked_server_refuses_dotted_header_env_template(monkeypat
         pytest.param("", id="empty"),
     ],
 )
-def test_invalid_oauth_scope_tokens_are_rejected_in_yaml(bad_scope: str) -> None:
+def test_invalid_oauth_scope_tokens_are_rejected_in_api_and_yaml(bad_scope: str) -> None:
+    from pydantic import ValidationError
+
     from litellm.proxy.mcp_server.mcp_server_manager import _config_token_claims
 
+    with pytest.raises(ValidationError):
+        NewMCPServerRequest.model_validate(
+            {
+                "server_name": "billing",
+                "url": "https://mcp.example/billing",
+                "transport": "http",
+                "auth_type": "true_passthrough",
+                "accepted_audiences": [_AUDIENCE],
+                "accepted_scopes": [bad_scope],
+            }
+        )
+    with pytest.raises(ValidationError):
+        UpdateMCPServerRequest.model_validate({"server_id": "s1", "required_scopes": [bad_scope]})
     with pytest.raises(ValueError, match="RFC 6749"):
         _config_token_claims({"accepted_audiences": [_AUDIENCE], "accepted_scopes": [bad_scope]}, "billing")
 

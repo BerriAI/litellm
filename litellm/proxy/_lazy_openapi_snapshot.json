@@ -40018,6 +40018,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -40328,6 +40342,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -40339,6 +40360,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "anyOf": [
@@ -41841,6 +41873,20 @@
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -42236,6 +42282,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "review_notes": {
               "anyOf": [
                 {
@@ -42269,6 +42322,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "title": "Server Id",
@@ -42996,6 +43060,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43306,6 +43384,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -43317,6 +43402,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "anyOf": [
@@ -45168,6 +45264,20 @@
       "schemas": {
         "AdminNewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -45488,6 +45598,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -45499,6 +45616,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "anyOf": [
@@ -45707,6 +45835,20 @@
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46102,6 +46244,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "review_notes": {
               "anyOf": [
                 {
@@ -46135,6 +46284,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "title": "Server Id",
@@ -47706,6 +47866,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -48016,6 +48190,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -48027,6 +48208,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "anyOf": [
@@ -48288,6 +48480,20 @@
         },
         "UpdateMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -48602,6 +48808,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -48613,6 +48826,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "title": "Server Id",
@@ -51255,6 +51479,20 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "accepted_audiences": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Audiences",
+              "type": "array"
+            },
+            "accepted_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Accepted Scopes",
+              "type": "array"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -51565,6 +51803,13 @@
               ],
               "title": "Registration Url"
             },
+            "required_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
             "rpm": {
               "anyOf": [
                 {
@@ -51576,6 +51821,17 @@
                 }
               ],
               "title": "Rpm"
+            },
+            "scopes_jwt_field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes Jwt Field"
             },
             "server_id": {
               "anyOf": [

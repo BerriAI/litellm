@@ -81,10 +81,12 @@ from litellm.types.mcp import (
     validate_mcp_protocol_transport,
 )
 from litellm.types.mcp_server.mcp_server_manager import (
+    JwtClaimPath,
     MCPEventCallbackBase,
     MCPInfo,
     MCPOAuthIdentityBinding,
     MCPServerEventsConfig,
+    OAuthScopeToken,
 )
 from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
@@ -1518,6 +1520,10 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[OAuthScopeToken, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[OAuthScopeToken, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False
@@ -1586,6 +1592,12 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=True)
         return values
 
+    @model_validator(mode="after")
+    def validate_scope_checks_require_audiences(self) -> "NewMCPServerRequest":
+        if (self.accepted_scopes or self.required_scopes) and not self.accepted_audiences:
+            raise ValueError("accepted_scopes and required_scopes require at least one accepted_audiences entry.")
+        return self
+
 
 class AdminNewMCPServerRequest(NewMCPServerRequest):  # frozen-ok: the create handler normalizes the payload in place
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
@@ -1640,6 +1652,10 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[OAuthScopeToken, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[OAuthScopeToken, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False
@@ -1651,6 +1667,11 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+
+    @field_validator("accepted_audiences", "accepted_scopes", "required_scopes", mode="before")
+    @classmethod
+    def _coerce_null_claim_lists(cls, value: object) -> object:
+        return () if value is None else value
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -1690,6 +1711,14 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     def validate_per_server_oauth_discovery_auth_type(cls, values: object) -> object:
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=False)
         return values
+
+    @model_validator(mode="after")
+    def validate_scope_checks_require_audiences(self) -> "UpdateMCPServerRequest":
+        if "accepted_audiences" not in self.model_fields_set or self.accepted_audiences:
+            return self
+        if self.accepted_scopes or self.required_scopes:
+            raise ValueError("accepted_scopes and required_scopes require at least one accepted_audiences entry.")
+        return self
 
 
 from litellm.models.mcp_server import (  # noqa: E402

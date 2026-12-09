@@ -1362,6 +1362,19 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _validate_mcp_token_claims_write(
+    stored: "prisma_db_models.LiteLLM_MCPServerTable", data_dict: Mapping[str, object]
+) -> None:
+    effective_audiences: Final = data_dict.get("accepted_audiences", stored.accepted_audiences)
+    effective_accepted_scopes: Final = data_dict.get("accepted_scopes", stored.accepted_scopes)
+    effective_required_scopes: Final = data_dict.get("required_scopes", stored.required_scopes)
+    if (effective_accepted_scopes or effective_required_scopes) and not effective_audiences:
+        raise HTTPException(
+            status_code=400,
+            detail="accepted_scopes and required_scopes require at least one accepted_audiences entry.",
+        )
+
+
 async def _update_mcp_server_row(
     prisma_client: PrismaClient,
     *,
@@ -1371,15 +1384,21 @@ async def _update_mcp_server_row(
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
+    token_claims_write: Final = bool(
+        {"accepted_audiences", "accepted_scopes", "required_scopes"}.intersection(data_dict)
+    )
 
     async def _update(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-        if protocol_write:
+        if protocol_write or token_claims_write:
             stored: Final = await table.find_unique(where={"server_id": server_id})
             if stored is None:
                 return None
-            _validate_mcp_protocol_write(stored, data_dict)
+            if protocol_write:
+                _validate_mcp_protocol_write(stored, data_dict)
+            if token_claims_write:
+                _validate_mcp_token_claims_write(stored, data_dict)
         if expected_updated_at is not None:
             changed: Final = await table.update_many(
                 where={"server_id": server_id, "updated_at": expected_updated_at}, data=data_dict
@@ -1391,8 +1410,9 @@ async def _update_mcp_server_row(
         )
 
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
+    needs_row_lock: Final = protocol_write or binding_write or token_claims_write
 
-    if not identifier_write and not protocol_write and not binding_write:
+    if not identifier_write and not needs_row_lock:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1406,7 +1426,7 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update,
-            lock_server_id=server_id if protocol_write or binding_write else None,
+            lock_server_id=server_id if needs_row_lock else None,
             validate_binding=binding_write,
         )
     return await _mcp_server_write_if_identifier_free(
@@ -1415,7 +1435,7 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update,
-        lock_server_id=server_id if protocol_write or binding_write else None,
+        lock_server_id=server_id if needs_row_lock else None,
         validate_binding=binding_write,
     )
 

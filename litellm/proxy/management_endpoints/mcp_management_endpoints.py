@@ -20,6 +20,7 @@ import importlib
 import json
 import os
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1079,6 +1080,10 @@ if MCP_AVAILABLE:
             authorization_url=payload.authorization_url,
             token_url=payload.token_url,
             registration_url=payload.registration_url,
+            accepted_audiences=payload.accepted_audiences,
+            accepted_scopes=payload.accepted_scopes,
+            required_scopes=payload.required_scopes,
+            scopes_jwt_field=payload.scopes_jwt_field,
             allow_all_keys=payload.allow_all_keys,
             available_on_public_internet=payload.available_on_public_internet,
             timeout=payload.timeout,
@@ -3223,6 +3228,35 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _validate_mcp_token_claims_update(
+        payload: UpdateMCPServerRequest,
+        fields_set: AbstractSet[str],
+        stored: LiteLLM_MCPServerTable | None,
+        read_failed: bool,
+    ) -> None:
+        if not {"accepted_audiences", "accepted_scopes", "required_scopes"}.intersection(fields_set):
+            return
+        if read_failed:
+            raise HTTPException(
+                status_code=503, detail="Cannot validate MCP configuration while stored state is unavailable"
+            )
+        if stored is None:
+            return
+        effective_audiences: Final = (
+            payload.accepted_audiences if "accepted_audiences" in fields_set else stored.accepted_audiences
+        )
+        effective_accepted_scopes: Final = (
+            payload.accepted_scopes if "accepted_scopes" in fields_set else stored.accepted_scopes
+        )
+        effective_required_scopes: Final = (
+            payload.required_scopes if "required_scopes" in fields_set else stored.required_scopes
+        )
+        if (effective_accepted_scopes or effective_required_scopes) and not effective_audiences:
+            raise HTTPException(
+                status_code=400,
+                detail="accepted_scopes and required_scopes require at least one accepted_audiences entry.",
+            )
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3287,6 +3321,7 @@ if MCP_AVAILABLE:
             old_server_record_read_failed = True
 
         _validate_mcp_protocol_update(payload, payload_fields_set, old_server_record, old_server_record_read_failed)
+        _validate_mcp_token_claims_update(payload, payload_fields_set, old_server_record, old_server_record_read_failed)
 
         if payload.per_server_oauth_discovery and (old_server_record is not None or old_server_record_read_failed):
             relay_eligible: Final = old_server_record is not None and is_per_server_oauth_discovery_eligible(

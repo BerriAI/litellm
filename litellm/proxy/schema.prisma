@@ -624,6 +624,10 @@ model LiteLLM_MCPServerTable {
   delegate_auth_to_upstream Boolean @default(false)
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
+  accepted_audiences String[] @default([])
+  accepted_scopes String[] @default([])
+  required_scopes String[] @default([])
+  scopes_jwt_field String?
   per_server_oauth_discovery Boolean @default(false)
   forward_client_meta Boolean @default(false)
   is_byok               Boolean  @default(false)
