@@ -54,7 +54,7 @@ async def _viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
 
 def _uncached(response: Response) -> None:
     """Who may open a page changes at any time, so no browser or CDN may keep a copy of an answer."""
-    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Cache-Control"] = "private, no-store"  # rebind-ok: how FastAPI takes a header from a dependency
 
 
 _UNCACHED: Final = [Depends(_uncached)]
