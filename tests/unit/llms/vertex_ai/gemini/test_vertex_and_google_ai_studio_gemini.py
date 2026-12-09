@@ -7271,9 +7271,9 @@ def test_vertex_ai_usage_metadata_never_reports_negative_uncached_video_tokens()
     result: Final = v.calculate_usage(
         completion_response={
             "usageMetadata": {
-                "promptTokenCount": 40615,
+                "promptTokenCount": 20132,
                 "candidatesTokenCount": 8,
-                "totalTokenCount": 41326,
+                "totalTokenCount": 20843,
                 "cachedContentTokenCount": 20483,
                 "promptTokensDetails": [
                     {"modality": "TEXT", "tokenCount": 19472},
