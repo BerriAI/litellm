@@ -14,6 +14,8 @@
     "toolRunning": "Running",
     "toolDone": "Done",
     "toolFailed": "Failed",
+    "scrollToBottom": "Scroll to latest message",
+    "toolsUsed": "Used {{count}} tools",
     "stop": "Stop",
     "send": "Send",
     "saved": "Saved conversations",

@@ -2,28 +2,29 @@
 
 import { useChat, type UseChatOptions } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import {
-  ArrowLeft,
-  ArrowUp,
-  Bot,
-  ChevronDown,
-  Cpu,
-  Menu,
-  MessageSquare,
-  Plug,
-  Plus,
-  Sparkles,
-  Square,
-} from "lucide-react";
+import { ArrowLeft, ArrowUp, Bot, ChevronDown, Cpu, Menu, MessageSquare, Plus, Sparkles } from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
-import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
+import type { StickToBottomContext } from "use-stick-to-bottom";
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
+import {
+  Conversation,
+  ConversationContent,
+  ConversationEmptyState,
+  ConversationScrollButton,
+} from "@/components/ai-elements/conversation";
+import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message";
+import {
+  PromptInput,
+  PromptInputFooter,
+  PromptInputSubmit,
+  PromptInputTextarea,
+  PromptInputTools,
+} from "@/components/ai-elements/prompt-input";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { getGatewayBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
@@ -51,21 +52,19 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Textarea } from "@/components/ui/textarea";
-import { resolveLogoSrc } from "@/lib/assetPaths";
 import { ApiError, createApiClient, type HttpMethod } from "@/lib/http/client";
 import { uiHref } from "@/utils/uiHref";
 import "./chat-glass.css";
+import { segmentParts } from "./toolActivity";
+import { MCPServerIcon, ToolActivity, type MCPServerChoice } from "./ToolCalls";
 
 type Summary = { id: string; title: string; default_model: string | null; a2a_agent_id: string | null };
 type Conversation = Summary & { messages: UIMessage[] };
 type Choice = { id: string; name: string };
 type ModelChoice = Choice & { provider?: string };
-type MCPServerChoice = Choice & { logo_url?: string | null };
 type Catalog = { models: ModelChoice[]; agents: Choice[]; mcpServers: MCPServerChoice[] };
 type LoadState = { items: Summary[]; next_cursor: string | null };
 
-const excludedMarkdownElements = ["pre", "code", "img"];
 const prefix = "/v1/litellm-chat";
 const chatApiClient = createApiClient({
   getBaseUrl: getGatewayBaseUrl,
@@ -74,12 +73,6 @@ const chatApiClient = createApiClient({
 
 function conversationPath(id: string) {
   return `${prefix}/conversations/${encodeURIComponent(id)}`;
-}
-
-function submitOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
-  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-  event.preventDefault();
-  event.currentTarget.form?.requestSubmit();
 }
 
 function modelProvider(id: string) {
@@ -166,27 +159,6 @@ function BackendPicker({
   );
 }
 
-function MCPServerIcon({ server }: { server?: MCPServerChoice }) {
-  const { t } = useTranslation();
-  const [failedSrc, setFailedSrc] = useState<string>();
-  const src = resolveLogoSrc(server?.logo_url);
-  return server && src && src !== failedSrc ? (
-    <Image
-      aria-hidden
-      src={src}
-      alt={t("shell.logo.alt", { name: server.name })}
-      width={16}
-      height={16}
-      unoptimized
-      className="size-4 shrink-0 rounded-sm object-contain"
-      referrerPolicy="no-referrer"
-      onError={() => setFailedSrc(src)}
-    />
-  ) : (
-    <Plug aria-hidden size={16} className="shrink-0" data-testid="mcp-plug" />
-  );
-}
-
 function ToolsPicker({
   servers,
   selected,
@@ -264,6 +236,7 @@ function Thread({
     },
   };
   const { messages, sendMessage, stop, status, error } = useChat(chatOptions);
+  const conversationRef = useRef<StickToBottomContext>(null);
   const busy = status === "submitted" || status === "streaming";
   const boundAgent = catalog.agents.find((agent) => agent.id === conversation.a2a_agent_id);
   const readOnly = !!conversation.a2a_agent_id && !boundAgent;
@@ -281,140 +254,114 @@ function Thread({
     }
   }, [conversation.id, conversation.a2a_agent_id, hasBackend, model, readOnly, sendMessage, takeFirstPrompt, tools]);
 
-  function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function send() {
     if (busy || !canSend) return;
     void sendMessage(
       { text: draft },
       conversation.a2a_agent_id ? undefined : { body: { model, ...(tools.length && { mcp_server_ids: tools }) } },
     );
     setDraft("");
+    void conversationRef.current?.scrollToBottom();
   }
 
   return (
     <>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6" aria-label={t("conversationChat.messages")}>
-        <div className="chat-measure mx-auto flex flex-col gap-5">
+      <Conversation
+        className="min-h-0"
+        initial="instant"
+        aria-label={t("conversationChat.messages")}
+        contextRef={conversationRef}
+      >
+        <ConversationContent className="chat-measure mx-auto gap-5 px-4 py-6">
           {messages.length === 0 && (
-            <p className="text-sm text-muted-foreground">{t("conversationChat.emptyThread")}</p>
+            <ConversationEmptyState className="p-0" description={t("conversationChat.emptyThread")} />
           )}
-          {messages.map((message) => (
-            <div
+          {messages.map((message, messageIndex) => (
+            <Message
               key={message.id}
-              className={
-                message.role === "user" ? "chat-user-message max-w-[85%] self-end px-4 py-3" : "flex gap-3 py-2"
-              }
+              from={message.role}
+              className={message.role === "user" ? "max-w-[85%]" : "flex-row gap-3 py-2"}
             >
               <span className="sr-only">
                 {message.role === "user" ? t("conversationChat.you") : t("conversationChat.assistant")}
               </span>
               {message.role === "assistant" && <Sparkles aria-hidden className="chat-mark size-8 shrink-0" />}
-              <div className="min-w-0 space-y-2">
-                {message.parts.map((part, index) => {
-                  if (part.type === "text")
-                    return (
-                      <div className="space-y-2 wrap-break-word text-sm leading-relaxed" key={index}>
-                        <ReactMarkdown
-                          unwrapDisallowed
-                          disallowedElements={excludedMarkdownElements}
-                          components={{
-                            p: ({ children }) => <p className="whitespace-pre-line">{children}</p>,
-                            ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
-                            ol: ({ children, start }) => (
-                              <ol className="list-decimal space-y-1 pl-5" start={start}>
-                                {children}
-                              </ol>
-                            ),
-                          }}
-                        >
-                          {part.text.replace(/^( {0,3})•[ \t]+/gm, "$1- ")}
-                        </ReactMarkdown>
-                      </div>
-                    );
-                  if (part.type !== "dynamic-tool") return null;
-                  let statusLabel = t("conversationChat.toolRunning");
-                  if (part.state === "output-available") statusLabel = t("conversationChat.toolDone");
-                  if (part.state === "output-error") statusLabel = t("conversationChat.toolFailed");
-                  const server = catalog.mcpServers.find(
-                    ({ id }) => id === part.callProviderMetadata?.litellm?.mcpServerId,
-                  );
-                  return (
-                    <div key={part.toolCallId} className="chat-picker-trigger w-fit max-w-full text-xs" role="status">
-                      <MCPServerIcon server={server} />
-                      <span className="truncate">{part.toolName}</span>
-                      <span>{statusLabel}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              <MessageContent className={message.role === "user" ? "chat-user-message" : undefined}>
+                {segmentParts(message.parts).map((segment, index, segments) =>
+                  segment.kind === "text" ? (
+                    <MessageResponse key={segment.key}>{segment.text}</MessageResponse>
+                  ) : (
+                    <ToolActivity
+                      key={segment.key}
+                      tools={segment.tools}
+                      servers={catalog.mcpServers}
+                      running={busy && messageIndex === messages.length - 1 && index === segments.length - 1}
+                    />
+                  ),
+                )}
+              </MessageContent>
+            </Message>
           ))}
-        </div>
-      </div>
-      <form onSubmit={send} className="chat-measure mx-auto w-full space-y-2 px-4 pb-6 pt-2">
+        </ConversationContent>
+        <ConversationScrollButton
+          className="chat-scroll-bottom"
+          variant="ghost"
+          aria-label={t("conversationChat.scrollToBottom")}
+        />
+      </Conversation>
+      <div className="chat-measure mx-auto w-full space-y-2 px-4 pb-6 pt-2">
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error.message}
           </p>
         )}
         {readOnly && <p className="text-sm text-muted-foreground">{t("conversationChat.readOnly")}</p>}
-        <div className="chat-composer">
-          <Textarea
+        <PromptInput className="chat-composer" onSubmit={send}>
+          <PromptInputTextarea
             aria-label={t("conversationChat.message")}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={submitOnEnter}
             disabled={readOnly}
             maxLength={32768}
             placeholder={t("conversationChat.writeMessage")}
             className="chat-editor"
           />
-          <div className="flex items-center justify-between gap-3 px-1 pb-1">
-            {conversation.a2a_agent_id ? (
-              <span className="chat-picker-trigger">
-                <Bot size={16} />
-                <span className="truncate">{boundAgent?.name ?? t("conversationChat.agent")}</span>
-              </span>
-            ) : (
-              <div className="flex min-w-0 flex-wrap gap-2">
-                <BackendPicker
-                  label={t("conversationChat.turnModel")}
-                  value={model}
-                  models={
-                    catalog.models.some((item) => item.id === model)
-                      ? catalog.models
-                      : [{ id: model, name: model }, ...catalog.models]
-                  }
-                  onChange={setModel}
-                  disabled={busy}
-                />
-                <ToolsPicker servers={catalog.mcpServers} selected={tools} onChange={setTools} disabled={busy} />
-              </div>
-            )}
-            {busy ? (
-              <Button
-                type="button"
-                size="icon"
-                className="chat-send"
-                aria-label={t("conversationChat.stop")}
-                onClick={() => void stop()}
-              >
-                <Square />
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                size="icon"
-                className="chat-send"
-                aria-label={t("conversationChat.send")}
-                disabled={!canSend}
-              >
-                <ArrowUp />
-              </Button>
-            )}
-          </div>
-        </div>
-      </form>
+          <PromptInputFooter className="gap-3 px-1 pb-1">
+            <PromptInputTools className="min-w-0 flex-wrap gap-2">
+              {conversation.a2a_agent_id ? (
+                <span className="chat-picker-trigger">
+                  <Bot size={16} />
+                  <span className="truncate">{boundAgent?.name ?? t("conversationChat.agent")}</span>
+                </span>
+              ) : (
+                <>
+                  <BackendPicker
+                    label={t("conversationChat.turnModel")}
+                    value={model}
+                    models={
+                      catalog.models.some((item) => item.id === model)
+                        ? catalog.models
+                        : [{ id: model, name: model }, ...catalog.models]
+                    }
+                    onChange={setModel}
+                    disabled={busy}
+                  />
+                  <ToolsPicker servers={catalog.mcpServers} selected={tools} onChange={setTools} disabled={busy} />
+                </>
+              )}
+            </PromptInputTools>
+            <PromptInputSubmit
+              className="chat-send"
+              status={status}
+              onStop={() => void stop()}
+              aria-label={busy ? t("conversationChat.stop") : t("conversationChat.send")}
+              disabled={!busy && !canSend}
+            >
+              {busy ? undefined : <ArrowUp />}
+            </PromptInputSubmit>
+          </PromptInputFooter>
+        </PromptInput>
+      </div>
     </>
   );
 }
@@ -520,8 +467,7 @@ function Conversations() {
     void setId(next);
   }
 
-  function create(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function create() {
     if (!choice || saving) return;
     const binding = choice.startsWith("agent:")
       ? { a2a_agent_id: choice.slice(6) }
@@ -725,24 +671,23 @@ function Conversations() {
           )}
           {view.kind === "loading" && <Skeleton className="m-6 h-24" />}
           {view.kind === "draft" && (
-            <form onSubmit={create} className="chat-measure mx-auto my-auto w-full px-4 py-8">
+            <div className="chat-measure mx-auto my-auto w-full px-4 py-8">
               <div className="chat-welcome">
                 <Sparkles aria-hidden className="chat-mark size-14" />
                 <h2>{t("conversationChat.welcome")}</h2>
               </div>
-              <div className="chat-composer">
-                <Textarea
+              <PromptInput className="chat-composer" onSubmit={create}>
+                <PromptInputTextarea
                   aria-label={t("conversationChat.draft")}
                   placeholder={t("conversationChat.draftPlaceholder")}
                   value={prompt}
                   maxLength={32768}
                   onChange={(event) => setPrompt(event.target.value)}
-                  onKeyDown={submitOnEnter}
                   className="chat-editor"
                 />
-                <div className="flex items-center justify-between gap-3 px-1 pb-1">
+                <PromptInputFooter className="gap-3 px-1 pb-1">
                   {catalog ? (
-                    <div className="flex min-w-0 flex-wrap gap-2">
+                    <PromptInputTools className="min-w-0 flex-wrap gap-2">
                       <BackendPicker
                         label={t("conversationChat.backend")}
                         value={choice}
@@ -759,22 +704,20 @@ function Conversations() {
                           disabled={saving}
                         />
                       )}
-                    </div>
+                    </PromptInputTools>
                   ) : (
                     !error && <Skeleton className="h-9 w-48" />
                   )}
-                  <Button
-                    type="submit"
-                    size="icon"
+                  <PromptInputSubmit
                     className="chat-send ml-auto"
                     aria-label={t("conversationChat.start")}
                     title={t("conversationChat.start")}
                     disabled={!choice || saving}
                   >
                     <ArrowUp />
-                  </Button>
-                </div>
-              </div>
+                  </PromptInputSubmit>
+                </PromptInputFooter>
+              </PromptInput>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 {[
                   t("conversationChat.renewalPrompt"),
@@ -793,7 +736,7 @@ function Conversations() {
                   </Button>
                 ))}
               </div>
-            </form>
+            </div>
           )}
         </div>
       </section>

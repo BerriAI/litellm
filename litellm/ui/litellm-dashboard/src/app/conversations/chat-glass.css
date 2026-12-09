@@ -179,6 +179,33 @@
 .chat-picker-trigger svg {
   flex-shrink: 0;
 }
+.chat-scroll-bottom[data-slot] {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  translate: -50% 0;
+  border-radius: 999px;
+  color: var(--chat-ink);
+  background: var(--chat-composer);
+  backdrop-filter: var(--chat-blur);
+  box-shadow:
+    0 0 0 1px var(--chat-line),
+    var(--chat-shadow);
+}
+.chat-avatar-stack {
+  display: inline-flex;
+  align-items: center;
+}
+.chat-avatar {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--chat-light);
+  box-shadow: 0 0 0 1px var(--chat-line);
+}
+.chat-avatar + .chat-avatar {
+  margin-left: -6px;
+}
 button.chat-picker-trigger:hover,
 button.chat-picker-trigger[data-popup-open] {
   background: var(--chat-wash);
@@ -250,4 +277,17 @@ button.chat-picker-trigger[data-popup-open] {
     inset: 0;
     background: rgb(0 0 0 / 24%);
   }
+}
+
+.chat-composer [data-slot="input-group"] {
+  height: auto;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.chat-composer [data-slot="input-group-addon"] {
+  cursor: default;
+  color: inherit;
+  font-weight: inherit;
 }

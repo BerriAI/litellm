@@ -259,3 +259,75 @@ it("restores the catalog logo on a saved tool call even when the tool name does 
   expect(row).toHaveTextContent("provider_safe_nameDone");
   expect(within(row).getByAltText(/Lookup/)).toHaveAttribute("src", "https://example.com/lookup.svg");
 });
+
+it("collapses several finished tool calls into one summary with each server's logo once", async () => {
+  const call = (id: string, server: string) => ({
+    type: "dynamic-tool",
+    toolCallId: id,
+    toolName: `${server}__${id}`,
+    callProviderMetadata: { litellm: { mcpServerId: server } },
+    state: "output-available",
+    input: {},
+    output: {},
+  });
+  const saved = {
+    id: "saved",
+    title: "Saved tool calls",
+    default_model: "gpt-5.6-sol",
+    a2a_agent_id: null,
+    messages: [
+      {
+        id: "reply",
+        role: "assistant",
+        parts: [
+          { type: "step-start" },
+          call("search", "crm"),
+          { type: "step-start" },
+          call("account", "crm"),
+          call("tickets", "desk"),
+          { type: "text", text: "Northwind is most at risk." },
+        ],
+      },
+    ],
+  };
+  const fetchGateway = vi.fn(async (input: string | Request | URL) => {
+    const path = new URL(input instanceof Request ? input.url : input).pathname;
+    if (path === "/v1/models") return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+    if (path.endsWith("/mcp-servers")) {
+      return Response.json([
+        { id: "crm", name: "CRM", logo_url: "https://example.com/crm.svg" },
+        { id: "desk", name: "Desk", logo_url: "https://example.com/desk.svg" },
+      ]);
+    }
+    if (path.endsWith("/a2a-agents")) return Response.json([]);
+    if (path.endsWith("/conversations")) return Response.json({ items: [], next_cursor: null });
+    if (!path.endsWith("/conversations/saved")) throw new Error(`Unexpected request: ${path}`);
+    return Response.json(saved);
+  });
+  vi.stubGlobal("fetch", fetchGateway);
+
+  render(
+    <NuqsTestingAdapter searchParams="?conversation=saved">
+      <ConversationsPage />
+    </NuqsTestingAdapter>,
+  );
+
+  const summary = await screen.findByRole("button", { name: /Used 3 tools/ });
+  expect(summary).toHaveAttribute("aria-expanded", "false");
+  expect(
+    within(screen.getByTestId("tool-avatars"))
+      .getAllByRole("img", { hidden: true })
+      .map((logo) => logo.getAttribute("src")),
+  ).toEqual(["https://example.com/crm.svg", "https://example.com/desk.svg"]);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+  fireEvent.click(summary);
+
+  expect(summary).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getAllByRole("status").map((row) => row.textContent)).toEqual([
+    "crm__searchDone",
+    "crm__accountDone",
+    "desk__ticketsDone",
+  ]);
+  expect(screen.getByText("Northwind is most at risk.")).toBeVisible();
+});

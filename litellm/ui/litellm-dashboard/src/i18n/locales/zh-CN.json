@@ -13,6 +13,8 @@
     "toolRunning": "运行中",
     "toolDone": "已完成",
     "toolFailed": "失败",
+    "scrollToBottom": "滚动到最新消息",
+    "toolsUsed": "已使用 {{count}} 个工具",
     "stop": "停止",
     "send": "发送",
     "saved": "已保存的对话",
