@@ -218,7 +218,8 @@ class CorveilLogger(CustomLogger):
         self, conversation_id: str, conversation: Conversation, settings: CorveilSettings
     ) -> Conversation | None:
         """Upload one conversation. Returns the conversation to retry later, or ``None`` when it is done."""
-        upload: Final = build_upload(conversation_id, conversation, settings)
+        # Serializing and gzipping a long transcript takes a while, so it runs off the event loop.
+        upload: Final = await asyncio.to_thread(build_upload, conversation_id, conversation, settings)
         if upload is None:
             return None
         attempted: Final = replace(conversation, attempts=conversation.attempts + 1)

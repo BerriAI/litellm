@@ -1,3 +1,6 @@
+import json
+from typing import Final
+
 import pytest
 
 import litellm
@@ -100,3 +103,33 @@ def test_only_an_id_the_caller_gave_names_a_conversation(
     payload: dict[str, object], litellm_params: dict[str, object], expected: str
 ) -> None:
     assert caller_conversation_id(payload, litellm_params) == expected
+
+
+class _Counted:
+    """Message content that counts how often it is turned into JSON."""
+
+    def __init__(self) -> None:
+        self.serialized = 0
+
+    def __str__(self) -> str:
+        self.serialized += 1
+        return "the opening question"
+
+
+def test_a_replayed_history_is_measured_once_however_many_turns_replay_it() -> None:
+    """Clients like Claude Code resend the whole history every turn, so only the turns a request adds are measured."""
+    opening: Final = _Counted()
+    history: list[dict[str, object]] = [{"role": "user", "content": opening}]
+    conversation = None
+    for turn in range(5):
+        answer = f"answer {turn}"
+        response = {"choices": [{"message": {"role": "assistant", "content": answer}}]}
+        request = logged_request(_payload("gpt-5", 0.01, messages=history, response=response), "conv", NOW, MAX_CHARS)
+        assert request is not None
+        conversation = conversation_after(conversation, request, NOW)
+        history = [*history, {"role": "assistant", "content": answer}, {"role": "user", "content": f"next {turn}"}]
+
+    assert conversation is not None
+    assert (conversation.calls, len(conversation.messages), opening.serialized) == (5, 9, 1)
+    whole: Final = len(json.dumps(conversation.messages, default=str)) + len(conversation.final)
+    assert conversation.size == whole

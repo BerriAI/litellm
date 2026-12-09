@@ -268,9 +268,15 @@ def _models_with(models: tuple[str, ...], model: str) -> tuple[str, ...]:
     return (*models, model)
 
 
-def _size(messages: tuple[object, ...], final: str) -> int:
-    """About how many bytes a conversation holds, as its JSON would be."""
-    return len(json.dumps(messages, default=str)) + len(final)
+def _size_after(conversation: Conversation, messages: tuple[object, ...], final: str) -> int:
+    """
+    About how many bytes the conversation holds once ``messages`` replace its own, as their JSON would be.
+
+    Every merge keeps the stored turns as a prefix, so only the turns it adds are measured. A client that
+    replays its whole history on each turn then costs one pass over the new turns, not over the history.
+    """
+    added: Final = messages[len(conversation.messages) :]
+    return conversation.size - len(conversation.final) + len(json.dumps(added, default=str)) + len(final)
 
 
 def conversation_after(previous: Conversation | None, request: LoggedRequest, now: float) -> Conversation:
@@ -296,7 +302,7 @@ def conversation_after(previous: Conversation | None, request: LoggedRequest, no
         last_seen=now,
         attempts=conversation.attempts,
         retry_at=conversation.retry_at,
-        size=_size(messages, request.response_text),
+        size=_size_after(conversation, messages, request.response_text),
     )
 
 

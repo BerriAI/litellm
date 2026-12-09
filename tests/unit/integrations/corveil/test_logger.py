@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -14,6 +15,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.integrations.corveil import CorveilLogger
+from litellm.integrations.corveil import logger as corveil_logger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.corveil import CorveilSettings
 
@@ -442,6 +444,26 @@ def test_the_buffer_stops_at_its_byte_limit_and_warns_once_until_uploads_make_ro
     assert tuple(logger.conversations) == ("conv-c",)
     assert logger.buffered_bytes == logger.conversations["conv-c"].size
     assert _warnings(caplog, "buffer is full") == 2
+
+
+def test_the_upload_body_is_built_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serializing and gzipping a long transcript must not stall every other request on the proxy."""
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+    built_on: Final[list[int]] = []
+    build_upload: Final = corveil_logger.build_upload
+
+    def recorded(*args: object, **kwargs: object) -> object:
+        built_on.append(threading.get_ident())
+        return build_upload(*args, **kwargs)
+
+    monkeypatch.setattr(corveil_logger, "build_upload", recorded)
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-thread"))
+
+    assert len(corveil.requests) == 1
+    assert len(built_on) == 1
+    assert built_on[0] != threading.get_ident()
 
 
 @pytest.mark.parametrize(
