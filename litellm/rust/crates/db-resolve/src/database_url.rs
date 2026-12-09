@@ -68,8 +68,9 @@ impl DatabaseUrl {
         let parsed = Url::parse(&with_host).map_err(|_| Error::Url { setting: source });
         let tcp = match parsed.as_ref() {
             Ok(url) => Server::Tcp {
-                host: url
-                    .host_str()
+                host: (!hostless)
+                    .then(|| url.host_str())
+                    .flatten()
                     .unwrap_or_default()
                     .trim_matches(['[', ']'])
                     .to_lowercase(),
