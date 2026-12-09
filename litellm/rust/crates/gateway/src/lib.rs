@@ -55,6 +55,7 @@ use std::{path::Path, sync::Arc};
 
 use axum::Router;
 
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -131,6 +132,7 @@ pub async fn build_inference(
         spend_log,
         &FlushSupervisor::default(),
         None,
+        None,
     )
     .await
 }
@@ -154,6 +156,7 @@ pub(crate) async fn inference_over(
     spend_log: Option<&SpendLog>,
     flushes: &FlushSupervisor,
     metrics: Option<&Arc<Metrics>>,
+    services: Option<Arc<Services>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -200,13 +203,14 @@ pub(crate) async fn inference_over(
     let callbacks = Callbacks::new(
         budget_check
             .iter()
-            .map(BudgetCheck::to_registered)
+            .map(|check| check.to_registered().as_python_auth_check())
             .chain(configured)
             .chain([key_limiter.to_registered()])
             .chain(spend_log.map(SpendLog::to_registered))
             .collect(),
     )?
-    .logging_over(router.clone());
+    .logging_over(router.clone())
+    .recording_into(services);
     let gateway = Gateway::new(
         resources.core.clone(),
         resources.http.clone(),

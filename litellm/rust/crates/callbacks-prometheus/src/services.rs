@@ -34,6 +34,15 @@ pub enum Service {
     /// `ServiceTypes.DB`.
     #[strum(serialize = "postgres")]
     Postgres,
+    /// `ServiceTypes.PROXY_PRE_CALL`.
+    #[strum(serialize = "proxy_pre_call")]
+    ProxyPreCall,
+    /// `ServiceTypes.AUTH`.
+    #[strum(serialize = "auth")]
+    Auth,
+    /// `ServiceTypes.LITELLM`, the call to the provider.
+    #[strum(serialize = "self")]
+    Provider,
 }
 
 /// How one call to a service ended.
