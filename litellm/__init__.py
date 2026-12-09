@@ -1053,6 +1053,7 @@ class _ProviderModelSources:
     """What put the names in the provider model sets. An install takes out only names an earlier install alone listed"""
 
     installed: Mapping[str, frozenset[str]] = MappingProxyType({})
+    sizes_at_refresh: tuple[int, ...] = ()
     added: Final[Mapping[str, set[str]]] = MappingProxyType(  # mutable-ok: grown in place, so no registration is lost
         {listing: set(models) for listing, models in _provider_model_sets().items()}
     )
@@ -1089,7 +1090,12 @@ def _record_added_provider_models(lists: _ProviderModelLists) -> None:
         _ProviderModelSources.added[listing].update(names)
 
 
+def _provider_model_set_sizes() -> tuple[int, ...]:
+    return tuple(len(models) for models in _provider_model_sets().values())
+
+
 def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: frozenset[str]) -> None:
+    _ProviderModelSources.sizes_at_refresh = _provider_model_set_sizes()
     models_by_provider.update(_build_models_by_provider())
     known: Final = _known_models()
     retired: Final = known_before - known
@@ -1121,11 +1127,12 @@ def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]
 
 def add_registered_models(model_cost_map: Mapping[str, Mapping[str, object]], *, refresh_lists: bool = False) -> None:
     """`add_known_models` for a registration, which leaves the lists alone when every name is already in them
-    unless `refresh_lists` says a provider set changed outside this call."""
+    and no provider set has grown or shrunk since the lists were last refreshed."""
     lists: Final = _provider_model_lists(model_cost_map)
     # recorded before the sets are read, so an install on another thread that takes a name out puts it back
     _record_added_provider_models(lists)
-    if refresh_lists or _changes_provider_model_sets(lists):
+    lists_lag_sets: Final = _ProviderModelSources.sizes_at_refresh != _provider_model_set_sizes()
+    if refresh_lists or lists_lag_sets or _changes_provider_model_sets(lists):
         _fold_into_known_models(lists)
 
 

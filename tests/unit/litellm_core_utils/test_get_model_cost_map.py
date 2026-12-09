@@ -565,6 +565,19 @@ def test_registering_a_model_the_installed_map_already_lists_keeps_it_through_a_
     assert _known_as_openai("lit-listed-then-registered")[:3] == (True, True, True)
 
 
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_registering_a_model_added_to_a_provider_set_by_hand_lists_it():
+    litellm.add_known_models({})
+    litellm.open_ai_chat_completion_models.add("lit-added-by-hand")
+    try:
+        litellm.register_model({"lit-added-by-hand": {"litellm_provider": "openai", "mode": "chat"}})
+
+        assert _known_as_openai("lit-added-by-hand")[:3] == (True, True, True)
+    finally:
+        litellm.open_ai_chat_completion_models.discard("lit-added-by-hand")
+        litellm.add_known_models({})
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]
