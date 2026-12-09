@@ -9847,7 +9847,7 @@ async def test_utils_count_estimates_a_deployment_with_instructions_and_a_malfor
         "model_name": "malformed-base",
         "litellm_params": {
             "model": "openai/gpt-6.2-sol",
-            "api_key": "sk-test",
+            "api_key": "<API_KEY>",
             "api_base": "http://[bad",
             "instructions": _AZURE_RULES,
         },
@@ -10040,7 +10040,7 @@ def _system_items(body: Mapping[str, object]) -> list[object]:
 def _openai_rules_deployment(configured: Mapping[str, object]) -> dict[str, object]:
     return {
         "model_name": "openai-rules",
-        "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-test", **configured},
+        "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", **configured},
     }
 
 
@@ -10173,6 +10173,8 @@ _DEPLOYMENT_RESPONSES_INSTRUCTIONS: Final = [
     ({"instructions": "Be kind."}, {"instructions": _AZURE_RULES}),
     ({"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, {}),
     ({"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["instructions"]}, {}),
+    ({}, {"instructions": "Be kind.", "extra_body": {"instructions": _AZURE_RULES}}),
+    ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
 ]
 _DEPLOYMENT_RESPONSES_INSTRUCTIONS_IDS: Final = [
     "deployment",
@@ -10181,6 +10183,8 @@ _DEPLOYMENT_RESPONSES_INSTRUCTIONS_IDS: Final = [
     "caller_over_deployment",
     "deployment_dropped",
     "deployment_nested_survives_drop",
+    "caller_nested_over_caller",
+    "caller_dropped",
 ]
 
 

@@ -16727,7 +16727,7 @@ def _responses_request_with_deployment_instructions(
     }
 
 
-def _responses_instructions_left_out(
+def _responses_sent_instructions(
     deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
 ) -> str | None:
     from litellm.llms.anthropic.messages.responses_adapters.handler import (
@@ -16737,12 +16737,21 @@ def _responses_instructions_left_out(
 
     params: Final = _inference_params(deployment.get("litellm_params", {}), responses_request)
     top_level: Final = params.get("instructions")
-    sent: Final = (
+    return (
         (caller_instructions(params) if instructions_survive_drop(params) else None)
         if _serves_native_responses(deployment, request_model, responses_request)
         else (top_level if isinstance(top_level, str) else None)
     )
-    return None if sent == responses_request.get("instructions") else sent
+
+
+def _without_caller_instructions_message(
+    messages: Sequence[Mapping[str, object]] | None, responses_request: Mapping[str, object]
+) -> Sequence[Mapping[str, object]] | None:
+    instructions: Final = responses_request.get("instructions")
+    if not messages or not isinstance(instructions, str) or not instructions:
+        return messages
+    first: Final = messages[0]
+    return messages[1:] if first.get("role") == "system" and first.get("content") == instructions else messages
 
 
 @router.post(
@@ -17303,15 +17312,20 @@ async def _count_request_tokens(
             ),
         )
         if responses_request is None
-        else (local_system, _responses_instructions_left_out(deployment_view, request.model, responses_request))
+        else (local_system, _responses_sent_instructions(deployment_view, request.model, responses_request))
     )
     leading_messages: Final = tuple(
         message for message in (_system_message(sent_system), _system_message(sent_instructions)) if message is not None
     )
+    conversation_messages: Final = (
+        local_messages
+        if responses_request is None
+        else _without_caller_instructions_message(local_messages, responses_request)
+    )
     prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
         Sequence[AllMessageValues] | None,
-        [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else local_messages),
+        [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else conversation_messages),
     )
     counted_messages: Final = (
         typed_messages if typed_messages is None or not leading_messages else (*leading_messages, *typed_messages)

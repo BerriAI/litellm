@@ -1344,7 +1344,7 @@ async def test_native_count_sends_the_instructions_responses_generation_sends(
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=GENERATED_RESPONSE)
         )
-        await litellm.aresponses(model="openai/gpt-4o", input="hi", api_key="sk-test", **requested)
+        await litellm.aresponses(model="openai/gpt-4o", input="hi", api_key="<API_KEY>", **requested)
     generated: Final = json.loads(generation.calls.last.request.content)
 
     _, sent = await _native_count(

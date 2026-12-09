@@ -164,7 +164,7 @@ async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap
             max_tokens=16,
             system="Reply exactly OK.",
             messages=[{"role": "user", "content": "hi"}],
-            api_key="sk-test",
+            api_key="<API_KEY>",
             cache={"no-cache": True},
             instructions=caller,
             truncation="auto",
@@ -179,7 +179,7 @@ async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap
     user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
 
     assert "instructions" not in sent
-    assert sent["input"] == [joined, user_turn] if moved else [user_turn]
+    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
