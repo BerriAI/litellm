@@ -170,3 +170,29 @@ def test_nscale_drop_params_sends_no_tools_when_the_forced_tool_was_dropped(tool
     )
 
     assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
+
+
+def test_nscale_drop_params_sends_no_tools_when_the_forced_function_is_not_among_the_tools():
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[_FUNCTION_TOOL],
+        tool_choice={"type": "function", "function": {"name": "not_a_tool"}},
+        parallel_tool_calls=False,
+    )
+
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
+
+
+def test_nscale_forwards_a_forced_function_that_is_not_among_the_tools_without_drop_params():
+    tool_choice: Final = {"type": "function", "function": {"name": "not_a_tool"}}
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        tools=[_FUNCTION_TOOL],
+        tool_choice=tool_choice,
+    )
+
+    assert optional_params["tools"] == [_FUNCTION_TOOL]
+    assert optional_params["tool_choice"] == tool_choice

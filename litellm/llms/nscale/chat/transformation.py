@@ -131,9 +131,10 @@ class NscaleConfig(OpenAIGPTConfig):
             return mapped
         tools: Final = _parsed_tools(mapped["tools"])
         function_tools: Final = [tool for tool in tools or () if tool.get("type") == "function"]
-        if tools is not None and len(function_tools) == len(tools) > 0:
-            return mapped
+        only_function_tools: Final = tools is not None and len(function_tools) == len(tools) > 0
         if not (litellm.drop_params is True or drop_params):
+            if only_function_tools:
+                return mapped
             raise UnsupportedParamsError(
                 message='nscale only supports a non-empty tools list where every tool has type "function". '
                 "Set drop_params to true to drop the other tools.",
