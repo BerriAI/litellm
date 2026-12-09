@@ -9374,8 +9374,12 @@ def transcription(
         base_model=pricing_model,
     )
 
+    json_provider_without_transcription_config: Final = (
+        provider_config is None and JSONProviderRegistry.exists(custom_llm_provider)
+    )
     uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
+        json_provider_without_transcription_config
+        or (provider_config is not None and provider_config.has_native_transcription_endpoint)
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:

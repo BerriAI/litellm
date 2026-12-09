@@ -118,3 +118,13 @@ def test_kimchi_cost_map_registry_mirrors_cost_map():
     kimchi_entries: Final = {name: cost_map[name] for name in cost_map if name.startswith("kimchi/")}
     assert kimchi_entries
     assert kimchi_entries == {name: backup[name] for name in kimchi_entries}
+
+
+@pytest.mark.asyncio
+async def test_kimchi_transcription_is_rejected_before_dispatch():
+    with pytest.raises(litellm.UnsupportedEndpointError, match="does not support audio transcription"):
+        await litellm.atranscription(
+            model="kimchi/kimi-k3",
+            file=b"RIFF" + b"0" * 100,
+            api_key="<API_KEY>",
+        )
