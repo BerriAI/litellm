@@ -8,6 +8,7 @@ const LEGACY_PAGE_ROUTES: ReadonlyMap<string, string> = new Map(
     "llm-playground": "playground",
     projects: "projects",
     chat: "chat",
+    conversations: "conversations",
     "access-groups": "access-groups",
     budgets: "budgets",
     customers: "customers",

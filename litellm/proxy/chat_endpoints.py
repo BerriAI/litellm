@@ -14,7 +14,11 @@ from litellm.chat.tools import ChatCompletionToolParam
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
-from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, dashboard_model_billing_auth
+from litellm.proxy.auth.auth_checks import (
+    can_agent_call_model,
+    can_key_call_resolved_model,
+    dashboard_model_billing_auth,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # Shared model budget checks.
@@ -104,6 +108,9 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
             raise HTTPException(403, "A2A agent unavailable")
 
     async def authorize_model_turn(model: str) -> None:
+        await can_agent_call_model(
+            model, auth, proxy.llm_router, proxy.prisma_client, proxy.user_api_key_cache, proxy.proxy_logging_obj
+        )
         billing_auth: Final = await dashboard_model_billing_auth(auth, model, proxy.llm_router)
         if not await _is_within_every_model_budget(billing_auth, proxy.model_max_budget_limiter, model):
             raise HTTPException(429, "Model budget exceeded")

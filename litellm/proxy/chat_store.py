@@ -18,6 +18,11 @@ class _Queries(Protocol):
 
 
 _SELECT_STATE: Final = 'SELECT state::text AS state FROM "LiteLLM_ChatConversation" WHERE owner = $1 AND id = $2'
+_DELETE_OWNERS: Final = (
+    'DELETE FROM "LiteLLM_ChatConversation" WHERE owner = ANY($1::text[]) OR CASE '
+    """WHEN owner LIKE '["key",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) """
+    "ELSE FALSE END"
+)
 
 
 async def _load(db: _Queries, query: LiteralString, owner: str, chat_id: str) -> _State | None:
@@ -34,6 +39,13 @@ async def _load(db: _Queries, query: LiteralString, owner: str, chat_id: str) ->
 class PrismaChatStore(_Store):
     def __init__(self, prisma_client: PrismaClient) -> None:
         self._client = prisma_client
+
+    async def delete_for_principals(self, *, user_ids: Sequence[str] = (), key_hashes: Sequence[str] = ()) -> None:
+        if user_ids or key_hashes:
+            async with db_span("delete_chats", "LiteLLM_ChatConversation"):
+                await self._client.writer_db.execute_raw(
+                    _DELETE_OWNERS, [f"user:{user_id}" for user_id in user_ids], list(key_hashes), list(user_ids)
+                )
 
     async def _mutate(self, owner: str, chat_id: str, mutate: _Mutation) -> _State | None:
         async with self._client.tx() as tx:

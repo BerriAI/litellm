@@ -1932,6 +1932,9 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
     set_request_parent_otel_span(parent_otel_span)
 
 
+_PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
+
+
 async def _read_request_body_deferring_parse_failure(
     request: Request,
 ) -> tuple[dict, ProxyException | None]:
@@ -1951,6 +1954,10 @@ async def _read_request_body_deferring_parse_failure(
         parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
+    if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        auth_body: Final = {key: value for key, value in parsed_body.items() if key != "messages"}
+        safe_set_request_parsed_body(request, auth_body)
+        return auth_body, None
     return populate_request_with_path_params(request_data=parsed_body, request=request), None
 
 
@@ -3428,7 +3435,7 @@ async def _reserve_budget_after_common_checks(
                 or user_api_key_auth_obj.billing_agent_policy is not None
                 or bool(user_api_key_auth_obj.budget_scope_counters)
             ),
-            raw_body=await read_raw_json_body(request=request),
+            raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
         )

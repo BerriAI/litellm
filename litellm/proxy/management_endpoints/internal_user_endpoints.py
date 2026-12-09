@@ -54,6 +54,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, keeps_budget_reset
@@ -3004,6 +3005,9 @@ async def delete_user(
     jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
         hashed_tokens=hashed_tokens_to_delete,
         prisma_client=prisma_client,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        user_ids=data.user_ids, key_hashes=hashed_tokens_to_delete
     )
     await _verification_token_table(prisma_client).delete_many(where=key_filter)
     if keys_to_delete:

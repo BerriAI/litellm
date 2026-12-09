@@ -11206,6 +11206,39 @@ async def test_router_settings_model_group_alias_authorizes_target_for_team(monk
 
 
 @pytest.mark.asyncio
+async def test_chat_budget_reservation_does_not_receive_client_history():
+    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    body = {"id": "chat", "model": "gpt-4o", "messages": [{"role": "user", "content": "client history"}]}
+    request = _alias_request(route, body)
+    auth_body, parse_exception = await _read_request_body_deferring_parse_failure(request)
+
+    with patch(
+        "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request", new=AsyncMock()
+    ) as reserve:
+        await _reserve_budget_after_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(),
+            request_data=auth_body,
+            route=route,
+            llm_router=None,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            skip_budget_checks=False,
+            general_settings={},
+            request=request,
+        )
+
+    assert parse_exception is None
+    assert reserve.await_args.kwargs["request_body"] == {"id": "chat", "model": "gpt-4o"}
+    assert reserve.await_args.kwargs["raw_body"] is None
+    assert await request.json() == body
+
+
+@pytest.mark.asyncio
 async def test_reserve_budget_after_common_checks_hands_the_reservation_to_the_request_state():
     from fastapi import Request
 
