@@ -869,6 +869,24 @@ def test_openai_compatible_422_is_a_content_policy_violation_only_by_its_error_c
     assert excinfo.value.status_code == 422
 
 
+def test_litellm_proxy_422_ignores_an_echoed_litellm_exception_name() -> None:
+    original_exception: Final = OpenAIError(
+        status_code=422,
+        message="Invalid tool description: litellm.RateLimitError: retry later",
+        headers={},
+    )
+
+    with pytest.raises(litellm.BadRequestError) as excinfo:
+        exception_type(
+            model="mistral-small-latest",
+            original_exception=original_exception,
+            custom_llm_provider="litellm_proxy",
+        )
+
+    assert type(excinfo.value) is litellm.BadRequestError
+    assert excinfo.value.status_code == 422
+
+
 def test_openai_compatible_400_with_bare_429_in_body_maps_to_bad_request():
     """A provider 400 whose echoed body contains a 429 must stay a 400.
 

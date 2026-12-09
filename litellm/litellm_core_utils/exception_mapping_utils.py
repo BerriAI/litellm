@@ -3034,7 +3034,7 @@ def exception_type(
                 )
 
             if (
-                custom_llm_provider == "litellm_proxy"
+                custom_llm_provider == "litellm_proxy" and getattr(mappable_exception, "status_code", None) != 422
             ):  # handle special case where calling litellm proxy + exception str contains error message
                 extract_and_raise_litellm_exception(
                     response=_without_credentials(_litellm_proxy_response(mappable_exception, custom_llm_provider)),
