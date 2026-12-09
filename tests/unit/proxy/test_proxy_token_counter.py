@@ -9783,12 +9783,16 @@ async def test_utils_token_counter_counts_tools_only_when_inference_sends_them_u
     assert tools_counted or with_tools == question_alone
 
 
-async def _responses_input_tokens(content: Sequence[Mapping[str, JsonValue]]) -> int:
+async def _responses_input_tokens(
+    content: Sequence[Mapping[str, JsonValue]], previous_response_id: str | None = None
+) -> int:
     from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
 
+    follow_up: Final = {} if previous_response_id is None else {"previous_response_id": previous_response_id}
     counted: Final = await responses_input_tokens(
         request=_json_request(
-            {"model": "pdf-blind", "input": [{"role": "user", "content": list(content)}]}, "python-httpx/0.28.1"
+            {"model": "pdf-blind", "input": [{"role": "user", "content": list(content)}], **follow_up},
+            "python-httpx/0.28.1",
         ),
         fastapi_response=Response(),
         general_settings=MappingProxyType({}),
@@ -9841,6 +9845,106 @@ async def test_responses_input_tokens_rejects_a_pdf_only_turn_the_model_cannot_r
 
     assert (rejected.value.code, rejected.value.param) == ("400", "input")
     assert "no user message is left once the PDF is dropped" in rejected.value.message
+
+
+def _stored_responses_turn(user_input: JsonValue) -> dict[str, JsonValue]:
+    return {
+        "request_id": "chatcmpl-stored",
+        "call_type": "aresponses",
+        "session_id": "session-1",
+        "proxy_server_request": {"input": user_input, "model": "pdf-blind"},
+        "response": {
+            "id": "chatcmpl-stored",
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "The total is $42."}, "finish_reason": "stop"}
+            ],
+        },
+        "status": "success",
+    }
+
+
+@pytest.mark.asyncio
+async def test_responses_input_tokens_counts_a_follow_up_whose_only_new_input_is_a_pdf_the_model_cannot_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def follow_up_tokens(model_info: Mapping[str, JsonValue]) -> int:
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
+        with patch.object(
+            ResponsesSessionHandler,
+            "get_all_spend_logs_for_previous_response_id",
+            new_callable=AsyncMock,
+            return_value=[_stored_responses_turn("What is the invoice total?")],
+        ):
+            return await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+
+    pdf_dropped: Final = await follow_up_tokens({})
+    pdf_read: Final = await follow_up_tokens({"supports_pdf_input": True})
+
+    assert pdf_dropped < pdf_read
+
+
+def _pdf_blind_claude_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "pdf-blind",
+                "litellm_params": {
+                    "model": "anthropic/claude-zeta-9",
+                    "api_key": "test-key",
+                    "api_base": "https://count-tokens.test",
+                    "drop_params": True,
+                },
+                "model_info": {"supports_pdf_input": False},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_input", "rejected"),
+    (
+        pytest.param("What is the invoice total?", False, id="stored-turn-asks-a-question"),
+        pytest.param([{"role": "user", "content": [_RESPONSES_PDF]}], True, id="stored-turn-was-only-a-pdf"),
+    ),
+)
+async def test_bridged_responses_count_drops_pdfs_from_the_whole_conversation_like_inference(
+    monkeypatch: pytest.MonkeyPatch, stored_input: JsonValue, rejected: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_claude_router())
+    bodies: Final[list[str]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content.decode())
+        return httpx.Response(200, json={"input_tokens": 77}, request=request)
+
+    with (
+        patch.object(
+            ResponsesSessionHandler,
+            "get_all_spend_logs_for_previous_response_id",
+            new_callable=AsyncMock,
+            return_value=[_stored_responses_turn(stored_input)],
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+        ),
+    ):
+        if rejected:
+            with pytest.raises(ProxyException) as refused:
+                await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+            assert (refused.value.code, refused.value.param) == ("400", "input")
+            assert "no user message is left once the PDF is dropped" in refused.value.message
+            assert bodies == []
+            return
+        counted: Final = await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+
+    assert counted == 77
+    (body,) = bodies
+    assert "What is the invoice total?" in body and "The total is $42." in body
+    assert _PDF_PAGE not in body
 
 
 class _CountsLocally(BaseTokenCounter):

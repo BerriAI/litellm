@@ -80,7 +80,10 @@ def _has_user_turn(messages: Sequence[Mapping[str, object]], messages_format: To
 
 
 def pdf_free_messages(
-    messages: Sequence[_Message], messages_format: TokenCountMessagesFormat, target: DroppingCompletionTarget | None
+    messages: Sequence[_Message],
+    messages_format: TokenCountMessagesFormat,
+    target: DroppingCompletionTarget | None,
+    continues_conversation: bool,
 ) -> tuple[_Message, ...] | PdfOnlyRequest | None:
     if (
         target is None
@@ -91,7 +94,7 @@ def pdf_free_messages(
     ):
         return None
     kept: Final = _without_pdfs(messages, messages_format)
-    if not _has_user_turn(kept, messages_format):
+    if not continues_conversation and not _has_user_turn(kept, messages_format):
         return PdfOnlyRequest(message=pdf_only_request_error(target.model, target.custom_llm_provider))
     return kept
 

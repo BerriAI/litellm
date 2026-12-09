@@ -126,7 +126,6 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_section,
     served_by_xai,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import messages_without_pdf_file_parts
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
@@ -16961,11 +16960,13 @@ def _refusing_pdf_only_requests(
 
 
 def _chat_count_without_drops(
-    chat_count: ChatCountRequest, drops_pdfs: bool, dropped_tools: frozenset[str]
+    chat_count: ChatCountRequest,
+    readable_messages: tuple[Mapping[str, object], ...] | None,
+    dropped_tools: frozenset[str],
 ) -> ChatCountRequest:
     return replace(
         chat_count,
-        messages=messages_without_pdf_file_parts(chat_count.messages) if drops_pdfs else chat_count.messages,
+        messages=chat_count.messages if readable_messages is None else readable_messages,
         tools=None if "tools" in dropped_tools else chat_count.tools,
         params=MappingProxyType(
             {name: value for name, value in chat_count.params.items() if name not in dropped_tools}
@@ -17066,11 +17067,15 @@ async def _count_request_tokens(
         deployment_view, request.model, responses_request, messages_format, count_deployment
     )
     sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
         None
         if sent_messages is None
         else _refusing_pdf_only_requests(
-            pdf_free_messages(sent_messages, messages_format, completion_target), responses_request
+            pdf_free_messages(
+                sent_messages, messages_format, completion_target, continues_conversation=continues_conversation
+            ),
+            responses_request,
         )
     )
     request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
@@ -17158,7 +17163,14 @@ async def _count_request_tokens(
     counted_chat: Final = (
         None
         if chat_count is None
-        else _chat_count_without_drops(chat_count, readable_messages is not None, dropped_tools)
+        else _chat_count_without_drops(
+            chat_count,
+            _refusing_pdf_only_requests(
+                pdf_free_messages(chat_count.messages, "openai", completion_target, continues_conversation=False),
+                responses_request,
+            ),
+            dropped_tools,
+        )
     )
     native_responses: Final = responses_request is not None and _serves_native_responses(
         deployment_view, request.model, responses_request
