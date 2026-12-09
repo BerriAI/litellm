@@ -63,7 +63,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -1349,10 +1349,12 @@ class OpenAIResponsesHandler(BaseTranslation):
         `instructions` into chat completion messages.
         """
         input_data: Final[object] = data.get("input")
-        if not _is_responses_input(input_data):
+        single_mapping: Final = as_str_mapping(input_data)
+        normalized_input: Final[object] = [single_mapping] if single_mapping is not None else input_data
+        if not _is_responses_input(normalized_input):
             return None
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-            input=input_data,
+            input=normalized_input,
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
@@ -1368,12 +1370,16 @@ class OpenAIResponsesHandler(BaseTranslation):
         """
         Process input by applying guardrails to text content.
 
-        Handles both string input and list of message objects.
+        Handles string input, a single message mapping, and a list of message objects.
         """
         raw_input: Final[object] = data.get("input")
-        if not isinstance(raw_input, (str, list)):
+        single_mapping: Final = as_str_mapping(raw_input)
+        single_mapping_input: Final = single_mapping is not None
+        if not isinstance(raw_input, (str, list)) and not single_mapping_input:
             return data
-        input_data: Final = cast("str | ResponseInputParam", raw_input)  # cast-ok: fields read via stream_item_field
+        input_data: Final = cast(  # cast-ok: fields read via stream_item_field
+            "str | ResponseInputParam", [single_mapping] if single_mapping is not None else raw_input
+        )
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
@@ -1449,7 +1455,11 @@ class OpenAIResponsesHandler(BaseTranslation):
             guardrailed_inputs,
         )
         if written_back is not None:
-            data["input"] = list(written_back.input)
+            data["input"] = (
+                written_back.input[0]
+                if single_mapping_input and len(written_back.input) == 1
+                else list(written_back.input)
+            )
             if written_back.instructions is None:
                 data.pop("instructions", None)
             else:

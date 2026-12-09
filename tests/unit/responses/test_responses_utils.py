@@ -1189,7 +1189,7 @@ def test_normalize_responses_input_and_extra_body_promotes_fields_and_keeps_othe
 
 
 @pytest.mark.asyncio
-async def test_normalize_responses_wraps_single_object_input_so_guardrails_inspect_it(
+async def test_single_object_extra_body_input_preserves_shape_and_runs_guardrails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import HTTPException
@@ -1209,10 +1209,7 @@ async def test_normalize_responses_wraps_single_object_input_so_guardrails_inspe
     normalized = normalize_responses_request_extra_body(
         {"model": "gpt-4o", "input": "benign", "extra_body": {"input": nested_object}}
     )
-    assert normalized == {"model": "gpt-4o", "input": [nested_object]}
-
-    top_level_normalized = normalize_responses_request_extra_body({"model": "gpt-4o", "input": nested_object})
-    assert top_level_normalized == {"model": "gpt-4o", "input": [nested_object]}
+    assert normalized == {"model": "gpt-4o", "input": nested_object}
 
     sdk_input, _, _ = normalize_responses_input_and_extra_body(
         input="benign",
@@ -1221,12 +1218,15 @@ async def test_normalize_responses_wraps_single_object_input_so_guardrails_inspe
         model="gpt-4o",
         custom_llm_provider="openai",
     )
-    assert sdk_input == [nested_object]
+    assert sdk_input == nested_object
 
     guardrail = ContentFilterGuardrail(
         guardrail_name="object-input-guard",
         event_hook=GuardrailEventHooks.pre_call,
-        blocked_words=[BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK)],
+        blocked_words=[
+            BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK),
+            BlockedWord(keyword="secret_token", action=ContentFilterAction.MASK),
+        ],
         default_on=True,
     )
     proxy_logging_obj = ProxyLogging(user_api_key_cache=MagicMock())
@@ -1239,3 +1239,15 @@ async def test_normalize_responses_wraps_single_object_input_so_guardrails_inspe
         )
     assert exc_info.value.status_code == 400
     assert "forbidden_phrase" in str(exc_info.value.detail)
+
+    masked_result = await proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        data={
+            "model": "gpt-4o",
+            "input": "benign",
+            "extra_body": {"input": {"role": "user", "content": "Echo secret_token"}},
+        },
+        call_type="aresponses",
+    )
+    assert isinstance(masked_result, dict)
+    assert masked_result["input"] == {"role": "user", "content": "Echo [KEYWORD_REDACTED]"}

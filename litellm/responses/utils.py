@@ -179,45 +179,23 @@ _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS: Final[frozenset[str]] = frozenset(("input
 _RequestValueT = TypeVar("_RequestValueT")
 
 
-def _normalize_single_object_input(value: object) -> object:
-    mapping_value: Final = as_str_mapping(value)
-    return [dict(mapping_value)] if mapping_value is not None else value
-
-
-def _as_responses_input(value: object) -> str | ResponseInputParam:
-    normalized: Final = _normalize_single_object_input(value)
-    return cast("str | ResponseInputParam", normalized)  # cast-ok: wire override validated downstream
-
-
 def normalize_responses_request_extra_body(
     data: Mapping[str, _RequestValueT],
 ) -> dict[str, _RequestValueT]:  # mutable-ok: proxy request pipeline mutates the returned dict
     extra_body_mapping: Final = as_str_mapping(data.get("extra_body"))
-    promoted: Final[dict[str, object]] = (  # mutable-ok: temporary dict unpacked into normalized copy
-        {key: extra_body_mapping[key] for key in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS if key in extra_body_mapping}
-        if extra_body_mapping is not None
-        else {}
-    )
-    effective_input: Final[object] = promoted["input"] if "input" in promoted else data.get("input")
-    single_object_input: Final = as_str_mapping(effective_input)
-    if not promoted and single_object_input is None:
+    if extra_body_mapping is None:
         return data if isinstance(data, dict) else dict(data)
-    normalized_promoted: Final = (
-        {**promoted, "input": [dict(single_object_input)]} if single_object_input is not None else promoted
-    )
+    promoted: Final[dict[str, object]] = {  # mutable-ok: temporary dict unpacked into normalized copy
+        key: extra_body_mapping[key] for key in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS if key in extra_body_mapping
+    }
     if not promoted:
-        assert single_object_input is not None
-        wrapped_input: Final = {**data, "input": [dict(single_object_input)]}
-        return cast("dict[str, _RequestValueT]", wrapped_input)  # cast-ok: wrapped input matches request value type
-    assert extra_body_mapping is not None
+        return data if isinstance(data, dict) else dict(data)
     remaining_extra_body: Final = {
         key: value for key, value in extra_body_mapping.items() if key not in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS
     }
     base: Final = {key: value for key, value in data.items() if key != "extra_body"}
     normalized: Final = (
-        {**base, **normalized_promoted, "extra_body": remaining_extra_body}
-        if remaining_extra_body
-        else {**base, **normalized_promoted}
+        {**base, **promoted, "extra_body": remaining_extra_body} if remaining_extra_body else {**base, **promoted}
     )
     return cast("dict[str, _RequestValueT]", normalized)  # cast-ok: promoted fields match request value type
 
@@ -231,7 +209,7 @@ def normalize_responses_input_and_extra_body(
     custom_llm_provider: str | None = None,
 ) -> tuple[str | ResponseInputParam, str | None, Mapping[str, object] | None]:
     if extra_body is None:
-        return _as_responses_input(input), instructions, None
+        return input, instructions, None
     extra_body_mapping: Final = as_str_mapping(extra_body)
     if extra_body_mapping is None:
         detail: Final = (
@@ -244,8 +222,9 @@ def normalize_responses_input_and_extra_body(
             model=model,
             llm_provider=custom_llm_provider,
         )
-    raw_input: Final = extra_body_mapping.get("input", input)
-    effective_input: Final = _as_responses_input(raw_input)
+    effective_input: Final = cast(  # cast-ok: wire override validated downstream
+        "str | ResponseInputParam", extra_body_mapping.get("input", input)
+    )
     effective_instructions: Final = (
         cast("str | None", extra_body_mapping["instructions"])  # cast-ok: wire override validated downstream
         if "instructions" in extra_body_mapping
