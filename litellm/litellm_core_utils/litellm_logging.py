@@ -9586,6 +9586,12 @@ def get_standard_logging_object_payload(
             and response_model_name
         ):
             model_name = response_model_name
+        elif custom_llm_provider == "fireworks_ai":
+            from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
+
+            fireworks_served_model: Final = get_fireworks_served_model(hidden_params)
+            if fireworks_served_model is not None:
+                model_name = fireworks_served_model
 
         request_cost_breakdown: Final = (
             finalized_cost.logging_breakdown()

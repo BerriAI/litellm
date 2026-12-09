@@ -143,3 +143,21 @@ class FireworksAIMixin:
     def _add_session_affinity_header(self, headers: dict, litellm_params: dict[str, object]) -> dict[str, object]:
         pinned: Final = with_fireworks_session_affinity(headers, litellm_params)
         return dict(pinned)
+
+
+FIREWORKS_SERVED_MODEL_HEADER: Final = "llm_provider-x-firerouter-served-model"
+
+
+def get_fireworks_served_model(hidden_params: Mapping[str, object] | None) -> str | None:
+    """Return the model that actually served a FireRouter turn from forwarded response headers."""
+    if not isinstance(hidden_params, Mapping):
+        return None
+    additional_headers: Final = hidden_params.get("additional_headers")
+    if not isinstance(additional_headers, Mapping):
+        return None
+    for key, value in additional_headers.items():
+        if isinstance(key, str) and key.lower() == FIREWORKS_SERVED_MODEL_HEADER and isinstance(value, str):
+            served: Final = value.strip()
+            if served:
+                return served
+    return None
