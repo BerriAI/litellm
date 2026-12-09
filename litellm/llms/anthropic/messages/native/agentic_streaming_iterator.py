@@ -119,28 +119,42 @@ def _starts_thinking_block(event: Mapping[str, object]) -> bool:
     )
 
 
+async def _outside_block(frames: AsyncIterator[bytes], index: object, block_offset: int) -> AsyncGenerator[bytes, None]:
+    async for frame in frames:
+        event = _frame_event(frame)
+        if event is None:
+            yield frame
+        elif event.get("index") != index:
+            yield _block_shifted(frame, event, block_offset)
+        elif event.get("type") == "content_block_stop":
+            return
+
+
+async def _continued(
+    frames: AsyncIterator[bytes], block_offset: int, client_has_thinking: bool
+) -> AsyncGenerator[bytes, None]:
+    async for frame in frames:
+        event = _frame_event(frame)
+        if event is None:
+            yield frame
+        elif client_has_thinking and _starts_thinking_block(event):
+            async for kept in _outside_block(frames, event.get("index"), block_offset):
+                yield kept
+            async for rest in _continued(frames, block_offset - 1, client_has_thinking):
+                yield rest
+            return
+        elif event.get("type") != "message_start":
+            yield _block_shifted(frame, event, block_offset)
+
+
 async def _continuing_message(
     follow_up: AsyncIterator[bytes], block_offset: int, client_has_thinking: bool
 ) -> AsyncGenerator[bytes, None]:
     """Anthropic rejects a replayed assistant message holding thinking blocks from two responses, so a
     follow-up's thinking is left out once the client holds thinking from the first one."""
-    dropped_count = 0
-    dropping_index: object = None
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
-        async for frame in frames:
-            event = _frame_event(frame)
-            if event is None:
-                yield frame
-                continue
-            if event.get("type") == "message_start":
-                continue
-            if client_has_thinking and _starts_thinking_block(event):
-                dropping_index = event.get("index")
-            if dropping_index is None or event.get("index") != dropping_index:
-                yield _block_shifted(frame, event, block_offset - dropped_count)
-            elif event.get("type") == "content_block_stop":
-                dropped_count += 1
-                dropping_index = None
+        async for frame in _continued(frames, block_offset, client_has_thinking):
+            yield frame
 
 
 def _without_blocks_the_client_has(
