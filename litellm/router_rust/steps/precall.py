@@ -309,18 +309,30 @@ def _max_input_tokens(model_info: Mapping[str, object]) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _caps_below_catalog(
-    registry: PreCallRegistry, model: str, deployment: Mapping[str, object], window: int | None
-) -> bool:
+@dataclass(frozen=True, slots=True)
+class _ModelInfoRead:
+    info: Mapping[str, object]
+    catalog_window: int | None
+
+    @property
+    def window(self) -> int | None:
+        return _max_input_tokens(self.info)
+
+    def caps_below_catalog(self) -> bool:
+        return self.window is not None and self.catalog_window is not None and self.window < self.catalog_window
+
+
+def _read_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[str, object]) -> _ModelInfoRead:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    if window is None or "max_input_tokens" not in model_info:
-        return False
-    uncapped: Final = {
-        **deployment,
-        "model_info": {key: value for key, value in model_info.items() if key != "max_input_tokens"},
-    }
-    catalog_window: Final = _max_input_tokens(_router_model_info(registry, model, uncapped))
-    return catalog_window is not None and window < catalog_window
+    cap: Final = model_info.get("max_input_tokens")
+    uncapped: Final = {key: value for key, value in model_info.items() if key != "max_input_tokens"}
+    catalog: Final = _router_model_info(
+        registry, model, deployment if cap is None else {**deployment, "model_info": uncapped}
+    )
+    return _ModelInfoRead(
+        catalog if cap is None or not catalog else {**catalog, "max_input_tokens": cap},
+        _max_input_tokens(catalog),
+    )
 
 
 _SILENTLY_TRUNCATING_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
@@ -449,10 +461,8 @@ class PreCallFacts:
         self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
-        self._model_infos: Final = {
-            id: _router_model_info(registry, self._model, records(id)) for id in self._candidates
-        }
-        self._windows: Final = {id: _max_input_tokens(info) for id, info in self._model_infos.items()}
+        self._model_infos: Final = {id: _read_model_info(registry, self._model, records(id)) for id in self._candidates}
+        self._windows: Final = {id: read.window for id, read in self._model_infos.items()}
 
     def _record(self, id: str) -> Mapping[str, object]:  # a deployment id
         return self._records(id)
@@ -476,23 +486,14 @@ class PreCallFacts:
         )
 
     def _window_is_exact(self, id: str) -> bool:  # a deployment id
-        record: Final = self._record(id)
+        read: Final = self._model_infos[id]
         return (
-            self._model_infos[id].get("mode") == "embedding"
-            or _truncates_silently(record)
-            or _caps_below_catalog(self._registry, self._model, record, self._windows[id])
+            read.info.get("mode") == "embedding" or _truncates_silently(self._record(id)) or read.caps_below_catalog()
         )
 
-    def _uncertainly_overflows_an_exact_window(self, id: str, count: _DeploymentCount) -> bool:
-        return _fit(self._windows[id], count) is _Fit.UNCERTAIN and self._window_is_exact(id)
-
-    def _with_exact_windows(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, _DeploymentCount]:
-        return {
-            id: _DeploymentCount(count.tokens, estimated=False)
-            if self._uncertainly_overflows_an_exact_window(id, count)
-            else count
-            for id, count in counts.items()
-        }
+    def _estimated(self, models: Mapping[str, str | None]) -> frozenset[str]:
+        stand_ins: Final = (id for id, model in models.items() if model is None)
+        return frozenset(id for id in stand_ins if not self._window_is_exact(id))
 
     def _candidate_records(self) -> Sequence[Mapping[str, object]]:
         return tuple(self._record(id) for id in self._candidates)
@@ -649,26 +650,24 @@ class PreCallFacts:
         models: Final = self._openai_models()
         keys: Final = _token_count_keys(models)
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
-        counts: Final = _deployment_counts(keys, counted, _stand_ins(models))
+        counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
-        return self._with_exact_windows(
-            self._audio_repriced(
-                models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
-            )
+        return self._audio_repriced(
+            models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
         )
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
         keys: Final = _token_count_keys(models)
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
-        counts: Final = _deployment_counts(keys, counted, _stand_ins(models))
+        counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
         priced: Final = _repriced(counts, repriced, delta)
         sent: Final = self._messages if self._messages is not None else self._input
         if not messages_contain_input_audio_content_blocks(sent):
-            return self._with_exact_windows(priced)
-        return self._with_exact_windows(await offload_token_count(self._audio_repriced)(models, priced))
+            return priced
+        return await offload_token_count(self._audio_repriced)(models, priced)
 
     def _answer(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, object]:
         if not self._has_input:
@@ -711,10 +710,6 @@ class PreCallFacts:
     async def answer_async(self) -> Mapping[str, object]:
         """The facts on the async path: the prompt is counted off the event loop."""
         return self._answer(await self._counts_async() if self._needs_count() else {})
-
-
-def _stand_ins(models: Mapping[str, str | None]) -> frozenset[str]:
-    return frozenset(id for id, model in models.items() if model is None)
 
 
 def _model_by_key(
