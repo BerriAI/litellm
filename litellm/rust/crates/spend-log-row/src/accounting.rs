@@ -238,6 +238,13 @@ impl SpendLogRow {
         self.settles_once() && self.call_type != "pass_through_endpoint"
     }
 
+    /// `_claims_its_cost_row(payload)` for a ledger row: a $0 background response cost row is
+    /// the response's final row, written like any other row. Only a batch's or video's $0 row is a
+    /// poll of a job still running, which must not claim the charge.
+    pub fn claims_its_charge(&self, spend: f64) -> bool {
+        self.settles_once() && (spend > 0.0 || self.call_type != "pass_through_endpoint")
+    }
+
     /// The row's columns the accounting payload keeps, after the ledger set its spend and the
     /// resolved organization and team.
     fn accounting_columns(&self, spend: f64, ledger: &LedgerInput) -> Vec<(&'static str, Value)> {

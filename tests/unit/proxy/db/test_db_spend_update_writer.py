@@ -5062,6 +5062,38 @@ async def test_update_database_charges_a_background_response_only_from_the_read_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("call_type", "request_id", "written"),
+    [
+        ("aretrieve_batch", "batch_abc_batch_cost", ()),
+        ("pass_through_endpoint", "resp_abc_background_cost", ("resp_abc_background_cost",)),
+    ],
+    ids=["unfinished_batch_poll", "free_background_response"],
+)
+async def test_update_database_through_the_ledger_writes_a_free_background_response_row(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, request_id: str, written: tuple[str, ...]
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", True)
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    finished_at = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    logged = get_logging_payload(
+        kwargs={"model": "gpt-5.4-nano", "call_type": call_type, "litellm_params": {"metadata": {}}},
+        response_obj=None,
+        start_time=finished_at,
+        end_time=finished_at,
+    )
+    prisma = _spend_logs_prisma(1, None)
+    payload = {**logged, "request_id": request_id, "call_type": call_type, "status": "success"}
+
+    await _update_database_with(DBSpendUpdateWriter(), prisma, payload, response_cost=0.0)
+
+    assert tuple(row["request_id"] for row in prisma.spend_log_transactions) == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("taken_over", "charged"),
     [(1, True), (0, False)],
     ids=["this_retrieve_takes_it_over", "another_one_got_there_first"],

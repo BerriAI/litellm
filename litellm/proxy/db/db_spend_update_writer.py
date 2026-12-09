@@ -253,8 +253,14 @@ def _keeps_cost_receipt_without_logs(payload: Mapping[str, object]) -> bool:
 
 
 def _claims_its_cost_row(payload: SpendLogsPayload, disable_spend_logs: bool) -> bool:
+    """A $0 background response cost row is the response's final row, written like any other row.
+
+    Only a batch's or video's $0 row is a poll of a job still running, which must not claim the charge.
+    """
     if "accounting_payload" in payload or disable_spend_logs is False:
-        return _is_settle_once_cost_row(payload)
+        return _is_settle_once_cost_row(payload) and (
+            payload["spend"] > 0 or payload["call_type"] != CallTypes.pass_through.value
+        )
     return _keeps_cost_receipt_without_logs(payload)
 
 

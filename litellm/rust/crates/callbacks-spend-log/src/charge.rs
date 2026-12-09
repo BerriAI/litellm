@@ -775,7 +775,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         chains_through_db: bool,
         retention: Option<&Retention>,
     ) -> Result<Recorded, Error> {
-        if row.settles_once() {
+        if row.claims_its_charge(columns.spend) {
             return self.claim(row, columns, keep, retention).await;
         }
         let entry = QueuedSpendLog::new(row, Some(columns), keep)?;
