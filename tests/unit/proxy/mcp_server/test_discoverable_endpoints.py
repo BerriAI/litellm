@@ -16214,3 +16214,49 @@ def test_root_metadata_owned_by_a_resolved_oauth2_server_never_lists_the_gateway
     assert JWT_BEARER_GRANT_TYPE not in document["grant_types_supported"]
     assert document["grant_types_supported"] == ["authorization_code", "refresh_token"]
     assert document["token_endpoint_auth_methods_supported"] == ["client_secret_post"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved,connected",
+    [
+        ('{"moyai_url": "https://moyai.example"}', "https://moyai.example"),
+        ({"moyai_url": "https://moyai.example"}, "https://moyai.example"),
+        ('{"moyai_url": null}', None),
+        ("{}", None),
+        (None, None),
+    ],
+)
+async def test_the_connected_moyai_is_whatever_the_primary_database_holds_now(
+    monkeypatch: pytest.MonkeyPatch, saved: "str | Mapping[str, str] | None", connected: str | None
+) -> None:
+    """Who may sign in is decided by the saved setting itself. A worker's cached settings and a read
+    replica can both still hold the address an admin just disconnected, and neither is consulted."""
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.discoverable_endpoints import _connected_moyai_url
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    stale: Final = {"moyai_url": "https://old-moyai.example"}
+    cache: Final = DualCache()
+    cache.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, stale)
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", cache)
+    prisma: Final = MagicMock()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings=stale))
+    prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(
+        return_value=None if saved is None else SimpleNamespace(ui_settings=saved)
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    assert await _connected_moyai_url() == connected
+    prisma.db.litellm_uisettings.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_moyai_is_connected_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.discoverable_endpoints import _connected_moyai_url
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    assert await _connected_moyai_url() is None

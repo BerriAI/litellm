@@ -11833,6 +11833,7 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
          *
@@ -18879,11 +18880,9 @@ export interface paths {
         };
         /**
          * Get Team Daily Activity Aggregated
-         * @description Aggregated daily activity for teams without pagination, including per-team breakdown.
+         * @description Aggregated daily activity for teams, including per-team breakdown.
          *
-         *     One SQL GROUPING SETS pass returns every day in the range regardless of row
-         *     volume, so callers never reassemble pages. Same response shape as the
-         *     paginated endpoint with page metadata pinned to a single page.
+         *     Pass page to paginate by calendar day. Totals and top API key ranking cover the whole date range.
          *
          *     Args:
          *         team_ids (Optional[str]): Comma-separated list of team IDs to filter by. If not provided, returns data for all teams.
@@ -18894,7 +18893,7 @@ export interface paths {
          *         exclude_team_ids (Optional[str]): Comma-separated list of team IDs to exclude.
          *         timezone (Optional[int]): Timezone offset in minutes from UTC, matching JavaScript's Date.getTimezoneOffset() convention.
          *     Returns:
-         *         SpendAnalyticsPaginatedResponse: Response containing all daily activity data for the range.
+         *         SpendAnalyticsPaginatedResponse: Daily activity for the requested page or date range.
          */
         get: operations["get_team_daily_activity_aggregated_team_daily_activity_aggregated_get"];
         put?: never;
@@ -20753,8 +20752,8 @@ export interface paths {
         };
         /**
          * Get User Daily Activity Aggregated
-         * @description Aggregated analytics for a user's daily activity without pagination.
-         *     Returns the same response shape as the paginated endpoint with page metadata set to single-page.
+         * @description Aggregated analytics for a user's daily activity. Pass page to paginate by calendar day.
+         *     Totals and top API key ranking cover the whole date range.
          *
          *     Reads daily spend records that only ever accumulate and are never affected by budget
          *     resets. Their total can legitimately exceed the `spend` field returned by
@@ -32641,6 +32640,8 @@ export interface components {
          * @description Represents an OpenAI Responses API reasoning item for round-tripping in conversation history.
          */
         ChatCompletionReasoningItem: {
+            /** Content */
+            content?: components["schemas"]["ChatCompletionReasoningTextBlock"][];
             /** Encrypted Content */
             encrypted_content?: string | null;
             /** Id */
@@ -32664,6 +32665,18 @@ export interface components {
              * @constant
              */
             type: "summary_text";
+        } & {
+            [key: string]: unknown;
+        };
+        /** ChatCompletionReasoningTextBlock */
+        ChatCompletionReasoningTextBlock: {
+            /** Text */
+            text?: string;
+            /**
+             * Type
+             * @constant
+             */
+            type: "reasoning_text";
         } & {
             [key: string]: unknown;
         };
@@ -59092,6 +59105,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 agent_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -65363,6 +65380,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -66471,6 +66492,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -76178,6 +76203,7 @@ export interface operations {
         parameters: {
             query?: {
                 model_group?: string | null;
+                team_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -78359,6 +78385,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 organization_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -85023,6 +85053,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
@@ -85718,6 +85752,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 team_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -88028,6 +88066,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 /** @description Start date in YYYY-MM-DD format */
                 start_date?: string | null;
                 /** @description End date in YYYY-MM-DD format */
