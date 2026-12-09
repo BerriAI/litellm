@@ -2310,7 +2310,7 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
-def pgbouncer_tls_ini(url: str, max_connections: int, runtime_ca: str) -> tuple[str, str | None]: ...
+def pgbouncer_upstream(url: str, max_connections: int, runtime_ca: str) -> tuple[str, str | None, str, int]: ...
 def libpq_url(url: str) -> str: ...
 def quaint_url(url: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
 
@@ -3008,7 +3008,7 @@ __all__ = [
     "ocr",
     "ocr_health_check_document",
     "ocr_passthrough_response",
-    "pgbouncer_tls_ini",
+    "pgbouncer_upstream",
     "process_state_started",
     "quaint_url",
     "redis_breaker_states",

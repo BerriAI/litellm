@@ -91,7 +91,7 @@ PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
 POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
-    ("options", "pgbouncer", "sslrootcert", "sslkey")
+    ("options", "pgbouncer", "sslrootcert", "sslkey", "host")
 )
 
 
@@ -195,7 +195,7 @@ def plan_pgbouncer(
     unprivileged user PgBouncer drops to when the proxy runs as root, which
     PgBouncer itself refuses to do.
     """
-    from litellm.rust_bridge._rust import pgbouncer_tls_ini
+    from litellm.rust_bridge._rust import pgbouncer_upstream
 
     parsed: Final = urllib.parse.urlsplit(upstream_url)
     params: Final[Mapping[str, str]] = MappingProxyType(
@@ -204,7 +204,7 @@ def plan_pgbouncer(
     dbname: Final = urllib.parse.unquote(parsed.path.lstrip("/"))
     username: Final = urllib.parse.unquote(parsed.username or "")
     password: Final = None if parsed.password is None else urllib.parse.unquote(parsed.password)
-    if not parsed.hostname or not username or not dbname:
+    if not username or not dbname:
         return PgBouncerError("DATABASE_URL must carry a host, user and database name for the in-container PgBouncer")
     if username == PGBOUNCER_POOL_USER:
         return PgBouncerError(
@@ -212,7 +212,7 @@ def plan_pgbouncer(
             "in-container PgBouncer as, and PgBouncer keeps one password per user"
         )
     try:
-        tls_ini, ca_source = pgbouncer_tls_ini(
+        tls_ini, ca_source, upstream_host, upstream_port = pgbouncer_upstream(
             upstream_url, settings.max_db_connections, str(runtime_dir / PGBOUNCER_CA_NAME)
         )
     except ValueError as error:
@@ -222,8 +222,8 @@ def plan_pgbouncer(
         return connect_query
     upstream: Final = " ".join(
         (
-            f"host={_single_quoted(parsed.hostname)}",
-            f"port={parsed.port or 5432}",
+            f"host={_single_quoted(upstream_host)}",
+            f"port={upstream_port}",
             f"dbname={_single_quoted(dbname)}",
             f"user={_single_quoted(username)}",
             *((f"connect_query={_single_quoted(connect_query)}",) if connect_query else ()),
