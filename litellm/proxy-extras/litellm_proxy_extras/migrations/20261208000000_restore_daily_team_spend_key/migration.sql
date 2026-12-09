@@ -82,7 +82,7 @@ BEGIN
     -- data-migration-ok: only rows written while the nine column key was in place
     UPDATE "LiteLLM_DailyTeamSpend" SET "user_id" = '', "ai_tool" = '' WHERE "user_id" <> '' OR "ai_tool" <> '';
 
-    DROP INDEX "LiteLLM_DailyTeamSpend_dimensions_key";
+    DROP INDEX IF EXISTS "LiteLLM_DailyTeamSpend_dimensions_key";
 END
 $$;
 
