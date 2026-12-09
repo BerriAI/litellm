@@ -6,10 +6,12 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 
 from __future__ import annotations
 
+import asyncio
+import smtplib
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -164,9 +166,7 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
 @pytest.mark.asyncio
 async def test_budget_alerts_slack_failure_is_reported_without_escaping_dispatch(proxy_logging, caplog):
     proxy_logging.alerting = ["slack"]
-    proxy_logging.slack_alerting_instance = MagicMock(
-        budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
-    )
+    proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock(side_effect=ConnectionError("slack")))
     proxy_logging.email_logging_instance = None
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
     assert "Budget alert dispatch failed (ConnectionError)" in caplog.text
@@ -355,18 +355,16 @@ async def test_failure_handler_with_capture_exception_invoked(proxy_logging, mon
 async def test_failure_handler_propagates_service_logging_error_raises(proxy_logging, monkeypatch):
     proxy_logging.alert_types = [AlertType.db_exceptions]
     proxy_logging.alerting_handler = AsyncMock()
-    proxy_logging.service_logging_obj = MagicMock(
-        async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc"))
-    )
+    proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc")))
     monkeypatch.setattr(litellm_logging, "capture_exception", None)
     with pytest.raises(RuntimeError):
-        await proxy_logging.failure_handler(
-            original_exception=Exception("x"), duration=0.0, call_type="db_read"
-        )
+        await proxy_logging.failure_handler(original_exception=Exception("x"), duration=0.0, call_type="db_read")
 
 
 @pytest.mark.asyncio
-async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(proxy_logging: ProxyLogging) -> None:
+async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(
+    proxy_logging: ProxyLogging,
+) -> None:
     proxy_logging.alerting = ["webhook", "email"]
     webhook: Final = AsyncMock()
     email: Final = AsyncMock()
@@ -408,12 +406,19 @@ async def test_two_workers_sharing_redis_send_one_team_member_threshold_email(
     monkeypatch: pytest.MonkeyPatch,
     share: Callable[[ProxyLogging, RedisCache], None],
 ) -> None:
-    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
-
-    for provider in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_HOST"):
+    for provider in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_USE_SSL"):
         monkeypatch.delenv(provider, raising=False)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_PORT", "25")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    connection: Final = MagicMock()
+    monkeypatch.setattr(smtplib, "SMTP", MagicMock(return_value=connection))
     redis: Final = _SharedCounterRedis()
-    workers: Final = (ProxyLogging(user_api_key_cache=UserApiKeyCache()), ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    workers: Final = (
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
     member: Final = CallInfo(
         user_id="member",
         team_id="team",
@@ -423,11 +428,14 @@ async def test_two_workers_sharing_redis_send_one_team_member_threshold_email(
         event_group=Litellm_EntityType.TEAM_MEMBER,
         max_budget_alert_emails={"50": []},
     )
-    with patch.object(BaseEmailLogger, "send_email", new_callable=AsyncMock) as send_email:
-        for worker in workers:
-            share(worker, redis)
-            assert worker.email_logging_instance is not None
-            await worker.email_logging_instance.budget_alerts(type="max_budget_alert", user_info=member)
+    running: Final = asyncio.all_tasks()
+    for worker in workers:
+        share(worker, redis)
+        assert worker.email_logging_instance is not None
+        await worker.email_logging_instance.budget_alerts(type="max_budget_alert", user_info=member)
+    await asyncio.gather(*(asyncio.all_tasks() - running))
 
-    assert [call.kwargs["to_email"] for call in send_email.await_args_list] == [["member@example.com"]]
+    assert [call.kwargs["to_addrs"] for call in connection.__enter__.return_value.send_message.call_args_list] == [
+        "member@example.com"
+    ]
     assert redis.counts == {"email_budget_alerts:max_budget_alert:50:team_member:member:team": 2}
