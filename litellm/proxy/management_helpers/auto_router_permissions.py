@@ -215,13 +215,14 @@ async def authorize_auto_router_dependencies(
         update=MappingProxyType({"team_id": team.team_id, "team_models": team.models, "team_model_aliases": alias_dict})
     )
     objects: Final = (
-        (
-            dependency_objects
-            or await _load_member_auto_router_dependency_objects(
-                user_api_key_dict=scoped_actor, team=team, prisma_client=prisma_client
-            )
+        dependency_objects
+        or await _load_auto_router_dependency_objects(
+            user_api_key_dict=scoped_actor,
+            team=team,
+            prisma_client=prisma_client,
+            enforce_member_access=enforce_member_access,
         )
-        if enforce_member_access
+        if enforce_member_access or team.organization_id or scoped_actor.project_id
         else None
     )
     if objects is not None:
@@ -271,7 +272,7 @@ async def authorize_auto_router_dependencies(
             llm_router=llm_router,
             prisma_client=prisma_client,
         )
-        if objects is not None:
+        if enforce_member_access and objects is not None:
             await check_team_member_model_access(
                 model=model,
                 team_object=team,
@@ -283,6 +284,7 @@ async def authorize_auto_router_dependencies(
                 team_membership=objects.membership,
                 team_membership_loaded=True,
             )
+        if objects is not None:
             if objects.organization is not None:
                 can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
             if objects.project is not None:
@@ -314,8 +316,12 @@ async def authorize_member_auto_router_dependencies(
     )
 
 
-async def _load_member_auto_router_dependency_objects(
-    *, user_api_key_dict: UserAPIKeyAuth, team: LiteLLM_TeamTable, prisma_client: DatabaseClient | None
+async def _load_auto_router_dependency_objects(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    team: LiteLLM_TeamTable,
+    prisma_client: DatabaseClient | None,
+    enforce_member_access: bool,
 ) -> MemberAutoRouterDependencyObjects:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Cannot verify auto-router model access without a database")
@@ -327,7 +333,7 @@ async def _load_member_auto_router_dependency_objects(
         await TeamMembershipRepository(prisma_client).table.find_unique(
             where=membership_where, include=membership_include
         )
-        if user_api_key_dict.user_id
+        if enforce_member_access and user_api_key_dict.user_id
         else None
     )
     membership: Final = (

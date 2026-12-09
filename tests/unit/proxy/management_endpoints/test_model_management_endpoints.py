@@ -20,8 +20,8 @@ from fastapi.testclient import TestClient
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.credentials import CredentialItem
+from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
-
 from litellm.proxy._types import (
     LiteLLM_ModelTable,
     LiteLLM_ProxyModelTable,
@@ -9238,7 +9238,7 @@ class TestTeamMemberAutoRouterWrites:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
-    @pytest.mark.parametrize("restricted", ["team", "key", "proxy-admin", None])
+    @pytest.mark.parametrize("restricted", ["team", "key", "org", "project", "scopes-allow", "proxy-admin", None])
     @pytest.mark.parametrize(
         ("kind", "target_fields"),
         [
@@ -9302,14 +9302,24 @@ class TestTeamMemberAutoRouterWrites:
         team: Final = self._team(enabled=False).model_copy(update={
             "members_with_roles": [Member(user_id="owner", role="admin")],
             "models": allowed if restricted in ("team", "proxy-admin") else [*allowed, target],
+            "organization_id": "router-org" if restricted in ("org", "scopes-allow", "proxy-admin") else None,
         })
         actor: Final = UserAPIKeyAuth(
             user_id="owner",
             user_role=LitellmUserRoles.PROXY_ADMIN if restricted == "proxy-admin" else LitellmUserRoles.INTERNAL_USER,
             team_id=team.team_id,
             models=allowed if restricted == "key" else ["all-team-models"],
+            project_id="router-project" if restricted in ("project", "scopes-allow", "proxy-admin") else None,
         )
         database: Final = self._database(team, row)
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=LiteLLM_OrganizationTable(
+            organization_id="router-org", budget_id="router-budget", created_by="owner", updated_by="owner",
+            models=[*allowed, target] if restricted == "scopes-allow" else allowed,
+        ))
+        database.db.litellm_projecttable.find_unique = AsyncMock(return_value=LiteLLM_ProjectTable(
+            project_id="router-project", team_id=team.team_id,
+            models=[*allowed, target] if restricted == "scopes-allow" else allowed,
+        ))
         database.db.execute_raw = AsyncMock()
         database.db.litellm_teamtable.update = AsyncMock(return_value=team)
         catalog: Final = Router(model_list=[
@@ -9337,13 +9347,13 @@ class TestTeamMemberAutoRouterWrites:
                 )
             )),  # test-quality-ok: [TQ008] model reload I/O boundary
         ):
-            if restricted in (None, "proxy-admin"):
+            if restricted in (None, "scopes-allow", "proxy-admin"):
                 await operation
                 (table.create if endpoint == "create" else table.update).assert_awaited_once()
                 return
             with pytest.raises(ProxyException) as denied:
                 await operation
-        expected_type: Final = "team_model_access_denied" if restricted == "team" else "key_model_access_denied"
+        expected_type: Final = f"{restricted}_model_access_denied"
         assert (denied.value.code, denied.value.type) == ("403", expected_type)
         table.create.assert_not_awaited()
         table.update.assert_not_awaited()
@@ -9441,14 +9451,24 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("role", ["admin", "user"])
-    async def test_router_transfer_rejects_denied_destination(self, role: Literal["admin", "user"]) -> None:
+    @pytest.mark.parametrize(("role", "scope"), [("admin", "team"), ("admin", "org"), ("user", "team")])
+    async def test_router_transfer_rejects_denied_destination(
+        self, role: Literal["admin", "user"], scope: Literal["team", "org"]
+    ) -> None:
         from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
 
         source: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role=role)]})
-        destination: Final = source.model_copy(update={"team_id": "destination-team", "models": ["another-model"]})
+        destination: Final = source.model_copy(update={
+            "team_id": "destination-team",
+            "models": ["allowed"] if scope == "org" else ["another-model"],
+            "organization_id": "destination-org" if scope == "org" else None,
+        })
         row: Final = self._row()
         database: Final = self._database(source, row)
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=LiteLLM_OrganizationTable(
+            organization_id="destination-org", budget_id="router-budget", created_by="owner", updated_by="owner",
+            models=["another-model"],
+        ))
         teams: Final = {source.team_id: source, destination.team_id: destination}
         find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
         database.db.litellm_teamtable.find_unique = find_team
@@ -9466,7 +9486,7 @@ class TestTeamMemberAutoRouterWrites:
             if role == "admin":
                 with pytest.raises(ProxyException) as denied:
                     await patch_model(row.model_id, request, actor)
-                assert (denied.value.code, denied.value.type) == ("403", "team_model_access_denied")
+                assert (denied.value.code, denied.value.type) == ("403", f"{scope}_model_access_denied")
             else:
                 with pytest.raises(HTTPException) as member_denied:
                     await patch_model(row.model_id, request, actor)
