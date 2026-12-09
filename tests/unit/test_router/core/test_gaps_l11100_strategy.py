@@ -505,6 +505,29 @@ def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_re
     assert core.registry().plugins("adaptive")["ar"][0].strategy.model_to_cost == {"x": 0.5, "y": 0.75}
 
 
+def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_removed(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    marker_and_x: Final = _adaptive_list()[:2]
+
+    core.set_model_list(marker_and_x)  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy.model_to_cost == {"x": 0.5}
+
+
+def test_set_model_list_keeps_an_adaptive_router_whose_candidate_deployments_were_only_reordered(
+    make_core: MakeCore,
+) -> None:
+    ar_marker: Final = adaptive_marker("ar", "ar1", ["x"])
+    cheap_x: Final = deployment("x", "x-cheap", model_info={"input_cost_per_token": 0.1})
+    pricey_x: Final = deployment("x", "x-pricey", model_info={"input_cost_per_token": 0.3})
+    core: Final = make_core(model_list=[ar_marker, cheap_x, pricey_x])
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+
+    core.set_model_list([ar_marker, pricey_x, cheap_x])  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+
+
 def test_set_model_list_keeps_an_unchanged_adaptive_router_and_what_it_learned(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=_adaptive_list())
     learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy

@@ -62,7 +62,13 @@ from litellm.router_strategy.tag_based_routing import (
     is_valid_deployment_tag,
 )
 from litellm.router_utils.fallback_event_handlers import record_pre_routing_selection
-from litellm.types.router import ConsumedRequestTagsStamp, Deployment, LiteLLM_Params, TaggedPreRoutingStrategy
+from litellm.types.router import (
+    AdaptiveRouterPreferences,
+    ConsumedRequestTagsStamp,
+    Deployment,
+    LiteLLM_Params,
+    TaggedPreRoutingStrategy,
+)
 from litellm.types.utils import (
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     CustomPricingLiteLLMParams,
@@ -143,12 +149,26 @@ def _routing_definition_fingerprint(deployment: Deployment) -> str | None:
     return deployment_id(deployment.model_name, {"routing_definition": definition})
 
 
-def _built_alike(serving: "AdaptiveRouter", rebuilt: "AdaptiveRouter") -> bool:
-    return (serving.config, serving.model_to_prefs, serving.model_to_cost) == (
-        rebuilt.config,
-        rebuilt.model_to_prefs,
-        rebuilt.model_to_cost,
+AdaptiveCandidateTerms: TypeAlias = tuple[AdaptiveRouterPreferences | None, float | None]
+
+
+def _adaptive_candidate_terms(entry: Mapping[str, object]) -> AdaptiveCandidateTerms:
+    """The tier preferences and input price an adaptive router reads off one candidate deployment."""
+    model_info: Final = entry.get("model_info")
+    info: Final[Mapping[str, object]] = model_info if isinstance(model_info, dict) else {}
+    prefs: Final = info.get("adaptive_router_preferences")
+    cost: Final = _adaptive_cost(as_dict(entry.get("litellm_params")), info)
+    return (
+        AdaptiveRouterPreferences(**prefs) if isinstance(prefs, dict) else None,
+        float(cost) if isinstance(cost, int | float | str) else None,
     )
+
+
+def _readable_candidate_terms(entry: Mapping[str, object]) -> AdaptiveCandidateTerms | None:
+    try:
+        return _adaptive_candidate_terms(entry)
+    except (TypeError, ValueError):
+        return None
 
 
 def _log_new_adaptive_router(router: "AdaptiveRouter") -> None:
@@ -335,14 +355,24 @@ class PreRoutingStrategies:
         """``_finalize_adaptive_router_if_configured`` for ``set_model_list``: an adaptive router for
         every adaptive marker, kept while it would be built the same way, the routers registered
         outside the model list, and the adaptive companion of every complexity router configured with
-        ``adaptive``. Every router is built before any is replaced, and the registry is swapped whole."""
+        ``adaptive``. Every router is built before any is replaced, and the registry is swapped whole.
+        Routers that stay keep their registration order, so the post-call hook stays with the router
+        that held it."""
         standalone: Final = tuple(
             (model_name, tagged) for model_name, tagged in _registrations(self.adaptive) if self._is_standalone(tagged)
         )
         markers: Final = _first_per_slot(self._adaptive_markers(), frozenset(_slots_of(standalone)))
         from_markers: Final = tuple((marker.model_name, self._adaptive_registration_for(marker)) for marker in markers)
         claimed: Final = frozenset(_slots_of((*standalone, *from_markers)))
-        registrations: Final = (*standalone, *from_markers, *self._adaptive_companions(claimed))
+        positions: Final = MappingProxyType(
+            {id(tagged.strategy): index for index, (_, tagged) in enumerate(_registrations(self.adaptive))}
+        )
+        registrations: Final = tuple(
+            sorted(
+                (*standalone, *from_markers, *self._adaptive_companions(claimed)),
+                key=lambda registration: positions.get(id(registration[1].strategy), len(positions)),
+            )
+        )
         self._hosted._core_adaptive_routers = {  # pyright: ignore[reportPrivateUsage]  # see above
             model_name: [tagged for owner, tagged in registrations if owner == model_name]
             for model_name in dict.fromkeys(owner for owner, _ in registrations)
@@ -600,9 +630,10 @@ class PreRoutingStrategies:
         )
 
     def _adaptive_router_for(self, marker: Deployment) -> "AdaptiveRouter":
-        """The router serving ``marker`` while its marker and candidate models would build it the same
-        way, so it keeps what it learned, else a new one. An unchanged marker whose candidate models no
-        longer build keeps its router, so a failed ``set_model_list`` can always put the old list back."""
+        """The router serving ``marker`` while its config is unchanged and each candidate's tier and price
+        still match one of that candidate's deployments, so it keeps what it learned, else a new one. An
+        unchanged marker whose candidate models no longer build keeps its router, so a failed
+        ``set_model_list`` can always put the old list back."""
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
 
         tags: Final = _deployment_tags(marker)
@@ -625,41 +656,44 @@ class PreRoutingStrategies:
                 error,
             )
             return serving.strategy
-        if serving is not None and _built_alike(serving.strategy, rebuilt):
+        if serving is not None and self._priced_from_listed_deployments(serving.strategy, rebuilt):
             return serving.strategy
         _log_new_adaptive_router(rebuilt)
         return rebuilt
 
+    def _priced_from_listed_deployments(self, serving: "AdaptiveRouter", rebuilt: "AdaptiveRouter") -> bool:
+        return serving.config == rebuilt.config and all(
+            self._lists_candidate_terms(name, (serving.model_to_prefs.get(name), serving.model_to_cost.get(name)))
+            for name in rebuilt.config.available_models
+        )
+
+    def _lists_candidate_terms(self, model_name: str, terms: AdaptiveCandidateTerms) -> bool:
+        deployments: Final = self._hosted._core_deployments_named(model_name) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+        if not deployments:
+            return terms == (None, None)
+        return any(_readable_candidate_terms(entry) == terms for entry in deployments)
+
     def _new_adaptive_router(self, deployment: Deployment) -> "AdaptiveRouter":
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
-        from litellm.types.router import AdaptiveRouterConfig, AdaptiveRouterPreferences
+        from litellm.types.router import AdaptiveRouterConfig
 
         raw_config: Final = deployment.litellm_params.adaptive_router_config
         if raw_config is None:
             raise ValueError("adaptive_router_config is required for adaptive-router deployments.")
         config: Final = AdaptiveRouterConfig(**raw_config)
-        model_to_prefs: Final[dict[str, AdaptiveRouterPreferences]] = {}  # mutable-ok: built here
-        model_to_cost: Final[dict[str, float]] = {}  # mutable-ok: built here
-        for name in config.available_models:
-            deployments = self._hosted._core_deployments_named(name)  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
-            if not deployments:
-                continue
-            first = deployments[0]
-            model_info = first.get("model_info")
-            info: Mapping[str, object] = model_info if isinstance(model_info, dict) else {}
-            prefs_raw = info.get("adaptive_router_preferences")
-            if isinstance(prefs_raw, dict):
-                model_to_prefs[name] = AdaptiveRouterPreferences(**prefs_raw)
-            cost = _adaptive_cost(as_dict(first.get("litellm_params")), info)
-            if isinstance(cost, int | float | str):
-                model_to_cost[name] = float(cost)
-        router: Final = AdaptiveRouter(
+        terms: Final = MappingProxyType(
+            {
+                name: _adaptive_candidate_terms(deployments[0])
+                for name in config.available_models
+                if (deployments := self._hosted._core_deployments_named(name))  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+            }
+        )
+        return AdaptiveRouter(
             router_name=deployment.model_name,
             config=config,
-            model_to_prefs=model_to_prefs,
-            model_to_cost=model_to_cost,
+            model_to_prefs={name: prefs for name, (prefs, _) in terms.items() if prefs is not None},
+            model_to_cost={name: cost for name, (_, cost) in terms.items() if cost is not None},
         )
-        return router
 
     def _sync_adaptive_router_hooks(self) -> None:
         """One post-call hook per registered adaptive router, plus the header hook while any exists."""

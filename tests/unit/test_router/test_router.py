@@ -9948,6 +9948,42 @@ class TestPreRoutingStrategyRegistryLifecycle:
         hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert len(hooks) == 1
 
+    def test_set_model_list_keeps_adaptive_feedback_with_the_router_that_had_it(self):
+        import litellm as litellm_module
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        def model_list() -> list:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router = litellm.Router(model_list=model_list(), ignore_invalid_deployments=True)
+        router.init_adaptive_router_deployment(
+            Deployment(
+                model_name="legacy-router",
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={"available_models": ["gpt-4o-mini"]},
+                ),
+                model_info=ModelInfo(id="router-2"),
+            )
+        )
+
+        router.set_model_list(model_list())
+
+        hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
 
 def test_model_info_is_active_for_environment_matrix(monkeypatch):
     """The model-write endpoints consult this predicate to tell a deliberately
