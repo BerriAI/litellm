@@ -53,12 +53,13 @@ describe("LogDetailContent", () => {
     expect(screen.getByText("https://api.example.com")).toBeVisible();
     expect(screen.getByText(/region-one/)).toBeVisible();
 
-    const nextLog = createLogEntry({
+    const nextProperties: Partial<LogEntry> = {
       request_id: "second-request",
       api_base: "https://another.example.com",
       metadata: { status: "success", trace_region: "region-two" },
       messages: [{ role: "user", content: "second prompt" }],
-    });
+    };
+    const nextLog = createLogEntry(nextProperties);
     rerender(<LogDetailContent logEntry={nextLog} />);
     expect(screen.getByText("second prompt")).toBeVisible();
     expect(screen.getByText("https://another.example.com")).toBeVisible();
