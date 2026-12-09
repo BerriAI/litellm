@@ -198,6 +198,7 @@ def test_wire_value_carries_no_prose():
         ("unreachable", None, 502),
         ("upstream_error", 500, 502),
         ("internal", None, 500),
+        ("internal", 400, 500),
         ("internal", 503, 503),
     ],
 )

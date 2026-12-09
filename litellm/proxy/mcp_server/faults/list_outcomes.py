@@ -383,6 +383,6 @@ def list_fault_http_status(fault: ServerListFault) -> int:
         case "unreachable" | "upstream_error":
             return 502
         case "internal":
-            return fault.status_code or 500
+            return 503 if fault.status_code == 503 else 500
         case _:
             assert_never(fault.tag)

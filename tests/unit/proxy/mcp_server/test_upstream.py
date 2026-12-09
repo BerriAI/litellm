@@ -1879,21 +1879,22 @@ async def test_hook_injected_authorization_is_dropped_on_checked_tools_call(
     assert refused.value.status_code == 401
 
 
-@pytest.mark.asyncio
-async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fastapi import HTTPException
+class _UnavailableJwks:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        raise httpx.ConnectError("JWKS unavailable", request=httpx.Request("GET", url))
 
-    from litellm.proxy._types import ProxyException
-    from litellm.proxy.auth import jwt as proxy_jwt
+
+@pytest.mark.asyncio
+async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp: None) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.host import python as jwt_host
     from litellm.proxy.mcp_server.upstream import check_forwarded_token
 
     server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
-    monkeypatch.setattr(
-        proxy_jwt,
-        "verify_assertion",
-        AsyncMock(side_effect=ProxyException(message="JWKS unavailable", type="auth_error", param=None, code=503)),
-    )
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://unavailable-idp.example/keys")
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _UnavailableJwks())
+    monkeypatch.setattr(jwt_host, "JWKS_FETCH_RETRY_BACKOFF_SECONDS", 0.0)
 
     with pytest.raises(HTTPException) as exc:
-        await check_forwarded_token(server, "Bearer fake.jwt.token")
+        await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
