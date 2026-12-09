@@ -38,11 +38,14 @@ def _parsed_tools(raw: object) -> list[dict[str, object]] | None:  # mutable-ok:
         return None
 
 
-def _choice_names_a_kept_tool(tool_choice: object, function_tools: Sequence[Mapping[str, object]]) -> bool:
+def _forced_choice(tool_choice: object) -> _ForcedChoice | None:
     try:
-        choice: Final = _CHOICE_ADAPTER.validate_python(tool_choice)
+        return _CHOICE_ADAPTER.validate_python(tool_choice)
     except ValidationError:
-        return True
+        return None
+
+
+def _names_a_kept_tool(choice: _ForcedChoice, function_tools: Sequence[Mapping[str, object]]) -> bool:
     try:
         kept: Final = _KEPT_TOOLS_ADAPTER.validate_python(function_tools)
     except ValidationError:
@@ -139,7 +142,13 @@ class NscaleConfig(OpenAIGPTConfig):
             )
         if not function_tools:
             return {name: value for name, value in mapped.items() if name not in _TOOL_PARAMS}
-        kept: Final = {**mapped, "tools": function_tools}
-        if _choice_names_a_kept_tool(mapped.get("tool_choice"), function_tools):
-            return kept
-        return {name: value for name, value in kept.items() if name != "tool_choice"}
+        choice: Final = _forced_choice(mapped.get("tool_choice"))
+        if choice is None or _names_a_kept_tool(choice, function_tools):
+            return {**mapped, "tools": function_tools}
+        if choice.type == "mcp":
+            return {
+                name: function_tools if name == "tools" else value
+                for name, value in mapped.items()
+                if name != "tool_choice"
+            }
+        return {name: value for name, value in mapped.items() if name not in _TOOL_PARAMS}

@@ -141,16 +141,8 @@ def test_nscale_drop_params_drops_a_tool_with_no_type():
     assert optional_params["tools"] == [_FUNCTION_TOOL]
 
 
-@pytest.mark.parametrize(
-    ("tool_choice", "kept"),
-    [
-        ({"type": "function", "function": {"name": "get_weather"}}, True),
-        ({"type": "custom", "custom": {"name": "shell"}}, False),
-        ({"type": "function", "function": {"name": "shell"}}, False),
-        ("required", True),
-    ],
-)
-def test_nscale_drop_params_drops_a_forced_choice_of_a_dropped_tool(tool_choice, kept):
+@pytest.mark.parametrize("tool_choice", [{"type": "function", "function": {"name": "get_weather"}}, "required"])
+def test_nscale_drop_params_keeps_a_choice_the_kept_tools_can_honor(tool_choice):
     optional_params: Final = litellm.get_optional_params(
         model="Qwen/Qwen3.8-27B",
         custom_llm_provider="nscale",
@@ -160,4 +152,21 @@ def test_nscale_drop_params_drops_a_forced_choice_of_a_dropped_tool(tool_choice,
     )
 
     assert optional_params["tools"] == [_FUNCTION_TOOL]
-    assert optional_params.get("tool_choice") == (tool_choice if kept else None)
+    assert optional_params["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize(
+    "tool_choice",
+    [{"type": "custom", "custom": {"name": "shell"}}, {"type": "function", "function": {"name": "shell"}}],
+)
+def test_nscale_drop_params_sends_no_tools_when_the_forced_tool_was_dropped(tool_choice):
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[{"type": "custom", "custom": {"name": "shell"}}, _FUNCTION_TOOL],
+        tool_choice=tool_choice,
+        parallel_tool_calls=False,
+    )
+
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
