@@ -135,6 +135,11 @@ class BaseLLMModelInfo(ABC):
             api_base=api_base if isinstance(api_base, str) else None,
         )
 
+    def discovery_cache_key_suffix(
+        self, *, litellm_params: Mapping[str, object] | None = None
+    ) -> str | None:
+        return None
+
     @staticmethod
     @abstractmethod
     def get_api_key(api_key: str | None = None) -> str | None:

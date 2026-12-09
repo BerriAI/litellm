@@ -9945,6 +9945,7 @@ class AvailableModelsCache(InMemoryCache):
         self,
         custom_llm_provider: str | None,
         litellm_params: LiteLLM_Params | None,
+        cache_key_suffix: str | None = None,
     ) -> str:
         valid_str = ""
 
@@ -9952,12 +9953,14 @@ class AvailableModelsCache(InMemoryCache):
             valid_str = litellm_params.model_dump_json()
         if custom_llm_provider is not None:
             valid_str = f"{custom_llm_provider}:{valid_str}"
-        return hashlib.sha256(valid_str.encode()).hexdigest()
+        key_input: Final = valid_str if cache_key_suffix is None else f"{valid_str}\x00{cache_key_suffix}"
+        return hashlib.sha256(key_input.encode()).hexdigest()
 
     def get_cached_model_info(
         self,
         custom_llm_provider: str | None = None,
         litellm_params: LiteLLM_Params | None = None,
+        cache_key_suffix: str | None = None,
     ) -> list[str] | None:
         """Get cached model info"""
         # Check if environment has changed
@@ -9965,7 +9968,7 @@ class AvailableModelsCache(InMemoryCache):
             self.cache_dict.clear()
             return None
 
-        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
+        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params, cache_key_suffix)
 
         result: Final = self._cached(cache_key)
 
@@ -9980,19 +9983,29 @@ class AvailableModelsCache(InMemoryCache):
         custom_llm_provider: str,
         litellm_params: LiteLLM_Params | None,
         available_models: list[str],
+        cache_key_suffix: str | None = None,
     ):
         """Set cached model info"""
-        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
+        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params, cache_key_suffix)
         self._store(cache_key, copy.deepcopy(available_models))
 
     def set_failed_model_listing(
-        self, custom_llm_provider: str, litellm_params: LiteLLM_Params | None, ttl_seconds: float
+        self,
+        custom_llm_provider: str,
+        litellm_params: LiteLLM_Params | None,
+        ttl_seconds: float,
+        cache_key_suffix: str | None = None,
     ) -> None:
-        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
+        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params, cache_key_suffix)
         self._store(_failed_listing_key(cache_key), True, ttl=ttl_seconds)
 
-    def listing_lock(self, custom_llm_provider: str, litellm_params: LiteLLM_Params | None) -> threading.RLock:
-        return _provider_listing_lock(self._get_cache_key(custom_llm_provider, litellm_params))
+    def listing_lock(
+        self,
+        custom_llm_provider: str,
+        litellm_params: LiteLLM_Params | None,
+        cache_key_suffix: str | None = None,
+    ) -> threading.RLock:
+        return _provider_listing_lock(self._get_cache_key(custom_llm_provider, litellm_params, cache_key_suffix))
 
     def _cached(self, key: str) -> Sequence[str] | bool | None:
         return cast(Sequence[str] | bool | None, self.get_cache(key))
@@ -10070,22 +10083,30 @@ def _get_valid_models_from_provider_api(
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
-    with _model_cache.listing_lock(custom_llm_provider, litellm_params):
+    listing_params: Final = _provider_listing_params(custom_llm_provider, litellm_params)
+    cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(litellm_params=listing_params)
+
+    with _model_cache.listing_lock(custom_llm_provider, litellm_params, cache_key_suffix=cache_key_suffix):
         try:
-            cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
+            cached_result: Final = _model_cache.get_cached_model_info(
+                custom_llm_provider, litellm_params, cache_key_suffix=cache_key_suffix
+            )
 
             if cached_result is not None:
                 return cached_result
-            models: Final = provider_config.discover_models(
-                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params)
-            )
+            models: Final = provider_config.discover_models(litellm_params=listing_params)
 
-            _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
+            _model_cache.set_cached_model_info(
+                custom_llm_provider, litellm_params, models, cache_key_suffix=cache_key_suffix
+            )
             return models
         except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(
-                custom_llm_provider, litellm_params, ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS
+                custom_llm_provider,
+                litellm_params,
+                ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS,
+                cache_key_suffix=cache_key_suffix,
             )
             return []
         except Exception as e:
@@ -11833,6 +11854,10 @@ class ProviderConfigManager:
             return litellm.TopazModelInfo()
         elif LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicModelInfo()
+        elif LlmProviders.GITHUB_COPILOT == provider:
+            from litellm.llms.github_copilot.model_info import GithubCopilotModelInfo
+
+            return GithubCopilotModelInfo()
         elif LlmProviders.XAI == provider:
             return litellm.XAIModelInfo()
         elif LlmProviders.MISTRAL == provider:

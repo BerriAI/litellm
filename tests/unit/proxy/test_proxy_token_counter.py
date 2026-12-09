@@ -683,6 +683,25 @@ async def test_asking_the_provider_endpoint_leaves_an_openrouter_deployments_cou
     )
 
 
+def test_asking_the_provider_endpoint_leaves_a_github_copilot_deployments_count_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from litellm.proxy.proxy_server import _get_provider_token_counter
+
+    (tmp_path / "access-token").write_text("test-copilot-token")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", "https://api.githubcopilot.com")
+    deployment: Final = {
+        "model_name": "copilot-gpt",
+        "litellm_params": {
+            "model": "github_copilot/gpt-4o",
+            "api_base": "https://api.githubcopilot.com",
+        },
+    }
+
+    assert _get_provider_token_counter(deployment, "copilot-gpt") == (None, None, None)
+
+
 @pytest.mark.asyncio
 async def test_gpt_token_counting():
     """

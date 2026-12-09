@@ -7,15 +7,17 @@ import functools
 import itertools
 import os
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import GITHUB_COPILOT_AUTH_TYPE_KEY, GITHUB_COPILOT_PER_USER_AUTH_TYPE
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
@@ -102,18 +104,126 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
+if TYPE_CHECKING:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import PrismaClient
+
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
 _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
+    {
+        LlmProviders.OPENROUTER.value,
+        LlmProviders.HOSTED_VLLM.value,
+        LlmProviders.LITELLM_PROXY.value,
+        LlmProviders.GITHUB_COPILOT.value,
+    }
 )
 
 _Listed = TypeVar("_Listed")
 
 
-async def run_model_listing(listing: Callable[[], _Listed]) -> _Listed:
-    context: Final = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(_MODEL_LISTING_POOL, context.run, listing)
+def _copilot_wildcard_credential_name(
+    deployment: object, per_user_creds: frozenset[str]
+) -> str | None:
+    if not is_str_keyed_mapping(deployment):
+        return None
+    model_name: Final = deployment.get("model_name")
+    if not isinstance(model_name, str) or not _check_wildcard_routing(model_name):
+        return None
+    params: Final = deployment.get("litellm_params")
+    if not is_str_keyed_mapping(params):
+        return None
+    cred_name: Final = params.get("litellm_credential_name")
+    if not isinstance(cred_name, str) or cred_name not in per_user_creds:
+        return None
+    dep_model: Final = params.get("model")
+    is_copilot: Final = (
+        isinstance(dep_model, str) and dep_model.startswith(f"{LlmProviders.GITHUB_COPILOT.value}/")
+    ) or params.get("custom_llm_provider") == LlmProviders.GITHUB_COPILOT.value
+    dep_check: Final = params.get("check_provider_endpoint")
+    live_enabled: Final = dep_check if isinstance(dep_check, bool) else bool(litellm.check_provider_endpoint)
+    return cred_name if is_copilot and live_enabled else None
+
+
+def _per_user_copilot_listing_credentials(llm_router: Router | None) -> tuple[str, ...]:
+    """Return per-user GitHub Copilot credential names referenced by wildcard deployments with live listing enabled."""
+    if llm_router is None:
+        return ()
+    per_user_creds: Final = frozenset(
+        credential.credential_name
+        for credential in (litellm.credential_list or ())
+        if credential.credential_name
+        and credential.credential_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+    )
+    if not per_user_creds:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            cred_name
+            for deployment in llm_router.registry().all()
+            if (cred_name := _copilot_wildcard_credential_name(deployment, per_user_creds)) is not None
+        )
+    )
+
+
+@asynccontextmanager
+async def per_user_listing_credentials_context(
+    *,
+    user_id: str | None,
+    llm_router: Router | None,
+    prisma_client: "PrismaClient | None",
+    user_api_key_cache: "UserApiKeyCache | None",
+) -> AsyncGenerator[None, None]:
+    """Attach the caller's per-user provider connections to the current context for wildcard expansion."""
+    if not user_id or prisma_client is None or user_api_key_cache is None:
+        yield
+        return
+    credential_names: Final = _per_user_copilot_listing_credentials(llm_router)
+    if not credential_names:
+        yield
+        return
+
+    from litellm.llms.github_copilot.model_info import (
+        GithubCopilotListingCaller,
+        github_copilot_listing_caller,
+    )
+    from litellm.proxy.credential_endpoints.user_provider_credentials import aget_user_provider_credentials
+
+    try:
+        connections: Final = await aget_user_provider_credentials(
+            prisma_client=prisma_client,
+            cache=user_api_key_cache,
+            user_id=user_id,
+            credential_names=credential_names,
+        )
+    except Exception:  # noqa: BLE001  # never break non-Copilot models in /v1/models on a credential store failure
+        verbose_proxy_logger.warning(
+            "per_user_listing_credentials_context: failed to load per-user credentials; skipping expansion",
+            exc_info=True,
+        )
+        yield
+        return
+
+    with github_copilot_listing_caller(GithubCopilotListingCaller(user_id=user_id, connections=connections)):
+        yield
+
+
+async def run_model_listing(
+    listing: Callable[[], _Listed],
+    *,
+    user_id: str | None = None,
+    llm_router: Router | None = None,
+    prisma_client: "PrismaClient | None" = None,
+    user_api_key_cache: "UserApiKeyCache | None" = None,
+) -> _Listed:
+    async with per_user_listing_credentials_context(
+        user_id=user_id,
+        llm_router=llm_router,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    ):
+        context: Final = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(_MODEL_LISTING_POOL, context.run, listing)
 
 
 def _check_wildcard_routing(model: str) -> bool:
@@ -349,6 +459,9 @@ def _hydrate_litellm_credential_name(
 
     credential_values: Final = CredentialAccessor.get_credential_values(litellm_params.litellm_credential_name)
     if not credential_values:
+        return litellm_params
+
+    if GITHUB_COPILOT_AUTH_TYPE_KEY in credential_values:
         return litellm_params
 
     litellm_params = litellm_params.model_copy()

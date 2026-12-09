@@ -3134,3 +3134,460 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
 
     assert listed == []
     assert not models_route.called
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_ids"),
+    [
+        ("*", ["gpt-4.1", "acme-corp/my-byok/claude-sonnet-4"]),
+        (
+            "github_copilot/*",
+            ["github_copilot/gpt-4.1", "github_copilot/acme-corp/my-byok/claude-sonnet-4"],
+        ),
+        (
+            "my-copilot/*",
+            ["my-copilot/gpt-4.1", "my-copilot/acme-corp/my-byok/claude-sonnet-4"],
+        ),
+    ],
+)
+def test_github_copilot_wildcard_expansion_preserves_byok_ids_and_filters_utility_models(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, expected_ids: list[str]
+) -> None:
+    from litellm import utils as litellm_utils
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.model_info import (
+        GithubCopilotListingCaller,
+        github_copilot_listing_caller,
+    )
+    from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+    from litellm.types.utils import CredentialItem
+
+    litellm_utils._model_cache.flush_cache()
+    _SESSION_CACHE.flush_cache()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://api.github.com/copilot_internal/user":
+            return httpx.Response(200, json={"endpoints": {"api": "https://api.githubcopilot.com"}}, request=request)
+        if str(request.url) == "https://api.githubcopilot.com/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "gpt-4.1", "model_picker_enabled": True, "capabilities": {"type": "chat"}},
+                        {
+                            "id": "acme-corp/my-byok/claude-sonnet-4",
+                            "model_picker_enabled": True,
+                            "capabilities": {"type": "chat"},
+                        },
+                        {
+                            "id": "gpt-4o-mini-utility",
+                            "model_picker_enabled": False,
+                            "capabilities": {"type": "chat"},
+                        },
+                        {
+                            "id": "text-embedding-3-small",
+                            "model_picker_enabled": False,
+                            "capabilities": {"type": "embeddings"},
+                        },
+                    ]
+                },
+                request=request,
+            )
+        pytest.fail(f"unexpected request to {request.url}")
+
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    credential: Final = CredentialItem(
+        credential_name="copilot-per-user",
+        credential_values={"github_copilot_auth_type": "per_user_oauth"},
+        credential_info={},
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+            }
+        ]
+    )
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    monkeypatch.setattr(litellm, "module_level_client", sync_client)
+
+    caller: Final = GithubCopilotListingCaller(
+        user_id="user-a",
+        connections={"copilot-per-user": {"access_token": "user-a-token", "github_host": "github.com"}},
+    )
+    with github_copilot_listing_caller(caller):
+        listed: Final = get_complete_model_list(
+            key_models=[],
+            team_models=[],
+            proxy_model_list=[model_name],
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=router,
+        )
+
+    assert listed == expected_ids
+
+    utility_request_name: Final = (
+        "gpt-4o-mini-utility" if model_name == "*" else f"{model_name.removesuffix('*')}gpt-4o-mini-utility"
+    )
+    routed: Final = router.get_available_deployment(model=utility_request_name)
+    assert routed is not None
+    assert routed["litellm_params"]["model"] == "github_copilot/gpt-4o-mini-utility"
+
+
+def test_github_copilot_wildcard_follows_check_provider_endpoint_opt_in_and_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm import utils as litellm_utils
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.model_info import (
+        GithubCopilotListingCaller,
+        github_copilot_listing_caller,
+    )
+    from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+    from litellm.types.utils import CredentialItem
+
+    litellm_utils._model_cache.flush_cache()
+    _SESSION_CACHE.flush_cache()
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if str(request.url) == "https://api.github.com/copilot_internal/user":
+            return httpx.Response(200, json={"endpoints": {"api": "https://api.githubcopilot.com"}}, request=request)
+        return httpx.Response(200, json={"data": [{"id": "live-byok-model"}]}, request=request)
+
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    credential: Final = CredentialItem(
+        credential_name="copilot-per-user",
+        credential_values={"github_copilot_auth_type": "per_user_oauth"},
+        credential_info={},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    monkeypatch.setattr(litellm, "module_level_client", sync_client)
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+
+    caller: Final = GithubCopilotListingCaller(
+        user_id="user-a",
+        connections={"copilot-per-user": {"access_token": "user-a-token", "github_host": "github.com"}},
+    )
+    default_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "github_copilot/*",
+                "litellm_params": {"model": "github_copilot/*", "litellm_credential_name": "copilot-per-user"},
+            }
+        ]
+    )
+    with github_copilot_listing_caller(caller):
+        default_listed: Final = get_complete_model_list(
+            key_models=[],
+            team_models=[],
+            proxy_model_list=["github_copilot/*"],
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=default_router,
+        )
+    assert "github_copilot/live-byok-model" not in default_listed
+    assert calls == []
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    opt_out_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "github_copilot/*",
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": False,
+                },
+            }
+        ]
+    )
+    with github_copilot_listing_caller(caller):
+        opt_out_listed: Final = get_complete_model_list(
+            key_models=[],
+            team_models=[],
+            proxy_model_list=["github_copilot/*"],
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=opt_out_router,
+        )
+    assert "github_copilot/live-byok-model" not in opt_out_listed
+    assert calls == []
+
+    with github_copilot_listing_caller(caller):
+        global_opt_in: Final = get_complete_model_list(
+            key_models=[],
+            team_models=[],
+            proxy_model_list=["github_copilot/*"],
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=default_router,
+        )
+    assert global_opt_in == ["github_copilot/live-byok-model"]
+
+
+def test_hydrate_preserves_github_copilot_per_user_credential_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.model_checks import _hydrate_litellm_credential_name
+    from litellm.types.router import LiteLLM_Params
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="copilot-per-user",
+                credential_values={"github_copilot_auth_type": "per_user_oauth"},
+                credential_info={},
+            )
+        ],
+    )
+    params: Final = LiteLLM_Params(model="github_copilot/*", litellm_credential_name="copilot-per-user")
+
+    hydrated: Final = _hydrate_litellm_credential_name(params)
+
+    assert hydrated is not None
+    assert hydrated.litellm_credential_name == "copilot-per-user"
+
+
+@pytest.mark.asyncio
+async def test_proxy_v1_models_per_user_github_copilot_isolation_and_graceful_degradation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from litellm import utils as litellm_utils
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.credential_endpoints import user_provider_credentials
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import CredentialItem
+
+    litellm_utils._model_cache.flush_cache()
+    _SESSION_CACHE.flush_cache()
+
+    user_connections: Final = {
+        "user-a": {"copilot-per-user": {"access_token": "token-a", "github_host": "github.com"}},
+        "user-b": {"copilot-per-user": {"access_token": "token-b", "github_host": "github.com"}},
+        "user-unconnected": {},
+        "user-outage": {"copilot-per-user": {"access_token": "token-outage", "github_host": "github.com"}},
+    }
+
+    async def fake_aget_user_provider_credentials(
+        *, prisma_client: object, cache: object, user_id: str, credential_names: object
+    ) -> dict[str, dict[str, str]]:
+        return dict(user_connections.get(user_id, {}))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://api.github.com/copilot_internal/user":
+            return httpx.Response(200, json={"endpoints": {"api": "https://api.githubcopilot.com"}}, request=request)
+        if str(request.url) == "https://api.githubcopilot.com/models":
+            token: Final = request.headers.get("authorization", "").removeprefix("Bearer ")
+            if token == "token-a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"id": "claude-opus-4", "model_picker_enabled": True, "capabilities": {"type": "chat"}},
+                            {
+                                "id": "huggingface/enterprise-org/byok-a",
+                                "model_picker_enabled": True,
+                                "capabilities": {"type": "chat"},
+                            },
+                            {
+                                "id": "gpt-4o-mini-utility",
+                                "model_picker_enabled": False,
+                                "capabilities": {"type": "chat"},
+                            },
+                        ]
+                    },
+                    request=request,
+                )
+            if token == "token-b":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "gpt-4o", "model_picker_enabled": True, "capabilities": {"type": "chat"}}]},
+                    request=request,
+                )
+            if token == "token-outage":
+                return httpx.Response(503, json={"error": "capi unavailable"}, request=request)
+        pytest.fail(f"unexpected request to {request.url}")
+
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    credential: Final = CredentialItem(
+        credential_name="copilot-per-user",
+        credential_values={"github_copilot_auth_type": "per_user_oauth"},
+        credential_info={},
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai-gpt", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+            {
+                "model_name": "*",
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+            },
+        ]
+    )
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    monkeypatch.setattr(litellm, "module_level_client", sync_client)
+    monkeypatch.setattr(
+        litellm.utils,
+        "_get_max_position_embeddings",
+        lambda **_kw: pytest.fail("must not call HuggingFace HTTP API during /v1/models"),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", object())
+    monkeypatch.setattr(
+        proxy_server,
+        "proxy_logging_obj",
+        ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache),
+    )
+    cred_loader: Final = AsyncMock(side_effect=fake_aget_user_provider_credentials)
+    monkeypatch.setattr(user_provider_credentials, "aget_user_provider_credentials", cred_loader)
+
+    resp_a: Final = await proxy_server.model_list(
+        user_api_key_dict=UserAPIKeyAuth(api_key="key-a", user_id="user-a")
+    )
+    resp_b: Final = await proxy_server.model_list(
+        user_api_key_dict=UserAPIKeyAuth(api_key="key-b", user_id="user-b")
+    )
+    resp_unconnected: Final = await proxy_server.model_list(
+        user_api_key_dict=UserAPIKeyAuth(api_key="key-c", user_id="user-unconnected")
+    )
+    resp_outage: Final = await proxy_server.model_list(
+        user_api_key_dict=UserAPIKeyAuth(api_key="key-d", user_id="user-outage")
+    )
+
+    assert resp_a["object"] == "list"
+    assert [row["id"] for row in resp_a["data"]] == [
+        "openai-gpt",
+        "claude-opus-4",
+        "huggingface/enterprise-org/byok-a",
+    ]
+    assert [row["id"] for row in resp_b["data"]] == ["openai-gpt", "gpt-4o"]
+    assert [row["id"] for row in resp_unconnected["data"]] == ["openai-gpt"]
+    assert [row["id"] for row in resp_outage["data"]] == ["openai-gpt"]
+
+
+@pytest.mark.asyncio
+async def test_agent_access_group_ceiling_preserves_per_user_copilot_models_and_skips_db_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from litellm import utils as litellm_utils
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGroupCeiling
+    from litellm.proxy.credential_endpoints import user_provider_credentials
+    from litellm.proxy.utils import get_available_models_for_user
+    from litellm.types.utils import CredentialItem
+
+    litellm_utils._model_cache.flush_cache()
+    _SESSION_CACHE.flush_cache()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://api.github.com/copilot_internal/user":
+            return httpx.Response(200, json={"endpoints": {"api": "https://api.githubcopilot.com"}}, request=request)
+        if str(request.url) == "https://api.githubcopilot.com/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "claude-opus-4", "model_picker_enabled": True}]},
+                request=request,
+            )
+        pytest.fail(f"unexpected request to {request.url}")
+
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    credential: Final = CredentialItem(
+        credential_name="copilot-per-user",
+        credential_values={"github_copilot_auth_type": "per_user_oauth"},
+        credential_info={},
+    )
+    cred_loader: Final = AsyncMock(
+        return_value={"copilot-per-user": {"access_token": "token-agent", "github_host": "github.com"}}
+    )
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    monkeypatch.setattr(litellm, "module_level_client", sync_client)
+    monkeypatch.setattr(user_provider_credentials, "aget_user_provider_credentials", cred_loader)
+
+    # Without check_provider_endpoint enabled, no DB/Redis lookup runs
+    disabled_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "github_copilot/*",
+                "litellm_params": {"model": "github_copilot/*", "litellm_credential_name": "copilot-per-user"},
+            }
+        ]
+    )
+    await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(api_key="k1", user_id="user-a"),
+        llm_router=disabled_router,
+        general_settings={},
+        user_model=None,
+        prisma_client=object(),
+        user_api_key_cache=object(),
+    )
+    assert cred_loader.call_count == 0
+
+    # With check_provider_endpoint enabled and an agent ceiling covering github_copilot/*,
+    # both complete_models and _agent_access_group_visible_models share one credential load.
+    enabled_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "github_copilot/*",
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+            }
+        ]
+    )
+
+    async def fake_ceiling(_agent_id: str) -> AgentAccessGroupCeiling:
+        return AgentAccessGroupCeiling(
+            access_group_ids=frozenset(),
+            models=frozenset({"github_copilot/*"}),
+            mcp_server_ids=frozenset(),
+            agent_ids=frozenset(),
+        )
+
+    models: Final = await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(api_key="k2", user_id="user-a", agent_id="agent-1"),
+        llm_router=enabled_router,
+        general_settings={},
+        user_model=None,
+        prisma_client=object(),
+        user_api_key_cache=object(),
+        resolve_agent_ceiling=fake_ceiling,
+    )
+    assert models == ["github_copilot/claude-opus-4"]
+    assert cred_loader.call_count == 1

@@ -67,6 +67,7 @@ class _SyncGetClient(Protocol):
         url: str,
         params: dict[str, str] | None = None,  # mutable-ok: mirrors the untyped client's dict parameters
         headers: dict[str, str] | None = None,  # mutable-ok: mirrors the untyped client's dict parameters
+        timeout: float | None = None,
     ) -> httpx.Response: ...
 
 
@@ -335,6 +336,8 @@ def _do_resolve(
     credential_name: str,
     cache_key: str,
     endpoints: GithubHostEndpoints,
+    *,
+    timeout: float | None = None,
 ) -> GithubCopilotUserSession:
     import litellm
 
@@ -342,9 +345,17 @@ def _do_resolve(
         client: Final = cast(  # cast-ok: pins the untyped litellm client to the local Protocol
             _SyncGetClient, litellm.module_level_client
         )
-        response: Final = client.get(
-            endpoints.copilot_user_url,
-            headers=github_api_headers(github_token),
+        response: Final = (
+            client.get(
+                endpoints.copilot_user_url,
+                headers=github_api_headers(github_token),
+                timeout=timeout,
+            )
+            if timeout is not None
+            else client.get(
+                endpoints.copilot_user_url,
+                headers=github_api_headers(github_token),
+            )
         )
     except Exception as e:
         raise APIConnectionError(
@@ -390,6 +401,8 @@ def resolve_copilot_user_session(
     github_token: str,
     credential_name: str,
     endpoints: GithubHostEndpoints,
+    *,
+    timeout: float | None = None,
 ) -> GithubCopilotUserSession:
     cache_key: Final = _session_cache_key(user_id, credential_name, endpoints.host)
     cached: Final = _cached_session(cache_key, github_token)
@@ -400,7 +413,7 @@ def resolve_copilot_user_session(
         rechecked: Final = _cached_session(cache_key, github_token)
         if rechecked is not None:
             return rechecked
-        return _do_resolve(github_token, credential_name, cache_key, endpoints)
+        return _do_resolve(github_token, credential_name, cache_key, endpoints, timeout=timeout)
 
 
 async def aresolve_copilot_user_session(
