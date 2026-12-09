@@ -526,12 +526,15 @@ impl AttemptError {
     /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
     /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
-    /// invalid as sent stays invalid, and a queue rejection ends the request. Its fallbacks still
-    /// run, except a queue rejection's and those of a request invalid as sent.
+    /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
+    /// provider answered without an image is not sent again, since the provider bills each answer.
+    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
     pub fn ends_retries(&self) -> bool {
         self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
+            || self.is_a("ImageRefusalError")
+            || self.is_a("UnservedImageError")
             || self.invalid_as_sent()
             || self.queue_rejected()
     }

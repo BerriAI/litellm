@@ -2573,7 +2573,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(as_object_list(required) or ())
+    required_params: Final = frozenset(item for item in as_object_list(required) or () if isinstance(item, str))
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None

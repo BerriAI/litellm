@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::{
     capacity::{
-        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, TurnCharge,
+        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, SocketTurn,
+        TurnCharge,
     },
     error::CapacityError,
     host::{CapacityHost, CounterStore, Facts},
@@ -510,7 +511,46 @@ impl ModelCapacity {
             redis,
             facts,
         };
-        self.engine.enforce_frame(&request, model, connection).await
+        self.engine
+            .enforce_frame(&request, model, connection, None)
+            .await
+    }
+
+    /// Hold a socket turn's estimated tokens and its history on the model's shares the way an HTTP call holds them,
+    /// under `turn`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_turn(
+        &self,
+        connection: &SharedStash,
+        key: &KeyFacts,
+        model: &str,
+        turn: SocketTurn<'_>,
+        call_type: Option<&str>,
+        redis: Option<&RequestRedis>,
+        facts: &Facts,
+    ) -> Result<Frame, CapacityError> {
+        let settings = facts.settings()?;
+        let request = Request {
+            key,
+            call_type,
+            settings: &settings,
+            stash: connection,
+            fallback: SaturationFallback::default(),
+            redis,
+            facts,
+        };
+        self.engine
+            .enforce_frame(&request, model, Some(connection), Some(turn))
+            .await
+    }
+
+    pub async fn refund_turn(
+        &self,
+        connection: &SharedStash,
+        turn: &str,
+        redis: Option<&RequestRedis>,
+    ) -> Result<(), CapacityError> {
+        self.engine.refund_turn(connection, turn, redis).await
     }
 
     pub async fn charge_turn(

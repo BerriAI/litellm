@@ -146,7 +146,6 @@ fn record(
         cache_hit: Some(text(&row.cache_hit)),
         cache_key: Some(text(&row.cache_key)),
         request_tags: Some(json_column("request_tags", &row.request_tags, None)?),
-        ai_tool: optional_text(row.ai_tool.as_deref()),
         team_id: Some(text(&row.team_id)),
         organization_id: Some(text(&row.organization_id)),
         end_user: Some(text(&row.end_user)),
