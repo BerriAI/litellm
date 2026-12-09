@@ -11,7 +11,6 @@ generator client {
 
 // Budget / Rate Limits for an org
 model LiteLLM_BudgetTable {
-  scopes LiteLLM_BudgetScope[]
   rollover_max_budget Float?
   apps LiteLLM_AppTable[] @relation("AppBudget")
   app_groups LiteLLM_AppGroupTable[] @relation("AppGroupBudget")
@@ -744,6 +743,7 @@ model LiteLLM_VerificationToken {
     budget_reset_at DateTime?
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
+    allowed_ips      String[] @default([])
     key_type         String?
     policies         String[] @default([])
     access_group_ids String[] @default([])
@@ -847,6 +847,7 @@ model LiteLLM_DeletedVerificationToken {
     budget_reset_at         DateTime?
     allowed_cache_controls  String[] @default([])
     allowed_routes          String[] @default([])
+    allowed_ips             String[] @default([])
     key_type                String?
     policies                String[] @default([])
     access_group_ids String[] @default([])
@@ -935,27 +936,9 @@ model LiteLLM_Config {
   reload_revision BigInt @default(0)
 }
 
-model LiteLLM_BudgetScope {
-  scope_id    String   @id @default(uuid())
-  budget_id   String
-  anchor_type String
-  anchor_id   String
-  match       Json
-  group_by    String[] @default([])
-  created_at  DateTime @default(now())
-  created_by  String
-  updated_at  DateTime @default(now()) @updatedAt
-  updated_by  String
-  budget      LiteLLM_BudgetTable @relation(fields: [budget_id], references: [budget_id])
-
-  @@index([anchor_type, anchor_id])
-  @@index([budget_id])
-}
-
 // View spend, model, api_key per request
 model LiteLLM_SpendLogs {
   request_id          String @id
-  ai_tool             String?
   call_type           String
   api_key             String  @default ("") // Hashed API Token. Not the actual Virtual Key. Equivalent to 'token' column in LiteLLM_VerificationToken
   spend               Float    @default(0.0)
@@ -1350,8 +1333,6 @@ model LiteLLM_DailyAgentSpend {
 model LiteLLM_DailyTeamSpend {
   id                  String   @id @default(uuid())
   team_id             String?
-  user_id             String   @default("")
-  ai_tool             String   @default("")
   date                String
   api_key             String   
   model               String?
@@ -1380,7 +1361,7 @@ model LiteLLM_DailyTeamSpend {
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
-  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, user_id, ai_tool], map: "LiteLLM_DailyTeamSpend_dimensions_key")
+  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
   @@index([team_id, date])
   @@index([api_key])

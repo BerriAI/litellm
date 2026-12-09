@@ -2669,6 +2669,41 @@ async def test_shutdown_drain_finishes_the_rollups_update_database_started():
 
 
 @pytest.mark.asyncio
+async def test_team_spend_for_the_same_tool_name_on_two_mcp_servers_stays_on_separate_daily_rows() -> None:
+    db_writer: Final = DBSpendUpdateWriter()
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    for server, spend in (("github-search", 0.25), ("jira-search", 0.5)):
+        await db_writer.add_spend_log_transaction_to_daily_team_transaction(
+            payload={  # pyright: ignore[reportArgumentType]  # only the fields the daily rollup reads
+                "request_id": f"req-{server}",
+                "api_key": "hashed-key",
+                "user": "test-user",
+                "team_id": "test-team",
+                "startTime": "2024-01-01T00:00:00",
+                "endTime": "2024-01-01T00:00:01",
+                "model": "",
+                "custom_llm_provider": "",
+                "mcp_namespaced_tool_name": server,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "spend": spend,
+                "metadata": '{"usage_object": {}}',
+            },
+            prisma_client=prisma,
+        )
+
+    daily_team: Final = (
+        await db_writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert daily_team is not None
+    assert sorted((row["mcp_namespaced_tool_name"], row["spend"]) for row in daily_team.values()) == [
+        ("github-search", 0.25),
+        ("jira-search", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("response_cost", [float("nan"), float("inf"), float("-inf")])
 async def test_update_database_records_a_non_finite_response_cost_as_zero(response_cost: float) -> None:
     db_writer: Final = DBSpendUpdateWriter()

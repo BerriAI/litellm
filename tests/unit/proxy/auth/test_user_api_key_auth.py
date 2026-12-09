@@ -1715,7 +1715,9 @@ async def test_user_api_key_auth_websocket():
         assert mock_user_api_key_auth.call_args.kwargs["api_key"] == "Bearer some_api_key"
 
 
-def _websocket_with_authorization(sent: list[Message], authorization: str) -> WebSocket:
+def _websocket_with_authorization(
+    sent: list[Message], authorization: str, client: tuple[str, int] | None = None
+) -> WebSocket:
     async def receive() -> Message:
         return {"type": "websocket.connect"}
 
@@ -1728,6 +1730,7 @@ def _websocket_with_authorization(sent: list[Message], authorization: str) -> We
             "path": "/v1/responses",
             "query_string": b"model=gpt-5.4",
             "headers": [(b"authorization", authorization.encode())],
+            "client": client,
         },
         receive,
         send,
@@ -1752,6 +1755,35 @@ async def test_user_api_key_auth_websocket_accepts_a_non_canonical_case_of_the_b
     assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
     assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "allowed"), [("192.0.2.9", True), ("198.51.100.9", False)])
+async def test_websocket_checks_the_virtual_keys_ip_allowlist_against_the_peer(
+    monkeypatch: pytest.MonkeyPatch, peer: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    server: Final = litellm.proxy.proxy_server
+    key: Final = "sk-" + "websocket-allowlist-test"
+    token: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.virtual_key(token), UserAPIKeyAuth(token=token, allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", _NoMembershipRowPrisma())
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, f"Bearer {key}", client=(peer, 8000))
+
+    if allowed:
+        auth: Final = await user_api_key_auth_websocket(websocket)
+        assert auth.token == token and sent == []
+        return
+    with pytest.raises(HTTPException) as rejected:
+        await user_api_key_auth_websocket(websocket)
+    assert rejected.value.status_code == 403
+    assert "Client IP is not allowed" in rejected.value.detail
 
 
 @pytest.mark.asyncio
