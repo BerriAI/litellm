@@ -1798,7 +1798,7 @@ _USAGELESS_CHUNK: Final = {
 }
 
 
-class RecordingChunkStream:
+class CloseFailingChunkStream:
     def __init__(self, chunks: tuple[object, ...]) -> None:
         self._chunks: Final = iter(chunks)
         self.closed: Final = Event()
@@ -1820,21 +1820,36 @@ class RecordingChunkStream:
 
     def close(self) -> None:
         self.closed.set()
+        raise RuntimeError("handler stream failed to close")
 
     async def aclose(self) -> None:
-        self.closed.set()
+        self.close()
 
 
 class ClosableStreamContentLLM(CustomLLM):
     def __init__(self, chunks: tuple[object, ...]) -> None:
         super().__init__()
-        self.stream: Final = RecordingChunkStream(chunks)
+        self.stream: Final = CloseFailingChunkStream(chunks)
 
     def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
         return self.stream
 
     def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
         return self.stream
+
+
+class PromptDetailsRecorder:
+    def __init__(self) -> None:
+        self.details: tuple[object, ...] = ()
+        self.logged: Final = Event()
+
+    async def alog(self, kwargs: dict[str, object], *_: object) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        usage: Final = payload["metadata"]["usage_object"]
+        assert isinstance(usage, dict)
+        self.details = (*self.details, usage.get("prompt_tokens_details"))
+        self.logged.set()
 
 
 class ReplayingStreamContentLLM(CustomLLM):
@@ -1967,10 +1982,20 @@ async def test_custom_native_stream_keeps_the_per_modality_prompt_counts_an_earl
         "usageMetadata": {"candidatesTokenCount": 2, "promptTokensDetails": modality_counts},
     }
     last_chunk: Final = {**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4}}
-    billed: Final = await _billed_tokens(
-        monkeypatch, {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}, (first_chunk, last_chunk)
-    )
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    billed: Final = await _billed_tokens(monkeypatch, request, (first_chunk, last_chunk))
     assert billed == (7 + 258, 4)
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((first_chunk, last_chunk)))
+    recorder: Final = PromptDetailsRecorder()
+    stream: Final = await _open_custom_stream(
+        True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    (details,) = recorder.details
+    assert isinstance(details, dict)
+    assert (details.get("text_tokens"), details.get("image_tokens")) == (7, 258)
 
 
 @pytest.mark.asyncio
@@ -2055,12 +2080,13 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
         )
         return await _read_frames(stream)
 
-    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a){error.format(hook=hook)}"):
+    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a){error.format(hook=hook)}") as raised:
         _ = await read_the_stream()
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     await _logs_flushed()
     assert recorder.calls == (hook,)
     assert handler.stream.closed.is_set()
+    assert "failed to close" not in str(raised.value)
 
 
 _GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(

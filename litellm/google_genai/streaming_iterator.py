@@ -249,10 +249,13 @@ def _usage_metadata(chunk: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] |
     return usage if isinstance(usage, dict) else None
 
 
-def _with_prompt_tokens(usage: Mapping[str, JsonValue], prompt_tokens: int) -> Mapping[str, JsonValue]:
+def _with_prompt_tokens(
+    usage: Mapping[str, JsonValue], prompt_tokens: int, prompt_details: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue]:
     total: Final = usage.get("totalTokenCount")
     return {
         **usage,
+        **prompt_details,
         "promptTokenCount": prompt_tokens,
         **({"totalTokenCount": total + prompt_tokens} if isinstance(total, int) else {}),
     }
@@ -272,9 +275,16 @@ def _bodies_billing_prompt_tokens(bodies: Sequence[str], count_prompt_tokens: Ca
     reported: Final = tuple(usage for usage in usages if usage is not None)
     if not reported or any("promptTokenCount" in usage for usage in reported):
         return tuple(bodies)
-    prompt_tokens: Final = max(_modality_prompt_tokens(usage) for usage in reported) or count_prompt_tokens()
+    richest: Final = max(reported, key=_modality_prompt_tokens)
+    modality_prompt_tokens: Final = _modality_prompt_tokens(richest)
+    prompt_tokens: Final = modality_prompt_tokens or count_prompt_tokens()
+    prompt_details: Final[Mapping[str, JsonValue]] = (
+        {"promptTokensDetails": richest["promptTokensDetails"]} if modality_prompt_tokens else {}
+    )
     return tuple(
-        body if usage is None else json.dumps({**chunk, "usageMetadata": _with_prompt_tokens(usage, prompt_tokens)})
+        body
+        if usage is None
+        else json.dumps({**chunk, "usageMetadata": _with_prompt_tokens(usage, prompt_tokens, prompt_details)})
         for body, chunk, usage in zip(bodies, chunks, usages)
     )
 

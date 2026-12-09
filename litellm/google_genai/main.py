@@ -3,6 +3,7 @@ import base64
 import contextvars
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
@@ -602,7 +603,8 @@ async def _open_async_custom_stream(
         )
     except BaseException:
         if isinstance(stream, AsyncClosable):
-            await stream.aclose()
+            with suppress(Exception):
+                await stream.aclose()
         raise
     return AsyncCustomGenerateContentStreamingIterator(
         chunks=_async_wire_chunks(first, stream),
@@ -631,7 +633,8 @@ def _open_custom_stream(
         )
     except BaseException:
         if isinstance(hook_result, Closable):
-            hook_result.close()
+            with suppress(Exception):
+                hook_result.close()
         raise
     return CustomGenerateContentStreamingIterator(
         chunks=_wire_chunks(first, hook_result),
