@@ -324,7 +324,7 @@ class ResponsePollingHandler:
     async def is_cancelled_or_gone(self, polling_id: str) -> bool:
         if not self.redis_cache:
             return False
-        stored_status_prefix: Final = await self.redis_cache.async_getrange_uncounted(
+        stored_status_prefix: Final = await self.redis_cache.async_getrange_without_tripping_breaker(
             self.get_cache_key(polling_id), 0, _STATUS_PREFIX_END
         )
         return stored_status_prefix in ("", _CANCELLED_PREFIX)

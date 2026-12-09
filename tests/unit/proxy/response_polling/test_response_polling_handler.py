@@ -81,7 +81,7 @@ class _RedisStandIn(BaseCache):
     async def async_getrange(self, key: str, start: int, end: int) -> str:
         return self.stored.get(key, "")[start : end + 1]
 
-    async def async_getrange_uncounted(self, key: str, start: int, end: int) -> str:
+    async def async_getrange_without_tripping_breaker(self, key: str, start: int, end: int) -> str:
         return await self.async_getrange(key, start, end)
 
     async def async_set_existing_returning_previous(self, key: str, value: str, ttl: Optional[int]) -> Optional[str]:

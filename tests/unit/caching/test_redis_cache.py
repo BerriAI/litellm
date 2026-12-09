@@ -887,7 +887,7 @@ async def test_circuit_breaker_covers_lua_script_execution():
 
 
 @pytest.mark.asyncio
-async def test_uncounted_getrange_skips_redis_while_the_breaker_is_open():
+async def test_getrange_without_tripping_breaker_skips_redis_while_the_breaker_is_open():
     from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 
     cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_closed_port(), socket_timeout=0.5)
@@ -897,7 +897,27 @@ async def test_uncounted_getrange_skips_redis_while_the_breaker_is_open():
 
     with patch.object(cache, "init_async_client", return_value=FakeRedis(server=FakeServer())):
         with pytest.raises(RedisCircuitBreakerOpenError):
-            await cache.async_getrange_uncounted("polling:1", 0, 11)
+            await cache.async_getrange_without_tripping_breaker("polling:1", 0, 11)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_still_probes_it_closed_once_redis_recovers():
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health(recovery_timeout=0.05)
+
+    async def answers() -> str:
+        return "in_progress"
+
+    for _ in range(_THRESHOLD):
+        health.breaker.record_failure(False)
+    with pytest.raises(RedisCircuitBreakerOpenError):
+        await _run_without_tripping_breaker(health, "op", answers)
+
+    await asyncio.sleep(0.06)
+
+    assert await _run_without_tripping_breaker(health, "op", answers) == "in_progress"
+    assert health.breaker.state == "closed"
 
 
 @pytest.mark.asyncio
