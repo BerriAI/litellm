@@ -82,6 +82,7 @@ from litellm.constants import (
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     NON_INFERENCE_CALL_TYPES,
+    OPENAI_CHAT_COMPLETION_PARAMS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
@@ -273,6 +274,7 @@ from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
     OpenAITextCompletionUserMessage,
     OpenAIWebSearchOptions,
+    ResponsesAPIOptionalRequestParams,
 )
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
@@ -10774,8 +10776,8 @@ _PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
         "prompt_cache_retention",
     }
 )
-_PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(
-    {"max_output_tokens", "truncation", "max_tool_calls", "text", "include", "prompt_cache_options", "instructions"}
+_PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(ResponsesAPIOptionalRequestParams.__annotations__) - frozenset(
+    OPENAI_CHAT_COMPLETION_PARAMS
 )
 _PROMPT_TEMPLATE_CALL_SETTINGS: Final = frozenset(
     {"tools", "tool_choice", "reasoning_effort", "thinking", "web_search_options", "user"}
@@ -10789,6 +10791,7 @@ class PromptTemplateSettings:
     chat: Mapping[str, object]
     responses_only: Mapping[str, object]
     call: Mapping[str, object]
+    provider_specific: Mapping[str, object]
 
     def call_setting(self, name: str, callers: _CallerSetting) -> _CallerSetting:
         return cast(_CallerSetting, self.call.get(name, callers))  # cast-ok: unvalidated, like acompletion's overrides
@@ -10805,6 +10808,11 @@ def _template_stop_sequences(stop: object) -> object:
         return stop
 
 
+def _provider_specific_template_settings(changed: Mapping[str, object]) -> Mapping[str, object]:
+    extras: Final = filter_out_litellm_params(changed, excluding=OPENAI_CHAT_COMPLETION_PARAMS)
+    return _prompt_template_settings_among(frozenset(extras) - _PROMPT_TEMPLATE_RESPONSES_SETTINGS, extras)
+
+
 def _with_template_stop_sequences(settings: Mapping[str, object]) -> Mapping[str, object]:
     if "stop" not in settings:
         return settings
@@ -10819,6 +10827,7 @@ def prompt_template_settings(
         chat=_with_template_stop_sequences(_prompt_template_settings_among(_PROMPT_TEMPLATE_REQUEST_SETTINGS, changed)),
         responses_only=_prompt_template_settings_among(_PROMPT_TEMPLATE_RESPONSES_SETTINGS, changed),
         call=_prompt_template_settings_among(_PROMPT_TEMPLATE_CALL_SETTINGS, changed),
+        provider_specific=_provider_specific_template_settings(changed),
     )
 
 

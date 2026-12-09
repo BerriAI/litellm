@@ -9124,6 +9124,16 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
                 }
             ),
         ),
+        "one-sentence-with-low-reasoning": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
+        ),
+        "one-sentence-with-harassment-unblocked": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {"safety_settings": ({"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},)}
+            ),
+        ),
     }
 )
 SETTINGS_ONLY_TEMPLATES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
@@ -9775,6 +9785,66 @@ async def test_a_chat_call_moved_to_the_responses_api_by_tools_and_reasoning_sen
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert (sent.get("max_output_tokens"), sent.get("truncation"), sent.get("max_tool_calls")) == (64, "auto", 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_responses_model_sends_the_responses_api_fields_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/gpt-5.5", "one-sentence-with-low-reasoning", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["reasoning"] == {"effort": "low", "summary": "concise"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_sends_the_provider_specific_settings_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3.8-flash:generateContent"
+    ).respond(
+        json={
+            "candidates": [{"content": {"parts": [{"text": "Blue"}], "role": "model"}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 28, "candidatesTokenCount": 1, "totalTokenCount": 29},
+        }
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "gemini/gemini-3.8-flash",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-with-harassment-unblocked",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["safetySettings"] == [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}]
 
 
 @pytest.mark.asyncio

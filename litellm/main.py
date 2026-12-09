@@ -6466,7 +6466,7 @@ def completion(
             routing_kwargs.get("metadata"), routing_kwargs.get("litellm_metadata")
         )
         chat_params: Final = drop_refused_extra_body_reasoning(
-            non_default_params,
+            {**non_default_params, **template_settings.provider_specific},
             model=model,
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
