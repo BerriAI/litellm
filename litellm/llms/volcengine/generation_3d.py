@@ -13,8 +13,9 @@ from typing import Annotated, BinaryIO, Final, Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.exceptions import APIError, BadRequestError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
@@ -31,6 +32,8 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_TEXT_COMMANDS_FLAG: Final = "ark_3d_text_commands"
+_FLAGS: Final = TypeAdapter(Mapping[str, object])
 _SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
 _HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
 _HYPER3D_COMMANDS: Final = frozenset(
@@ -103,6 +106,16 @@ def _status(task: _Task) -> Status3D:
             return "failed"
 
 
+def _takes_text_commands(provider: str, model: str) -> bool:
+    row: Final = raw_cost_map_entry(f"{provider}/{model}")
+    if row is None:
+        return model.startswith("hyper3d-")
+    try:
+        return _FLAGS.validate_python(row.get("provider_specific_entry")).get(_TEXT_COMMANDS_FLAG) == 1
+    except ValidationError:
+        return False
+
+
 def _image_content(image: str | None) -> tuple[Mapping[str, object], ...]:
     if image is None:
         return ()
@@ -152,6 +165,8 @@ def _hyper3d_payload(
         raise ValueError("Hyper3D supports output_format glb, obj, stl, fbx, or usdz")
     if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
         raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+    if any(isinstance(value, str) and "--" in value for name, value in options.items() if name in _HYPER3D_COMMANDS):
+        raise ValueError("Hyper3D provider options cannot contain -- commands")
     commands: Final = {
         "fileformat": output_format,
         "subdivisionlevel": detail,
@@ -210,13 +225,11 @@ def _hitem3d_payload(
 
 
 def _payload_builder(
-    model: str,
+    provider: str, model: str
 ) -> Callable[[str, str | None, str | None, OutputFormat3D, Detail3D, Mapping[str, object]], Mapping[str, object]]:
-    if model.startswith("hyper3d-"):
-        return _hyper3d_payload
     if model.startswith("hitem3d-"):
         return _hitem3d_payload
-    return _seed3d_payload
+    return _hyper3d_payload if _takes_text_commands(provider, model) else _seed3d_payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +291,7 @@ class Ark3DConfig:
         detail: Detail3D,
         provider_options: Mapping[str, object],
     ) -> Mapping[str, object]:
-        build: Final = _payload_builder(model)
+        build: Final = _payload_builder(self.provider, model)
         try:
             return build(model, image, prompt, output_format, detail, provider_options)
         except ValueError as exc:

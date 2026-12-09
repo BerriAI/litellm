@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Receive, Scope, Send
 
 from litellm.cost.generation_3d import generation_3d_output_rate
 from litellm.exceptions import BadRequestError
@@ -21,6 +22,7 @@ from litellm.generation_3d import (
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -86,7 +88,26 @@ _MEDIA_TYPES: Final = MappingProxyType(
     }
 )
 _downloading_owners: Final[set[str]] = set()  # mutable-ok: keys with a download in flight, shared by requests
+_MAX_DELIVERIES: Final = 4
 router: Final = APIRouter(prefix="/v1/3d/generations", tags=["3D generation"])
+
+
+class _ModelDownload(Response):
+    """Holds its key's download slot until the model is sent or the client disconnects."""
+
+    def __init__(self, content: bytes, output_format: OutputFormat3D, owner: str) -> None:
+        super().__init__(
+            content=content,
+            media_type=_MEDIA_TYPES[output_format],
+            headers={"Content-Disposition": f'attachment; filename="model.{output_format}"'},
+        )
+        self._owner: Final = owner
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _downloading_owners.discard(self._owner)
 
 
 class Create3DRequest(BaseModel):
@@ -180,6 +201,8 @@ async def _serves_existing_jobs(
         (active.model_dump(),), team_id, datetime.now(timezone.utc)
     ).deployments
     if llm_router.health().is_blocked(active) or not open_to_team:
+        return False
+    if not team_may_use_deployment(active.model_info.team_id, team_id):
         return False
     # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
     return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
@@ -308,21 +331,23 @@ async def _run_3d(
         case "aget_3d_generation_content":
             if owner in _downloading_owners:
                 raise HTTPException(status_code=429, detail="This key already has a 3D download in progress")
+            if len(_downloading_owners) >= _MAX_DELIVERIES:
+                raise HTTPException(status_code=429, detail="Too many 3D downloads are in progress, retry shortly")
             _downloading_owners.add(owner)
             try:
-                content: Final = await download_3d_generation(
-                    job.id,
-                    api_key=api_key,
-                    api_base=api_base,
-                    on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+                return _ModelDownload(
+                    await download_3d_generation(
+                        job.id,
+                        api_key=api_key,
+                        api_base=api_base,
+                        on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+                    ),
+                    upstream.output_format,
+                    owner,
                 )
-            finally:
+            except BaseException:
                 _downloading_owners.discard(owner)
-            return Response(
-                content=content,
-                media_type=_MEDIA_TYPES[upstream.output_format],
-                headers={"Content-Disposition": f'attachment; filename="model.{upstream.output_format}"'},
-            )
+                raise
         case "aget_3d_generation":
             status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
             response_status: Final = status.model_copy(update={"id": generation_id})

@@ -313,6 +313,7 @@ async def test_hyper3d_create_sends_unified_fields_as_text_commands(
         ({"prompt": "A chair", "output_format": "usd"}, "output_format"),
         ({"prompt": "A chair", "image": "http://example.com/chair.png"}, "https URL"),
         ({"prompt": "A chair", "fileformat": "obj"}, "unified 3D fields"),
+        ({"prompt": "A chair", "mesh_mode": "Raw --fileformat obj"}, "cannot contain -- commands"),
         ({"prompt": "A chair", "sl": "high"}, "unified 3D fields"),
         ({"prompt": "A chair", "content": []}, "unified 3D fields"),
     ],
@@ -322,6 +323,36 @@ async def test_hyper3d_rejects_requests_ark_would_misread_before_credentials(
 ) -> None:
     with pytest.raises(BadRequestError, match=message):
         await litellm.acreate_3d_generation(f"volcengine/{_HYPER3D}", **options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "row", "text_commands"),
+    [
+        ("future-3d-model", {"provider_specific_entry": {"ark_3d_text_commands": 1}}, True),
+        ("hyper3d-renamed", {"mode": "3d_generation"}, False),
+        ("hyper3d-unmapped", None, True),
+        ("seed3d-unmapped", None, False),
+    ],
+    ids=["flagged_row", "unflagged_row_ignores_name", "unmapped_hyper3d_name", "unmapped_other_name"],
+)
+async def test_cost_map_flag_selects_the_text_command_request_before_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, row: dict[str, object] | None, text_commands: bool
+) -> None:
+    if row is not None:
+        monkeypatch.setitem(litellm.model_cost, f"volcengine/{model}", row)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        assert ("file_format" not in body) is text_commands
+        assert (body["content"][0]["type"] == "text") is text_commands
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"volcengine/{model}", image=_IMAGE, client=client, api_key="<API_KEY>"
+        )
+    assert result.status == "queued"
 
 
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
@@ -729,46 +760,26 @@ async def test_jobs_stay_pollable_after_rpm_rejections_cool_their_deployments(mo
     assert len(polled) == 2
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_paused_deployment_in_cooldown_does_not_serve_its_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
-    router: Final = Router(
-        model_list=[
+@pytest.mark.parametrize(
+    "closure",
+    [
+        pytest.param({"blocked": True}, id="paused by an admin"),
+        pytest.param(
             {
-                "model_name": "seed3d",
-                "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "rpm": 1},
-                "model_info": {"id": "deployment", "output_cost_per_token": 0.003},
-            }
-        ],
-        optional_pre_call_checks=["enforce_model_rate_limits"],
-    )
-    auth: Final = UserAPIKeyAuth(token="owner")
-    _ = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
-    status: Final = respx.get(f"{_TASKS_URL}/task-1").respond(
-        json={"id": "task-1", "status": "running", "created_at": 100}
-    )
-    request: Final = {"model": "seed3d", "image": _IMAGE}
-    created: Final = await dispatch_3d("acreate_3d_generation", request, router, auth)
-    assert isinstance(created, Generation3D)
-    with pytest.raises(RateLimitError):
-        await dispatch_3d("acreate_3d_generation", request, router, auth)
-    assert isinstance(
-        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth), Generation3D
-    )
-    router.registry().all()[0]["model_info"]["blocked"] = True
-    with pytest.raises(HTTPException) as refused:
-        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth)
-    assert refused.value.status_code == 404
-    assert status.call_count == 1
-
-
+                "access_windows": [
+                    {"start": start, "end": end, "timezone": "UTC", "team_ids": ["another-team"]}
+                    for start, end in (("00:00", "12:00"), ("12:00", "00:00"))
+                ]
+            },
+            id="reserved for another team",
+        ),
+        pytest.param({"team_id": "another-team"}, id="moved to another team"),
+    ],
+)
 @pytest.mark.asyncio
 @respx.mock
-async def test_deployment_reserved_for_another_team_in_cooldown_does_not_serve_its_jobs(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_deployment_closed_to_the_caller_while_cooling_down_does_not_serve_its_jobs(
+    monkeypatch: pytest.MonkeyPatch, closure: dict[str, object]
 ) -> None:
     monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -778,8 +789,9 @@ async def test_deployment_reserved_for_another_team_in_cooldown_does_not_serve_i
             {
                 "model_name": "seed3d",
                 "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "rpm": 1},
-                "model_info": {"id": "deployment", "output_cost_per_token": 0.003},
+                "model_info": {"id": deployment, "output_cost_per_token": 0.003},
             }
+            for deployment in ("first", "second")
         ],
         optional_pre_call_checks=["enforce_model_rate_limits"],
     )
@@ -789,21 +801,20 @@ async def test_deployment_reserved_for_another_team_in_cooldown_does_not_serve_i
         json={"id": "task-1", "status": "running", "created_at": 100}
     )
     request: Final = {"model": "seed3d", "image": _IMAGE}
-    created: Final = await dispatch_3d("acreate_3d_generation", request, router, auth)
-    assert isinstance(created, Generation3D)
-    with pytest.raises(RateLimitError):
-        await dispatch_3d("acreate_3d_generation", request, router, auth)
-    assert isinstance(
-        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth), Generation3D
-    )
-    router.registry().all()[0]["model_info"]["access_windows"] = [
-        {"start": start, "end": end, "timezone": "UTC", "team_ids": ["another-team"]}
-        for start, end in (("00:00", "12:00"), ("12:00", "00:00"))
+    attempts: Final = [
+        await asyncio.gather(dispatch_3d("acreate_3d_generation", request, router, auth), return_exceptions=True)
+        for _ in range(4)
     ]
-    with pytest.raises(HTTPException) as refused:
-        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth)
-    assert refused.value.status_code == 404
-    assert status.call_count == 1
+    created: Final = [job for (job,) in attempts if isinstance(job, Generation3D)]
+    assert len(created) == 2
+    assert await router.health().cooldowns.async_get_active_cooldowns(["first", "second"], None)
+    for deployment in router.registry().all():
+        deployment["model_info"].update(closure)
+    for job in created:
+        with pytest.raises(HTTPException) as refused:
+            await dispatch_3d("aget_3d_generation", {"generation_id": job.id}, router, auth)
+        assert refused.value.status_code == 404
+    assert status.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -1009,5 +1020,20 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
         assert refused.value.status_code == 429
     finally:
         release.set()
-    assert (await first).body == b"model bytes"
+    undelivered: Final = await first
+    with pytest.raises(HTTPException) as refused_before_delivery:
+        await dispatch_3d("aget_3d_generation_content", download, router, busy_key)
+    assert refused_before_delivery.value.status_code == 429
+    sent: Final[list[bytes]] = []  # mutable-ok: collects the ASGI body the response sends
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        body = message.get("body")
+        if isinstance(body, bytes):
+            sent.append(body)
+
+    await undelivered({"type": "http", "method": "GET"}, receive, send)
+    assert b"".join(sent) == b"model bytes"
     assert (await dispatch_3d("aget_3d_generation_content", download, router, busy_key)).body == b"model bytes"
