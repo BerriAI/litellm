@@ -10,6 +10,7 @@ from pydantic import Field, ValidationError, field_validator
 from ..backend import ChatBackend
 from ..core import Chat
 from ..models import (
+    DEFAULT_CHAT_TITLE,
     ChatDraft,
     ChatEvent,
     ChatPatch,
@@ -129,7 +130,7 @@ def _ui_message(message: Message) -> Mapping[str, object]:
 
 
 class _NewChat(Record):
-    title: Identifier = "New chat"
+    title: Identifier = DEFAULT_CHAT_TITLE
     default_model: Identifier | None = None
     a2a_agent_id: Identifier | None = None
 

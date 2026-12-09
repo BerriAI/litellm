@@ -1,8 +1,9 @@
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
 
 Identifier: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+DEFAULT_CHAT_TITLE: Final = "New chat"
 
 
 class Record(BaseModel):
@@ -49,7 +50,7 @@ class Message(Record):
 
 
 class ChatDraft(Record):
-    title: Identifier = "New chat"
+    title: Identifier = DEFAULT_CHAT_TITLE
     default_model: Identifier | None = None
     a2a_agent_id: Identifier | None = None
 

@@ -12,6 +12,7 @@ import litellm
 from litellm.types.utils import ChatCompletionDeltaToolCall, ModelResponse, ModelResponseStream
 
 from .models import (
+    DEFAULT_CHAT_TITLE,
     ChatDraft,
     ChatEvent,
     ChatRecord,
@@ -138,7 +139,7 @@ class Chat:
         self,
         *,
         owner: str,
-        title: str = "New chat",
+        title: str = DEFAULT_CHAT_TITLE,
         default_model: str | None = None,
     ) -> ChatRecord:
         return await self.create(

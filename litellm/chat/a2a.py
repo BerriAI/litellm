@@ -51,6 +51,12 @@ class _Update(_Content):
         return tuple(part for part in (self, *self.artifacts, self.artifact, status_message) if part is not None)
 
 
+def _parse_update(payload: object) -> tuple[tuple[str, ...], _Update]:
+    mapping: Final = as_str_mapping(payload)
+    envelope, body = unwrap_a2a_v1_envelope(mapping) if mapping is not None else ((), payload)
+    return envelope, _Update.model_validate(body)
+
+
 def _apply_content(
     content: _Content,
     *,
@@ -117,9 +123,7 @@ class A2AChat:
             updates: Final = self._stream(record.a2a_agent_id, message_id, text, context_id, task_id)
             async with aclosing(updates):
                 async for payload in updates:
-                    mapping: Final = as_str_mapping(payload)
-                    envelope, body = unwrap_a2a_v1_envelope(mapping) if mapping is not None else ((), payload)
-                    update = _Update.model_validate(body)
+                    envelope, update = _parse_update(payload)
                     context_id = update.context_id or context_id
                     task_id = (
                         update.task_id

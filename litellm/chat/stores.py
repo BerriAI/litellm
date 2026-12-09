@@ -9,6 +9,7 @@ from typing import Final, Protocol, TypeAlias, runtime_checkable
 from uuid import uuid4
 
 from .models import (
+    DEFAULT_CHAT_TITLE,
     ChatDraft,
     ChatPage,
     ChatPatch,
@@ -122,7 +123,7 @@ def _append_turn(chat: ChatRecord, user: Message, turn: StoredTurn) -> _State:
         " ".join(
             " ".join(part.text for part in user.parts if isinstance(part, TextPart) and part.type == "text").split()
         )[:65].rstrip()
-        if not chat.messages and chat.title == ChatDraft.model_fields["title"].default
+        if not chat.messages and chat.title == DEFAULT_CHAT_TITLE
         else ""
     )
     a2a_state: Final = (
