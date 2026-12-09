@@ -78,7 +78,7 @@ def token_cost(
             service_tier=request.service_tier,
             data_residency=request.data_residency,
         )
-    priced_by_together_size: Final = is_priced_by_together_model_size(model, custom_llm_provider)
+    priced_by_together_size: Final = is_priced_by_together_model_size(model, candidate_provider)
     if not priced_by_together_size and is_unmapped_replicate_model(model):
         return get_replicate_completion_pricing(request.completion_response, response_time_ms)  # pyright: ignore[reportArgumentType]  # replicate responses are dict-like, as before
     pricing_model: Final = (

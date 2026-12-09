@@ -7244,6 +7244,70 @@ def test_base_model_prices_an_image_on_a_deployment_whose_provider_has_no_row_fo
     assert cost == pytest.approx(base_model_cost)
 
 
+def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_provider_prices_it_at_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-usage-priced-sol",
+        {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_image_token": 4e-5,
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "low/1024-x-1024/gpt-image-usage-priced-sol",
+        {"input_cost_per_image": 0.02, "litellm_provider": "openai", "mode": "image_generation"},
+    )
+    response_without_usage: Final = ImageResponse(created=1000, data=[ImageObject(b64_json="aW1hZ2U=")])
+
+    cost: Final = completion_cost(
+        completion_response=response_without_usage,
+        model="hosted_vllm/image-alias-sol",
+        custom_llm_provider="hosted_vllm",
+        call_type="aimage_generation",
+        base_model="gpt-image-usage-priced-sol",
+        quality="low",
+        size="1024-x-1024",
+    )
+
+    assert cost == pytest.approx(litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"])
+
+
+def test_base_model_from_another_provider_prices_a_together_ai_call_under_its_own_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "meta.llama-sol-70b-instruct-v1:0",
+        {
+            "input_cost_per_token": 2.65e-6,
+            "output_cost_per_token": 3.5e-6,
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+        },
+    )
+    response: Final = ModelResponse(
+        model="my-finetune-sol", choices=[], usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    base_model_cost: Final = completion_cost(
+        completion_response=response, model="meta.llama-sol-70b-instruct-v1:0", custom_llm_provider="bedrock"
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="together_ai/my-finetune-sol",
+        custom_llm_provider="together_ai",
+        base_model="meta.llama-sol-70b-instruct-v1:0",
+    )
+
+    assert base_model_cost > 0
+    assert cost == pytest.approx(base_model_cost)
+
+
 def test_select_model_name_unresolvable_alias_unchanged(_local_model_cost_map):
     """An alias that resolves to no known cost key keeps the legacy double-prefixed name."""
 
