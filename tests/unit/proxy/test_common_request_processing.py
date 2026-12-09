@@ -7862,7 +7862,7 @@ class TestStreamingClientDisconnectLogging:
             response=mock_response,
         )
 
-        fire_spy.assert_called_once_with(request_data)
+        fire_spy.assert_called_with(request_data)
         mock_response.aclose.assert_awaited_once()
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
 
@@ -16525,6 +16525,92 @@ class TestDetachedStreamFailureHook:
         assert [(type(error), error.status_code) for error in reported] == [(HTTPException, 499)], reported
         assert recorder.calls[0]["request_data"]["litellm_logging_obj"] is logging_obj
         assert failures_reported_when_budget_released == [1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider_frames", "reported_statuses"),
+        [
+            pytest.param([b"event: message_start\n\n"], [], id="the hook holds a provider frame the stream bills"),
+            pytest.param([STREAM_SSE_KEEPALIVE_PING_BYTES], [499], id="the hook holds only a keepalive ping"),
+            pytest.param([], [499], id="the provider sent nothing"),
+        ],
+    )
+    async def test_client_leaving_while_a_hook_holds_the_first_frame_reports_a_499_only_without_provider_output(
+        self, provider_frames: list[bytes], reported_statuses: list[int]
+    ):
+        recorder: Final = _FailureHookRecorder()
+        hook_is_holding: Final = asyncio.Event()
+
+        async def provider() -> AsyncGenerator[bytes, None]:
+            for frame in provider_frames:
+                yield frame
+            hook_is_holding.set()
+            await asyncio.Event().wait()
+
+        messages_stream: Final = FallbackAwareAnthropicMessagesStream(
+            provider(), SimpleNamespace(), MagicMock(spec=StreamAttempt)
+        )
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(**_kwargs):
+                held: Final = [frame async for frame in messages_stream]
+                for frame in held:
+                    yield frame
+
+            return iterator_hook
+
+        _, stream = self._armed_stream(recorder, iterator_hook_for, messages_stream)
+
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(hook_is_holding.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+
+        assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_while_a_guardrail_holds_the_first_frame_logs_the_success_the_stream_parks_on_close(
+        self,
+    ):
+        recorder: Final = _FailureHookRecorder()
+        hook_is_holding: Final = asyncio.Event()
+        success_logs: Final[list[object]] = []
+
+        async def log_success(parked: object) -> None:
+            success_logs.append(parked)
+
+        async def provider() -> AsyncGenerator[bytes, None]:
+            yield b"event: message_start\n\n"
+            hook_is_holding.set()
+            await asyncio.Event().wait()
+
+        class _BillsWhatItReadOnClose(FallbackAwareAnthropicMessagesStream):
+            async def aclose(self) -> None:
+                logging_obj._deferred_stream_complete_args = ("billed at close",)
+                await super().aclose()
+
+        messages_stream: Final = _BillsWhatItReadOnClose(provider(), SimpleNamespace(), MagicMock(spec=StreamAttempt))
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(**_kwargs):
+                held: Final = [frame async for frame in messages_stream]
+                for frame in held:
+                    yield frame
+
+            return iterator_hook
+
+        logging_obj, stream = self._armed_stream(recorder, iterator_hook_for, messages_stream)
+        logging_obj._on_deferred_stream_complete = log_success
+
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(hook_is_holding.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+        await asyncio.sleep(0)
+
+        assert (success_logs, recorder.calls) == (["billed at close"], [])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

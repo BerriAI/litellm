@@ -447,6 +447,12 @@ def _recorded_no_provider_chunk(response: object) -> bool:
     return (isinstance(chunks, list) and not chunks) or getattr(response, "relayed_no_provider_output", False) is True
 
 
+def _hook_read_provider_frame(response: object) -> bool:
+    """A post-call hook that holds the provider's frames keeps them from the caller, but the stream still bills
+    them at teardown, so a caller leaving meanwhile did not leave before provider output."""
+    return getattr(response, "read_provider_frame", False) is True and not _recorded_no_provider_chunk(response)
+
+
 async def close_guarded_stream(stream: object) -> None:
     if not isinstance(stream, AsyncGenerator):
         return
@@ -6079,6 +6085,8 @@ class ProxyBaseLLMRequestProcessing:
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
 
             await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
+            if recorded_client_disconnect:
+                ProxyLogging.fire_deferred_stream_logging(request_data)
 
     _finalize_streaming_generator_cleanup = finalize_streaming_generator_cleanup
 
@@ -6268,6 +6276,7 @@ class ProxyBaseLLMRequestProcessing:
                     client_disconnected
                     and (not delivered_chunk or _recorded_no_provider_chunk(response))
                     and not withheld_provider_output(response)
+                    and not _hook_read_provider_frame(response)
                 )
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,

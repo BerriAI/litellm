@@ -64,6 +64,7 @@ import anyio
 import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
+from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
@@ -1434,6 +1435,7 @@ class FallbackAwareAnthropicMessagesStream:
         )
         self._followed_source_params: object = None
         self.client_message_id: str | None = None
+        self.read_provider_frame = False
 
     def note_client_message_start(self, chunk: object) -> None:
         if self.client_message_id is None and _opens_message_start(chunk):
@@ -1496,7 +1498,9 @@ class FallbackAwareAnthropicMessagesStream:
         return self
 
     async def __anext__(self) -> bytes:
-        return await self._async_generator.__anext__()
+        frame: Final = await self._async_generator.__anext__()
+        self.read_provider_frame = self.read_provider_frame or frame != STREAM_SSE_KEEPALIVE_PING_BYTES
+        return frame
 
     async def aclose(self) -> None:
         await self._async_generator.aclose()
