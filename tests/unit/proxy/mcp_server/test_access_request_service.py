@@ -197,12 +197,12 @@ class Database:
     async def execute_raw(self, statement: str, permission_id: str, server_id: str) -> int:
         assert self.permission is not None
         assert self.permission.object_permission_id == permission_id
-        current: Final = [
-            item
-            for item in self.permission.mcp_servers or ()
-            if not ("array_remove" in statement and item == SpecialMCPServerNames.no_mcp_servers.value)
-        ]
-        self.permission = self.permission.model_copy(update={"mcp_servers": list(dict.fromkeys([*current, server_id]))})
+        current: Final = self.permission.mcp_servers or []
+        replaces_denied_scope: Final = """WHEN 'no-mcp-servers' = ANY("mcp_servers") THEN ARRAY[$2]""" in statement
+        if replaces_denied_scope and SpecialMCPServerNames.no_mcp_servers.value in current:
+            self.permission = self.permission.model_copy(update={"mcp_servers": [server_id]})
+        elif server_id not in current:
+            self.permission = self.permission.model_copy(update={"mcp_servers": [*current, server_id]})
         return 1
 
 
@@ -590,19 +590,25 @@ async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize(("existing", "server_id"), [(True, "new-server"), (False, "search")])
 async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cache(
-    workflow: Workflow, monkeypatch: pytest.MonkeyPatch, existing: bool
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch, existing: bool, server_id: str
 ) -> None:
     service: Final = workflow.service
     client: Final = workflow.client
     db: Final = workflow.db
-    request: Final = await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id="search"))
+    if existing:
+        registry: Final = workflow.manager.registry
+        workflow.manager.registry = {
+            **registry,
+            server_id: registry["search"].model_copy(update={"server_id": server_id}),
+        }
+    request: Final = await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id=server_id))
     if existing:
         db.user_permission_id = "permission"
         db.permission = LiteLLM_ObjectPermissionTable(
             object_permission_id="permission",
-            mcp_servers=["previous", SpecialMCPServerNames.no_mcp_servers.value],
+            mcp_servers=["sensitive", SpecialMCPServerNames.no_mcp_servers.value],
             agents=["agent"],
         )
     observed: Final[list[tuple[str | None, ...]]] = []
@@ -622,7 +628,7 @@ async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cac
     )
     assert (reviewed.status, reviewed.target_user_id, db.team_permission_id) == ("approved", "member", None)
     assert db.permission is not None
-    assert db.permission.mcp_servers == (["previous", "search"] if existing else ["search"])
+    assert db.permission.mcp_servers == [server_id]
     assert db.permission.agents == (["agent"] if existing else [])
     assert db.user_permission_id == "permission"
     assert observed == [
@@ -630,7 +636,7 @@ async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cac
         (access_request_service.AuthObject.user_object_permission("member").key, "member"),
     ]
     with pytest.raises(HTTPException, match="already has access") as duplicate:
-        await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id="search"))
+        await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id=server_id))
     assert duplicate.value.status_code == 409
 
 

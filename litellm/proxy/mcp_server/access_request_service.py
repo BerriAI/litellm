@@ -220,9 +220,11 @@ async def _merge_permission(db: "PrismaTransaction", permission_id: str | None, 
     changed: Final = await db.execute_raw(
         """
         UPDATE "LiteLLM_ObjectPermissionTable"
-        SET "mcp_servers" = CASE WHEN $2 = ANY("mcp_servers")
-            THEN array_remove("mcp_servers", 'no-mcp-servers')
-            ELSE array_append(array_remove("mcp_servers", 'no-mcp-servers'), $2) END
+        SET "mcp_servers" = CASE
+            WHEN 'no-mcp-servers' = ANY("mcp_servers") THEN ARRAY[$2]
+            WHEN $2 = ANY("mcp_servers") THEN "mcp_servers"
+            ELSE array_append("mcp_servers", $2)
+        END
         WHERE "object_permission_id" = $1
         """,
         permission_id,
