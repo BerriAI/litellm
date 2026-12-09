@@ -5430,10 +5430,9 @@ class _Driver:
             attempt.get("messages"),
             (deployment,),
             unmarked_origin=(
-                self._walk.deployment_that_just_failed(step) or self._cut_deployment
-                if shape.is_fallback
-                else next(iter(origins), None)
+                self._walk.deployment_that_just_failed(step) or self._cut_deployment if shape.is_fallback else None
             ),
+            replayed_origins=() if shape.is_fallback else origins,
         )
         return attempt
 

@@ -431,6 +431,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         target_deployments: Sequence[Mapping[str, object]],
         *,
         unmarked_origin: str | None,
+        replayed_origins: Sequence[str] = (),
         clock: Callable[[], float] = monotonic,
     ) -> None:
         """
@@ -438,7 +439,8 @@ class EncryptedContentAffinityCheck(CustomLogger):
         encryption boundary with, keeping each item's readable summary. Encrypted reasoning that
         carries no litellm origin marker is attributed to ``unmarked_origin``: the affinity pin
         names the deployment its marker decoded to, a fallback hop names the deployment that just
-        failed, and ``None`` drops it, since no deployment is known to have minted it.
+        failed, and a selected attempt may provide ranked replay origins to find the first
+        one the serving deployment can decrypt.
         """
         target_ids: Final = frozenset(
             str(model_info["id"])
@@ -460,8 +462,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
             )
 
         @cache
-        def target_can_decrypt(marked_origin: str | None) -> bool:
-            origin_model_id: Final = marked_origin if marked_origin is not None else unmarked_origin
+        def target_can_decrypt(origin_model_id: str | None) -> bool:
             if origin_model_id is None:
                 return False
             if origin_model_id in target_ids:
@@ -480,11 +481,15 @@ class EncryptedContentAffinityCheck(CustomLogger):
                 origin_boundary.is_shared_with(target_boundary) for target_boundary in target_boundaries()
             )
 
+        inferred_origin: Final = unmarked_origin or next(
+            (origin for origin in replayed_origins if target_can_decrypt(origin)), None
+        )
+
         def should_strip_input_item(item: Mapping[str, object]) -> bool:
-            return not target_can_decrypt(response_item_origin(item))
+            return not target_can_decrypt(response_item_origin(item) or inferred_origin)
 
         def should_strip_anthropic_block(block: Mapping[str, object]) -> bool:
-            return not target_can_decrypt(anthropic_block_origin(block))
+            return not target_can_decrypt(anthropic_block_origin(block) or inferred_origin)
 
         ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(
             request_input, should_strip=should_strip_input_item

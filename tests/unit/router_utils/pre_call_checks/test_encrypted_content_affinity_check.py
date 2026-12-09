@@ -3677,8 +3677,14 @@ def _recorded_reasoning(origin: str, text: str) -> dict:
     [
         ({"older": 1, "newer": 1}, [_recorded_reasoning("a", "first")], "b", (None, "second")),
         ({"older": 1, "newer": 2}, [{"role": "assistant", "content": "first answer"}], "a", (None,)),
+        (
+            {"older": 1, "newer": 2},
+            [_recorded_reasoning("a", "first"), {"type": "reasoning", "encrypted_content": "unmarked"}],
+            "a",
+            ("first", "unmarked", None),
+        ),
     ],
-    ids=["newest-at-same-priority", "highest-priority-before-affinity"],
+    ids=["newest-at-same-priority", "highest-priority-before-affinity", "unmarked-on-older-pinned-origin"],
 )
 async def test_replay_pins_the_newest_origin_in_the_serving_priority(priorities, first_turn, served_by, expected_blobs):
     router = litellm.Router(
