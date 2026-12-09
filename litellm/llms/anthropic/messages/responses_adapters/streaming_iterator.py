@@ -127,6 +127,11 @@ class _RecordsRelayedToolArguments(Protocol):
     def record_relayed_tool_arguments(self, arguments: str) -> None: ...
 
 
+@runtime_checkable
+class _RecordsRelayedReasoning(Protocol):
+    def record_relayed_reasoning(self, reasoning: str) -> None: ...
+
+
 class AnthropicResponsesStreamWrapper:
     """
     Wraps a Responses API streaming iterator and re-emits events in Anthropic SSE format.
@@ -256,6 +261,9 @@ class AnthropicResponsesStreamWrapper:
             self._chunk_queue.append({"type": "content_block_stop", "index": redacted_idx})
             return
         block_idx: Final = self._open_block(item_id, {"type": "thinking", "thinking": "", "signature": ""})
+        thinking: Final = block.get("thinking")
+        if isinstance(thinking, str) and isinstance(self.responses_stream, _RecordsRelayedReasoning):
+            self.responses_stream.record_relayed_reasoning(thinking)
         self._chunk_queue.extend(
             (
                 {
