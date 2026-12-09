@@ -17,7 +17,6 @@ _PYTHON_SIGNERS: Final = {
     "s3v4": "S3SigV4Auth",
     "s3v4-query": "S3SigV4QueryAuth",
 }
-# botocore's own _sign and the signers it had for those names
 _REPLACED_SIGN: Final[dict[str, Callable[..., bytes | str]]] = {}  # mutable-ok: put back when disabled
 _REPLACED_SIGNERS: Final[dict[str, "type[BaseSigner]"]] = {}  # mutable-ok: put back when disabled
 

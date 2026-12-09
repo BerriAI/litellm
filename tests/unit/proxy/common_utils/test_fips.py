@@ -500,7 +500,6 @@ def test_the_kms_decrypt_of_environment_variables_turns_on_hmac_digest_when_the_
 
     before: Final = _signs_with_hmac_digest(sigv4_hmac_digest)
 
-    # without an enterprise license the KMS client refuses to build, after the switch
     with contextlib.suppress(ValueError):
         decrypt_env_var()
 
