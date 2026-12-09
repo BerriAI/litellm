@@ -524,6 +524,47 @@ async def test_paused_deployment_in_cooldown_does_not_serve_its_jobs(monkeypatch
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_deployment_reserved_for_another_team_in_cooldown_does_not_serve_its_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "rpm": 1},
+                "model_info": {"id": "deployment", "output_cost_per_token": 0.003},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    auth: Final = UserAPIKeyAuth(token="owner")
+    _ = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    status: Final = respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={"id": "task-1", "status": "running", "created_at": 100}
+    )
+    request: Final = {"model": "seed3d", "image": _IMAGE}
+    created: Final = await dispatch_3d("acreate_3d_generation", request, router, auth)
+    assert isinstance(created, Generation3D)
+    with pytest.raises(RateLimitError):
+        await dispatch_3d("acreate_3d_generation", request, router, auth)
+    assert isinstance(
+        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth), Generation3D
+    )
+    router.registry().all()[0]["model_info"]["access_windows"] = [
+        {"start": start, "end": end, "timezone": "UTC", "team_ids": ["another-team"]}
+        for start, end in (("00:00", "12:00"), ("12:00", "00:00"))
+    ]
+    with pytest.raises(HTTPException) as refused:
+        await dispatch_3d("aget_3d_generation", {"generation_id": created.id}, router, auth)
+    assert refused.value.status_code == 404
+    assert status.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_blank_salt_key_refuses_3d_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
     monkeypatch.setenv("LITELLM_SALT_KEY", " ")

@@ -18,6 +18,7 @@ from litellm.generation_3d import (
     download_3d_generation,
     validate_3d_generation,
 )
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.proxy._types import UserAPIKeyAuth
@@ -125,11 +126,8 @@ def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
     from litellm.proxy.proxy_server import master_key
 
     encryption_secret: Final = get_salt_key()
-    if (
-        not isinstance(master_key, str)
-        or not master_key
-        or not isinstance(encryption_secret, str)
-        or not encryption_secret.strip()
+    if not isinstance(encryption_secret, str) or not all(
+        isinstance(key, str) and key.strip() for key in (master_key, encryption_secret)
     ):
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
     job_id_key: Final = (
@@ -172,11 +170,14 @@ async def _healthy_deployment_ids(llm_router: "Router", job: _JobToken, data: Ma
 
 
 async def _serves_existing_jobs(
-    llm_router: "Router", job: _JobToken, active: Deployment, data: Mapping[str, object]
+    llm_router: "Router", job: _JobToken, active: Deployment, team_id: str | None, data: Mapping[str, object]
 ) -> bool:
     if job.deployment in await _healthy_deployment_ids(llm_router, job, data):
         return True
-    if llm_router.health().is_blocked(active):
+    open_to_team: Final = filter_reserved_deployments(
+        (active.model_dump(),), team_id, datetime.now(timezone.utc)
+    ).deployments
+    if llm_router.health().is_blocked(active) or not open_to_team:
         return False
     # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
     return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
@@ -297,7 +298,7 @@ async def _run_3d(
     upstream: Final = Generation3DId.decode(job.id)
     if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
-    if not await _serves_existing_jobs(llm_router, job, active, data):
+    if not await _serves_existing_jobs(llm_router, job, active, auth.team_id if auth else None, data):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
