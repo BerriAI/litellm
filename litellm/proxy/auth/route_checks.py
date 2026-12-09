@@ -1,7 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import chain, product
+from itertools import accumulate, chain, pairwise, product, takewhile
 from typing import Final, cast
 from urllib.parse import unquote
 
@@ -166,7 +166,7 @@ def _next_hop_readings(path: str) -> tuple[str, ...]:
     )
 
 
-def _readings_per_hop(forwarded: tuple[str, ...], hops: int) -> tuple[tuple[str, ...], ...]:
+def _readings_one_hop_on(forwarded: tuple[str, ...], _: int) -> tuple[str, ...]:
     readings: Final = tuple(dict.fromkeys(chain.from_iterable(map(_next_hop_readings, forwarded))))
     if (
         len(readings) > _MAX_PASS_THROUGH_PATH_READINGS_PER_HOP
@@ -175,7 +175,14 @@ def _readings_per_hop(forwarded: tuple[str, ...], hops: int) -> tuple[tuple[str,
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="The request path can be read in too many ways"
         )
-    return (readings,) if hops == 1 or readings == forwarded else (readings, *_readings_per_hop(readings, hops - 1))
+    return readings
+
+
+def _readings_per_hop(path: str) -> tuple[tuple[str, ...], ...]:
+    hops: Final = pairwise(
+        accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), _readings_one_hop_on, initial=(path,))
+    )
+    return (next(hops)[1], *(readings for forwarded, readings in takewhile(lambda hop: hop[0] != hop[1], hops)))
 
 
 def _url_path(path: str) -> str:
@@ -919,7 +926,7 @@ class RouteChecks:
             HttpPassThroughEndpointHelpers,
         )
 
-        hops: Final = _readings_per_hop((_url_path(subpath),), _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS)
+        hops: Final = _readings_per_hop(_url_path(subpath))
         if unquote(hops[-1][0]) != hops[-1][0]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
