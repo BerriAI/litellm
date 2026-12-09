@@ -139,7 +139,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value, LlmProviders.FIREWORKS_AI.value}
+    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value}
 )
 
 

@@ -10,10 +10,6 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
-from litellm.litellm_core_utils.core_helpers import (
-    provider_reported_usage_cost,
-    set_response_cost_in_hidden_params,
-)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -36,7 +32,6 @@ from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
     Function,
-    LlmProviders,
     Message,
     ModelResponse,
     ModelResponseStream,
@@ -796,10 +791,6 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
             **_extract_fireworks_hidden_params(completion_fields),
             **({LITELLM_MODEL_PREFIX_HIDDEN_PARAM: "fireworks_ai/"} if response.model is not None else {}),
         }
-        set_response_cost_in_hidden_params(
-            response,
-            provider_reported_usage_cost(completion_fields.get("usage"), LlmProviders.FIREWORKS_AI.value),
-        )
 
         return response
 
