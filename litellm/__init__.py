@@ -1123,10 +1123,10 @@ def add_registered_models(model_cost_map: Mapping[str, Mapping[str, object]], *,
     """`add_known_models` for a registration, which leaves the lists alone when every name is already in them
     unless `refresh_lists` says a provider set changed outside this call."""
     lists: Final = _provider_model_lists(model_cost_map)
+    # recorded before the sets are read, so an install on another thread that takes a name out puts it back
+    _record_added_provider_models(lists)
     if refresh_lists or _changes_provider_model_sets(lists):
         _fold_into_known_models(lists)
-    else:
-        _record_added_provider_models(lists)
 
 
 def install_known_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
