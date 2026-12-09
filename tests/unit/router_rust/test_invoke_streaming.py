@@ -436,3 +436,29 @@ async def test_a_cut_stream_that_fell_back_is_closed_so_both_deployments_keep_th
     drained: Final = await wrapper.settle_after_consumer_left(drain=True)
 
     assert (drained, source.settled_with_drain) == (False, (False,))
+
+
+def test_sync_chat_stream_close_before_read_closes_source_stream() -> None:
+    from litellm.router_rust.invoke.streaming import _SyncChatStream
+
+    class _RecordingSourceStream:
+        def __init__(self) -> None:
+            self.model = "gpt-4o-mini"
+            self.custom_llm_provider = "openai"
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    def _never_started_generator():
+        try:
+            yield "chunk"
+        finally:
+            pass
+
+    source: Final = _RecordingSourceStream()
+    stream: Final = _SyncChatStream(_never_started_generator(), source)  # type: ignore[arg-type]
+
+    stream.close()
+
+    assert source.close_calls == 1
