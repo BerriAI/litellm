@@ -6,6 +6,8 @@ Uses semantic-router to match user prompts against known attack patterns.
 
 from typing import TYPE_CHECKING, Final, Optional
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm.constants import (
     DEFAULT_SEMANTIC_GUARD_EMBEDDING_MODEL,
@@ -19,6 +21,22 @@ from litellm.types.guardrails import SupportedGuardrailIntegrations
 if TYPE_CHECKING:
     from litellm import Router
     from litellm.types.guardrails import Guardrail, LitellmParams
+
+
+_ROUTE_TEMPLATE_LIST_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+
+
+def _normalize_route_templates(raw: object) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parsed: Final = tuple(item.strip() for item in raw.split(",") if item.strip())
+        return parsed or None
+    if isinstance(raw, (list, tuple)):
+        validated: Final = _ROUTE_TEMPLATE_LIST_ADAPTER.validate_python(raw)
+        items: Final = tuple(str(item).strip() for item in validated if str(item).strip())
+        return items or None
+    return None
 
 
 def initialize_guardrail(
@@ -52,7 +70,7 @@ def initialize_guardrail(
         embedding_model=getattr(litellm_params, "embedding_model", None) or DEFAULT_SEMANTIC_GUARD_EMBEDDING_MODEL,
         similarity_threshold=getattr(litellm_params, "similarity_threshold", None)
         or DEFAULT_SEMANTIC_GUARD_SIMILARITY_THRESHOLD,
-        route_templates=getattr(litellm_params, "route_templates", None),
+        route_templates=_normalize_route_templates(getattr(litellm_params, "route_templates", None)),
         custom_routes_file=getattr(litellm_params, "custom_routes_file", None),
         custom_routes=getattr(litellm_params, "custom_routes", None),
         on_flagged_action=getattr(litellm_params, "on_flagged_action", "block"),

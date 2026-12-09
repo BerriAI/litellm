@@ -69,7 +69,7 @@ class SemanticGuardRouteLoader:
     @classmethod
     def build_routes(
         cls,
-        route_templates: list[str] | None,
+        route_templates: Sequence[str] | None,
         custom_routes_file: str | None,
         custom_routes: Sequence[Mapping[str, object]] | None,
         global_threshold: float = DEFAULT_SEMANTIC_GUARD_SIMILARITY_THRESHOLD,

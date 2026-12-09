@@ -27,7 +27,10 @@ class SemanticGuardConfigModel(GuardrailConfigModel):  # pyright: ignore[reportM
     )
     route_templates: tuple[str, ...] | None = Field(
         default=("prompt_injection",),
-        description="Built-in semantic route templates to enable (for example, prompt_injection, sql_injection).",
+        description=(
+            "Built-in semantic route templates to enable "
+            "(comma-separated in the dashboard form, e.g. prompt_injection, sql_injection)."
+        ),
     )
     custom_routes_file: str | None = Field(
         default=None,

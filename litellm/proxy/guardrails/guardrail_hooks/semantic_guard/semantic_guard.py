@@ -72,7 +72,7 @@ class SemanticGuardrail(CustomGuardrail):
         llm_router: "Router",
         embedding_model: str,
         similarity_threshold: float,
-        route_templates: list[str] | None = None,
+        route_templates: Sequence[str] | None = None,
         custom_routes_file: str | None = None,
         custom_routes: list[dict[str, object]] | None = None,
         on_flagged_action: str = "block",
