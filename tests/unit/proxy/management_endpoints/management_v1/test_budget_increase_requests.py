@@ -84,7 +84,7 @@ class BudgetRequestDatabase(Database):
             raise
 
     async def query_first(self, _query: str, *_args: object) -> Mapping[str, object] | None:
-        return None
+        return {"locked": True}
 
     async def execute_raw(self, _query: str, *args: object) -> int:
         source, target, maximum, actor = args
@@ -110,6 +110,7 @@ def _entity(
     *,
     models: tuple[str, ...] = ("original-model",),
     budget_id: str | None = None,
+    spend: float = 9,
 ) -> None:
     id_field: Final = dict(ENTITY_FIELDS)[entity_type]
     asyncio.run(
@@ -117,6 +118,7 @@ def _entity(
             data={
                 id_field: entity_id,
                 "max_budget": 10 if budget_id is None else None,
+                "spend": spend,
                 "models": models,
                 "budget_id": budget_id,
             }
@@ -184,6 +186,48 @@ def test_submission_and_approval_raise_only_the_target_cap(entity_type: str, id_
         assert database.litellm_budgettable.rows[target["budget_id"]].model_dump()["rpm_limit"] == 11
     else:
         assert (target["max_budget"], other["max_budget"]) == (25, 10)
+
+
+def test_only_one_pending_request_per_entity() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "shared-name")
+    _entity(database, "user", "shared-name")
+
+    first: Final = _file(http, "team", "shared-name")
+    path: Final = _request_path(first)
+    duplicate: Final = _file(http, "team", "shared-name")
+    assert duplicate.status_code == 409, duplicate.text
+    pending: Final = http.get(REQUESTS, params={"entity_type": "team", "entity_id": "shared-name"})
+    assert pending.json()["data"] == [first.json()]
+    assert _file(http, "user", "shared-name").status_code == 201
+    assert http.post(f"{path}/deny").status_code == 200
+    assert _file(http, "team", "shared-name").status_code == 201
+
+
+@pytest.mark.parametrize(("entity_type", "budget_id", "maximum"), (("user", None, 10), ("key", "linked", 15)))
+def test_submission_persists_server_budget_and_spend(entity_type: str, budget_id: str | None, maximum: int) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 15}))
+    _entity(database, entity_type, "target", budget_id=budget_id, spend=3)
+
+    submitted: Final = http.post(
+        REQUESTS,
+        json={
+            "entity_type": entity_type,
+            "entity_id": "target",
+            "requested_max_budget": 25,
+            "justification": "Quarter close",
+            "current_max_budget": 2,
+            "current_spend": 1,
+        },
+    )
+    assert submitted.status_code == 201, submitted.text
+    listed: Final = http.get(REQUESTS, params={"entity_type": entity_type, "entity_id": "target"})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["data"] == [submitted.json()]
+    assert (submitted.json()["current_max_budget"], submitted.json()["current_spend"]) == (maximum, 3)
 
 
 def test_filters_and_denials_leave_budgets_unchanged() -> None:

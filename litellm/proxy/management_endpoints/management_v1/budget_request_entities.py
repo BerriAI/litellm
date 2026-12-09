@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import check_model_access_helper
+from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
@@ -75,6 +76,7 @@ class EntityRow(BaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     models: tuple[str, ...]
+    spend: float
     max_budget: float | None = None
     budget_id: str | None = None
     team_id: str | None = None
@@ -104,6 +106,14 @@ class Entity:
         if row is None:
             raise HTTPException(404, "Budget entity not found")
         return EntityRow.model_validate(row)
+
+    async def current_max_budget(self, db: "PrismaTransaction", row: EntityRow) -> float | None:
+        if row.budget_id is None:
+            return row.max_budget
+        budget: Final = await db.litellm_budgettable.find_unique(where={"budget_id": row.budget_id})
+        if budget is None:
+            raise HTTPException(404, "Linked budget not found")
+        return budget.max_budget
 
     def authorize_submission(self, caller: UserAPIKeyAuth) -> None:
         if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
@@ -199,7 +209,8 @@ def _require_increase(current: float | None, maximum: float) -> None:
 
 
 async def _increase_linked_budget(db: "PrismaTransaction", budget_id: str, maximum: float, actor: str) -> str:
-    await db.query_first('SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', budget_id)
+    async with db_span("get_data", "LiteLLM_BudgetTable"):
+        await db.query_first('SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', budget_id)
     budget: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id}, include=_BUDGET_INCLUDES)
     if budget is None:
         raise HTTPException(404, "Linked budget not found")

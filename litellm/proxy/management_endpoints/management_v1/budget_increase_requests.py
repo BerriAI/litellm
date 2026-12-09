@@ -20,6 +20,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarchy, CustomerHierarchyStore, Page
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
@@ -109,10 +110,24 @@ async def _transaction(
 async def _submit(
     store: CustomerHierarchyStore, body: BudgetIncreaseSubmission, submitted_by: str
 ) -> SmartBudgetIncreaseRequest:
-    await Entity(body.entity_type, body.entity_id).load(_db(store))
-    row: Final = await _table(store).create(
+    db: Final = _db(store)
+    entity: Final = Entity(body.entity_type, body.entity_id)
+    async with db_span("get_data", "LiteLLM_BudgetIncreaseRequest"):
+        lock: Final = await db.query_first(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0)) AS locked",
+            f"budget_increase_request:{entity.type}:{entity.id}",
+        )
+    if lock is None or lock.get("locked") is not True:
+        raise HTTPException(409, "Another budget increase request is being submitted for this entity")
+    table: Final = _table(store)
+    if await table.count(where={"entity_type": entity.type, "entity_id": entity.id, "status": "pending_review"}):
+        raise HTTPException(409, "This entity already has a pending budget increase request")
+    current: Final = await entity.load(db)
+    row: Final = await table.create(
         data={
             **body.model_dump(),
+            "current_max_budget": await entity.current_max_budget(db, current),
+            "current_spend": current.spend,
             "request_id": str(uuid4()),
             "status": "pending_review",
             "submitted_by": submitted_by,
