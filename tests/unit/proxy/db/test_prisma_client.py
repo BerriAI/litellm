@@ -315,6 +315,33 @@ def test_db_push_fails_closed_when_memory_key_scope_indexes_fail(monkeypatch, fa
     assert PrismaManager.setup_database(use_migrate=False) is False
 
 
+def test_db_push_falls_back_to_inline_memory_key_scope_sql_when_migration_file_missing(
+    monkeypatch, tmp_path, unset_database_url
+):
+    from pathlib import Path
+
+    from litellm.proxy.db.prisma_client import PrismaManager
+    from litellm_proxy_extras.utils import ProxyExtrasDBManager
+
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
+    monkeypatch.setattr("litellm.proxy.db.prisma_client.importlib.resources.files", lambda _pkg: tmp_path)
+
+    executed_sql: list[str] = []
+
+    def _capture_prisma(args, **_kwargs):
+        if len(args) >= 3 and args[:3] == ["prisma", "db", "execute"]:
+            sql_path = Path(args[args.index("--file") + 1])
+            executed_sql.append(sql_path.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr("litellm_proxy_extras.prisma_toolchain.run_prisma", _capture_prisma)
+
+    assert PrismaManager.setup_database(use_migrate=False) is True
+    assert any("LiteLLM_MemoryTable_key_user_id_key" in sql for sql in executed_sql)
+    assert any("LiteLLM_MemoryTable_key_team_id_key" in sql for sql in executed_sql)
+    assert any("LiteLLM_MemoryTable_key_global_key" in sql for sql in executed_sql)
+    assert any('DROP INDEX IF EXISTS "LiteLLM_MemoryTable_key_key"' in sql for sql in executed_sql)
+
+
 def _entra_jwt(expires_in_seconds: int) -> str:
     """A JWT shaped like a real Entra access token, expiring ``expires_in_seconds`` from now."""
     import base64

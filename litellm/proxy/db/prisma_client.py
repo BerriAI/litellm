@@ -9,6 +9,7 @@ import os
 import random
 import signal
 import subprocess
+import tempfile
 import time
 import urllib
 import urllib.parse
@@ -213,6 +214,19 @@ if TYPE_CHECKING:
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
 _MEMORY_KEY_SCOPE_MIGRATION: Final = "20261102000000_scope_memory_keys_by_visibility"
+_MEMORY_KEY_SCOPE_SQL: Final = (
+    "SET LOCAL lock_timeout = '10s';\n"
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_user_id_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key", "user_id")\n'
+    '    WHERE "user_id" IS NOT NULL;\n'
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_team_id_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key", "team_id")\n'
+    '    WHERE "team_id" IS NOT NULL;\n'
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_global_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key")\n'
+    '    WHERE "user_id" IS NULL AND "team_id" IS NULL;\n'
+    'DROP INDEX IF EXISTS "LiteLLM_MemoryTable_key_key";\n'
+)
 
 __all__ = (
     "IAMEndpoint",
@@ -1282,13 +1296,22 @@ class PrismaManager:
             / _MEMORY_KEY_SCOPE_MIGRATION
             / "migration.sql"
         )
-        if not migration.is_file():
-            raise RuntimeError(f"Required memory key scope migration is missing: {migration}")
-        run_prisma(
-            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
-            timeout=prisma_command_timeout(),
-            env=os.environ.copy(),
-        )
+        if migration.is_file():
+            run_prisma(
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
+                timeout=prisma_command_timeout(),
+                env=os.environ.copy(),
+            )
+            return
+        # Fallback for pinned litellm-proxy-extras releases that do not yet ship the migration file.
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8", delete=True) as tmp_sql:
+            tmp_sql.write(_MEMORY_KEY_SCOPE_SQL)
+            tmp_sql.flush()
+            run_prisma(
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", tmp_sql.name],
+                timeout=prisma_command_timeout(),
+                env=os.environ.copy(),
+            )
 
     @staticmethod
     def _raise_if_partitioned_spend_logs() -> None:

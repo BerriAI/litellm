@@ -149,6 +149,22 @@ class TestFilterRequestLogIndexDiff:
         assert filter_request_log_index_diff(statement) == ""
         assert other in filter_request_log_index_diff(statement + other)
 
+    @pytest.mark.parametrize(
+        "index_name",
+        (
+            "LiteLLM_MemoryTable_key_user_id_key",
+            "LiteLLM_MemoryTable_key_team_id_key",
+            "LiteLLM_MemoryTable_key_global_key",
+        ),
+    )
+    def test_memory_table_partial_unique_index_drops_are_removed(self, index_name: str):
+        other: Final = 'ALTER TABLE "LiteLLM_MemoryTable" ADD COLUMN notes TEXT;'
+        drop_stmt: Final = f'DROP INDEX "{index_name}";'
+        assert filter_request_log_index_diff(drop_stmt) == ""
+        filtered: Final = filter_request_log_index_diff(drop_stmt + "\n" + other)
+        assert index_name not in filtered
+        assert other in filtered
+
     def test_a_drift_script_that_only_creates_the_migration_job_indexes_becomes_empty(self):
         assert filter_request_log_index_diff(DRIFT_WITH_BOTH_INDEXES) == ""
 
