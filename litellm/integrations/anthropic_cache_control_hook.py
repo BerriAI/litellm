@@ -883,21 +883,40 @@ def _is_blank_text(value: object) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
+def _converse_drops_blank_text_mark(role: str | None, text: object, whole_content: bool) -> bool:
+    """Whether Bedrock Converse sends no cache point for a mark on this blank text.
+
+    An assistant turn never sends one. A user turn's blank block is dropped unless
+    ``modify_params`` rewrites it into a continuation text that keeps the mark, and its
+    blank string content is replaced by an unmarked continuation turn or sent with nothing.
+    """
+    import litellm
+
+    if not _is_blank_text(text) or role not in ("user", "assistant"):
+        return False
+    if role == "assistant":
+        return True
+    return (text == "" or bool(litellm.modify_params)) if whole_content else litellm.modify_params is False
+
+
 def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator[object]:
     """The message and its content blocks whose client mark the provider request keeps.
 
-    A developer message's own mark is never sent, and Bedrock Converse sends no mark from blank text.
+    A developer message's own mark is never sent, and Bedrock Converse sends none from some blank text.
     """
+    role: Final = string_field(message, "role")
     content: Final = _attribute_or_key(message, "content")
     if (
         _message_mark_reaches_provider(message)
-        and string_field(message, "role") != "developer"
-        and not (converse and _is_blank_text(content))
+        and role != "developer"
+        and not (converse and _converse_drops_blank_text_mark(role, content, True))
     ):
         yield message
     for block in _as_object_list(content) or ():
         if not (
-            converse and _attribute_or_key(block, "type") == "text" and _is_blank_text(_attribute_or_key(block, "text"))
+            converse
+            and _attribute_or_key(block, "type") == "text"
+            and _converse_drops_blank_text_mark(role, _attribute_or_key(block, "text"), False)
         ):
             yield block
 
