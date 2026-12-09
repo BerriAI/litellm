@@ -2,7 +2,7 @@ import asyncio
 import contextvars
 import json
 import traceback
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
@@ -10,6 +10,7 @@ import httpx
 from pydantic import JsonValue
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
@@ -21,7 +22,7 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
 )
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import ModelResponse, TextCompletionResponse
+from litellm.types.utils import ModelResponse, TextCompletionResponse, Usage
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.google_genai.transformation import (
@@ -235,6 +236,11 @@ class AsyncClosable(Protocol):
     def aclose(self) -> Awaitable[object]: ...
 
 
+@runtime_checkable
+class Closable(Protocol):
+    def close(self) -> object: ...
+
+
 def _mapped_custom_stream_error(error: Exception, model: str, custom_llm_provider: str) -> Exception:
     try:
         return litellm.exception_type(model=model, original_exception=error, custom_llm_provider=custom_llm_provider)
@@ -243,10 +249,17 @@ def _mapped_custom_stream_error(error: Exception, model: str, custom_llm_provide
 
 
 class _CustomStreamFrames:
-    def __init__(self, logging_obj: LiteLLMLoggingObj, model: str, custom_llm_provider: str) -> None:
+    def __init__(
+        self,
+        logging_obj: LiteLLMLoggingObj,
+        model: str,
+        custom_llm_provider: str,
+        count_prompt_tokens: Callable[[], int],
+    ) -> None:
         self.logging_obj: Final = logging_obj
         self.model: Final = model
         self.custom_llm_provider: Final = custom_llm_provider
+        self.count_prompt_tokens: Final = count_prompt_tokens
         self.bodies: Final[list[str]] = []  # mutable-ok: one entry per streamed chunk, read once at stream end
 
     def frame(self, chunk: Mapping[str, JsonValue]) -> bytes:
@@ -262,10 +275,27 @@ class _CustomStreamFrames:
         return bool(self.bodies) and self.logging_obj.claim_stream_success()
 
     def assembled_response(self) -> ModelResponse | TextCompletionResponse | None:
-        return VertexPassthroughLoggingHandler.build_gemini_stream_response(tuple(self.bodies), self.logging_obj)
+        return VertexPassthroughLoggingHandler.build_gemini_stream_response(
+            tuple(self.bodies), self.logging_obj, count_prompt_tokens=self.count_prompt_tokens
+        )
 
     def failure(self, error: Exception) -> tuple[Exception, str]:
-        return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider), traceback.format_exc()
+        traceback_exception: Final = traceback.format_exc()
+        self._record_partial_usage()
+        return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider), traceback_exception
+
+    def _record_partial_usage(self) -> None:
+        if not self.bodies:
+            return
+        try:
+            partial_response: Final = self.assembled_response()
+            usage: Final[object] = getattr(partial_response, "usage", None)
+            if isinstance(usage, Usage):
+                self.logging_obj.record_partial_usage_for_failure(
+                    usage, self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+                )
+        except Exception as recover_error:  # noqa: BLE001  # billing the sent frames must never mask the stream's own error
+            verbose_logger.debug("could not recover partial usage for interrupted custom stream: %s", recover_error)
 
 
 class AsyncCustomGenerateContentStreamingIterator:
@@ -278,10 +308,11 @@ class AsyncCustomGenerateContentStreamingIterator:
         logging_obj: LiteLLMLoggingObj,
         model: str,
         custom_llm_provider: str,
+        count_prompt_tokens: Callable[[], int],
     ) -> None:
         self._chunks: Final = chunks
         self._source: Final = source
-        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider)
+        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider, count_prompt_tokens)
         self.litellm_logging_obj: Final = logging_obj
         self._hidden_params: Final[dict[str, object]] = {}  # mutable-ok: the router and proxy tag the deployment here
         self._stream_logging_task: asyncio.Task[object] | None = None
@@ -349,13 +380,16 @@ class CustomGenerateContentStreamingIterator:
 
     def __init__(
         self,
-        chunks: Iterator[Mapping[str, JsonValue]],
+        chunks: Generator[Mapping[str, JsonValue], None, None],
+        source: Closable | None,
         logging_obj: LiteLLMLoggingObj,
         model: str,
         custom_llm_provider: str,
+        count_prompt_tokens: Callable[[], int],
     ) -> None:
         self._chunks: Final = chunks
-        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider)
+        self._source: Final = source
+        self._frames: Final = _CustomStreamFrames(logging_obj, model, custom_llm_provider, count_prompt_tokens)
         self.litellm_logging_obj: Final = logging_obj
         self._hidden_params: Final[dict[str, object]] = {}  # mutable-ok: the router tags the deployment here
         self._success_logged: bool = False
@@ -376,6 +410,11 @@ class CustomGenerateContentStreamingIterator:
             )
             raise mapped from error
         return self._frames.frame(chunk)
+
+    def close(self) -> None:
+        self._chunks.close()
+        if self._source is not None:
+            _ = self._source.close()
 
     def _log_success(self) -> None:
         if self._success_logged:

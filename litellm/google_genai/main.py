@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import contextvars
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
@@ -15,16 +15,15 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, request_timeout
 
 # Import the adapter for fallback to completion format
 from litellm.google_genai.adapters.handler import CUSTOM_PRICING_PARAMS, GenerateContentToCompletionHandler
-from litellm.google_genai.adapters.transformation import adapter_untranslated_generation_config
-from litellm.google_genai.streaming_iterator import (
-    AsyncClosable,
-    AsyncCustomGenerateContentStreamingIterator,
-    CustomGenerateContentStreamingIterator,
+from litellm.google_genai.adapters.transformation import (
+    adapter_untranslated_generation_config,
+    generate_content_body_to_completion,
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.google_genai.transformation import (
     GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
     BaseGoogleGenAIGenerateContentConfig,
@@ -43,6 +42,10 @@ from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager, client
 
 if TYPE_CHECKING:
+    from litellm.google_genai.streaming_iterator import (
+        AsyncCustomGenerateContentStreamingIterator,
+        CustomGenerateContentStreamingIterator,
+    )
     from litellm.types.google_genai.main import (
         GenerateContentConfigDict,
         GenerateContentContentListUnionDict,
@@ -65,6 +68,21 @@ _CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
     *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
     "systemInstruction",
     "system_instruction",
+)
+_CUSTOM_NATIVE_CHECKED_FIELDS: Final = frozenset(
+    {
+        *_CUSTOM_NATIVE_REQUEST_FIELDS,
+        "contents",
+        "config",
+        "generationConfig",
+        "generation_config",
+        "tools",
+        "toolConfig",
+        "tool_config",
+        "safety_settings",
+        "cached_content",
+        "continuation_token",
+    }
 )
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
@@ -389,7 +407,7 @@ def _gemini_wire_value(value: object, camel_case_keys: bool, depth: int = 0) -> 
             return _plain_json_value(value)
 
 
-def _custom_generate_content_wire_body(response: object) -> Mapping[str, JsonValue]:
+def _custom_generate_content_wire_dict(response: object) -> Mapping[str, JsonValue] | None:
     wire_body: Final = _gemini_wire_value(
         _GENERATE_CONTENT_RESULT.validate_python(
             _GENERATE_CONTENT_RESULT.dump_python(response, by_alias=True, exclude_none=True)
@@ -397,8 +415,22 @@ def _custom_generate_content_wire_body(response: object) -> Mapping[str, JsonVal
         camel_case_keys=True,
     )
     if not isinstance(wire_body, dict):
-        return {}
+        return None
     return {key: value for key, value in wire_body.items() if key not in _SDK_ONLY_RESPONSE_FIELDS}
+
+
+def _custom_generate_content_wire_body(response: object) -> Mapping[str, JsonValue]:
+    return _custom_generate_content_wire_dict(response) or {}
+
+
+def _custom_stream_wire_chunk(chunk: object) -> Mapping[str, JsonValue]:
+    wire_body: Final = _custom_generate_content_wire_dict(chunk)
+    if wire_body is None:
+        raise TypeError(
+            f"custom generate_content_stream chunks must be GenerateContentResponse objects or dicts, "
+            f"got {type(chunk).__name__}"
+        )
+    return wire_body
 
 
 def _log_custom_generate_content_response(
@@ -473,6 +505,12 @@ class _CustomNativeCall:
             timeout=self.timeout,
         )
 
+    def count_prompt_tokens(self) -> int:
+        request: Final = generate_content_body_to_completion(
+            {**self.optional_params, "contents": self.contents}, self.setup_result.model
+        )
+        return 0 if request is None else token_counter(model=self.setup_result.model, messages=request["messages"])
+
 
 def _custom_native_call(
     setup_result: GenerateContentSetupResult,
@@ -498,11 +536,17 @@ def _custom_native_call(
                 **{field: request_kwargs[field] for field in _CUSTOM_NATIVE_REQUEST_FIELDS if field in request_kwargs},
                 "extra_headers": extra_headers,
                 "extra_query": extra_query,
-                "extra_body": extra_body,
+                "extra_body": _unchecked_extra_body(extra_body),
             }
         ),
         timeout=timeout or request_timeout,
     )
+
+
+def _unchecked_extra_body(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if extra_body is None:
+        return None
+    return {key: value for key, value in extra_body.items() if key not in _CUSTOM_NATIVE_CHECKED_FIELDS}
 
 
 def _overrides_native_stream_hook(handler: CustomLLM, is_async: bool) -> bool:
@@ -515,54 +559,71 @@ async def _awaited(result: Awaitable[object]) -> object:
     return await result
 
 
-async def _async_wire_chunks(first: object, rest: _AsyncChunkStream) -> AsyncGenerator[Mapping[str, JsonValue], None]:
+def _first_stream_wire_chunk(first: object, provider: str, hook: str) -> Mapping[str, JsonValue]:
     if first is _STREAM_END:
-        return
-    yield _custom_generate_content_wire_body(first)
+        raise ValueError(f"{provider} {hook} yielded no chunks")
+    return _custom_stream_wire_chunk(first)
+
+
+async def _async_wire_chunks(
+    first: Mapping[str, JsonValue], rest: _AsyncChunkStream
+) -> AsyncGenerator[Mapping[str, JsonValue], None]:
+    yield first
     async for chunk in rest:
-        yield _custom_generate_content_wire_body(chunk)
+        yield _custom_stream_wire_chunk(chunk)
 
 
-def _wire_chunks(first: object, rest: _ChunkStream) -> Iterator[Mapping[str, JsonValue]]:
-    if first is _STREAM_END:
-        return
-    yield _custom_generate_content_wire_body(first)
-    yield from (_custom_generate_content_wire_body(chunk) for chunk in rest)
+def _wire_chunks(first: Mapping[str, JsonValue], rest: _ChunkStream) -> Generator[Mapping[str, JsonValue], None, None]:
+    yield first
+    yield from (_custom_stream_wire_chunk(chunk) for chunk in rest)
 
 
 async def _open_async_custom_stream(
-    hook_result: object, setup_result: GenerateContentSetupResult
-) -> AsyncCustomGenerateContentStreamingIterator:
+    hook_result: object, native_call: _CustomNativeCall
+) -> "AsyncCustomGenerateContentStreamingIterator":
+    from litellm.google_genai.streaming_iterator import AsyncClosable, AsyncCustomGenerateContentStreamingIterator
+
+    setup_result: Final = native_call.setup_result
     stream: Final = await _awaited(hook_result) if asyncio.iscoroutine(hook_result) else hook_result
     if not isinstance(stream, _AsyncChunkStream):
         raise TypeError(
             f"{setup_result.custom_llm_provider} agenerate_content_stream must return an async iterator, "
             f"got {type(stream).__name__}"
         )
-    first: Final = await anext(stream, _STREAM_END)
+    first: Final = _first_stream_wire_chunk(
+        await anext(stream, _STREAM_END), setup_result.custom_llm_provider, "agenerate_content_stream"
+    )
     return AsyncCustomGenerateContentStreamingIterator(
         chunks=_async_wire_chunks(first, stream),
         source=stream if isinstance(stream, AsyncClosable) else None,
         logging_obj=setup_result.litellm_logging_obj,
         model=setup_result.model,
         custom_llm_provider=setup_result.custom_llm_provider,
+        count_prompt_tokens=native_call.count_prompt_tokens,
     )
 
 
 def _open_custom_stream(
-    hook_result: object, setup_result: GenerateContentSetupResult
-) -> CustomGenerateContentStreamingIterator:
+    hook_result: object, native_call: _CustomNativeCall
+) -> "CustomGenerateContentStreamingIterator":
+    from litellm.google_genai.streaming_iterator import Closable, CustomGenerateContentStreamingIterator
+
+    setup_result: Final = native_call.setup_result
     if not isinstance(hook_result, _ChunkStream):
         raise TypeError(
             f"{setup_result.custom_llm_provider} generate_content_stream must return an iterator, "
             f"got {type(hook_result).__name__}"
         )
-    first: Final = next(hook_result, _STREAM_END)
+    first: Final = _first_stream_wire_chunk(
+        next(hook_result, _STREAM_END), setup_result.custom_llm_provider, "generate_content_stream"
+    )
     return CustomGenerateContentStreamingIterator(
         chunks=_wire_chunks(first, hook_result),
+        source=hook_result if isinstance(hook_result, Closable) else None,
         logging_obj=setup_result.litellm_logging_obj,
         model=setup_result.model,
         custom_llm_provider=setup_result.custom_llm_provider,
+        count_prompt_tokens=native_call.count_prompt_tokens,
     )
 
 
@@ -817,19 +878,19 @@ async def agenerate_content_stream(
 
         custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
         if custom_handler is not None and _overrides_native_stream_hook(custom_handler, is_async=True):
-            return await _open_async_custom_stream(
-                _custom_native_call(
-                    setup_result,
-                    _GENERATE_CONTENT_PAYLOAD.validate_python(contents),
-                    _GENERATE_CONTENT_PAYLOAD.validate_python(config),
-                    _GENERATE_CONTENT_PAYLOAD.validate_python(tools),
-                    kwargs,
-                    extra_headers,
-                    extra_query,
-                    extra_body,
-                    timeout,
-                ).send(custom_handler.agenerate_content_stream),
+            native_call: Final = _custom_native_call(
                 setup_result,
+                _GENERATE_CONTENT_PAYLOAD.validate_python(contents),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(config),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(tools),
+                kwargs,
+                extra_headers,
+                extra_query,
+                extra_body,
+                timeout,
+            )
+            return await _open_async_custom_stream(
+                native_call.send(custom_handler.agenerate_content_stream), native_call
             )
 
         # Extract systemInstruction from kwargs to pass to handler
@@ -942,10 +1003,8 @@ def generate_content_stream(
                 timeout,
             )
             if _is_async is True:
-                return _open_async_custom_stream(
-                    native_call.send(custom_handler.agenerate_content_stream), setup_result
-                )
-            return _open_custom_stream(native_call.send(custom_handler.generate_content_stream), setup_result)
+                return _open_async_custom_stream(native_call.send(custom_handler.agenerate_content_stream), native_call)
+            return _open_custom_stream(native_call.send(custom_handler.generate_content_stream), native_call)
 
         # Extract systemInstruction from kwargs to pass to handler
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")

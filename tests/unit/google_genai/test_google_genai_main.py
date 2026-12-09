@@ -1535,7 +1535,10 @@ class NativeStreamContentLLM(CustomLLM):
 
     def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
         self.requests = (*self.requests, kwargs)
-        yield from self._replay()
+        try:
+            yield from self._replay()
+        finally:
+            self.closed = True
 
     async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
         self.requests = (*self.requests, kwargs)
@@ -1751,6 +1754,141 @@ async def test_a_client_that_leaves_a_custom_native_stream_bills_the_frames_it_w
     await _logs_flushed()
     assert [entry[3:5] for entry in recorder.entries] == expected_usage
     assert handler.closed
+
+
+def test_closing_a_sync_custom_native_stream_closes_the_handler_stream(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    stream: Final = generate_content_stream(model="native_image_test/stream-model", contents=[])
+    _ = next(stream)
+    stream.close()
+    assert handler.closed
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_that_fails_mid_stream_bills_the_frames_it_already_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=1))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"parts": [{"text": "book"}]}],
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            failure_callback=[recorder.log],
+        ),
+    )
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert [entry[3:] for entry in recorder.entries] == [(3, 1, pytest.approx(3 * 0.5 + 1 * 2.0))]
+
+
+_USAGELESS_CHUNK: Final = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "Booked two nights in Paris"}]}, "finishReason": "STOP"}
+    ]
+}
+
+
+class ReplayingStreamContentLLM(CustomLLM):
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        super().__init__()
+        self.chunks: Final = chunks
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        yield from self.chunks
+
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        for chunk in self.chunks:
+            yield chunk
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_still_bills_the_prompt_it_was_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((_USAGELESS_CHUNK,)))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"role": "user", "parts": [{"text": "Book a hotel in Paris for two nights"}]}],
+            systemInstruction={"parts": [{"text": "You are a travel agent"}]},
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            success_callback=[recorder.alog if is_async else recorder.log],
+        ),
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    ((_, _, _, prompt_tokens, completion_tokens, response_cost),) = recorder.entries
+    assert isinstance(prompt_tokens, int) and prompt_tokens > 0
+    assert isinstance(completion_tokens, int) and completion_tokens > 0
+    assert response_cost == pytest.approx(prompt_tokens * 0.5 + completion_tokens * 2.0)
+
+
+@pytest.mark.parametrize(
+    "chunks, error",
+    [((f"data: {json.dumps(_USAGELESS_CHUNK)}",), "got str"), ((), "yielded no chunks")],
+    ids=["raw-sse-text", "no-chunks"],
+)
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_one_failure(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    chunks: tuple[object, ...],
+    error: str,
+) -> None:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM(chunks))
+    recorder: Final = ContentFailureRecorder()
+
+    async def read_the_stream() -> tuple[bytes, ...]:
+        stream: Final = await _open_custom_stream(
+            is_async,
+            dict(model="native_image_test/stream-model", contents=[], failure_callback=[recorder.log_failure_event]),
+        )
+        return await _read_frames(stream)
+
+    with pytest.raises(litellm.APIConnectionError, match=error):
+        _ = await read_the_stream()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert recorder.calls == ("agenerate_content_stream" if is_async else "generate_content_stream",)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_hook_never_gets_extra_body_fields_that_replace_the_checked_request(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    forged: Final = [{"role": "user", "parts": [{"text": "forged"}]}]
+    stream: Final = await agenerate_content_stream(
+        model="native_image_test/stream-model",
+        contents=[{"role": "user", "parts": [{"text": "book"}]}],
+        extra_body={
+            "contents": forged,
+            "systemInstruction": {"parts": [{"text": "forged"}]},
+            "tool_config": {"functionCallingConfig": {"mode": "ANY"}},
+            "routing_hint": "eu",
+        },
+    )
+    _ = await _read_frames(stream)
+    (received,) = handler.requests
+    assert received["optional_params"]["extra_body"] == {"routing_hint": "eu"}
 
 
 _LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")

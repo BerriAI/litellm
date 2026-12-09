@@ -8,9 +8,10 @@
 - async_streaming
 """
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
+    TypeAlias,
     Union,
 )
 
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.google_genai.main import GenerateContentResponse
     from litellm.types.router import GenericLiteLLMParams
+
+    _AsyncGenerateContentChunks: TypeAlias = AsyncIterator[GenerateContentResponse | Mapping[str, object]]
 
 
 class CustomLLMError(Exception):  # use this for all your exceptions
@@ -90,7 +93,7 @@ class CustomLLM(BaseLLM):
     ) -> "Iterator[GenerateContentResponse | Mapping[str, object]]":
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
-    async def agenerate_content_stream(
+    def agenerate_content_stream(
         self,
         model: str,
         contents: object,
@@ -102,7 +105,7 @@ class CustomLLM(BaseLLM):
         api_key: str | None = None,
         api_base: str | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> "AsyncIterator[GenerateContentResponse | Mapping[str, object]]":
+    ) -> "_AsyncGenerateContentChunks | Awaitable[_AsyncGenerateContentChunks]":
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     def completion(

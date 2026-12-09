@@ -1,6 +1,6 @@
 import asyncio
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
@@ -921,7 +921,9 @@ class VertexPassthroughLoggingHandler:
 
     @staticmethod
     def build_gemini_stream_response(
-        all_chunks: Sequence[str], litellm_logging_obj: LiteLLMLoggingObj
+        all_chunks: Sequence[str],
+        litellm_logging_obj: LiteLLMLoggingObj,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         vertex_iterator: Final = GeminiSseChunkParser(
             streaming_response=None,
@@ -930,18 +932,21 @@ class VertexPassthroughLoggingHandler:
             returns_provider_audio=True,
         )
         return VertexPassthroughLoggingHandler._assembled_stream_response(
-            [vertex_iterator.parse_sse_chunk(chunk) for chunk in all_chunks]
+            [vertex_iterator.parse_sse_chunk(chunk) for chunk in all_chunks], count_prompt_tokens
         )
 
     @staticmethod
     def _assembled_stream_response(
         parsed_chunks: Sequence[ModelResponseStream | None],
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         if len(parsed_chunks) == 0:
             return None
         all_openai_chunks: Final = [parsed_chunk for parsed_chunk in parsed_chunks if parsed_chunk is not None]
 
-        complete_streaming_response: Final = litellm.stream_chunk_builder(chunks=all_openai_chunks)
+        complete_streaming_response: Final = litellm.stream_chunk_builder(
+            chunks=all_openai_chunks, count_prompt_tokens=count_prompt_tokens
+        )
         VertexPassthroughLoggingHandler._drop_location_blind_stream_builder_cost(complete_streaming_response)
 
         return complete_streaming_response
