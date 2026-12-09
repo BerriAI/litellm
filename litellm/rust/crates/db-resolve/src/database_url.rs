@@ -29,21 +29,9 @@ impl Spelling {
         let mut quaint = false;
         for (name, value) in query.pairs() {
             match (name, value) {
-                (
-                    "sslrootcert"
-                    | "sslkey"
-                    | "channel_binding"
-                    | "sslcrl"
-                    | "sslcrldir"
-                    | "sslsni"
-                    | "ssl_min_protocol_version"
-                    | "ssl_max_protocol_version"
-                    | "sslcompression"
-                    | "sslnegotiation"
-                    | "requirepeer",
-                    _,
-                )
+                ("sslrootcert" | "sslkey", _)
                 | ("sslmode", "allow" | "verify-ca" | "verify-full") => libpq = true,
+                (key, _) if libpq_only_tls_option(key) => libpq = true,
                 ("sslaccept" | "sslidentity", _) => quaint = true,
                 _ => {}
             }
@@ -55,6 +43,31 @@ impl Spelling {
             (true, true) => Self::Mixed,
         }
     }
+}
+
+fn libpq_only_tls_option(name: &str) -> bool {
+    matches!(
+        name,
+        "sslcrl"
+            | "sslcrldir"
+            | "sslsni"
+            | "ssl_min_protocol_version"
+            | "ssl_max_protocol_version"
+            | "sslcompression"
+            | "sslnegotiation"
+            | "requirepeer"
+            | "sslcertmode"
+    )
+}
+
+/// Verification modes and sslrootcert also occur in historical Prisma URLs with an explicit CA override.
+fn libpq_identity(query: &Query, spelling: Spelling) -> bool {
+    query.get(Key::Sslkey).is_some()
+        || (spelling == Spelling::Libpq
+            && query.get(Key::Sslcert).is_some()
+            && query
+                .pairs()
+                .any(|(key, value)| !value.is_empty() && libpq_only_tls_option(key)))
 }
 
 /// The text retained for dialect writers. The head can contain credentials.
@@ -81,6 +94,7 @@ pub struct DatabaseUrl {
     authority: Result<Authority, Error>,
     pub(crate) tcp: Server,
     pub spelling: Spelling,
+    pub(crate) libpq_identity: bool,
     pub text: Option<UrlText>,
 }
 
@@ -126,10 +140,13 @@ impl DatabaseUrl {
             },
         };
         let authority = parsed.and_then(|url| Authority::read(source, &url, hostless, &query));
+        let spelling = Spelling::of(&query);
+        let libpq_identity = libpq_identity(&query, spelling);
         Self {
             source,
-            spelling: Spelling::of(&query),
-            tls: Requested::read(&query),
+            spelling,
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             authority,
             tcp,
@@ -152,6 +169,8 @@ impl DatabaseUrl {
     }
 
     pub(crate) fn from_fields(source: &'static str, authority: Authority, query: Query) -> Self {
+        let spelling = Spelling::of(&query);
+        let libpq_identity = libpq_identity(&query, spelling);
         Self {
             source,
             tcp: Server::Tcp {
@@ -159,11 +178,21 @@ impl DatabaseUrl {
                 port: authority.port,
             },
             authority: Ok(authority),
-            spelling: Spelling::of(&query),
-            tls: Requested::read(&query),
+            spelling,
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             text: None,
         }
+    }
+
+    pub(crate) fn check_identity(&self) -> Result<(), Error> {
+        if self.libpq_identity {
+            return Err(Error::LibpqIdentity {
+                setting: self.source,
+            });
+        }
+        Ok(())
     }
 
     /// `Err` where `urlsplit` raises for the brackets around the host: a bracket left unclosed, text beside
@@ -321,6 +350,7 @@ mod tests {
 
     #[rstest]
     #[case::shared("sslmode=require&sslcert=client.pem", Spelling::Shared)]
+    #[case::shared_channel_binding("channel_binding=prefer&sslcert=ca.pem", Spelling::Shared)]
     #[case::libpq("sslmode=verify-ca", Spelling::Libpq)]
     #[case::quaint("sslaccept=strict", Spelling::Quaint)]
     #[case::mixed("sslidentity=c.p12&sslrootcert=ca.pem", Spelling::Mixed)]

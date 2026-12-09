@@ -10,7 +10,7 @@ use crate::{
     database_url::{DatabaseUrl, InvalidIpv6Url},
     probe,
     query::Key,
-    tls::{Settling, Tls},
+    tls::{Requested, Settling, Tls},
 };
 
 /// The TLS keys libpq reads, written from the `SettledTls` a url means so that a libpq client verifies what
@@ -75,14 +75,28 @@ pub fn connect_options(url: &str) -> Result<Unsettled, InvalidIpv6Url> {
         return Ok(Unsettled { form, tls: None });
     }
     let query = &parts.query;
-    let client_certificate = query.get(Key::Sslkey).is_some();
+    let already_written = parts.libpq_identity
+        && match &parts.tls {
+            Requested::Tls(tls) => {
+                let written = query.get(Key::Sslmode);
+                let projection = LibpqTls::of(tls.clone(), written.map(str::to_owned));
+                projection.sslmode.as_deref() == written
+                    && projection.sslrootcert.as_deref() == query.get(Key::Sslrootcert)
+            }
+            Requested::QuaintVerifyIfOffered(_) => false,
+        };
     let kept: Vec<(Key, String)> = query
         .pairs()
         .filter(|(_, value)| !value.is_empty())
         .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value.to_owned())))
-        .filter(|(key, _)| key.read_by_libpq() && (client_certificate || !key.spells_tls()))
+        .filter(|(key, _)| {
+            key.read_by_libpq()
+                && (already_written
+                    || !key.spells_tls()
+                    || (*key == Key::Sslcert && parts.libpq_identity))
+        })
         .collect();
-    let tls = (!client_certificate).then(|| UnsettledTls {
+    let tls = (!already_written).then(|| UnsettledTls {
         settling: parts.tls.settling(parts.tcp),
         written: query.get(Key::Sslmode).map(str::to_owned),
     });
@@ -208,13 +222,11 @@ mod tests {
     use std::path::PathBuf;
 
     use litellm_db::SslMode;
-    use url::Url;
 
     use super::{LibpqTls, Unsettled, UnsettledTls, connect_options, settled};
     use crate::{
-        InvalidIpv6Url,
-        query::Query,
-        tls::{Requested, Server, Settling, Tls},
+        DatabaseUrl, InvalidIpv6Url,
+        tls::{Server, Settling, Tls},
     };
 
     fn answered(settling: Settling, tls_offered: impl FnOnce(&str, u16) -> bool) -> Tls {
@@ -244,7 +256,9 @@ mod tests {
             host: "db".to_owned(),
             port: 5432,
         };
-        let tls = Requested::read(&Query::from_url(&Url::parse(url).unwrap())).settling(server);
+        let tls = DatabaseUrl::parse(crate::WRITER_URL, url)
+            .tls
+            .settling(server);
         answered(tls, |_, _| tls_offered).ssl()
     }
 
@@ -345,6 +359,18 @@ mod tests {
     #[case::accept_invalid_certs_checks_nothing_as_it_does_for_quaint(
         "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
         "postgresql://writer/db?sslmode=require"
+    )]
+    #[case::a_client_certificate_without_a_key_uses_libpqs_default_key(
+        "postgresql://writer/db?sslmode=verify-full&sslrootcert=/ca&sslcert=/client&sslsni=1",
+        "postgresql://writer/db?sslmode=verify-full&sslrootcert=%2Fca&sslcert=%2Fclient&sslsni=1"
+    )]
+    #[case::a_client_certificate_does_not_weaken_require_with_a_root(
+        "postgresql://writer/db?sslmode=require&sslrootcert=/ca&sslcert=/client&sslsni=1",
+        "postgresql://writer/db?sslcert=%2Fclient&sslsni=1&sslrootcert=%2Fca&sslmode=verify-full"
+    )]
+    #[case::an_explicit_libpq_identity_preserves_host_verification(
+        "postgresql://writer/db?sslmode=verify-full&sslkey=client.key&sslaccept=accept_invalid_certs",
+        "postgresql://writer/db?sslkey=client.key&sslrootcert=system&sslmode=verify-full"
     )]
     #[case::a_client_certificate_url_is_left_to_libpq(
         "postgresql://writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key",

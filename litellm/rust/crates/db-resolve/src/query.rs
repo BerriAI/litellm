@@ -28,6 +28,15 @@ pub(crate) enum Key {
     Sslaccept,
     Sslcert,
     Sslrootcert,
+    Sslcrl,
+    Sslcrldir,
+    Sslsni,
+    SslMinProtocolVersion,
+    SslMaxProtocolVersion,
+    Sslcompression,
+    Sslnegotiation,
+    Requirepeer,
+    Sslcertmode,
     Sslkey,
     Sslpassword,
     Sslidentity,
@@ -64,6 +73,15 @@ impl Key {
             | Self::Sslcert
             | Self::Sslrootcert
             | Self::Sslkey
+            | Self::Sslcrl
+            | Self::Sslcrldir
+            | Self::Sslsni
+            | Self::SslMinProtocolVersion
+            | Self::SslMaxProtocolVersion
+            | Self::Sslcompression
+            | Self::Sslnegotiation
+            | Self::Requirepeer
+            | Self::Sslcertmode
             | Self::Sslpassword
             | Self::ConnectTimeout
             | Self::ApplicationName
