@@ -297,7 +297,11 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
 #[rstest]
 #[case::disabled("?sslmode=disable", SslMode::Disable, None)]
 #[case::required("?sslmode=require", SslMode::Require, None)]
-#[case::libpq_verify_ca("?sslmode=verify-ca", SslMode::VerifyCa, None)]
+#[case::libpq_verify_ca_against_the_system_roots_checks_the_host(
+    "?sslmode=verify-ca",
+    SslMode::VerifyFull,
+    None
+)]
 #[case::libpq_verify_ca_root_cert(
     "?sslmode=verify-ca&sslrootcert=/ca.pem",
     SslMode::VerifyCa,
@@ -343,6 +347,31 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     "?sslmode=verify-full&sslcert=/prisma.pem&sslrootcert=/libpq.pem",
     SslMode::VerifyFull,
     Some("/prisma.pem")
+)]
+#[case::libpq_system_roots_are_not_a_file(
+    "?sslmode=verify-full&sslrootcert=system",
+    SslMode::VerifyFull,
+    None
+)]
+#[case::libpq_system_roots_always_check_the_host(
+    "?sslmode=verify-ca&sslrootcert=system",
+    SslMode::VerifyFull,
+    None
+)]
+#[case::prisma_reads_an_unknown_accept_mode_as_strict(
+    "?sslmode=require&sslcert=/ca.pem&sslaccept=yes",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
+#[case::prisma_reads_a_blank_accept_mode_as_strict(
+    "?sslmode=require&sslaccept=",
+    SslMode::VerifyFull,
+    None
+)]
+#[case::a_blank_accept_mode_overrides_an_earlier_accept_invalid_certs(
+    "?sslmode=require&sslcert=/ca.pem&sslaccept=accept_invalid_certs&sslaccept=",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
 )]
 #[case::allow_prefers_tls_since_the_pools_allow_never_moves_to_tls(
     "?sslmode=allow",
@@ -390,6 +419,25 @@ async fn strict_tls_under_prefer_asks_the_server_once(
         server.await.unwrap().as_slice(),
         [8_u32.to_be_bytes(), 80_877_103_u32.to_be_bytes()].concat()
     );
+}
+
+#[rstest]
+#[case::no_mode("?sslrootcert=system")]
+#[case::prefer("?sslmode=prefer&sslrootcert=system")]
+#[tokio::test]
+async fn libpq_system_roots_require_verified_tls_without_asking_the_server(#[case] query: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"N").await.unwrap();
+    });
+
+    let database = resolve_url(&format!("postgresql://app@127.0.0.1:{port}/proxy{query}")).await;
+    server.abort();
+
+    assert_eq!(database.writer.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(database.writer.ssl_root_cert, None);
 }
 
 #[tokio::test]
