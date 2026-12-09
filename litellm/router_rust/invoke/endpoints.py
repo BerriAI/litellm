@@ -1249,8 +1249,7 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
         )
-    if not mirrored:
-        _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
+    _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
