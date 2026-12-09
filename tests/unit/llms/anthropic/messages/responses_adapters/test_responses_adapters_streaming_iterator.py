@@ -37,6 +37,7 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
     AnthropicResponsesStreamWrapper,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
 
@@ -1556,6 +1557,28 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
     assert partial.response.usage.output_tokens == litellm.token_counter(
         model="gpt-5.4-nano", text="Weighing which fox story fits best."
     )
+
+
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_reaches_the_client_as_thinking() -> None:
+    async def provider_events() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(
+            type="response.output_item.done",
+            item={
+                "type": "reasoning",
+                "id": "rs_whole",
+                "summary": [{"type": "summary_text", "text": "Weighing which fox story fits best."}],
+                "encrypted_content": None,
+            },
+        )
+
+    upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_events(), mcp_events=[], tool_server_map={})
+    frames: Final = [frame async for frame in AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m")]
+
+    assert [frame["delta"] for frame in frames if frame["type"] == "content_block_delta"][0] == {
+        "type": "thinking_delta",
+        "thinking": "Weighing which fox story fits best.",
+    }
 
 
 def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
