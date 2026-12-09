@@ -327,6 +327,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
+                timeout=_SERVER_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
         except Exception:

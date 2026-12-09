@@ -1,5 +1,7 @@
 import os
+import socket
 import sys
+import time
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -239,7 +241,7 @@ class TestOllamaGetModelInfo:
 
         captured_urls = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_urls.append(url)
             resp = DummyResponse(
                 {
@@ -267,7 +269,7 @@ class TestOllamaGetModelInfo:
         captured_urls = []
         captured_headers = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_urls.append(url)
             captured_headers.append(headers)
             return DummyResponse({"template": "", "model_info": {}}, status_code=200)
@@ -290,7 +292,7 @@ class TestOllamaGetModelInfo:
 
         captured_headers = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_headers.append(headers)
             return DummyResponse({"template": "", "model_info": {}}, status_code=200)
 
@@ -313,7 +315,7 @@ class TestOllamaGetModelInfo:
 
         captured_headers = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_headers.append(headers)
             return DummyResponse({"template": "", "model_info": {}}, status_code=200)
 
@@ -337,7 +339,7 @@ class TestOllamaGetModelInfo:
         """Global model info should not send server-side keys to caller-supplied bases."""
         captured_headers = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_headers.append(headers)
             return DummyResponse(
                 {
@@ -369,7 +371,7 @@ class TestOllamaGetModelInfo:
         """An explicit api_key passed to litellm.get_model_info must reach the provided base."""
         captured_headers = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_headers.append(headers)
             return DummyResponse(
                 {
@@ -400,7 +402,10 @@ class TestOllamaGetModelInfo:
         captured_headers: Final[list[Mapping[str, str] | None]] = []  # mutable-ok: the stub records each lookup
 
         def mock_post(
-            url: str, json: Mapping[str, str], headers: Mapping[str, str] | None = None
+            url: str,
+            json: Mapping[str, str],
+            headers: Mapping[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
         ) -> DummyResponse:
             captured_headers.append(headers)
             return DummyResponse(
@@ -554,7 +559,7 @@ class TestOllamaGetModelInfo:
 
         captured_urls = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_urls.append(url)
             return DummyResponse({"template": "", "model_info": {}}, status_code=200)
 
@@ -571,7 +576,7 @@ class TestOllamaGetModelInfo:
         """When the Ollama server is unreachable, should return defaults instead of raising."""
         from litellm.llms.ollama.completion.transformation import OllamaConfig
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             raise ConnectionError("Connection refused")
 
         monkeypatch.setattr("litellm.module_level_client.post", mock_post)
@@ -592,7 +597,7 @@ class TestOllamaGetModelInfo:
         """A non-2xx /api/show response must fall back to defaults, not parse the error body."""
         from litellm.llms.ollama.completion.transformation import OllamaConfig
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             return DummyResponse(
                 {
                     "template": "{{ .System }} tools {{ .Prompt }}",
@@ -620,7 +625,7 @@ class TestOllamaGetModelInfo:
 
         captured_json = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_json.append(json)
             return DummyResponse({"template": "", "model_info": {}}, status_code=200)
 
@@ -641,7 +646,7 @@ class TestOllamaGetModelInfo:
         """Statically-priced models must not trigger an /api/show network call."""
         from litellm.llms.ollama.completion.transformation import OllamaConfig
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             raise AssertionError("Static Ollama model should not query /api/show")
 
         monkeypatch.setattr("litellm.module_level_client.post", mock_post)
@@ -655,7 +660,7 @@ class TestOllamaGetModelInfo:
         """Unmapped Ollama models should use the provider-level dynamic hook."""
         captured_json = []
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             captured_json.append(json)
             return DummyResponse(
                 {
@@ -681,7 +686,7 @@ class TestOllamaGetModelInfo:
     def test_litellm_get_model_info_keeps_static_map_for_known_model(self, monkeypatch):
         """Mapped Ollama models should keep using the static model map."""
 
-        def mock_post(url, json, headers=None):
+        def mock_post(url, json, headers=None, timeout=None):
             raise AssertionError("Static Ollama model should not query /api/show")
 
         litellm.get_model_info.cache_clear()
@@ -1616,6 +1621,22 @@ def test_max_tokens_of_a_price_registered_model_is_the_window_the_server_reports
     _register_prices("ollama_chat/capped-probe", "ollama_chat")
 
     assert litellm.get_max_tokens("ollama_chat/capped-probe") == 40960
+
+
+@pytest.mark.timeout(60)
+def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once_the_lookup_gives_up() -> None:
+    with socket.socket() as silent_server:
+        silent_server.bind(("127.0.0.1", 0))
+        silent_server.listen()
+        _register_prices("ollama/silent-probe", "ollama")
+        started: Final = time.monotonic()
+        info: Final = litellm.get_model_info(
+            "ollama/silent-probe", api_base=f"http://127.0.0.1:{silent_server.getsockname()[1]}"
+        )
+        elapsed: Final = time.monotonic() - started
+
+    assert (info["max_input_tokens"], info["input_cost_per_token"]) == (None, 1e-7)
+    assert elapsed < 30
 
 
 def _ollama_deployment(
