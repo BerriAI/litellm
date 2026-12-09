@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.token_counter import (
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
     _resolve_exact_count,
+    _stated_capability,
     calculate_img_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
@@ -3705,6 +3706,16 @@ def test_a_model_name_with_thousands_of_leading_segments_still_finds_its_cost_ma
     assert token_counter_new(model=prefix + "gpt-4o", messages=messages) == expected_text_count
     assert _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))) == expected_pdf_cost
     assert time.monotonic() - started < 1
+
+
+def test_every_cost_map_row_is_still_found_behind_a_routing_prefix():
+    missed: Final = tuple(
+        key
+        for key, entry in litellm.model_cost.items()
+        if _stated_capability(f"router/{key}", "litellm_provider") != entry.get("litellm_provider")
+    )
+
+    assert missed == ()
 
 
 def test_messages_reach_token_count_prices_pdf_pages_like_token_counter():
