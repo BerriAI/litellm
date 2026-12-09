@@ -155,12 +155,14 @@ async def test_pre_call_hook_propagates_callback_error_raises(proxy_logging, mak
 
     monkeypatch.setattr(litellm, "callbacks", [_BadCb()])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    snapshot: Final = {"body": {"messages": [{"role": "user", "content": "hello"}]}}
     with pytest.raises(RuntimeError, match="rejected"):
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(),
-            data={"model": "m"},
+            data={"model": "m", "proxy_server_request": snapshot},
             call_type="completion",
         )
+    assert snapshot == {"body": {"messages": [{"role": "user", "content": "hello"}]}}
 
 
 @pytest.mark.asyncio
@@ -923,6 +925,10 @@ async def test_pre_call_block_names_the_blocking_guardrail_in_applied_guardrails
     monkeypatch.setattr(litellm, "callbacks", [_BlockOnSecretGuardrail(**blocker_kwargs)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     data = _secret_request()
+    data["proxy_server_request"] = {
+        "body": {**data, "arbitrary_provider_field": "SECRET"},
+        "method": "POST",
+    }
     with pytest.raises(HTTPException, match="blocked"):
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(),
@@ -930,6 +936,8 @@ async def test_pre_call_block_names_the_blocking_guardrail_in_applied_guardrails
             call_type="completion",
         )
     assert data["metadata"]["applied_guardrails"] == ["blocker"]
+    assert data["proxy_server_request"] == {"body": {}, "method": "POST"}
+    assert data["messages"] == _secret_request()["messages"]
 
 
 @pytest.mark.asyncio

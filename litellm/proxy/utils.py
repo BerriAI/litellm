@@ -2561,6 +2561,12 @@ def _parallel_input(
     return independent_snapshot(raw_request_snapshot)
 
 
+def _discard_pre_call_request_body(data: Mapping[str, object] | None) -> None:
+    request: Final = None if data is None else data.get("proxy_server_request")
+    if isinstance(request, dict) and "body" in request:
+        request["body"] = {}
+
+
 @dataclass(slots=True, eq=False)
 class _PreCallRun:
     user_api_key_dict: UserAPIKeyAuth
@@ -2569,12 +2575,18 @@ class _PreCallRun:
     skip_guardrails: bool
     endpoint_type: EndpointType
     raw_request_snapshot: dict[str, object] | None  # mutable-ok: same request-payload shape as latest
+    initial: Mapping[str, object]
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
     pipeline_managed: frozenset[str] = frozenset()
     deferred: SensitiveDataRouteException | None = None
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
+
+    def discard_request_body(self) -> None:
+        _discard_pre_call_request_body(self.initial)
+        if self.latest is not self.initial:
+            _discard_pre_call_request_body(self.latest)
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -2588,6 +2600,8 @@ class _PreCallRun:
                 callback.mark_pre_call_hook_ran(data)
             if isinstance(result, BaseException) and not isinstance(result, SensitiveDataRouteException):
                 _record_raising_guardrail(data, callback)
+                if isinstance(result, Exception):
+                    self.discard_request_body()
 
     def raise_parallel_flow_change(self) -> None:
         raised: Final = next(
@@ -3892,6 +3906,8 @@ class ProxyLogging:
                     steps_that_ran | _steps_later_pipelines_still_run(pipelines, index, result),
                 )
 
+            if event_hook == "pre_call" and result.terminal_action != "allow":
+                _discard_pre_call_request_body(request)
             data = self._handle_pipeline_result(
                 result=result,
                 data=data,
@@ -4144,6 +4160,7 @@ class ProxyLogging:
                 skip_guardrails=skip_guardrails,
                 endpoint_type=endpoint_type,
                 raw_request_snapshot=raw_request_snapshot,
+                initial=cast("Mapping[str, object]", data),  # cast-ok: request payload read to clear the audit snapshot
                 latest=data,
             )
         )
@@ -4258,6 +4275,10 @@ class ProxyLogging:
         except SensitiveDataRouteException as e:
             if run.deferred is None:
                 run.deferred = e
+        except Exception:
+            if isinstance(callback, CustomGuardrail):
+                run.discard_request_body()
+            raise
 
         end_time: Final = time.time()
         duration: Final = end_time - start_time

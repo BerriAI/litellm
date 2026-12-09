@@ -21,6 +21,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -3309,7 +3310,13 @@ async def test_input_guardrails_preserve_routing_tags_and_existing_metadata(
 ) -> None:
     _patch_translation_mappings(monkeypatch, {CallTypes.acompletion: OpenAIChatCompletionsHandler})
     guardrail: Final = RecordingGuardrail()
-    metadata: Final = {"tags": ["region-b"], "inherited_tags": [], "user_api_key_user_id": "request-user"}
+    metadata: Final = {
+        "tags": ["region-b"],
+        "inherited_tags": [],
+        "user_api_key_user_id": "request-user",
+        "session_id": "qa-session",
+        "spend_logs_metadata": {"case": "guardrail-spend"},
+    }
     data: Final = {
         "guardrail_to_apply": guardrail,
         "model": "gpt-4o-mini",
@@ -3332,6 +3339,8 @@ async def test_input_guardrails_preserve_routing_tags_and_existing_metadata(
     assert get_tags_from_request_kwargs(data) == ["region-b"]
     assert data[metadata_key] is metadata
     assert metadata["user_api_key_user_id"] == "request-user"
+    assert data[get_metadata_variable_name_from_kwargs(data)] is metadata
+    assert metadata.get("user_api_key_user_email") == ("auth@example.com" if metadata_key == "metadata" else None)
 
 
 class AttachmentScanningGuardrail(RecordingGuardrail):
@@ -3376,9 +3385,10 @@ async def test_pre_call_hook_skips_attachment_scan_when_guardrail_has_none():
 
 
 @pytest.mark.parametrize("hook", ["async_pre_call_hook", "async_moderation_hook"])
+@pytest.mark.parametrize("provider_metadata", [None, {"tag": "provider-owned"}])
 @pytest.mark.asyncio
 async def test_pass_through_guardrail_text_is_the_client_body_without_the_injected_key_metadata(
-    monkeypatch: pytest.MonkeyPatch, hook: str
+    monkeypatch: pytest.MonkeyPatch, hook: str, provider_metadata: dict[str, str] | None
 ) -> None:
     _patch_translation_mappings(monkeypatch, {CallTypes.pass_through: PassThroughEndpointHandler})
     guardrail: Final = RecordingGuardrail()
@@ -3387,7 +3397,11 @@ async def test_pass_through_guardrail_text_is_the_client_body_without_the_inject
         "messages": [{"role": "user", "content": "Say hi in one word"}],
         "guardrails": ["recording-guardrail"],
     }
-    data: Final = {**body, "guardrail_to_apply": guardrail}
+    data: Final = {
+        **body,
+        "guardrail_to_apply": guardrail,
+        **({"metadata": provider_metadata} if provider_metadata is not None else {}),
+    }
     user_api_key_dict: Final = UserAPIKeyAuth(
         token="hashed-key", user_email="someone@example.com", team_id="team-1", user_role="proxy_admin"
     )
@@ -3404,6 +3418,7 @@ async def test_pass_through_guardrail_text_is_the_client_body_without_the_inject
     texts: Final = [call["inputs"]["texts"] for call in guardrail.apply_calls]
     assert [[json.loads(text) for text in call_texts] for call_texts in texts] == [[body]], texts
     assert data["litellm_metadata"]["user_api_key_user_email"] == "someone@example.com", data["litellm_metadata"]
+    assert data.get("metadata") == ({"tag": "provider-owned"} if provider_metadata is not None else None)
 
 
 @pytest.mark.asyncio

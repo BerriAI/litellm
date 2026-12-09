@@ -394,6 +394,7 @@ async def test_maybe_execute_pipelines_finds_policy_state_when_caller_sends_own_
         policy_state_key: {"_guardrail_pipelines": [("policy-1", pipeline)]},
         "messages": [],
         "model": "m",
+        "proxy_server_request": {"body": {"input": "blocked example"}, "method": "POST"},
     }
 
     with pytest.raises(HTTPException) as exc_info:
@@ -405,6 +406,7 @@ async def test_maybe_execute_pipelines_finds_policy_state_when_caller_sends_own_
         )
     assert exc_info.value.detail["error"] == "blocked by pipeline"
     assert exc_info.value.detail["guardrail_name"] == "gr-1"
+    assert data["proxy_server_request"] == {"body": {}, "method": "POST"}
 
 
 @pytest.mark.asyncio
