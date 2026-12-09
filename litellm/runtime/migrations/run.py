@@ -32,6 +32,7 @@ from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.utils import ProxyExtrasDBManager, str_to_bool
 
 from litellm.proxy.db.db_url_settings import DatabaseURLSettings
+from litellm.proxy.db.prisma_url import prisma_spelled_environment
 
 
 def main() -> int:
@@ -58,10 +59,11 @@ def main() -> int:
         not use_db_push,
         use_v2,
     )
-    ok = ProxyExtrasDBManager.run_migration_job(
-        use_migrate=not use_db_push,
-        use_v2_resolver=use_v2,
-    )
+    with prisma_spelled_environment():
+        ok = ProxyExtrasDBManager.run_migration_job(
+            use_migrate=not use_db_push,
+            use_v2_resolver=use_v2,
+        )
     if not ok:
         logger.error("Migration job failed after retries.")
         return 1

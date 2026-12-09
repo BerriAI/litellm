@@ -1131,6 +1131,18 @@ def test_bundle_without_the_servers_root_is_passed_through_unchanged(
     assert ("sslcert", str(rds_like_pki.wrong_bundle)) in _params(os.environ["DATABASE_URL"])
 
 
+def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki):
+    plan: Final = plan_pgbouncer(
+        f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
+        PgBouncerSettings(enabled=True),
+        Path("/run/pgb"),
+        None,
+    )
+
+    assert isinstance(plan, PgBouncerPlan), plan
+    assert plan.ca_source == str(rds_like_pki.bundle)
+
+
 def test_root_cert_resolver_receives_the_urls_host_and_default_port():
     def resolver(cert_path: str, host: str, port: int) -> str:
         return f"/pinned/{host}/{port}{cert_path}"

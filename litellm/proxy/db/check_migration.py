@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Final, Protocol
 
 from litellm._logging import print_startup_message, print_startup_warning, verbose_logger
+from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+from litellm.proxy.db.prisma_url import prisma_cli_environment
 
 _PROXY_SCHEMA_PATH: Final = Path(__file__).resolve().parent.parent / "schema.prisma"
 
@@ -89,13 +91,13 @@ def check_prisma_schema_diff_helper(db_url: str) -> tuple[bool, list[str]]:
                 "migrate",
                 "diff",
                 "--from-url",
-                db_url,
+                translate_libpq_ssl_params(db_url),
                 "--to-schema-datamodel",
                 str(_PROXY_SCHEMA_PATH),
                 "--script",
             ],
             timeout=timeout,
-            env=os.environ.copy(),
+            env=prisma_cli_environment(os.environ),
         )
 
         sql_commands: Final = extract_sql_commands(result.stdout)
