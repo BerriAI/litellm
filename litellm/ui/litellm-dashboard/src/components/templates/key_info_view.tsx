@@ -838,6 +838,7 @@ export default function KeyInfoView({
             <TabsContent value="lens">
               <LensControls
                 kind="key"
+                entityId={currentKeyData.token_id || currentKeyData.token}
                 policy={readLensPolicy(currentKeyData.metadata)}
                 teamPolicy={readLensPolicy(lensTeam.data?.metadata)}
                 teamPolicyStatus={inheritedLensStatus}

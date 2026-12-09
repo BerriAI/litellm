@@ -87,6 +87,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     customer_key_actor,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
     validated_customer_key_metadata,
@@ -686,6 +687,7 @@ async def new_user(
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+            raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
                 data.guardrails,
                 data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict

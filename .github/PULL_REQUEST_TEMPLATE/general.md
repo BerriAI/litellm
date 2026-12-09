@@ -164,7 +164,8 @@ This section is for internal LiteLLM contributors only. If you're an external co
      plain <details> block with GitHub's default Details label.
      Use the commit the run tested. A passing pre-merge run must cover the latest
      production-code-changing commit or later. Leave the box unchecked until the skill passes.
-     Comment @litellm-stampbot on the PR once the suite and bot reviews pass.
+     Comment @litellm-stampbot when Bugbot reports Low Risk at the current commit
+     or when the Validation Suite and the Bugbot and Veria reviews pass.
      Stampbot reads Bugbot and Veria results from GitHub and comments if approval is blocked.
      The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
 
