@@ -299,7 +299,7 @@ class MCPAccessRequestService:
     def __init__(self, manager: "MCPServerManager") -> None:
         self.manager = manager
         self._tool_probe_slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_TOOL_PROBES)
-        self._tool_probe_cache: Final[TTLCache[tuple[str, str], tuple[str, ...]]] = TTLCache(
+        self._tool_probe_cache: Final = TTLCache[tuple[str, str], tuple[str, ...]](
             maxsize=_TOOL_PROBE_CACHE_MAX_SERVERS, ttl=_TOOL_PROBE_CACHE_TTL_SECONDS
         )
 
