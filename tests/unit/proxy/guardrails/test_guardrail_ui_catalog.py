@@ -227,3 +227,37 @@ def test_router_backed_guardrail_sync_edit_and_restore_use_proxy_llm_router(monk
         assert restored_cb.llm_router is sentinel_router
     finally:
         handler.delete_in_memory_guardrail(guardrail_id)
+
+
+def test_semantic_guard_initialize_defaults_route_templates_when_omitted() -> None:
+    import litellm
+    from litellm.proxy.guardrails.guardrail_hooks.semantic_guard import (
+        initialize_guardrail as init_semantic_guard,
+    )
+
+    class _FakeEmbeddingRouter:
+        def embedding(
+            self,
+            input: list[str],
+            model: str | None = None,
+            **kwargs: object,
+        ) -> litellm.EmbeddingResponse:
+            del model, kwargs
+            return litellm.EmbeddingResponse(
+                data=[{"embedding": [0.1, 0.2, 0.3], "index": idx} for idx, _ in enumerate(input)]
+            )
+
+    dummy_router: Final = cast("litellm.Router", _FakeEmbeddingRouter())
+    params: Final = LitellmParams(guardrail="semantic_guard", mode="pre_call")
+    guardrail_cfg: Final = cast(
+        Guardrail,
+        {
+            "guardrail_name": "semantic-default-routes-test",
+            "litellm_params": params,
+        },
+    )
+    callback: Final = init_semantic_guard(litellm_params=params, guardrail=guardrail_cfg, llm_router=dummy_router)
+    try:
+        assert callback.route_count > 0
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(callback)

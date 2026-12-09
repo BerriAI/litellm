@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 _ROUTE_TEMPLATE_LIST_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_DEFAULT_ROUTE_TEMPLATES: Final[tuple[str, ...]] = ("prompt_injection",)
 
 
 def _normalize_route_templates(raw: object) -> tuple[str, ...] | None:
@@ -68,16 +69,24 @@ def initialize_guardrail(
     similarity_threshold: Final = (
         DEFAULT_SEMANTIC_GUARD_SIMILARITY_THRESHOLD if raw_similarity_threshold is None else raw_similarity_threshold
     )
+    custom_routes_file: Final = getattr(litellm_params, "custom_routes_file", None)
+    custom_routes: Final = getattr(litellm_params, "custom_routes", None)
+    normalized_route_templates: Final = _normalize_route_templates(getattr(litellm_params, "route_templates", None))
+    route_templates: Final = (
+        _DEFAULT_ROUTE_TEMPLATES
+        if normalized_route_templates is None and not custom_routes_file and not custom_routes
+        else normalized_route_templates
+    )
 
     semantic_guardrail: Final = SemanticGuardrail(
         guardrail_name=guardrail_name,
         llm_router=llm_router,
         embedding_model=getattr(litellm_params, "embedding_model", None) or DEFAULT_SEMANTIC_GUARD_EMBEDDING_MODEL,
         similarity_threshold=similarity_threshold,
-        route_templates=_normalize_route_templates(getattr(litellm_params, "route_templates", None)),
-        custom_routes_file=getattr(litellm_params, "custom_routes_file", None),
-        custom_routes=getattr(litellm_params, "custom_routes", None),
-        on_flagged_action=getattr(litellm_params, "on_flagged_action", "block"),
+        route_templates=route_templates,
+        custom_routes_file=custom_routes_file,
+        custom_routes=custom_routes,
+        on_flagged_action=getattr(litellm_params, "on_flagged_action", None) or "block",
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on or False,
     )
