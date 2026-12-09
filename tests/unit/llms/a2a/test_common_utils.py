@@ -58,17 +58,24 @@ async def test_agent_without_entra_credentials_gets_no_bearer():
     (
         ("secret", "Bearer secret"),
         ("Bearer secret", "Bearer Bearer secret"),
-        ("os.environ/SYNTHETIC_KEY", "Bearer os.environ/SYNTHETIC_KEY"),
+        ("os.environ/LITELLM_TEST_UNSET_A2A_HOP_KEY", None),
         ("", None),
         (None, None),
         (42, None),
     ),
 )
 async def test_plain_agent_key_is_used_verbatim_only_for_nonempty_strings(
-    api_key: object, expected: str | None
+    monkeypatch: pytest.MonkeyPatch, api_key: object, expected: str | None
 ) -> None:
+    monkeypatch.delenv("LITELLM_TEST_UNSET_A2A_HOP_KEY", raising=False)
     header: Final = await resolve_a2a_hop_auth_header({"api_key": api_key}, None)
     assert header == ({"Authorization": expected} if expected is not None else None)
+
+
+async def test_env_ref_agent_key_resolves_at_request_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_TEST_A2A_HOP_KEY", "resolved-secret-value")
+    header: Final = await resolve_a2a_hop_auth_header({"api_key": "os.environ/LITELLM_TEST_A2A_HOP_KEY"}, None)
+    assert header == {"Authorization": "Bearer resolved-secret-value"}
 
 
 @pytest.mark.parametrize("provider", ("azure_ai", "databricks_agent"))

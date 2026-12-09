@@ -7,10 +7,26 @@ from typing import Final, Protocol
 
 from litellm.litellm_core_utils.core_helpers import iter_items, require_attributes
 from litellm.llms.base_llm.agents.transformation import BaseAgentsAPIConfig
+from litellm.secret_managers.main import get_secret_str
 
 
 class _SupportsItems(Protocol):
     def items(self) -> Iterable[tuple[object, object]]: ...
+
+
+def resolve_agent_secret_ref(value: object) -> str | None:
+    """Resolve an agent config string, expanding ``os.environ/<VAR>`` references."""
+    if not isinstance(value, str):
+        return None
+    if value.startswith("os.environ/"):
+        return get_secret_str(value)
+    return value
+
+
+def _resolve_static_header_value(value: object) -> str | None:
+    if isinstance(value, str) and value.startswith("os.environ/"):
+        return get_secret_str(value)
+    return None if value is None else str(value)
 
 
 def merge_agent_headers(
@@ -37,7 +53,13 @@ def merge_agent_headers(
     if static_headers:
         static_lower: Final = {str(k).lower() for k in iter_items(static_headers)}
         merged = {k: v for k, v in merged.items() if k.lower() not in static_lower}
-        merged.update({str(k): str(v) for k, v in require_attributes(static_headers, _SupportsItems, "items").items()})
+        merged.update(
+            {
+                str(k): resolved
+                for k, v in require_attributes(static_headers, _SupportsItems, "items").items()
+                if (resolved := _resolve_static_header_value(v)) is not None
+            }
+        )
 
     return merged or None
 

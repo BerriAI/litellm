@@ -532,6 +532,32 @@ def test_merge_agent_headers_util_case_insensitive_no_dynamic_leak():
     assert result == {"Authorization": "Bearer admin"}
 
 
+def test_merge_agent_headers_resolves_os_environ_in_static_headers_only(monkeypatch: pytest.MonkeyPatch):
+    """Static headers expand ``os.environ/<VAR>`` while untrusted dynamic headers stay literal."""
+    from litellm.proxy.agent_endpoints.utils import merge_agent_headers
+
+    monkeypatch.setenv("LITELLM_TEST_STATIC_HDR_SECRET", "resolved-static-secret")
+    monkeypatch.setenv("LITELLM_TEST_DYNAMIC_PROBE", "must-not-leak")
+    monkeypatch.delenv("LITELLM_TEST_UNSET_STATIC_HDR", raising=False)
+
+    result = merge_agent_headers(
+        dynamic_headers={
+            "X-Dynamic-Probe": "os.environ/LITELLM_TEST_DYNAMIC_PROBE",
+            "x-unset-static": "caller-fallback-blocked",
+        },
+        static_headers={
+            "X-Db-Static-Env": "os.environ/LITELLM_TEST_STATIC_HDR_SECRET",
+            "X-Plain-Static": "literal-value",
+            "X-Unset-Static": "os.environ/LITELLM_TEST_UNSET_STATIC_HDR",
+        },
+    )
+    assert result == {
+        "X-Dynamic-Probe": "os.environ/LITELLM_TEST_DYNAMIC_PROBE",
+        "X-Db-Static-Env": "resolved-static-secret",
+        "X-Plain-Static": "literal-value",
+    }
+
+
 @pytest.mark.asyncio
 async def test_convention_header_blocked_by_case_variant_static():
     """Static ``Authorization`` blocks caller-rewritten lowercase ``authorization``."""

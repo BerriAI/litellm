@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.interactions.agents.utils import resolve_agent_secret_ref
 from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS, get_azure_ai_agent_entra_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -46,8 +47,13 @@ def _agent_authenticates_with_entra(agent_litellm_params: Mapping[str, object]) 
 def _registry_api_key(agent_litellm_params: Mapping[str, object]) -> str | None:
     if _agent_authenticates_with_entra(agent_litellm_params):
         return get_azure_ai_agent_entra_token(agent_litellm_params)
-    configured_api_key: Final = agent_litellm_params.get("api_key")
-    return configured_api_key if isinstance(configured_api_key, str) else None
+    return resolve_agent_secret_ref(agent_litellm_params.get("api_key"))
+
+
+def _resolve_registry_header_value(value: object) -> object:
+    if isinstance(value, str) and value.startswith("os.environ/"):
+        return resolve_agent_secret_ref(value)
+    return value
 
 
 def _registry_headers(agent_litellm_params: Mapping[str, object]) -> dict[str, object] | None:
@@ -56,9 +62,10 @@ def _registry_headers(agent_litellm_params: Mapping[str, object]) -> dict[str, o
         return None
     entra_owns_authorization: Final = _agent_authenticates_with_entra(agent_litellm_params)
     return {
-        name: value
+        name: resolved
         for name, value in stored_headers.items()
         if not (entra_owns_authorization and str(name).lower() == "authorization")
+        and (resolved := _resolve_registry_header_value(value)) is not None
     }
 
 
