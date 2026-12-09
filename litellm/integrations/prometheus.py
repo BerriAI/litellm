@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
+from itertools import accumulate
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
@@ -1820,6 +1821,14 @@ class PrometheusLogger(CustomLogger):
         return started_at if isinstance(started_at, (int, float)) else None
 
     @staticmethod
+    def _guardrail_span(info: Mapping[str, object]) -> tuple[float, float] | None:
+        started_at: Final = PrometheusLogger._guardrail_started_at(info)
+        ended_at: Final = info.get("end_time")
+        if started_at is None or not isinstance(ended_at, (int, float)):
+            return None
+        return (started_at, ended_at)
+
+    @staticmethod
     def _guardrail_ran_before_llm_call(
         info: StandardLoggingGuardrailInformation, llm_call_started_at: float | None
     ) -> bool:
@@ -1882,11 +1891,26 @@ class PrometheusLogger(CustomLogger):
         standard_logging_payload: StandardLoggingPayload,
         llm_call_started_at: float | None = None,
     ) -> float:
-        """Seconds of guardrail time that an overhead starting at proxy receive time spans."""
-        return PrometheusLogger._guardrail_seconds(
+        """Seconds of guardrail time that an overhead starting at proxy receive time spans.
+
+        Guardrails with run_in_parallel overlap, so timed runs count their combined
+        wall-clock once; a run without both timestamps falls back to its duration.
+        """
+        entries: Final = tuple(
             info
             for info in PrometheusLogger._additive_guardrail_entries(standard_logging_payload)
             if PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
+        )
+        spans: Final = sorted(span for info in entries if (span := PrometheusLogger._guardrail_span(info)) is not None)
+        covered_until: Final = accumulate((ended_at for _, ended_at in spans), max, initial=-math.inf)
+        return sum(
+            (
+                max(ended_at - max(started_at, covered), 0.0)
+                for (started_at, ended_at), covered in zip(spans, covered_until)
+            ),
+            0.0,
+        ) + PrometheusLogger._guardrail_seconds(
+            info for info in entries if PrometheusLogger._guardrail_span(info) is None
         )
 
     def _set_overhead_with_guardrails_metric(
@@ -4056,8 +4080,9 @@ class PrometheusLogger(CustomLogger):
                     enum_values=enum_values,
                     label_context=label_context,
                 )
+                overhead_seconds: Final = float(litellm_overhead_time_ms) / 1000
                 self.litellm_overhead_latency_metric.labels(**_labels).observe(
-                    max(litellm_overhead_time_ms / 1000 - pre_call_guardrail_seconds, 0.0)
+                    overhead_seconds - min(pre_call_guardrail_seconds, max(overhead_seconds, 0.0))
                 )
 
             self._set_overhead_with_guardrails_metric(

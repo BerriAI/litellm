@@ -285,33 +285,62 @@ def test_success_metrics_count_pre_call_guardrail_once_for_a_proxy_request():
     assert sums == [pytest.approx(0.4)]
 
 
+_RECEIVED_AT_PROXY = {"litellm_received_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+_PRE_AND_POST_CALL_GUARDRAILS = [
+    {"guardrail_mode": GuardrailEventHooks.pre_call, "duration": 0.2},
+    {"guardrail_mode": GuardrailEventHooks.post_call, "duration": 0.1},
+]
+_OVERLAPPING_PRE_CALL_GUARDRAILS = [
+    {"guardrail_mode": GuardrailEventHooks.pre_call, "start_time": 10.0, "end_time": 10.2, "duration": 0.2},
+    {"guardrail_mode": GuardrailEventHooks.pre_call, "start_time": 10.05, "end_time": 10.2, "duration": 0.15},
+]
+
+
 @pytest.mark.parametrize(
-    ("metadata", "expected_seconds"),
+    ("metadata", "overhead_ms", "guardrail_information", "expected_seconds"),
     [
         pytest.param(
-            {"litellm_received_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+            _RECEIVED_AT_PROXY,
+            300.0,
+            _PRE_AND_POST_CALL_GUARDRAILS,
             0.1,
             id="proxy_request_drops_pre_call_guardrail_time",
         ),
-        pytest.param({}, 0.3, id="sdk_overhead_never_spanned_the_guardrail"),
+        pytest.param({}, 300.0, _PRE_AND_POST_CALL_GUARDRAILS, 0.3, id="sdk_overhead_never_spanned_the_guardrail"),
+        pytest.param(
+            _RECEIVED_AT_PROXY,
+            300.0,
+            _OVERLAPPING_PRE_CALL_GUARDRAILS,
+            0.1,
+            id="parallel_guardrails_count_their_overlap_once",
+        ),
+        pytest.param(
+            _RECEIVED_AT_PROXY,
+            150.0,
+            _PRE_AND_POST_CALL_GUARDRAILS,
+            0.0,
+            id="guardrail_longer_than_overhead_stops_at_zero",
+        ),
+        pytest.param(
+            _RECEIVED_AT_PROXY, -50.0, _PRE_AND_POST_CALL_GUARDRAILS, -0.05, id="negative_overhead_is_left_as_is"
+        ),
     ],
 )
-def test_overhead_metric_excludes_pre_call_guardrail_time(metadata, expected_seconds):
-    """A 300 ms overhead measured from proxy receive time spans a 200 ms pre_call guardrail."""
+def test_overhead_metric_excludes_pre_call_guardrail_time(
+    metadata, overhead_ms, guardrail_information, expected_seconds
+):
+    """Overhead measured from proxy receive time spans the pre_call guardrails, so their time is taken out."""
     logger = PrometheusLogger()
     request_kwargs = {
         "litellm_params": {"metadata": metadata, "custom_llm_provider": "openai"},
         "model": "gpt-4o",
         "standard_logging_object": {
             "api_base": "https://api.openai.com",
-            "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": 300.0},
+            "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": overhead_ms},
             "metadata": {"user_api_key_hash": "test-key"},
             "model": "gpt-4o",
             "response_cost": 0.001,
-            "guardrail_information": [
-                {"guardrail_mode": GuardrailEventHooks.pre_call, "duration": 0.2},
-                {"guardrail_mode": GuardrailEventHooks.post_call, "duration": 0.1},
-            ],
+            "guardrail_information": guardrail_information,
         },
     }
 
