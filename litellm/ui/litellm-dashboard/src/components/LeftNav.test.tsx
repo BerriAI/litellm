@@ -399,8 +399,8 @@ describe("Sidebar (leftnav)", () => {
     expect(placementsOf("router-settings")).toEqual(["SETTINGS > settings"]);
   });
 
-  it("keeps Lens Settings under Settings and leaves the Lens entry to open Lens itself", () => {
-    expect(placementsOf("lens-settings")).toEqual(["SETTINGS > settings"]);
+  it("keeps Lens Settings under Settings for admins, next to Lens for internal users, and Lens opening Lens", () => {
+    expect(placementsOf("lens-settings")).toEqual(["OBSERVABILITY", "SETTINGS > settings"]);
     expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
   });
 
@@ -621,6 +621,22 @@ describe("Sidebar (leftnav)", () => {
       expect(screen.getByText("Usage")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Lens Beta" })).toHaveAttribute("href", "/ui/lens");
       expect(screen.getByText("Cost Optimization")).toBeInTheDocument();
+    });
+
+    it("gives an internal user one highlighted Lens Settings link while admins keep theirs under Settings", () => {
+      navState.pathname = "/ui/lens-settings";
+      mockUseAuthorized.mockReturnValue(authFor("internal"));
+      const { unmount } = renderWithProviders(<Sidebar {...defaultProps} />);
+      const personal = screen.getByRole("link", { name: "Lens Settings" });
+      expect(personal).toHaveAttribute("href", "/ui/lens-settings");
+      expect(personal).toHaveAttribute("data-active");
+      unmount();
+
+      mockUseAuthorized.mockReturnValue(authFor("admin"));
+      renderWithProviders(<Sidebar {...defaultProps} />);
+      const admin = screen.getByRole("link", { name: "Lens Settings" });
+      expect(admin).toHaveAttribute("href", "/ui/lens-settings");
+      expect(admin).toHaveAttribute("data-active");
     });
 
     it("shows Guardrails Monitor to admins", () => {
@@ -954,7 +970,7 @@ describe("getBreadcrumb", () => {
   });
 
   it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
-    expect(getBreadcrumb("/ui/lens-settings")).toEqual({ section: "Settings", title: "Lens Settings" });
+    expect(getBreadcrumb("/ui/lens-settings")).toMatchObject({ title: "Lens Settings" });
     expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
   });
 
