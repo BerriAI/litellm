@@ -737,6 +737,7 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
     SPEND_LOG_RETENTION_JOB,
     SPEND_LOG_SIZE_CHECK_JOB,
 )
+from litellm.proxy.db.deferred_contracts import deferred_contracts
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
@@ -752,7 +753,6 @@ from litellm.proxy.db.master_key_migration import (
     count_values_encrypted_with_or_none,
     migrate_if_requested,
 )
-from litellm.proxy.db.deferred_contracts import deferred_contracts
 from litellm.proxy.db.proxy_worker_heartbeat import (
     PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     ProxyWorkerHeartbeat,
