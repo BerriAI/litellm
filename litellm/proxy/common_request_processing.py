@@ -123,7 +123,10 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
-from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.internal_call_metadata import (
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    is_unbilled_non_inference_call_from_params,
+)
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
@@ -481,7 +484,11 @@ def _guardrail_entries_for_headers(
 
 
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
-    if client_call_id is not None and 0 < len(client_call_id) <= MAX_LITELLM_CALL_ID_LENGTH:
+    if (
+        client_call_id is not None
+        and 0 < len(client_call_id) <= MAX_LITELLM_CALL_ID_LENGTH
+        and not client_call_id.endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
+    ):
         return client_call_id
     return str(uuid.uuid4())
 

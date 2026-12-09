@@ -1129,16 +1129,34 @@ async def test_a_payload_the_engine_cannot_decode_never_blocks_other_deliveries(
 
 
 @pytest.mark.asyncio
-async def test_retention_keeps_batch_receipts_indefinitely(delivery_database, delivery_client):
-    _insert(delivery_database, (_row("normal"), {**_row("batch"), "call_type": "aretrieve_batch"}))
+async def test_retention_keeps_only_batch_receipts_indefinitely(delivery_database, delivery_client):
+    from types import SimpleNamespace
+
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
+
+    def job(request_id: str, call_type: str) -> Mapping[str, object]:
+        return _with_payload({**_row(request_id), "call_type": call_type, "status": "success"})
+
+    writer: Final = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
+    written: Final = await writer.insert_with_deliveries(
+        (
+            _with_payload({**_row("normal"), "accounting_delivery_id": "normal"}),
+            job("batch_abc_batch_cost", "aretrieve_batch"),
+            job("resp_abc_background_cost", "pass_through_endpoint"),
+        )
+    )
+    assert written == 3
     delivery_database.execute(
         "UPDATE \"LiteLLM_SpendLogDelivery\" SET state='applied', applied_at=CURRENT_TIMESTAMP - INTERVAL '400 days'"
     )
-    repository = AccountingDeliveryRepository(delivery_client)
-    assert await repository.cleanup_applied() == 1
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+    assert await repository.cleanup_applied() == 2
     assert await repository.cleanup_applied() == 0
-    assert delivery_database.execute('SELECT request_id FROM "LiteLLM_SpendLogDelivery"').fetchall() == [("batch",)]
-    storage = await repository.storage()
+    assert delivery_database.execute('SELECT request_id FROM "LiteLLM_SpendLogDelivery"').fetchall() == [
+        ("batch_abc_batch_cost",)
+    ]
+    assert await writer.insert_with_deliveries((job("resp_def_background_cost", "pass_through_endpoint"),)) == 1
+    storage: Final = await repository.storage()
     assert storage.batch_count == 1
     assert storage.table_bytes > 0
 

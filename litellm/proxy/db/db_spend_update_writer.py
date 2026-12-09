@@ -227,8 +227,7 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     status poll that sees the video completed. A pass-through background response is charged by the
     read or poll that sees it finished, and a proxy older than its settlement claims may already
     have charged it under the same row. Only a row carrying the job's cost suffix settles
-    the job, so a poll that pays only its guardrails, under an id that client call ids cannot
-    turn into the job's, is charged like any other request.
+    the job, so a poll that pays only its guardrails is charged like any other request.
     """
     if payload.get("status") != "success":
         return False

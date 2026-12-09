@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import Never, TypeAliasType
 
+from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
 from litellm.repositories.prisma_protocols import TableActions
 
 if TYPE_CHECKING:
@@ -134,7 +135,8 @@ _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending
         AS oldest_pending_seconds
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
-_STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
+_STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"
+        WHERE is_batch AND right(request_id, char_length($1::text)) <> $1::text) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
@@ -279,7 +281,9 @@ class AccountingDeliveryRepository:
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
-            return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
+            return DeliveryStorage.model_validate(
+                (await transaction.query_raw(_STORAGE, BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX))[0]
+            )
 
     async def cleanup_applied(self, *, retention_days: int = 1, batch_size: int = 1000) -> int:
         if retention_days < 1 or batch_size < 1:
@@ -288,10 +292,12 @@ class AccountingDeliveryRepository:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
                 'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
-                "WHERE state = 'applied' AND NOT is_batch AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
+                "WHERE state = 'applied' AND (NOT is_batch OR right(request_id, char_length($3::text)) = $3::text) "
+                "AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
                 "ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)",
                 retention_days,
                 batch_size,
+                BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
             )
 
     async def apply_pending(

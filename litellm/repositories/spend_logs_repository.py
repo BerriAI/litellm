@@ -46,7 +46,10 @@ _ACCOUNTING_ONLY_FIELDS: Final = frozenset({"accounting_payload", "accounting_lo
 
 
 def _settles_once(row: Mapping[str, object]) -> bool:
-    """A batch or video cost row: update_database gives every other ledger row its own delivery id."""
+    """A batch, video, or background response cost row.
+
+    update_database gives every other ledger row its own delivery id.
+    """
     return "accounting_delivery_id" not in row
 
 
