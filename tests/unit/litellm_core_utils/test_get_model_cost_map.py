@@ -554,6 +554,17 @@ def test_register_model_adds_names_to_the_provider_sets_only_when_asked_and_a_re
     assert (chat_model in litellm.models_by_provider["openai"]) is add_to_provider_model_sets
 
 
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_registering_a_model_the_installed_map_already_lists_keeps_it_through_a_reload_that_drops_it():
+    listed: Final = {"lit-listed-then-registered": {"litellm_provider": "openai", "mode": "chat"}}
+    install_model_cost_map(_document_with(**listed))
+    litellm.register_model(listed)
+
+    install_model_cost_map(_BUNDLED)
+
+    assert _known_as_openai("lit-listed-then-registered")[:3] == (True, True, True)
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]

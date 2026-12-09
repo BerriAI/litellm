@@ -5123,10 +5123,12 @@ def register_model(
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)
     if add_to_provider_model_sets:
-        litellm.openrouter_models.update(
+        openrouter_names: Final = frozenset(
             key.split("/", 1)[-1] for key, value in entries.items() if value.get("litellm_provider") == "openrouter"
         )
-        litellm.add_known_models(loaded_model_cost)
+        adds_openrouter_names: Final = not openrouter_names <= litellm.openrouter_models
+        litellm.openrouter_models.update(openrouter_names)
+        litellm.add_registered_models(loaded_model_cost, refresh_lists=adds_openrouter_names)
     return model_cost
 
 

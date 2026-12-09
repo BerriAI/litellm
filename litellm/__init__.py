@@ -1077,11 +1077,16 @@ def _install_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, objec
         sets[listing].update(names & added[listing])
 
 
-def _add_provider_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
-    lists: Final = _provider_model_lists(model_cost_map)
+def _changes_provider_model_sets(lists: _ProviderModelLists) -> bool:
+    sets: Final = _provider_model_sets()
+    return any(not names <= sets[listing] for listing, names in lists.listed.items()) or any(
+        not names.isdisjoint(sets[listing]) for listing, names in lists.retired.items()
+    )
+
+
+def _record_added_provider_models(lists: _ProviderModelLists) -> None:
     for listing, names in lists.listed.items():
         _ProviderModelSources.added[listing].update(names)
-    _write_provider_model_sets(lists)
 
 
 def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: frozenset[str]) -> None:
@@ -1097,16 +1102,31 @@ def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: 
     all_embedding_models.update(embeddings)
 
 
+def _fold_into_known_models(lists: _ProviderModelLists) -> None:
+    known_before: Final = _known_models()
+    embeddings_before: Final = _known_embedding_models()
+    _record_added_provider_models(lists)
+    _write_provider_model_sets(lists)
+    _refresh_known_model_lists(known_before, embeddings_before)
+
+
 def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None):
     """Fold `model_cost_map` (defaults to `litellm.model_cost`) into the per-provider model sets,
     then refresh `models_by_provider`, `model_list`, `model_list_set` and `all_embedding_models` from those
     sets so the additions and retirements reach wildcard expansion and provider inference. Each is updated in
     place, so references captured before a reload stay live. A later cost map install never retires what this adds.
     """
-    known_before: Final = _known_models()
-    embeddings_before: Final = _known_embedding_models()
-    _add_provider_models(model_cost_map if model_cost_map is not None else model_cost)
-    _refresh_known_model_lists(known_before, embeddings_before)
+    _fold_into_known_models(_provider_model_lists(model_cost_map if model_cost_map is not None else model_cost))
+
+
+def add_registered_models(model_cost_map: Mapping[str, Mapping[str, object]], *, refresh_lists: bool = False) -> None:
+    """`add_known_models` for a registration, which leaves the lists alone when every name is already in them
+    unless `refresh_lists` says a provider set changed outside this call."""
+    lists: Final = _provider_model_lists(model_cost_map)
+    if refresh_lists or _changes_provider_model_sets(lists):
+        _fold_into_known_models(lists)
+    else:
+        _record_added_provider_models(lists)
 
 
 def install_known_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
