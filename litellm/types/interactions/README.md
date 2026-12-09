@@ -41,6 +41,10 @@ point at the enum the regenerated `Interaction.status` carries (a compliance tes
 spec has grown a lot since the 2025-12-16 generation (agents, triggers, credentials, environments), so a
 regeneration today is a review-sized change rather than a refresh
 
+The generator emits root types as pydantic's `RootModel`, which builds its schema at import. Swap each one for
+`LiteLLMRootModel` from `litellm.types.llms.base_model` and drop the `RootModel` import, so the schemas stay deferred to
+first use. `tests/integration/sdk/test_deferred_pydantic_build_real_io.py` fails when one is left behind
+
 Then add the LiteLLM-specific types at the bottom of the generated file:
 - `InteractionsAPIResponse`
 - `InteractionsAPIStreamingResponse`
