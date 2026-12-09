@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.vertex_ai.common_utils import (
     VertexAIError,
     VertexAIModelRoute,
@@ -116,15 +117,15 @@ class NativeVertexBatchRowStats:
     completion_cost: float
 
 
-def usage_reports_negative_tokens(usage: Usage) -> bool:
-    return _holds_negative_count(usage.model_dump())
-
-
-def _holds_negative_count(value: object) -> bool:
-    nested: Final = as_json_object(value)
+def reports_negative_tokens(reported_usage: object) -> bool:
+    """Whether the usage a provider reported for a batch row holds a negative count at any depth."""
+    listed: Final = as_object_list(reported_usage)
+    if listed is not None:
+        return any(reports_negative_tokens(count) for count in listed)
+    nested: Final = as_json_object(reported_usage)
     if nested is not None:
-        return any(_holds_negative_count(count) for count in nested.values())
-    return isinstance(value, (int, float)) and value < 0
+        return any(reports_negative_tokens(count) for count in nested.values())
+    return isinstance(reported_usage, (int, float)) and reported_usage < 0
 
 
 def _native_vertex_row_usage(
@@ -181,8 +182,12 @@ def native_vertex_batch_row_stats(
     response_body: Final = as_json_object(row.get("response"))
     if response_body is None:
         return None
+    if reports_negative_tokens(response_body.get("usageMetadata")) or reports_negative_tokens(
+        response_body.get("usage")
+    ):
+        return None
     usage: Final = _native_vertex_row_usage(response_body, calculate_usage)
-    if usage is None or usage_reports_negative_tokens(usage):
+    if usage is None:
         return None
     total_tokens: Final = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
     model: Final = native_vertex_batch_row_model(row, model_name)

@@ -3687,6 +3687,31 @@ def test_a_vertex_row_reporting_negative_tokens_never_lowers_the_batch_cost():
     assert tampered_batch.failed_requests == 1
 
 
+def test_a_vertex_row_whose_derived_text_count_is_negative_is_still_billed():
+    plain_row: Final = {
+        "response": {
+            "modelVersion": "gemini-2.5-flash",
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 10, "totalTokenCount": 1010},
+        }
+    }
+    image_row: Final = {
+        "response": {
+            "modelVersion": "gemini-2.5-flash",
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "candidatesTokenCount": 10,
+                "totalTokenCount": 1010,
+                "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1200}],
+            },
+        }
+    }
+
+    batch: Final = bu.calculate_vertex_ai_batch_cost_and_usage([plain_row, image_row])
+
+    assert batch.failed_requests == 0
+    assert batch.usage.total_tokens == 2020
+
+
 def test_an_output_line_reporting_negative_tokens_never_lowers_the_batch_cost():
     def _row(prompt_tokens: int) -> dict[str, object]:
         return {
