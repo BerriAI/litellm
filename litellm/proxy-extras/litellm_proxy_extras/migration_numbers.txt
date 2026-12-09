@@ -279,3 +279,4 @@
 279 20261204000001_add_guardrail_mounted_class_activation
 280 20261208193000_add_virtual_key_allowed_ips
 281 20261209000000_add_heartbeat_migration_number
+282 20261209000000_add_chat_ui_conversations

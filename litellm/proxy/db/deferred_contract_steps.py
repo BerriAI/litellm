@@ -60,8 +60,13 @@ BEGIN
         MIN("created_at") AS "created_at",
         MAX("updated_at") AS "updated_at"
     FROM "LiteLLM_DailyTeamSpend"
-    WHERE "team_id" IS NOT NULL AND "model" IS NOT NULL AND "custom_llm_provider" IS NOT NULL
-        AND "mcp_namespaced_tool_name" IS NOT NULL AND "endpoint" IS NOT NULL
+    JOIN (
+        SELECT DISTINCT
+            "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
+        FROM "LiteLLM_DailyTeamSpend"
+        WHERE "user_id" <> '' OR "ai_tool" <> ''
+    ) AS "split_candidates"
+    USING ("team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint")
     GROUP BY "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
     HAVING COUNT(*) > 1;
 
