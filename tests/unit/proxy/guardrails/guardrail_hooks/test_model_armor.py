@@ -4856,8 +4856,11 @@ async def test_streaming_responses_terminal_event_without_a_body_still_scans_the
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        await _assert_stream_blocked(guardrail, _responses_api_events_truncated(terminal))
+        with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
+            await _drain_surface_hook(guardrail, _responses_api_events_truncated(terminal))
 
+    assert blocked.value.status_code == 400
+    assert "4111-1111-1111-1111" not in str(blocked.value.detail)
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
 
@@ -4902,8 +4905,11 @@ async def test_streaming_responses_mcp_argument_deltas_are_scanned_when_the_body
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        await _assert_stream_blocked(guardrail, chunks)
+        with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
+            await _drain_surface_hook(guardrail, chunks)
 
+    assert blocked.value.status_code == 400
+    assert "4111-1111-1111-1111" not in str(blocked.value.detail)
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
 
@@ -5085,8 +5091,11 @@ async def test_streaming_responses_one_fields_deltas_still_join_into_a_single_fi
     post = _armor_post_mock(_MODEL_ARMOR_BLOCK)
 
     with patch.object(guardrail.async_handler, "post", post):
-        await _assert_stream_blocked(guardrail, (*text_deltas, completed))
+        with pytest.raises(HTTPException, match="Streaming response blocked by Model Armor") as blocked:
+            await _drain_surface_hook(guardrail, (*text_deltas, completed))
 
+    assert blocked.value.status_code == 400
+    assert "4111-1111-1111-1111" not in str(blocked.value.detail)
     post.assert_called_once()
     assert "4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
 
