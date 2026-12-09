@@ -5,7 +5,7 @@ import time
 import traceback
 import types
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -3862,7 +3862,7 @@ async def mcp_search_spend_metadata(
     inference: Mapping[str, object],
     *,
     pattern_headers: Mapping[str, str] | None = None,
-) -> AsyncIterator[Mapping[str, object]]:
+) -> AsyncGenerator[Mapping[str, object], None]:
     from litellm.proxy.proxy_server import general_settings_view
 
     settings: Final = general_settings_view()
@@ -3917,7 +3917,7 @@ async def mcp_inference_pattern_hold(
     model: str,
     route: str,
     inference: Mapping[str, object],
-) -> AsyncIterator[Mapping[str, object]]:
+) -> AsyncGenerator[Mapping[str, object], None]:
     from litellm.exceptions import BudgetExceededError
     from litellm.proxy.proxy_server import llm_router
     from litellm.proxy.spend_tracking.budget_reservation import (
