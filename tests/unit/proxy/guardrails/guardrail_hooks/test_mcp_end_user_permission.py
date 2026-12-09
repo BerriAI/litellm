@@ -2,15 +2,21 @@
 Tests for MCP End User Permission Guardrail Hook
 """
 
+from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 
+from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.mcp_end_user_permission import (
     MCPEndUserPermissionGuardrail,
+)
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+    UnifiedLLMGuardrails,
 )
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -23,6 +29,33 @@ from litellm.types.utils import (
 
 class TestMCPEndUserPermissionGuardrail:
     """Test the MCP End User Permission Guardrail"""
+
+    @pytest.mark.asyncio
+    async def test_chat_pre_call_filters_tools_for_the_authenticated_end_user(self) -> None:
+        guardrail: Final = MCPEndUserPermissionGuardrail(event_hook="pre_call", default_on=True)
+        auth: Final = UserAPIKeyAuth(end_user_id="test-customer")
+        allowed_tool: Final = {"type": "function", "function": {"name": "allowed-search"}}
+        other_tool: Final = {"type": "function", "function": {"name": "other-search"}}
+        permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="perm-1", mcp_servers=["allowed"])
+        with patch.object(
+            MCPEndUserPermissionGuardrail,
+            "_fetch_end_user_object",
+            return_value=SimpleNamespace(object_permission=permission),
+        ):
+            result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+                user_api_key_dict=auth,
+                cache=DualCache(),
+                data={
+                    "guardrail_to_apply": guardrail,
+                    "model": "chat-model",
+                    "messages": [{"role": "user", "content": "Find a document."}],
+                    "metadata": {"user_api_key_end_user_id": auth.end_user_id},
+                    "tools": [allowed_tool, other_tool],
+                },
+                call_type="acompletion",
+            )
+
+        assert result["tools"] == [allowed_tool]
 
     def test_extract_mcp_server_name(self):
         """Test extracting MCP server name from tool name"""
