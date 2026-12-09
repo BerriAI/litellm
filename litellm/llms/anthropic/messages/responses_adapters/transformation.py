@@ -15,10 +15,11 @@ from typing import Final, TypeAlias, cast
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import ActionSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 import litellm
 from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
     TOOL_RESULT_IMAGE_PLACEHOLDER,
@@ -388,11 +389,44 @@ def _output_item_mapping(item: object) -> Mapping[str, object]:
     return as_str_mapping(item) or MappingProxyType({})
 
 
+def _is_url_source(source: object) -> bool:
+    fields: Final = as_str_mapping(source)
+    return fields is not None and fields.get("type") == "url"
+
+
+def _with_url_sources_only(call: Mapping[str, object]) -> Mapping[str, object]:
+    action: Final = as_str_mapping(call.get("action"))
+    sources: Final = as_object_list(action.get("sources")) if action is not None else None
+    if action is None or sources is None:
+        return call
+    return {**call, "action": {**action, "sources": tuple(filter(_is_url_source, sources))}}
+
+
 def _web_search_call(item: object) -> ResponseFunctionWebSearch | None:
     try:
-        return ResponseFunctionWebSearch.model_validate(_output_item_mapping(item))
+        return ResponseFunctionWebSearch.model_validate(_with_url_sources_only(_output_item_mapping(item)))
     except ValidationError:
         return None
+
+
+def _web_search_result_block(
+    call: ResponseFunctionWebSearch, search: ActionSearch, tool_use_id: str
+) -> dict[str, object]:  # mutable-ok: API payload
+    match call.status:
+        case "completed":
+            return WebSearchTransformation.build_web_search_tool_result_block(
+                tool_use_id,
+                SearchResponse(
+                    results=[SearchResult(title="", url=source.url, snippet="") for source in search.sources or ()]
+                ),
+                with_snippets=False,
+            )
+        case "failed":
+            return WebSearchTransformation.build_web_search_tool_result_error_block(tool_use_id, "unavailable")
+        case "searching" | "in_progress":
+            return WebSearchTransformation.build_web_search_tool_result_error_block(tool_use_id, "max_uses_exceeded")
+        case _:
+            assert_never(call.status)
 
 
 def _tool_input(arguments: object) -> object:
@@ -811,14 +845,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             return None
         tool_use_id: Final = f"{ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX}{call.id}"
         query: Final = call.action.query or next(iter(call.action.queries or ()), "")
-        sources: Final = SearchResponse(
-            results=[SearchResult(title="", url=source.url, snippet="") for source in call.action.sources or ()]
-        )
         return (
             AnthropicServerToolUseBlock(id=tool_use_id, input=AnthropicSearchQuery(query=query)).model_dump(),
-            WebSearchTransformation.build_web_search_tool_result_error_block(tool_use_id, "unavailable")
-            if call.status == "failed"
-            else WebSearchTransformation.build_web_search_tool_result_block(tool_use_id, sources, with_snippets=False),
+            _web_search_result_block(call, call.action, tool_use_id),
         )
 
     def translate_messages_to_responses_input(

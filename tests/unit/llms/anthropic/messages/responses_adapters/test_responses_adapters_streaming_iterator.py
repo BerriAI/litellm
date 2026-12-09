@@ -1580,7 +1580,14 @@ def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> No
         "type": "web_search_call",
         "id": "ws_0abc",
         "status": "completed",
-        "action": {"type": "search", "query": "latest Python release"},
+        "action": {
+            "type": "search",
+            "query": "latest Python release",
+            "sources": [
+                {"type": "api", "name": "oai-weather"},
+                {"type": "url", "url": "https://www.python.org/downloads/"},
+            ],
+        },
     }
     page_open: Final = {
         "type": "web_search_call",
@@ -1617,7 +1624,19 @@ def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> No
         {
             "type": "content_block_start",
             "index": 1,
-            "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ws_0abc", "content": []},
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_ws_0abc",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://www.python.org/downloads/",
+                        "title": "",
+                        "page_age": None,
+                        "encrypted_content": "",
+                    }
+                ],
+            },
         },
         {"type": "content_block_stop", "index": 1},
         {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
