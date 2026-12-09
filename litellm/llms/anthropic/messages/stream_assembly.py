@@ -933,17 +933,26 @@ def _block_order_key(block_start: Callable[[int, int], int], position: int, item
 
 
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
-    """The items with each delta and stop right after the start of its block, each beside its block's position.
+    """The items with each delta and stop right after the start of its block, each beside the position of its block.
 
-    A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. A stream
-    that starts an index twice never reads alike, so it is always rebuilt, and there an event is of the one block open
-    at its index, from that block's start through the first stop at its index after it. With none or several open, it
-    falls back to the list position.
+    A delta or stop sorts after the block at the list position its ``index`` names, as both Anthropic SDKs apply it,
+    while the input it streams is of the block started at that ``index``. A stream that starts an index twice never
+    reads alike, so it is always rebuilt, and there an event is of the one block open at its index, from that block's
+    start through the first stop at its index after it. With none or several open, it falls back to the list position.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
     stops_by_index: Final = _positions_by_block(items, "content_block_stop")
     restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
+
+    def started_at_its_index(position: int, item: _StreamItem) -> int:
+        index: Final = (
+            _block_index(item)
+            if isinstance(item, Mapping) and _event_type(item) in _BLOCK_CONTENT_EVENT_TYPES
+            else None
+        )
+        index_starts: Final = starts_by_index.get(index, ()) if index is not None else ()
+        return index_starts[0] if index_starts else position
 
     def block_start(index: int, position: int) -> int:
         listed_start: Final = starts[index] if 0 <= index < len(starts) else position
@@ -959,7 +968,10 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
         ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),
         key=lambda keyed: keyed[0],
     )
-    return tuple((block, item) for (block, _, _), item in ordered)
+    return tuple(
+        (block if restarts_an_index else started_at_its_index(position, item), item)
+        for (block, _, position), item in ordered
+    )
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:

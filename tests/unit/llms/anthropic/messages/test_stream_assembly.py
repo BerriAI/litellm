@@ -730,6 +730,48 @@ def test_a_tool_call_that_restarts_a_text_blocks_index_keeps_its_input():
     ]
 
 
+def _read_call_repeating_its_start_input(index: int, call_id: str, file_path: str) -> tuple[bytes, ...]:
+    return (
+        _block_start(index, {"type": "tool_use", "id": call_id, "name": "Read", "input": {"file_path": file_path}}),
+        _tool_input(index, json.dumps({"file_path": file_path})),
+        _stop(index),
+    )
+
+
+_INDEXES_OFF_THE_LIST_POSITION: Final = {
+    "indexes-from-1": (
+        _message(
+            *_read_call_repeating_its_start_input(1, "toolu_hosts", "/etc/hosts"),
+            *_read_call(2, "toolu_hostname", "/etc/hostname"),
+        ),
+        [("toolu_hosts", "/etc/hosts"), ("toolu_hostname", "/etc/hostname")],
+    ),
+    "index-skipped": (
+        _message(
+            _block_start(0, _TEXT_BLOCK),
+            _text(0, "Reading."),
+            _stop(0),
+            *_read_call_repeating_its_start_input(2, "toolu_hosts", "/etc/hosts"),
+        ),
+        [("toolu_hosts", "/etc/hosts")],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"), _INDEXES_OFF_THE_LIST_POSITION.values(), ids=_INDEXES_OFF_THE_LIST_POSITION
+)
+def test_a_tool_call_whose_delta_repeats_its_start_input_at_an_index_off_its_list_position_keeps_it_once(
+    chunks: tuple[bytes, ...], expected: list[tuple[str, str]]
+):
+    assembled: Final = assemble_anthropic_sse_stream(chunks)
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, json.loads(call.function.arguments)) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [(call_id, {"file_path": file_path}) for call_id, file_path in expected]
+
+
 _BLOCKS_CLIENTS_READ_DIFFERENTLY: Final = {
     "delta-after-its-block-stopped": _message(
         _tool_start(0), _tool_start(1), _stop(0), _tool_input(0, "{}"), _stop(1)
