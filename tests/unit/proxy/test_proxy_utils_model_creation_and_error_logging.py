@@ -3401,6 +3401,9 @@ def test_a_failed_responses_request_counts_the_tools_the_provider_received():
     assert estimated_prompt_tokens([], [RESPONSES_TOOL]) - no_tool_tokens >= litellm.token_counter(
         model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION
     )
+    assert _failure_prompt_tokens(
+        "aresponses", "hi", dispatched_tools=[RESPONSES_TOOL], requested_tools=[], provider_request={}
+    ) == estimated_prompt_tokens([], [RESPONSES_TOOL])
 
 
 def test_a_failed_chat_request_counts_the_tools_its_extra_body_sent_instead():
@@ -3419,6 +3422,25 @@ def test_a_failed_chat_request_counts_the_tools_its_extra_body_sent_instead():
     assert estimated_prompt_tokens([CHAT_TOOL] * 40, []) == no_tool_tokens
     assert estimated_prompt_tokens([], [CHAT_TOOL]) - no_tool_tokens >= litellm.token_counter(
         model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION
+    )
+
+
+def test_a_failed_chat_request_skips_extra_body_tools_its_provider_never_received():
+    def estimated_prompt_tokens(top_level_tools: list[dict[str, object]], provider_tools: list[object]) -> int:
+        return _failure_prompt_tokens(
+            "acompletion",
+            ONE_USER_MESSAGE,
+            dispatched_tools=top_level_tools,
+            requested_tools=[],
+            provider_request={"messages": ONE_USER_MESSAGE, **({"tools": provider_tools} if provider_tools else {})},
+            extra_body={"tools": [CHAT_TOOL] * 40},
+        )
+
+    assert estimated_prompt_tokens([], []) == _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[]
+    )
+    assert estimated_prompt_tokens([CHAT_TOOL], [{"name": "lookup"}]) == _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[CHAT_TOOL], requested_tools=[]
     )
 
 
@@ -3455,6 +3477,16 @@ def test_a_failed_request_estimates_a_deep_or_huge_tool_schema_from_its_text_len
         < tool_tokens(tool_with({"type": "object", "description": huge_description}))
         < len(huge_description)
     )
+    long_enum: Final = list(range(1_000_000, 1_150_000))
+    assert len(long_enum) < tool_tokens(tool_with({"type": "integer", "enum": long_enum})) < 2 * len(long_enum) + 1000
+
+
+def test_a_deep_tool_schema_adds_no_tokens_when_token_counting_is_disabled(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.utils import count_request_input_tokens
+
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    deep_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": _schema_nested(300)}}
+    assert count_request_input_tokens(FAILURE_USAGE_MODEL, ONE_USER_MESSAGE, None, tools=[deep_tool]) == 0
 
 
 def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():

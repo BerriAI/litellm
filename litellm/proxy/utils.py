@@ -1308,6 +1308,7 @@ def _system_prompt_text(system_input: object) -> str:
 _MAX_FORMATTED_TOOL_SCHEMA_DEPTH: Final = 32
 _MAX_FORMATTED_TOOL_SCHEMA_CHARS: Final = 1_000_000
 _CHARS_PER_ESTIMATED_TOKEN: Final = 4
+_PROVIDER_REQUEST_TOOL_FIELDS: Final = ("tools", "toolConfig")
 
 
 def count_request_input_tokens(
@@ -1329,7 +1330,9 @@ def count_request_input_tokens(
         tool for tool, levels in tool_levels if list_fits and len(levels) <= _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
     ] or None
     unformatted_tool_tokens: Final = (
-        sum(
+        0
+        if litellm.disable_token_counter
+        else sum(
             _schema_text_chars(levels)
             for _, levels in tool_levels
             if not list_fits or len(levels) > _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
@@ -1380,8 +1383,10 @@ def _schema_text_chars(levels: tuple[tuple[object, ...], ...]) -> int:
 
 def _schema_value_chars(value: object) -> int:
     if isinstance(value, str):
-        return len(value)
-    return sum(len(str(key)) for key in value) if isinstance(value, Mapping) else 0
+        return 1 + len(value)
+    if isinstance(value, Mapping):
+        return 1 + sum(len(str(key)) for key in value)
+    return 1 + len(str(value)) if isinstance(value, (int, float)) else 1
 
 
 def _text_only_input(request_input: object) -> str | None:
@@ -1552,19 +1557,22 @@ def _estimated_prompt_usage(
 def _dispatched_tool_param(
     name: str, model_call_details: Mapping[str, object], dispatched_call_type: str | None
 ) -> object:
-    """A Responses call can replace or drop its tools after optional_params is recorded (extra_body, a bridge to
-    another provider), so the request the provider received is read when the call got that far. Other calls
-    send extra_body over the top-level fields."""
-    provider_request: Final = (
-        object_mapping((object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict"))
-        if dispatched_call_type in _RESPONSES_CALL_TYPES
-        else None
+    """Tools can be replaced or dropped after optional_params is recorded (extra_body, drop_params, a bridge to
+    another provider), so the request the provider received decides when the call got far enough to record one.
+    A Responses request is read from it directly. Any other one is in its provider's own format, so it only says
+    whether tools were sent at all."""
+    provider_request: Final = object_mapping(
+        (object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict")
     )
-    if provider_request is not None:
-        return provider_request.get(name)
     dispatched_params: Final = object_mapping(model_call_details.get("optional_params")) or {}
     extra_body: Final = object_mapping(dispatched_params.get("extra_body")) or {}
-    return extra_body[name] if name in extra_body else dispatched_params.get(name)
+    if not provider_request:
+        return extra_body[name] if name in extra_body else dispatched_params.get(name)
+    if dispatched_call_type in _RESPONSES_CALL_TYPES:
+        return provider_request.get(name)
+    if not any(provider_request.get(field) for field in _PROVIDER_REQUEST_TOOL_FIELDS):
+        return None
+    return dispatched_params.get(name) or extra_body.get(name)
 
 
 def _dispatched_request_input(
