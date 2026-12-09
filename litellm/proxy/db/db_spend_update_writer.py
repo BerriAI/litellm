@@ -81,6 +81,8 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
+from litellm.proxy.db.deferred_contract_steps import RESTORE_DAILY_TEAM_SPEND_KEY
+from litellm.proxy.db.deferred_contracts import deferred_contracts
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
@@ -3303,6 +3305,9 @@ class DBSpendUpdateWriter:
                             return
 
                         table = DAILY_SPEND_TABLES[entity_type]
+                        wide_team_key = entity_type == "team" and deferred_contracts.contract_pending(
+                            RESTORE_DAILY_TEAM_SPEND_KEY
+                        )
                         try:
                             # One statement per batch rather than per key: the same rows are
                             # aggregated, but concurrent writers no longer hold a batch's worth
@@ -3310,12 +3315,20 @@ class DBSpendUpdateWriter:
                             merged_batch = merge_by_conflict_key(
                                 table=table, transactions=tuple(transactions_to_process.values())
                             )
-                            sql, params = build_bulk_upsert(table=table, batch=merged_batch)
+                            sql, params = build_bulk_upsert(
+                                table=table,
+                                batch=merged_batch,
+                                defaulted_key_columns=("user_id", "ai_tool") if wide_team_key else (),
+                            )
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
                                 await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
+                            if entity_type == "team" and wide_team_key != (
+                                RESTORE_DAILY_TEAM_SPEND_KEY in await deferred_contracts.refresh(prisma_client)
+                            ):
+                                continue
                             if db_write_failure_is_requeue_safe(batch_error):
                                 spend_log_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d, Error: %s",

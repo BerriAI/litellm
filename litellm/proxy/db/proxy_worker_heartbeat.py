@@ -20,6 +20,7 @@ from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm._version import version as LITELLM_VERSION
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
@@ -31,9 +32,27 @@ PROXY_WORKER_LIVENESS_WINDOW_SECONDS: Final = 3 * PROXY_WORKER_HEARTBEAT_INTERVA
 STALE_ROW_RETENTION_SECONDS: Final = 3600
 
 BEAT_SQL: Final = """
-INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" (worker_id, hostname, last_heartbeat_at)
-VALUES ($1, $2, NOW())
-ON CONFLICT (worker_id) DO UPDATE SET last_heartbeat_at = NOW()
+INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" AS mine
+    (worker_id, hostname, last_heartbeat_at, litellm_version, version_stable_since)
+VALUES (
+    $1, $2, NOW(), $3,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
+        WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
+            AND other.litellm_version IS DISTINCT FROM $3
+    ) THEN NOW() ELSE COALESCE((
+        SELECT MAX(peer.version_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
+        WHERE peer.last_heartbeat_at > NOW() - make_interval(secs => $4::int) AND peer.worker_id <> $1
+    ), NOW()) END
+)
+ON CONFLICT (worker_id) DO UPDATE SET
+    last_heartbeat_at = NOW(),
+    litellm_version = EXCLUDED.litellm_version,
+    version_stable_since = CASE WHEN EXISTS (
+        SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
+        WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
+            AND other.litellm_version IS DISTINCT FROM $3
+    ) THEN NOW() ELSE COALESCE(mine.version_stable_since, NOW()) END
 """
 
 PRUNE_SQL: Final = """
@@ -76,7 +95,9 @@ class ProxyWorkerHeartbeat:
     async def beat(self) -> None:
         try:
             async with db_span("proxy_worker_heartbeat", "LiteLLM_ProxyWorkerHeartbeat"):
-                _ = await _heartbeat_execute(self.prisma_client)(BEAT_SQL, self.worker_id, self.hostname)
+                _ = await _heartbeat_execute(self.prisma_client)(
+                    BEAT_SQL, self.worker_id, self.hostname, LITELLM_VERSION, PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+                )
             async with db_span("prune_proxy_worker_heartbeats", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)
         except Exception as beat_err:  # noqa: BLE001  # a missed heartbeat must never take down the worker

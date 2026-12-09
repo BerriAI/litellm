@@ -752,6 +752,7 @@ from litellm.proxy.db.master_key_migration import (
     count_values_encrypted_with_or_none,
     migrate_if_requested,
 )
+from litellm.proxy.db.deferred_contracts import deferred_contracts
 from litellm.proxy.db.proxy_worker_heartbeat import (
     PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     ProxyWorkerHeartbeat,
@@ -11778,8 +11779,14 @@ class ProxyStartupEvent:
         ### PROXY WORKER HEARTBEAT ###
         worker_heartbeat: Final = ProxyWorkerHeartbeat(prisma_client=prisma_client)
         await worker_heartbeat.beat()
+        await deferred_contracts.tick(prisma_client)
+
+        async def beat_then_contract() -> None:
+            await worker_heartbeat.beat()
+            await deferred_contracts.tick(prisma_client)
+
         scheduler.add_job(
-            traced_background_job("worker_heartbeat", worker_heartbeat.beat),
+            traced_background_job("worker_heartbeat", beat_then_contract),
             "interval",
             seconds=PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
             id="proxy_worker_heartbeat_job",
