@@ -16358,6 +16358,7 @@ class TestDetachedStreamFailureHook:
         response: MagicMock | None = None,
         *,
         initial_fields: dict[str, object] | None = None,
+        call_type: str = "anthropic_messages",
     ):
         from litellm.proxy._types import UserAPIKeyAuth as RealUserAPIKeyAuth
 
@@ -16365,7 +16366,7 @@ class TestDetachedStreamFailureHook:
             model="gpt-6.1-sol",
             messages=[{"role": "user", "content": "Write a story."}],
             stream=True,
-            call_type="anthropic_messages",
+            call_type=call_type,
             start_time=None,
             litellm_call_id="call-lit6871",
             function_id="function-lit6871",
@@ -16527,7 +16528,14 @@ class TestDetachedStreamFailureHook:
         assert failures_reported_when_budget_released == [1]
 
     @pytest.mark.asyncio
-    async def test_client_leaving_while_a_guardrail_holds_provider_output_reports_no_499_failure(self):
+    @pytest.mark.parametrize(
+        ("call_type", "failures_reported"),
+        [("anthropic_messages", 0), ("asend_message_streaming", 1)],
+        ids=["messages stream bills itself", "agent stream keeps its failure row"],
+    )
+    async def test_client_leaving_while_a_guardrail_holds_provider_output_reports_a_499_only_off_messages(
+        self, call_type, failures_reported
+    ):
         recorder: Final = _FailureHookRecorder()
         guardrail_holds_provider_output: Final = asyncio.Event()
 
@@ -16544,7 +16552,9 @@ class TestDetachedStreamFailureHook:
 
             return iterator_hook
 
-        _, stream = self._armed_stream(recorder, iterator_hook_for, self_billing_provider_stream())
+        _, stream = self._armed_stream(
+            recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type
+        )
 
         first_chunk: Final = asyncio.create_task(stream.__anext__())
         await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
@@ -16552,7 +16562,8 @@ class TestDetachedStreamFailureHook:
         with pytest.raises(asyncio.CancelledError):
             await first_chunk
 
-        assert recorder.calls == [], "the provider stream bills its own output, so a 499 row would bill it twice"
+        await asyncio.sleep(0)
+        assert len(recorder.calls) == failures_reported, "only a messages stream bills its own held output"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

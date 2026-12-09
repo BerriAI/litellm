@@ -6302,6 +6302,11 @@ class ProxyBaseLLMRequestProcessing:
             finally:
                 unbilled_on_disconnect: Final = client_disconnected and not withheld_provider_output(response)
                 provider_sent_nothing: Final = _recorded_no_provider_chunk(response)
+                provider_answered_messages_stream: Final = (
+                    provider_stream.read_provider_chunk
+                    and timing_sink is not None
+                    and timing_sink.call_type in _ANTHROPIC_MESSAGES_CALL_TYPES
+                )
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,
                     request_data=request_data,
@@ -6313,7 +6318,7 @@ class ProxyBaseLLMRequestProcessing:
                     release_reservation_if_unbilled=unbilled_on_disconnect
                     and (not delivered_chunk or provider_sent_nothing),
                     left_before_provider_output=unbilled_on_disconnect
-                    and (not (delivered_chunk or provider_stream.read_provider_chunk) or provider_sent_nothing),
+                    and (not (delivered_chunk or provider_answered_messages_stream) or provider_sent_nothing),
                 )
 
     @staticmethod
