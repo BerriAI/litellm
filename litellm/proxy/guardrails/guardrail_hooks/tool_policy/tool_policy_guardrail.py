@@ -38,6 +38,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.proxy.guardrails.tool_name_extraction import extract_request_tool_names
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.tool_policy import ToolPolicyGuardrailConfigModel
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -139,9 +140,7 @@ class ToolPolicyGuardrail(CustomGuardrail):
         ]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.tool_policy import ToolPolicyGuardrailConfigModel
-
+    def get_config_model() -> type[ToolPolicyGuardrailConfigModel]:
         return ToolPolicyGuardrailConfigModel
 
     def __init__(self, **kwargs: Unpack[_CustomGuardrailOptions]) -> None:

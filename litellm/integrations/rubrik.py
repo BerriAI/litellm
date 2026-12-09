@@ -32,6 +32,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk, ChatCompletionUserMessage
+from litellm.types.proxy.guardrails.guardrail_hooks.rubrik import RubrikGuardrailConfigModel
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Function,
@@ -259,9 +260,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         return [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.rubrik import RubrikGuardrailConfigModel
-
+    def get_config_model() -> type[RubrikGuardrailConfigModel]:
         return RubrikGuardrailConfigModel
 
     def _parse_sampling_rate(self) -> None:

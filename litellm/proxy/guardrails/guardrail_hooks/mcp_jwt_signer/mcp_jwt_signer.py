@@ -93,6 +93,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import MCPJWTSignerGuardrailConfigModel
 from litellm.types.utils import CallTypesLiteral
 
 if TYPE_CHECKING:
@@ -260,9 +261,7 @@ class MCPJWTSigner(CustomGuardrail):
         return [GuardrailEventHooks.pre_mcp_call]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import MCPJWTSignerGuardrailConfigModel
-
+    def get_config_model() -> type[MCPJWTSignerGuardrailConfigModel]:
         return MCPJWTSignerGuardrailConfigModel
 
     def __init__(

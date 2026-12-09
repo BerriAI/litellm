@@ -25,6 +25,9 @@ from litellm.integrations.custom_guardrail import (
 from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments
 from litellm.responses.litellm_completion_transformation.compaction_items import output_compaction_summary
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.microsoft_purview import (
+    MicrosoftPurviewGuardrailConfigModel,
+)
 from litellm.types.utils import (
     Choices,
     GuardrailStatus,
@@ -89,11 +92,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
         )
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.microsoft_purview import (
-            MicrosoftPurviewGuardrailConfigModel,
-        )
-
+    def get_config_model() -> type[MicrosoftPurviewGuardrailConfigModel]:
         return MicrosoftPurviewGuardrailConfigModel
 
     @classmethod

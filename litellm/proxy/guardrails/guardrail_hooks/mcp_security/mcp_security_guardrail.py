@@ -22,6 +22,7 @@ from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     read_saved_toolset,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.mcp_security import MCPSecurityGuardrailConfigModel
 
 if TYPE_CHECKING:
     from litellm.caching.caching import DualCache
@@ -88,9 +89,7 @@ class MCPSecurityGuardrail(CustomGuardrail):
         return [GuardrailEventHooks.pre_call]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.mcp_security import MCPSecurityGuardrailConfigModel
-
+    def get_config_model() -> type[MCPSecurityGuardrailConfigModel]:
         return MCPSecurityGuardrailConfigModel
 
     @log_guardrail_information

@@ -18,7 +18,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         raise ValueError("MCPJWTSigner guardrail requires a guardrail_name")
 
     mode: Final = litellm_params.mode
-    if mode != "pre_mcp_call" and mode != ["pre_mcp_call"]:
+    if mode not in ("pre_mcp_call", ["pre_mcp_call"]):
         raise ValueError(
             f"MCPJWTSigner guardrail '{guardrail_name}' has mode='{mode}' but must use "
             "mode='pre_mcp_call'. JWT injection only fires for MCP tool calls."

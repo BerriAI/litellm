@@ -21,6 +21,7 @@ from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import
     SemanticGuardRouteLoader,
 )
 from litellm.types.guardrails import GuardrailEventHooks, Mode
+from litellm.types.proxy.guardrails.guardrail_hooks.semantic_guard import SemanticGuardConfigModel
 from litellm.types.utils import CallTypes
 
 try:
@@ -127,9 +128,7 @@ class SemanticGuardrail(CustomGuardrail):
         ]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.semantic_guard import SemanticGuardConfigModel
-
+    def get_config_model() -> type[SemanticGuardConfigModel]:
         return SemanticGuardConfigModel
 
     @log_guardrail_information

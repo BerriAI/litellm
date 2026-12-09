@@ -30,6 +30,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigModel
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -241,9 +242,7 @@ class GraySwanGuardrail(CustomGuardrail):
         ]
 
     @staticmethod
-    def get_config_model():
-        from litellm.types.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigModel
-
+    def get_config_model() -> type[GraySwanGuardrailConfigModel]:
         return GraySwanGuardrailConfigModel
 
     # ------------------------------------------------------------------
