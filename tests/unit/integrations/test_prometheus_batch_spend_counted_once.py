@@ -3,6 +3,7 @@ from typing import Final
 
 import pytest
 from prometheus_client import REGISTRY
+from prometheus_client.samples import Sample
 
 import litellm
 from litellm.caching.dual_cache import DualCache
@@ -21,13 +22,15 @@ def _clear_prometheus_registry() -> None:
             pass
 
 
+def _spend_samples() -> list[Sample]:
+    samples: list[Sample] = []
+    for metric in REGISTRY.collect():
+        samples.extend(metric.samples)
+    return samples
+
+
 def _spend_counted() -> float:
-    return sum(
-        sample.value
-        for metric in REGISTRY.collect()
-        for sample in metric.samples
-        if sample.name == "litellm_spend_metric_total"
-    )
+    return sum(sample.value for sample in _spend_samples() if sample.name == "litellm_spend_metric_total")
 
 
 def _payload(call_type: str) -> dict[str, object]:
@@ -84,7 +87,7 @@ def _batch(batch_id: str, status: str = "completed") -> LiteLLMBatch:
 
 
 async def _log_retrieve(logger: PrometheusLogger, response_obj: object, call_type: str = "aretrieve_batch") -> None:
-    now: Final = datetime.datetime.now()
+    now: Final = datetime.datetime(2026, 1, 1)
     await logger.async_log_success_event(
         kwargs={
             "model": "gemini-2.5-flash",
