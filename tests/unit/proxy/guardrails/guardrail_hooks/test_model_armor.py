@@ -6770,7 +6770,7 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
 
 
-async def _run_request_hook(guardrail: ModelArmorGuardrail, hook: str, data: dict, call_type: str) -> object:
+async def _run_request_hook(guardrail: ModelArmorGuardrail, hook: str, data: dict[str, object], call_type: str) -> object:
     if hook == "pre_call":
         return await guardrail.async_pre_call_hook(
             user_api_key_dict=UserAPIKeyAuth(), cache=MagicMock(spec=DualCache), data=data, call_type=call_type
@@ -6816,7 +6816,7 @@ _ARMOR_CLEAN: Final[dict[str, object]] = {"filterMatchState": "NO_MATCH_FOUND"}
 )
 async def test_model_armor_blocks_flagged_prompt_on_request_without_messages(hook: str, call_type: str):
     guardrail, scanned = _media_guardrail(hook, _armor_block())
-    request_data = {
+    request_data: Final = {
         "model": "media-model",
         "prompt": "a flagged media prompt",
         "metadata": {"guardrails": ["model-armor-test"]},
@@ -6847,7 +6847,7 @@ async def test_model_armor_scans_the_text_the_provider_receives_when_prompt_and_
     hook: str, call_type: str, messages: list[dict[str, str]], scanned_text: str
 ):
     guardrail, scanned = _media_guardrail(hook, _armor_block())
-    request_data = {
+    request_data: Final = {
         "model": "any-model",
         "prompt": "a flagged media prompt",
         "messages": messages,
@@ -6869,7 +6869,7 @@ async def test_model_armor_blocks_flagged_message_sent_beside_a_prompt_that_pass
     hook: str, call_type: str, prompt_verdict: dict[str, object]
 ):
     guardrail, scanned = _media_guardrail(hook, prompt_verdict, _armor_block(), fail_on_error=False)
-    request_data = {
+    request_data: Final = {
         "model": "media-model",
         "prompt": "a red bicycle",
         "messages": [{"role": "user", "content": "a flagged chat message"}],
@@ -6888,7 +6888,7 @@ async def test_model_armor_blocks_flagged_message_sent_beside_a_prompt_that_pass
 @pytest.mark.parametrize("call_type", ["acompletion", "avideo_generation"])
 async def test_model_armor_fail_open_does_not_forward_a_user_message_it_cannot_read(hook: str, call_type: str):
     guardrail, scanned = _media_guardrail(hook, fail_on_error=False)
-    request_data = {
+    request_data: Final = {
         "model": "any-model",
         "messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}],
         "metadata": {"guardrails": ["model-armor-test"]},
@@ -6906,9 +6906,9 @@ async def test_model_armor_fail_open_does_not_forward_a_user_message_it_cannot_r
 @pytest.mark.parametrize("prompt", ["", "   "])
 async def test_model_armor_does_not_send_a_blank_media_prompt_to_be_scanned(hook: str, call_type: str, prompt: str):
     guardrail, scanned = _media_guardrail(hook)
-    request_data = {"model": "media-model", "prompt": prompt, "metadata": {"guardrails": ["model-armor-test"]}}
+    request_data: Final = {"model": "media-model", "prompt": prompt, "metadata": {"guardrails": ["model-armor-test"]}}
 
-    result = await _run_request_hook(guardrail, hook, request_data, call_type)
+    result: Final = await _run_request_hook(guardrail, hook, request_data, call_type)
 
     assert result is request_data
     assert scanned == []
@@ -6918,7 +6918,7 @@ async def test_model_armor_does_not_send_a_blank_media_prompt_to_be_scanned(hook
 @pytest.mark.parametrize("hook", ["pre_call", "during_call"])
 async def test_model_armor_masks_the_user_message_of_an_image_generation_request(hook: str):
     guardrail, _ = _media_guardrail(hook, _armor_redaction("a poster for [REDACTED]"), mask=True)
-    request_data = {
+    request_data: Final = {
         "model": "media-model",
         "prompt": "a poster for jane@example.com",
         "messages": [{"role": "user", "content": "a poster for jane@example.com"}],
@@ -6935,13 +6935,13 @@ async def test_model_armor_masks_the_user_message_of_an_image_generation_request
 @pytest.mark.parametrize("call_type", ["aimage_edit", "avideo_generation"])
 async def test_model_armor_masks_prompt_on_request_without_messages(hook: str, call_type: str):
     guardrail, _ = _media_guardrail(hook, _armor_redaction("a poster for [REDACTED]"), mask=True)
-    request_data = {
+    request_data: Final = {
         "model": "media-model",
         "prompt": "a poster for jane@example.com",
         "metadata": {"guardrails": ["model-armor-test"]},
     }
 
-    result = await _run_request_hook(guardrail, hook, request_data, call_type)
+    result: Final = await _run_request_hook(guardrail, hook, request_data, call_type)
 
     assert result is request_data
     assert request_data["prompt"] == "a poster for [REDACTED]"
