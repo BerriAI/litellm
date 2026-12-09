@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
 
@@ -333,10 +334,7 @@ def _override_row_cost(
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
     """Router deployments may repeat the provider segment, as in "openai/openai/gpt-5.5". Keep one."""
-    remainder: Final = model[len(provider_prefix) :]
-    if model.startswith(provider_prefix) and remainder.startswith(provider_prefix):
-        return _without_repeated_provider_prefix(remainder, provider_prefix)
-    return model
+    return re.sub(rf"^(?:{re.escape(provider_prefix)})+", lambda _: provider_prefix, model)
 
 
 def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: object) -> _CostMapKey:
@@ -355,20 +353,27 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
     model_is_str: Final = isinstance(model, str)
 
     if custom_llm_provider is None:
-        _, provider, _, _ = litellm.get_llm_provider(model=model)
-        deduped = model
-        with_provider = model
-    else:
-        provider = custom_llm_provider
-        prefix: Final = f"{provider}/"
-        deduped = _without_repeated_provider_prefix(model, prefix) if model_is_str else model
-        has_prefix: Final = model_is_str and deduped.startswith(prefix)
-        with_provider = deduped if has_prefix else f"{provider}/{deduped}"
-        if region_name is not None:
-            with_region: Final = f"{provider}/{region_name}/{deduped[len(prefix) :] if has_prefix else deduped}"
-            if with_region in model_cost:
-                with_provider = with_region
+        _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
+        return _resolved_cost_map_key(model, model, inferred_provider)
 
+    prefix: Final = f"{custom_llm_provider}/"
+    deduped: Final = _without_repeated_provider_prefix(model, prefix) if model_is_str else model
+    has_prefix: Final = model_is_str and deduped.startswith(prefix)
+    with_provider: Final = deduped if has_prefix else f"{custom_llm_provider}/{deduped}"
+    with_region: Final = (
+        f"{custom_llm_provider}/{region_name}/{deduped[len(prefix) :] if has_prefix else deduped}"
+        if region_name is not None
+        else None
+    )
+    return _resolved_cost_map_key(
+        with_region if with_region is not None and with_region in model_cost else with_provider,
+        deduped,
+        custom_llm_provider,
+    )
+
+
+def _resolved_cost_map_key(with_provider: str, deduped: str, provider: str) -> _CostMapKey:
+    model_cost: Final = litellm.model_cost
     parts: Final = deduped.split("/", 1)
     provider_relative: Final = with_provider == f"{provider}/{deduped}" and with_provider in model_cost
     model_without_prefix: Final = deduped if len(parts) == 1 or provider_relative else parts[1]
