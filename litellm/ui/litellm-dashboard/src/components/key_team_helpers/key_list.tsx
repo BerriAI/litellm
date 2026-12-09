@@ -67,6 +67,7 @@ export interface KeyResponse {
   blocked: boolean;
   deleted_at?: string | null;
   deleted_by?: string | null;
+  budget_id?: string | null;
   litellm_budget_table: Record<string, unknown>;
   organization_id: string | null;
   org_id?: string | null;

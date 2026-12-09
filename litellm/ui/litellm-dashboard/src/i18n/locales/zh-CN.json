@@ -2546,6 +2546,7 @@
         "budget": "预算",
         "budgetReset": "预算重置",
         "budgetResetEvery": "每 {{duration}}，下次 ",
+        "budgetPreset": "预算预设",
         "budgetFallbacks": "预算回退",
         "routerSettings": "路由设置",
         "tags": "标签",
@@ -2758,6 +2759,7 @@
         "periodRange": "{{start}} 至 {{end}}，于 {{reset}} 重置",
         "resetsAt": "于 {{time}} 重置",
         "neverResets": "不会重置。",
+        "budgetPreset": "预算预设",
         "neverResetsNoBudget": "不会重置。此密钥未设置预算。",
         "lifetime": "累计",
         "since": "自 {{date}} 起",
@@ -9651,6 +9653,13 @@
       },
       "memberAlias": "{{team}} 中的 {{member}}",
       "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+    },
+    "budgetPreset": {
+      "maxBudget": "预算 ${{amount}}",
+      "resetsEvery": "每 {{duration}} 重置",
+      "rpm": "{{limit}} RPM",
+      "tpm": "{{limit}} TPM",
+      "noLimits": "未设置限制"
     },
     "appliedBudgets": {
       "title": "适用的预算",

@@ -69,6 +69,8 @@ import ObjectPermissionsView from "../object_permissions_view";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
 import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
+import { BudgetPresetSummary } from "../shared/BudgetPresetSummary";
+import { keyBudgetPreset, withBudgetPreset } from "../shared/keyBudgetPreset";
 import { inheritedBudgetGates, keyOwnerBudgetSource, teamMemberBudgetGate } from "../shared/InheritedBudgetHint";
 import { KeyEditView } from "./key_edit_view";
 import { keyOrganizationId } from "./keyEditFieldNormalizers";
@@ -599,7 +601,9 @@ export default function KeyInfoView({
   const orgId = keyOrganizationId(currentKeyData) || parentTeam?.organization_id || "";
   const parentOrg = orgId ? organizations?.find((org) => org.organization_id === orgId) : null;
 
-  const hasOwnBudget = currentKeyData.max_budget !== null;
+  const displayKeyData = withBudgetPreset(currentKeyData);
+  const budgetPreset = keyBudgetPreset(currentKeyData);
+  const hasOwnBudget = displayKeyData.max_budget !== null;
   const ownerUser = keyOwnerBudgetSource(currentKeyData, applyUserBudgetToTeamKeys);
   const memberGate = teamMemberBudgetGate(
     teamMemberBudgets[currentKeyData.team_id ?? ""],
@@ -607,7 +611,7 @@ export default function KeyInfoView({
     currentKeyData.user?.user_email,
   );
   const budgetDisplay = (() => {
-    if (hasOwnBudget) return `$${formatNumberWithCommas(currentKeyData.max_budget, 2)}`;
+    if (hasOwnBudget) return `$${formatNumberWithCommas(displayKeyData.max_budget, 2)}`;
     if (memberGate)
       return t("keyDetail.keyInfoView.budget.teamMemberBudget", {
         budget: formatNumberWithCommas(memberGate.maxBudget, 2),
@@ -615,7 +619,7 @@ export default function KeyInfoView({
     return t("keyDetail.keyInfoView.budget.unlimited");
   })();
   const budgetsThatApply = appliedBudgets(
-    currentKeyData,
+    displayKeyData,
     currentKeyData.key_alias || t("shared.appliedBudgets.thisKey"),
     inheritedBudgetGates(parentTeam, parentOrg, ownerUser, memberGate),
   );
@@ -812,7 +816,7 @@ export default function KeyInfoView({
           <div>
             <TabsContent value="overview" keepMounted>
               <KeyOverview
-                keyData={currentKeyData}
+                keyData={displayKeyData}
                 budgets={budgetsThatApply}
                 budgetHref={budgetHref}
                 team={
@@ -1010,14 +1014,28 @@ export default function KeyInfoView({
 
                     <div>
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.budget")}</p>
-                      <p className="text-sm">{budgetDisplay}</p>
+                      <p className="text-sm" data-testid="key-settings-budget">
+                        {budgetDisplay}
+                      </p>
                     </div>
+
+                    {budgetPreset ? (
+                      <div>
+                        <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.budgetPreset")}</p>
+                        <p className="text-sm" data-testid="key-settings-budget-preset">
+                          {budgetPreset.budgetId}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          <BudgetPresetSummary preset={budgetPreset} />
+                        </p>
+                      </div>
+                    ) : null}
 
                     <div>
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.budgetReset")}</p>
                       <p data-testid="budget-reset-value" className="text-sm">
                         {budgetResetTime
-                          ? `${currentKeyData.budget_duration ? t("keyDetail.keyInfoView.settings.budgetResetEvery", { duration: currentKeyData.budget_duration }) : ""}${budgetResetTime}`
+                          ? `${displayKeyData.budget_duration ? t("keyDetail.keyInfoView.settings.budgetResetEvery", { duration: displayKeyData.budget_duration }) : ""}${budgetResetTime}`
                           : t("keyDetail.keyInfoView.settings.never")}
                       </p>
                     </div>
@@ -1143,14 +1161,14 @@ export default function KeyInfoView({
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.rateLimits")}</p>
                       <p className="text-sm">
                         {t("keyDetail.keyInfoView.settings.tpm")}
-                        {currentKeyData.tpm_limit !== null
-                          ? currentKeyData.tpm_limit
+                        {displayKeyData.tpm_limit !== null
+                          ? displayKeyData.tpm_limit
                           : t("keyDetail.keyInfoView.settings.unlimited")}
                       </p>
                       <p className="text-sm">
                         {t("keyDetail.keyInfoView.settings.rpm")}
-                        {currentKeyData.rpm_limit !== null
-                          ? currentKeyData.rpm_limit
+                        {displayKeyData.rpm_limit !== null
+                          ? displayKeyData.rpm_limit
                           : t("keyDetail.keyInfoView.settings.unlimited")}
                       </p>
                       <p className="text-sm">

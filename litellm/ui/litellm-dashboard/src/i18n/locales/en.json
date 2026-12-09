@@ -2578,6 +2578,7 @@
         "budget": "Budget",
         "budgetReset": "Budget Reset",
         "budgetResetEvery": "Every {{duration}}, next ",
+        "budgetPreset": "Budget Preset",
         "budgetFallbacks": "Budget Fallbacks",
         "routerSettings": "Router Settings",
         "tags": "Tags",
@@ -2790,6 +2791,7 @@
         "periodRange": "{{start}} to {{end}}, resets {{reset}}",
         "resetsAt": "Resets {{time}}",
         "neverResets": "Never resets.",
+        "budgetPreset": "Budget preset",
         "neverResetsNoBudget": "Never resets. No budget on this key.",
         "lifetime": "Lifetime",
         "since": "Since {{date}}",
@@ -9692,6 +9694,13 @@
       },
       "memberAlias": "{{member}} in {{team}}",
       "intro": "This key has no budget of its own, but its spend still counts toward:"
+    },
+    "budgetPreset": {
+      "maxBudget": "${{amount}} budget",
+      "resetsEvery": "resets every {{duration}}",
+      "rpm": "{{limit}} RPM",
+      "tpm": "{{limit}} TPM",
+      "noLimits": "No limits set"
     },
     "appliedBudgets": {
       "title": "Budgets that apply",
