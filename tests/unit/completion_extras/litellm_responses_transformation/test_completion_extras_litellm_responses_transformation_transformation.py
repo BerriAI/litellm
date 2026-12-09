@@ -2397,6 +2397,46 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"extra_body.*drop_params"):
+        LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params={"reasoning_effort": "low", "extra_body": extra_body},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=Mock(),
+        )
+
+
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [(False, {"drop_params": True}), (True, {})],
+    ids=["request-drop-params", "global-drop-params"],
+)
+def test_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    extra_body, global_drop_params, litellm_params, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params=dict(litellm_params),
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
 @pytest.mark.parametrize(
     "deferred_tool",
     [

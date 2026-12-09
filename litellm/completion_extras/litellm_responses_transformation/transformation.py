@@ -1600,6 +1600,18 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 message=_PREVIOUS_RESPONSE_ID_UNSUPPORTED, model=model, llm_provider=_served_provider(litellm_params)
             )
         preserve_system_instructions: Final = any(params.get("truncation") == "auto" for params in sent_params)
+        sent_extra_body: Final = request_params.get("extra_body")
+        if sent_extra_body and as_str_mapping(sent_extra_body) is None:
+            if not (litellm_params.get("drop_params") or litellm.drop_params):
+                raise litellm.UnsupportedParamsError(
+                    message=(
+                        f"extra_body must be a JSON object, got {type(sent_extra_body).__name__}. "
+                        "To drop it, set `litellm.drop_params=True` or pass `drop_params=True`."
+                    ),
+                    model=model,
+                    llm_provider=_served_provider(litellm_params),
+                )
+            verbose_logger.debug("Chat provider: dropping extra_body=%r under drop_params", sent_extra_body)
         optional_params = self._extract_extra_body_params(optional_params)
         provider: Final = _served_provider(litellm_params)
         base_model: Final = litellm_params.get("base_model")
