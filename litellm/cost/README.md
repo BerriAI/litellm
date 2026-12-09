@@ -56,7 +56,7 @@ The A2A, MCP, and search routes price the call directly. Every other route goes 
 
 The rerank, speech, and transcription routes read their billed units off the response (search units, characters, audio seconds) and then call `token_cost` with them. The image and realtime routes call `token_cost` when the response is not an `ImageResponse` or a realtime session.
 
-`cost_per_token` in `dispatch.py` picks the pricing function in this order. Custom per-token or per-second prices come first, then a caller-supplied model info row. It then resolves the cost map key and branches on call type (decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider, where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/utils.py` when its row has token or tiered prices, and costs 0 otherwise.
+`cost_per_token` in `dispatch.py` picks the pricing function in this order, one named step each. Custom per-token or per-second prices come first (`_caller_priced_cost`), then a caller-supplied model info row (`_override_row_cost`). It then resolves the cost map key (`_cost_map_key`) and branches on call type (`_call_type_cost`, for decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider (`_provider_cost`), where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/utils.py` when its row has token or tiered prices, and costs 0 otherwise.
 
 ## Layout
 
