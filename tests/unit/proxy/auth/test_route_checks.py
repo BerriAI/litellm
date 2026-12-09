@@ -217,7 +217,9 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(
+    role,
+):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -244,7 +246,9 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(
+    role: str,
+) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -5269,7 +5273,9 @@ def test_an_encoded_path_that_stays_inside_the_allowed_route_is_still_allowed(ro
     assert _check_route_with_registered_routes(route=route, valid_token=valid_token) is True
 
 
-@pytest.mark.parametrize("segment", ["public", "a%09", "a%3F"], ids=["plain", "after-an-encoded-tab", "after-an-encoded-query-mark"])
+@pytest.mark.parametrize(
+    "segment", ["public", "a%09", "a%3F"], ids=["plain", "after-an-encoded-tab", "after-an-encoded-query-mark"]
+)
 def test_a_path_still_encoded_after_the_decode_limit_is_refused(segment: str) -> None:
     valid_token: Final = UserAPIKeyAuth(
         user_id="test_user",
@@ -5285,6 +5291,40 @@ def test_a_path_still_encoded_after_the_decode_limit_is_refused(segment: str) ->
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "The request path is percent-encoded too many times"
+
+
+@pytest.mark.parametrize(
+    "subpath",
+    [
+        "/".join(
+            f"a%{'25' * depth}2Fb/%{'25' * depth}2e%{'25' * depth}2e/c%{'25' * depth}5Cd" for depth in range(1, 7)
+        ),
+        "public/%252e%252e/" * 4000,
+    ],
+    ids=["more-readings-than-one-hop-may-hold", "more-bytes-than-one-hop-may-hold"],
+)
+def test_a_path_that_costs_too_much_to_read_every_way_is_refused(subpath: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _check_route_with_registered_routes(route=f"/svc/{subpath}", valid_token=valid_token)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "The request path can be read in too many ways"
+
+
+def test_a_long_plainly_encoded_path_is_still_allowed() -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+    )
+
+    assert _check_route_with_registered_routes(route="/svc/" + "a%20b/" * 1300, valid_token=valid_token) is True
 
 
 @pytest.mark.parametrize("denied_route", ["/", "//"])

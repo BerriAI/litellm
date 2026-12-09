@@ -1,7 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import accumulate, chain, product
+from itertools import chain, product
 from typing import Final, cast
 from urllib.parse import unquote
 
@@ -135,6 +135,8 @@ _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+_MAX_PASS_THROUGH_PATH_READINGS_PER_HOP: Final = 16
+_MAX_PASS_THROUGH_PATH_READING_BYTES_PER_HOP: Final = 65536
 
 
 def _unclamped_subpath(subpath: str) -> str | None:
@@ -162,6 +164,18 @@ def _next_hop_readings(path: str) -> tuple[str, ...]:
             )
         ),
     )
+
+
+def _readings_per_hop(forwarded: tuple[str, ...], hops: int) -> tuple[tuple[str, ...], ...]:
+    readings: Final = tuple(dict.fromkeys(chain.from_iterable(map(_next_hop_readings, forwarded))))
+    if (
+        len(readings) > _MAX_PASS_THROUGH_PATH_READINGS_PER_HOP
+        or sum(map(len, readings)) > _MAX_PASS_THROUGH_PATH_READING_BYTES_PER_HOP
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="The request path can be read in too many ways"
+        )
+    return (readings,) if hops == 1 or readings == forwarded else (readings, *_readings_per_hop(readings, hops - 1))
 
 
 def _url_path(path: str) -> str:
@@ -905,13 +919,7 @@ class RouteChecks:
             HttpPassThroughEndpointHelpers,
         )
 
-        hops: Final = tuple(
-            accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda forwarded, _: tuple(dict.fromkeys(chain.from_iterable(map(_next_hop_readings, forwarded)))),
-                initial=(_url_path(subpath),),
-            )
-        )[1:]
+        hops: Final = _readings_per_hop((_url_path(subpath),), _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS)
         if unquote(hops[-1][0]) != hops[-1][0]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
