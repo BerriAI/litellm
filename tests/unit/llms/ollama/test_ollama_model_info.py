@@ -1657,6 +1657,18 @@ def test_max_tokens_of_a_price_registered_model_is_the_window_the_server_reports
     assert litellm.get_max_tokens("ollama_chat/capped-probe") == 40960
 
 
+def test_max_tokens_of_a_price_registered_model_still_raises_when_the_server_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(500)
+    _register_prices("ollama_chat/unreachable-probe", "ollama_chat")
+
+    with pytest.raises(Exception, match="isn't mapped yet"):
+        litellm.get_max_tokens("ollama_chat/unreachable-probe")
+
+
 @pytest.mark.timeout(60)
 def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once_the_lookup_gives_up() -> None:
     with socket.socket() as silent_server:

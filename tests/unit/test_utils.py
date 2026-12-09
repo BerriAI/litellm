@@ -2473,6 +2473,27 @@ def test_get_model_info_derives_max_tokens_from_the_output_limit() -> None:
     assert litellm.get_max_tokens(model) == 128000
 
 
+@pytest.mark.respx(assert_all_called=False)
+def test_get_max_tokens_of_a_price_only_lemonade_registration_raises(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEMONADE_API_BASE", "http://lemonade-max-tokens.test/api/v1")
+    respx_mock.get("http://lemonade-max-tokens.test/api/v1/models/price-probe").respond(500)
+    litellm.register_model(
+        {
+            "lemonade/price-probe": {
+                "litellm_provider": "lemonade",
+                "mode": "chat",
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+            }
+        }
+    )
+
+    with pytest.raises(Exception, match="isn't mapped yet"):
+        litellm.get_max_tokens("lemonade/price-probe")
+
+
 def test_get_model_info_derives_max_tokens_from_the_input_limit_when_the_row_has_no_output_limit() -> None:
     model: Final = "derived-max-tokens-embedding-model"
     litellm.register_model(
