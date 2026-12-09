@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import pairwise
+from itertools import chain, pairwise
 from typing import Final
 
 from pydantic import BaseModel
@@ -143,4 +143,4 @@ def responses_input_without_encrypted_reasoning(
             else:
                 yield _without_dependent_id(items[index], fields[index])
 
-    return tuple(item for start, end in pairwise(boundaries) for item in turn(start, end))
+    return tuple(chain.from_iterable(turn(start, end) for start, end in pairwise(boundaries)))
