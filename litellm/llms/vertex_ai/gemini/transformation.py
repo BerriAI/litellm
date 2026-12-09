@@ -41,7 +41,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_inline_remote_media,
-    has_remote_media,
+    has_any_remote_media,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
@@ -1895,10 +1895,14 @@ def _assistant_images(message: AllMessageValues) -> Sequence[object]:
 
 def openai_messages_may_need_sync_media_fetch(messages: Sequence[AllMessageValues]) -> bool:
     return (
-        has_remote_media(messages)
+        has_any_remote_media(messages)
         or any(map(_remote_assistant_image, chain.from_iterable(map(_assistant_images, messages))))
         or openai_messages_may_need_sync_gcs_metadata_fetch(messages)
     )
+
+
+def vertex_link_mime_type(media: RemoteMedia) -> str | None:
+    return _explicit_mime_type(media.fields) or get_image_mime_type_from_url(media.url)
 
 
 def _ai_studio_inlines(media: RemoteMedia) -> bool:
