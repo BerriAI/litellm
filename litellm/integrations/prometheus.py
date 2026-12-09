@@ -492,7 +492,7 @@ async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
         from litellm.proxy.proxy_server import proxy_logging_obj
     except ImportError:
         return True
-    polls: Final = await proxy_logging_obj.internal_usage_cache.dual_cache.async_increment_cache(
+    polls: Final = await proxy_logging_obj.internal_usage_cache.dual_cache.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache.async_increment_cache takes untyped kwargs
         key=job_charged_once_marker_key(spend_key=_JOB_SPEND_COUNTED_ONCE_KEY, job=job),
         value=1,
         ttl=_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS,
