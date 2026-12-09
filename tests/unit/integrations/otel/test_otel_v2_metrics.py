@@ -1014,12 +1014,33 @@ def test_the_limit_counts_combinations_across_listed_keys():
         for second in range(11):
             _record_requester_metadata(recorder, {"a": f"a{first}", "b": f"b{second}"})
 
-    pairs = {
-        (dp.attributes["litellm.metadata.a"], dp.attributes["litellm.metadata.b"]): dp.count
-        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
-    }
+    pairs = _listed_pairs(reader)
     assert pairs[("_OTHER", "_OTHER")] == 11 * 11 - METRIC_METADATA_COMBINATION_LIMIT
     assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
+
+
+def test_past_the_limit_a_request_sending_some_listed_keys_joins_the_one_overflow_series():
+    """Past the limit, a request that sends only one of the listed keys still records
+    every listed key as _OTHER. Otherwise each subset of keys a caller chooses to send
+    would start an overflow series of its own."""
+    reader = InMemoryMetricReader()
+    recorder = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    for index in range(METRIC_METADATA_COMBINATION_LIMIT):
+        _record_requester_metadata(recorder, {"a": f"a{index}", "b": "b"})
+    _record_requester_metadata(recorder, {"a": "late"})
+    _record_requester_metadata(recorder, {"b": "late"})
+    _record_requester_metadata(recorder, {"a": "late", "b": "late"})
+
+    pairs = _listed_pairs(reader)
+    assert pairs[("_OTHER", "_OTHER")] == 3
+    assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
+
+
+def _listed_pairs(reader: InMemoryMetricReader) -> dict[tuple[object, object], int]:
+    return {
+        (dp.attributes.get("litellm.metadata.a"), dp.attributes.get("litellm.metadata.b")): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
 
 
 def test_listed_key_value_over_the_length_limit_is_other():

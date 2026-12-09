@@ -116,8 +116,8 @@ ERROR_TYPE_FALLBACK: Final = "_OTHER"
 
 # The callers choose the values of the keys an operator lists in ``metric_metadata_keys``.
 # A worker keeps at most METRIC_METADATA_COMBINATION_LIMIT distinct combinations of those
-# values and records every listed key of a later new combination as
-# METRIC_METADATA_OTHER_VALUE. A value longer than METRIC_METADATA_VALUE_MAX_LENGTH is
+# values and records a later new combination as METRIC_METADATA_OTHER_VALUE on every
+# listed key, sent or not, so the overflow is one series. A value longer than METRIC_METADATA_VALUE_MAX_LENGTH is
 # recorded as METRIC_METADATA_OTHER_VALUE too.
 METRIC_METADATA_COMBINATION_LIMIT: Final = 100
 METRIC_METADATA_VALUE_MAX_LENGTH: Final = 128
@@ -267,6 +267,9 @@ class GenAIMetricRecorder:
         self._metadata_keys = metadata_keys
         self._metadata_combinations: Final[set[tuple[tuple[str, str], ...]]] = set()  # mutable-ok: grows per request
         self._metadata_lock: Final = threading.Lock()
+        self._metadata_overflow: Final = promoted_metadata(
+            dict.fromkeys(metadata_keys, METRIC_METADATA_OTHER_VALUE), metadata_keys
+        )
         self._include: frozenset[str] | None = None
         self._exclude: frozenset[str] | None = None
         self._filter_resolved = False
@@ -387,7 +390,7 @@ class GenAIMetricRecorder:
         return self._kept_metadata(listed) if listed else _NO_LABELS
 
     def _kept_metadata(self, listed: Mapping[str, str]) -> Mapping[str, str]:
-        """``listed``, or every listed key as ``_OTHER`` once the worker keeps its limit of other combinations.
+        """``listed``, or every listed key as ``_OTHER``, sent or not, once the worker keeps its limit of other combinations.
 
         A value over :data:`METRIC_METADATA_VALUE_MAX_LENGTH` characters is ``_OTHER`` either way.
         """
@@ -411,7 +414,7 @@ class GenAIMetricRecorder:
             )
         if kept or room:
             return values
-        return dict.fromkeys(values, METRIC_METADATA_OTHER_VALUE)
+        return self._metadata_overflow
 
     def _bounded_attributes(self, kwargs: _MetricKwargs) -> MetricAttributes:
         """The datapoint attributes, capped at :data:`METRIC_ATTRIBUTE_CEILING`.
