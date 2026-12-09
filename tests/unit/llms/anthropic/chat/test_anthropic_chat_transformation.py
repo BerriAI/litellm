@@ -10243,6 +10243,46 @@ def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself()
     assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
 
 
+def test_advisor_iteration_on_a_regional_vertex_endpoint_pays_the_regional_uplift(monkeypatch: pytest.MonkeyPatch):
+    executor: Final = "lit-advisor-vertex-executor"
+    advisor: Final = "lit-advisor-vertex-advisor"
+    uplift: Final = 1.5
+    for model, rate in ((executor, 1e-6), (advisor, 4e-6)):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"vertex_ai/{model}",
+            {
+                "litellm_provider": "vertex_ai-anthropic_models",
+                "mode": "chat",
+                "input_cost_per_token": rate,
+                "output_cost_per_token": rate,
+                "regional_endpoint_uplift_multiplier": uplift,
+            },
+        )
+
+    def cost(vertex_location: str) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": "advisor_message", "model": advisor, "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="vertex_ai",
+            vertex_location=vertex_location,
+        )
+
+    assert cost("global") == pytest.approx(120 * 1e-6 + 1500 * 4e-6)
+    assert cost("us-east5") == pytest.approx(uplift * cost("global"))
+
+
 @pytest.mark.parametrize("rate_set_on", ["the call", "the deployment"])
 def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration(
     monkeypatch: pytest.MonkeyPatch, rate_set_on: str

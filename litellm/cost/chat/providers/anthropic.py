@@ -91,20 +91,18 @@ def is_priced(model: str, custom_llm_provider: str | None) -> bool:
 def advisor_cost(
     usage: "Usage | None",
     custom_llm_provider: str | None,
-    executor_cost: Callable[["Usage"], float],
+    request_cost: Callable[["Usage", str | None], float],
     *,
     custom_pricing: bool,
 ) -> float:
     """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it.
 
-    ``executor_cost`` prices tokens the way the request's own tokens are priced. It bills an advisor model the cost
-    map does not price, and every advisor when ``custom_pricing`` says the deployment sets its own rates."""
+    ``request_cost`` prices tokens the way the request's own tokens are priced, region and service tier included,
+    at the rates of the model it is given or of the request's own model when given none. The request's own model
+    bills an advisor model the cost map does not price, and every advisor when ``custom_pricing`` says the
+    deployment sets its own rates."""
     return sum(
-        executor_cost(advisor_usage)
-        if custom_pricing or not is_priced(advisor, custom_llm_provider)
-        else sum(
-            litellm.cost_per_token(model=advisor, custom_llm_provider=custom_llm_provider, usage_object=advisor_usage)
-        )
+        request_cost(advisor_usage, None if custom_pricing or not is_priced(advisor, custom_llm_provider) else advisor)
         for advisor, advisor_usage in advisor_iterations(usage)
     )
 
