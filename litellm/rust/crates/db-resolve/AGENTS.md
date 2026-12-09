@@ -22,7 +22,7 @@ The crate has two layers, like `redis-resolve`
 - A chain-only check takes a CA file. Verification against system roots includes the host. libpq spells those roots `sslrootcert=system`; quaint can name a file `system` with `sslcert`.
 - Both dialects are read into one `Requested` at parse time. The last sslaccept verifies unless it says accept_invalid_certs, including a blank last value. A pinned Prisma key wins over its libpq counterpart. An unknown mode such as `allow` means `prefer` unless it asks for verification, in which case it requires TLS
 - Only quaint's `sslmode=prefer&sslaccept=strict` and equivalent inputs such as a bare `sslrootcert` need a server answer. `probe::settle` sends one SSLRequest on TCP and treats an unreachable server as offering TLS. When Prisma retires, require verified TLS for these inputs and remove the probe
-- The pool projects its options from settled `Tls`. Any `?host=` is currently read as a Unix socket and settles as offered without asking, including a TCP override until the host fix
+- The pool projects its options from settled `Tls`. A socket directory settles without asking. A TCP `?host=` overrides the authority on the URL port for settlement, pool connections, and Prisma CA pinning. The pool refuses host lists
 - An error names the setting it came from and never the URL, because the URL carries the password
 - A setting the pool cannot carry is returned in `Database::ignored` for the host to log. Only a malformed value, a non-PostgreSQL scheme or a token auth toggle fails
 

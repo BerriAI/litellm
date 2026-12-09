@@ -106,12 +106,7 @@ async fn resolve_endpoint(
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     location.check_identity()?;
-    let tls = probe::settle(
-        location
-            .tls
-            .clone()
-            .settling(location.server(location.authority()?)),
-    )
-    .await;
+    location.authority()?;
+    let tls = probe::settle(location.tls.clone().settling(location.server.clone())).await;
     endpoint::endpoint(location, overlay, tls)
 }

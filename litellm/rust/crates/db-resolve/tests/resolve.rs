@@ -727,6 +727,14 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
+#[case::a_host_parameter_that_is_not_a_path_is_a_tcp_host_on_the_urls_port(
+    "postgresql://u@localhost:6543/proxy?host=db.internal",
+    ConnectOptions {
+        host: "db.internal".to_owned(),
+        port: 6543,
+        ..budgeted_endpoint()
+    }
+)]
 #[case::a_socket_verifies_as_if_the_server_offered_tls(
     "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
     ConnectOptions {
@@ -746,6 +754,62 @@ async fn a_final_url_is_read_under_what_the_host_sets(
 
     assert_eq!(endpoint, expected);
     assert_eq!(ignored, Vec::new());
+}
+
+#[rstest]
+#[case::server_refuses(b'N', SslMode::Disable)]
+#[case::server_offers(b'S', SslMode::VerifyFull)]
+#[tokio::test]
+async fn strict_tls_under_prefer_asks_the_tcp_host_a_host_parameter_names(
+    #[case] reply_byte: u8,
+    #[case] ssl_mode: SslMode,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8];
+        stream.read_exact(&mut request).await.unwrap();
+        stream.write_all(&[reply_byte]).await.unwrap();
+    });
+
+    let (endpoint, _) = interpret(
+        WRITER_URL,
+        &format!("postgresql://u@db.invalid:{port}/proxy?host=127.0.0.1&sslaccept=strict"),
+        &budgeted(2),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            endpoint.host.as_str(),
+            endpoint.port,
+            endpoint.socket,
+            endpoint.ssl_mode
+        ),
+        ("127.0.0.1", port, None, ssl_mode)
+    );
+    server.await.unwrap();
+}
+
+#[rstest]
+#[case::hosts("db-a.internal,db-b.internal")]
+#[case::socket_directories("/run/a,/run/b")]
+#[tokio::test]
+async fn a_host_parameter_listing_several_hosts_is_refused_by_name(#[case] hosts: &str) {
+    let refused = interpret(
+        WRITER_URL,
+        &format!("postgresql://u@db/proxy?host={hosts}"),
+        &budgeted(2),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(&refused, Error::Invalid { setting, expected: Expected::OneHost } if setting == "DATABASE_URL ?host"),
+        "{refused:?}"
+    );
 }
 
 #[rstest]

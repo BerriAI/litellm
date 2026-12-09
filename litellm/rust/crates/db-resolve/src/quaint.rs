@@ -10,7 +10,7 @@ use litellm_python_compat::urllib::quote;
 use crate::{
     database_url::DatabaseUrl,
     query::{Key, Query, SslModeText},
-    tls::{Requested, Roots, Server, SslAccept, Tls, Verify},
+    tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
 /// The CA file a url verifies against, and the server it is for.
@@ -151,10 +151,7 @@ fn rewrite(url: &DatabaseUrl) -> Option<Unpinned> {
     }
     let tls = QuaintTls::from(&url.tls);
     let root_cert = tls.sslcert.as_ref().map(|path| {
-        let (host, port) = match &url.tcp {
-            Server::Tcp { host, port } => (host.clone(), *port),
-            Server::Socket(_) => (String::new(), crate::database_url::DEFAULT_PORT),
-        };
+        let (host, port) = url.pin_target.clone();
         RootCert {
             path: path.clone(),
             host,
@@ -343,6 +340,12 @@ mod tests {
         "/b.pem",
         "db.example.com",
         5432
+    )]
+    #[case::the_host_a_host_parameter_names(
+        "postgresql://u@db.invalid:6543/litellm?host=db.example.com&sslrootcert=/b.pem",
+        "/b.pem",
+        "db.example.com",
+        6543
     )]
     #[case::socket_without_a_host(
         "postgresql://u@/litellm?host=/run/postgresql&sslrootcert=/b.pem",
