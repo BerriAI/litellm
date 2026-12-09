@@ -3624,6 +3624,48 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
 
 
 @pytest.mark.asyncio
+async def test_managed_prompt_rejects_api_base_not_allowed_by_the_effective_model(monkeypatch):
+    import httpx
+
+    from litellm.integrations.lens.remote import LensConnection
+    from litellm.proxy.auth.auth_utils import pre_db_read_auth_checks
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
+
+    route = "/v1/chat/completions"
+    router = litellm.Router(model_list=[
+        {"model_name": "source-model", "litellm_params": {
+            "model": "openai/gpt-4.1-mini", "configurable_clientside_auth_params": ["api_base"],
+        }},
+        {"model_name": "managed-model", "litellm_params": {"model": "openai/gpt-4.1-mini"}},
+    ])
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "a" * 32)
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "b" * 32)
+    payload = {
+        "id": "config", "agent": "card-delivery", "version": 1, "author": "developer",
+        "message": "Initial revision", "created_at": "2026-01-01T00:00:00Z",
+        "config": {"model": "managed-model", "params": {}, "prompts": {"system": {"template": "Help with card delivery"}}},
+    }
+    data = {
+        "model": "source-model", "api_base": "https://override.example.test",
+        "messages": [{"role": "user", "content": "Where is my card?"}],
+        "metadata": {"lens_prompt": "card-delivery"},
+    }
+    request = _alias_request(route, data)
+    await pre_db_read_auth_checks(request, data, route)
+    assert request.state.deferred_model_body_check is False
+    identity = UserAPIKeyAuth(user_id="developer", team_id="payments-team", models=["source-model", "managed-model"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        monkeypatch.setattr(LensConnection, "control_client", lambda _: client)
+        with pytest.raises(ProxyException, match="api_base is not allowed") as denied:
+            await _authorize_authenticated_request(identity, request, data, route, "external-token")
+    assert denied.value.code == "401"
+    assert data["model"] == "managed-model"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],

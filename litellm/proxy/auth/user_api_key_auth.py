@@ -3519,7 +3519,33 @@ async def _authorize_authenticated_request(
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy global is validated below
+    )
     from litellm.proxy.proxy_server import llm_router as billing_router
+
+    if managed_request is not None:
+        managed_model: Final = request_data.get("model")
+        try:
+            is_request_body_safe(
+                request_body=request_fields_for_body_check(request, request_data),
+                general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+                llm_router=billing_router,
+                model=managed_model if isinstance(managed_model, str) else "",
+                route=route,
+                team_id=user_api_key_auth_obj.team_id,
+                defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            )
+        except ValueError as error:
+            return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+                e=error,
+                request=request,
+                request_data=request_data,
+                route=route,
+                parent_otel_span=user_api_key_auth_obj.parent_otel_span,
+                api_key=api_key,
+                resolved_identity=user_api_key_auth_obj,
+            )
 
     billing_model: Final = get_model_from_request_context(
         request_data, route, request, llm_router=billing_router, team_id=user_api_key_auth_obj.team_id
