@@ -124,7 +124,7 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
      Before runs at the merge base and After at the latest product commit. Use a live proxy for affected endpoints and the affected LiteLLM SDK entry point for SDK-only paths. Give each affected path and provider route its own case, even for shared translation code. Include streaming and tool calls when affected
      If a required case is blocked, keep the PR in draft and record the endpoint or SDK entry point, provider/model, exact blocker, and next step here. Leave the translation QA box unchecked
      Remove the translation QA checkbox only if the PR does not change LLM translation
-     Show only the latest proof. Before uses the merge base and After the tested tip. Rerun affected QA after behavior changes. Verified neutral diffs may carry proof with the tested SHA, current tip, equivalence reason and focused checks, following AGENTS.md and /qa
+     Show only the latest proof. Before uses the merge base. After uses the tested tip or, for LLM translation, the latest product commit as described above. Rerun affected QA after behavior changes. Verified neutral diffs may carry proof with the tested SHA, current tip, equivalence reason and focused checks, following AGENTS.md and /qa
      Use matching Before/After case headings with numbered commands and observed output. Put shared setup above them. For one case, omit case headings
      A reviewer must be able to rerun every case from the body alone. Give the env var names (never values) and the client code or curl exactly as run. For proxy cases, also give the proxy start command and config.yaml. Wrap any block longer than about 20 lines in a collapsed <details> with a one-line summary
 

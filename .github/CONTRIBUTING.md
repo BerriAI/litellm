@@ -8,7 +8,7 @@ Here are the core requirements for any PR submitted to LiteLLM:
 
 - [ ] **Sign the Contributor License Agreement (CLA)** - [see details](#contributor-license-agreement-cla)
 - [ ] **Keep scope isolated** - Your changes should address 1 specific problem at a time
-- [ ] **Prove it works end to end** - If your change affects what the proxy or SDK does, paste the commands you ran against a live proxy and their output in the PR - [see details](#proving-your-change-works-end-to-end)
+- [ ] **Prove it works end to end** - If your change affects what the proxy or SDK does, paste the commands and output from the affected entry point. Use a live proxy for proxy endpoints and the affected LiteLLM SDK entry point for SDK-only paths - [see details](#proving-your-change-works-end-to-end)
 
 #### Proxy (Backend) PRs
 
@@ -251,9 +251,11 @@ If `make test-unit` fails:
 
 ## Proving Your Change Works End to End
 
-Tests are required, but they do not prove that your change works for a user. A PR that changes what the proxy or SDK does shows a real run in its "Screenshots / Proof of Fix" section, meaning the exact commands you sent to a live proxy and the output that came back, against real provider APIs and not mocks. `pytest` output does not count as proof, because a passing test only shows that the code does what its mocks expect. A PR that changes only docs or CI shows the rendered page or the CI run instead
+Tests are required, but they do not prove that your change works for a user. In "Screenshots / Proof of Fix," show the exact commands and output from a real run through the affected entry point. Use a live proxy for affected endpoints. For SDK-only paths, call the affected LiteLLM SDK entry point and include the client code you ran. Use real provider APIs where applicable, without mocks. `pytest` output does not count as proof. A PR that changes only docs or CI shows the rendered page or the CI run instead
 
-A good proof looks like this:
+For bug fixes, show the reported failure at the merge base and the fix on your branch. Include both commit hashes. For LLM translation changes, follow the [provider coverage and baseline instructions in AGENTS.md](../AGENTS.md) before editing
+
+For proxy PRs, a good proof looks like this:
 
 1. Install the proxy dependencies with `make install-proxy-dev`, then start the proxy from your branch with a config that has the model you changed, `uv run litellm --config your_config.yaml --detailed_debug`
 2. Send the request a user would send with `curl`, and paste both the command and the response. When cost or routing is involved, include the response headers, since `x-litellm-response-cost` is what the user sees
