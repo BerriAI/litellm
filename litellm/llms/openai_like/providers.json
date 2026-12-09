@@ -416,5 +416,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "cloudwise": {
+    "base_url": "https://api-us.cloudwise.ai/api/v1",
+    "api_key_env": "CLOUDWISE_API_KEY"
   }
 }
