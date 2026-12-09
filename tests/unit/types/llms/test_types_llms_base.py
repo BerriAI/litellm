@@ -8,9 +8,10 @@ from itertools import chain
 from typing import Final
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
 from litellm.types.llms.base import LiteLLMBaseModel, StrAsGiven
+from litellm.types.llms.base_model import LiteLLMRootModel
 
 _PROBE: Final = """
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -21,6 +22,17 @@ class Probe(LiteLLMBaseModel):
 
 
 print(Probe.__pydantic_complete__, Probe(value=1).value, Probe.__pydantic_complete__)
+"""
+
+_ROOT_PROBE: Final = """
+from litellm.types.llms.base_model import LiteLLMRootModel
+
+
+class Probe(LiteLLMRootModel[int]):
+    pass
+
+
+print(Probe.__pydantic_complete__, Probe(1).root, Probe.__pydantic_complete__)
 """
 
 
@@ -38,18 +50,35 @@ def _run_probe(probe: str, defer_pydantic_build: str | None) -> str:
     return result.stdout.strip().splitlines()[-1]
 
 
-def _probe_with(defer_pydantic_build: str | None) -> str:
-    return _run_probe(_PROBE, defer_pydantic_build)
-
-
+@pytest.mark.parametrize("probe", [_PROBE, _ROOT_PROBE])
 @pytest.mark.parametrize("defer_pydantic_build", [None, "true", "1", "on"])
-def test_litellm_models_defer_schema_build_until_first_use(defer_pydantic_build: str | None) -> None:
-    assert _probe_with(defer_pydantic_build) == "False 1 True"
+def test_litellm_models_defer_schema_build_until_first_use(probe: str, defer_pydantic_build: str | None) -> None:
+    assert _run_probe(probe, defer_pydantic_build) == "False 1 True"
 
 
+@pytest.mark.parametrize("probe", [_PROBE, _ROOT_PROBE])
 @pytest.mark.parametrize("defer_pydantic_build", ["false", "0", "off"])
-def test_litellm_models_build_schema_at_class_creation_when_defer_is_disabled(defer_pydantic_build: str) -> None:
-    assert _probe_with(defer_pydantic_build) == "True 1 True"
+def test_litellm_models_build_schema_at_class_creation_when_defer_is_disabled(
+    probe: str, defer_pydantic_build: str
+) -> None:
+    assert _run_probe(probe, defer_pydantic_build) == "True 1 True"
+
+
+_IMPORT_PROBE: Final = """
+import litellm
+from litellm.types.integrations.custom_logger_v2 import KeyIdentity, UsageRecord
+from litellm.types.interactions import Content, InteractionSseEvent, Tool
+
+models = (Content, InteractionSseEvent, Tool, KeyIdentity, UsageRecord)
+built_at_import = [model.__name__ for model in models if model.__pydantic_complete__]
+tool = Tool.model_validate({"type": "google_search"})
+usage = UsageRecord.model_validate({})
+print(built_at_import, type(tool.root).__name__, tool.model_dump(exclude_none=True), usage == UsageRecord())
+"""
+
+
+def test_importing_litellm_leaves_interactions_and_logger_record_schemas_for_first_use() -> None:
+    assert _run_probe(_IMPORT_PROBE, None) == "[] GoogleSearch {'type': 'google_search'} True"
 
 
 _NESTED_PROBE: Final = """
@@ -78,6 +107,40 @@ print(Holder(item=validated).model_dump_json(serialize_as_any=True), Holder(item
 
 def test_deferred_instances_created_without_their_own_init_still_serialize_as_any() -> None:
     assert _run_probe(_NESTED_PROBE, None) == '{"item":{"value":1}} {"item":{"value":2}}'
+
+
+class _DeferredInnerRoot(LiteLLMRootModel[tuple[int, ...]]):
+    model_config = ConfigDict(defer_build=True)
+
+
+class _DeferredRootParent(LiteLLMBaseModel):
+    model_config = ConfigDict(defer_build=True)
+    inner: _DeferredInnerRoot
+
+
+class _AnyHolder(BaseModel):
+    item: object
+
+
+def test_deferred_root_model_created_by_a_parent_validator_still_serializes_as_any() -> None:
+    validated: Final = _DeferredRootParent.model_validate({"inner": [1, 2]}).inner
+
+    assert _AnyHolder(item=validated).model_dump_json(serialize_as_any=True) == '{"item":[1,2]}'
+
+
+def test_deferred_root_model_first_use_build_leaves_caller_locals_snapshot_untouched() -> None:
+    class DeferredRootProbe(LiteLLMRootModel[int]):
+        model_config = ConfigDict(defer_build=True)
+
+    def build(model: type[DeferredRootProbe]) -> list[str]:
+        local_vars: Final = locals()
+        later: Final = 1
+        _ = model(later)
+        return sorted(local_vars)
+
+    assert not DeferredRootProbe.__pydantic_complete__
+    assert build(DeferredRootProbe) == ["model"]
+    assert DeferredRootProbe.__pydantic_complete__
 
 
 def test_deferred_first_use_build_leaves_caller_locals_snapshot_untouched() -> None:
