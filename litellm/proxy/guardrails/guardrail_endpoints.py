@@ -513,7 +513,7 @@ async def _save_admin_guardrail(
             preserve_activation=mounted is not None and preserve_activation,
         )
     )
-    saved_id: Final = guardrail_id or saved.get("guardrail_id")
+    saved_id: Final = guardrail_id or _as_str_object_mapping(saved).get("guardrail_id")
     if isinstance(saved_id, str):
         if guardrail_id is None:
             write.preserve_runtime(IN_MEMORY_GUARDRAIL_HANDLER, saved_id)

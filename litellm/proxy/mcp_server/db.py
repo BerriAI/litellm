@@ -1423,12 +1423,9 @@ async def _update_mcp_server_row(
         updated: Final = await _update(table)
         if binding_write and updated is not None and (failure := _stored_binding_failure(updated)):
             raise _RollbackInvalidBinding(failure)
-        if (
-            config_change is not None
-            and before is not None
-            and updated is not None
-            and updated.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES)
-        ):
+        if config_change is None or before is None or updated is None:
+            return updated
+        if updated.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
             prior: Final = mcp_config_snapshot(before)
             snapshot: Final = mcp_config_snapshot(updated)
             if snapshot != prior or config_change.change_type == "rollback":
@@ -1436,7 +1433,8 @@ async def _update_mcp_server_row(
                 await config_change.record(tx, server_id, snapshot)
         return updated
 
-    if not identifier_write and not protocol_write and not binding_write and config_change is None:
+    needs_row_lock: Final = protocol_write or binding_write or config_change is not None
+    if not identifier_write and not needs_row_lock:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1450,7 +1448,7 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update_in_transaction,
-            lock_server_id=server_id if protocol_write or binding_write or config_change is not None else None,
+            lock_server_id=server_id if needs_row_lock else None,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1458,7 +1456,7 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update_in_transaction,
-        lock_server_id=server_id if protocol_write or binding_write or config_change is not None else None,
+        lock_server_id=server_id if needs_row_lock else None,
     )
 
 
