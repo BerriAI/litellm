@@ -672,6 +672,69 @@ async def test_a_locked_key_row_still_lets_the_teams_other_retries_apply_while_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds_per_wait", "waits", "backed_off", "applied"),
+    [
+        (1.0, 6, ("alpha-a-1", "alpha-a-2", "alpha-a-3", *(f"beta-b-{n}" for n in range(5, 10))), ("alpha-c-4",)),
+        (5.0, 2, ("alpha-a-1", "alpha-a-2", "alpha-a-3", "alpha-c-4"), ()),
+    ],
+    ids=["one-second-lock-timeout", "five-second-lock-timeout"],
+)
+async def test_a_retry_batch_split_by_team_waits_on_locks_until_the_split_deadline_then_backs_off_a_team_with_no_time(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    seconds_per_wait: float,
+    waits: int,
+    backed_off: tuple[str, ...],
+    applied: tuple[str, ...],
+) -> None:
+    delivery_database.execute("CREATE TABLE key_totals (key text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    delivery_database.execute("INSERT INTO key_totals (key) VALUES ('a'), ('b'), ('c')")
+    names: Final = (
+        *("alpha-a-1", "alpha-a-2", "alpha-a-3", "alpha-c-4"),
+        *("beta-b-5", "beta-b-6", "beta-b-7", "beta-b-8", "beta-b-9"),
+        "gamma-c-10",
+    )
+    _retried(delivery_database, names)
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    lock_waits: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, clock=lambda: seconds_per_wait * lock_waits.qsize()
+    )
+
+    async def charge(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        try:
+            await _lock_teams_then_charge_keys(transaction, deliveries)
+        except Exception:
+            lock_waits.put_nowait(tuple(str(item.row["request_id"]) for item in deliveries))
+            raise
+
+    with psycopg.connect(url) as locker:
+        locker.execute("SELECT key FROM key_totals WHERE key IN ('a', 'b') FOR UPDATE")
+        await repository.apply_pending(charge, batch_size=10, retry_batch_size=10, lock_group=_team)
+
+    assert lock_waits.qsize() == waits, "no team's one-at-a-time pass waits on a lock past the split's deadline"
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error, next_attempt_at > (NOW() AT TIME ZONE 'UTC')
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+    ).fetchall() == [
+        (
+            name,
+            "applied" if name in applied else "pending",
+            1,
+            "LockTimeout" if name in backed_off else None,
+            name in backed_off,
+        )
+        for name in names
+    ], "a team that waited with no time left backs off so the next flush reaches the teams after it"
+    assert delivery_database.execute("SELECT key, spend FROM key_totals ORDER BY key").fetchall() == [
+        ("a", 0.0),
+        ("b", 0.0),
+        ("c", 0.5 * len(applied)),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("attempts", [0, 1], ids=["new", "retried"])
 async def test_slots_taken_after_rollback_defer_all_known_rows_without_more_transactions(
     delivery_database: psycopg.Connection[tuple[object, ...]],

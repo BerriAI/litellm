@@ -327,7 +327,12 @@ class AccountingDeliveryRepository:
         return await self._apply_claimed(claim, apply, max_attempts, lock_group) or DeliveryBatchResult()
 
     async def _apply_claimed(
-        self, claim: _Claimer, apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
+        self,
+        claim: _Claimer,
+        apply: _Apply[_Applied],
+        max_attempts: int,
+        lock_group: LockGroup,
+        deadline: float | None = None,
     ) -> DeliveryBatchResult[_Applied] | None:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
         try:
@@ -348,8 +353,12 @@ class AccountingDeliveryRepository:
                 return _combined(tuple([result async for result in split]))
             if _is_lock_timeout(error) and (not retries or isinstance(error, GroupLockTimeout)):
                 return await self._defer(claimed, error)
+            split_deadline: Final = deadline if _is_lock_timeout(error) else None
+            if retries and split_deadline is not None and self._clock() >= split_deadline:
+                return await self._defer(claimed, error)
             if retries:
-                return await self._apply_retries_singly(claimed, apply, max_attempts, error)
+                pass_deadline: Final = self._clock() + _SPLIT_SECONDS if split_deadline is None else split_deadline
+                return await self._apply_retries_singly(claimed, apply, max_attempts, error, pass_deadline)
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
@@ -361,7 +370,9 @@ class AccountingDeliveryRepository:
         error: Exception,
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
         """Groups that need the lock that just timed out step aside without waiting on it again and count as the
-        first held group, so a split waits on no more locks than one that tried them again."""
+        first held group, so a split waits on no more locks than one that tried them again. A group whose batch
+        timed out on a lock goes one at a time only until the split's deadline, and backs off whole when none is
+        left."""
         held: Final = error.group if isinstance(error, GroupLockTimeout) else None
         timed_out: Final = tuple(group for group in groups if held in lock_group(group[0][1]))
         for aside in timed_out:
@@ -373,7 +384,7 @@ class AccountingDeliveryRepository:
             if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
-            result = await self._apply_group(group, apply, max_attempts, lock_group)
+            result = await self._apply_group(group, apply, max_attempts, lock_group, deadline)
             if result is None:
                 yield DeliveryBatchResult(deferred=sum(len(rest) for rest in waiting[index:]), error=_DRAIN_SLOTS_BUSY)
                 return
@@ -381,7 +392,12 @@ class AccountingDeliveryRepository:
             yield result
 
     async def _apply_group(
-        self, group: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
+        self,
+        group: tuple[_Claim, ...],
+        apply: _Apply[_Applied],
+        max_attempts: int,
+        lock_group: LockGroup,
+        deadline: float,
     ) -> DeliveryBatchResult[_Applied] | None:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in group})
 
@@ -392,19 +408,24 @@ class AccountingDeliveryRepository:
             return tuple((row, projections[row.delivery_id]) for row in rows), ()
 
         try:
-            return await self._apply_claimed(reclaim, apply, max_attempts, lock_group)
+            return await self._apply_claimed(reclaim, apply, max_attempts, lock_group, deadline)
         except Exception as error:  # noqa: BLE001  # earlier groups committed and still need their cache refresh
             return DeliveryBatchResult(deferred=len(group), error=_error_label(error))
 
     async def _apply_retries_singly(
-        self, claimed: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, error: Exception
+        self,
+        claimed: tuple[_Claim, ...],
+        apply: _Apply[_Applied],
+        max_attempts: int,
+        error: Exception,
+        deadline: float,
     ) -> DeliveryBatchResult[_Applied]:
         """Retries a failed batch of retries one delivery at a time, so each delivery succeeds, backs off or parks on
         its own outcome exactly as a single claimed retry would. An unavailable database retries only the first
-        delivery. The pass stops when time runs out or a snapshot claim is no longer available. Deliveries left
+        delivery. The pass stops at the deadline or when a snapshot claim is no longer available. Deliveries left
         untried stay untouched."""
         alone: Final = claimed[:1] if _is_unavailable(error) and not _is_contention(error) else claimed
-        tried: Final = tuple([result async for result in self._retry_singly(alone, apply, max_attempts)])
+        tried: Final = tuple([result async for result in self._retry_singly(alone, apply, max_attempts, deadline)])
         lost: Final = bool(tried) and _claim_lost(tried[-1])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
             deferred=len(claimed) - len(tried),
@@ -413,9 +434,8 @@ class AccountingDeliveryRepository:
         return _combined((*tried, untried))
 
     async def _retry_singly(
-        self, alone: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int
+        self, alone: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, deadline: float
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
-        deadline: Final = self._clock() + _SPLIT_SECONDS
         for claim in alone:
             if self._clock() >= deadline:
                 return

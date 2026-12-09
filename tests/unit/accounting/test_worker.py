@@ -600,6 +600,51 @@ class _SlowDatabase:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds_per_wait", "waits", "deferred", "applied"),
+    [
+        (1.0, 6, {"alpha-hot-1", "alpha-hot-2", "beta-hot-1"}, {"alpha-cold-1"}),
+        (5.0, 2, {"alpha-hot-1", "alpha-hot-2", "alpha-cold-1"}, set()),
+    ],
+    ids=["one-second-lock-timeout", "five-second-lock-timeout"],
+)
+async def test_a_team_split_stops_waiting_on_locked_key_rows_at_its_deadline_and_backs_off_a_team_left_no_time(
+    seconds_per_wait: float, waits: int, deferred: set[str], applied: set[str]
+) -> None:
+    names: Final = ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1")
+    ledger: Final = _TeamLedger(None, _lock_timeout(), *names, retried=8)
+    database: Final = _LockedKeyRows(seconds_per_wait, "alpha-hot", "beta-hot")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+
+    await repository.apply_pending(database.apply, retry_batch_size=len(names), lock_group=_team_of)
+
+    assert len(database.waits) == waits
+    assert ledger.pending == set(names) - applied
+    assert (ledger.deferred, ledger.attempts) == (deferred, {})
+
+
+class _LockedKeyRows:
+    """Each batch that charges a locked key waits ``seconds_per_wait`` on its row and times out."""
+
+    def __init__(self, seconds_per_wait: float, *locked_keys: str) -> None:
+        self.seconds_per_wait = seconds_per_wait
+        self.locked_keys = frozenset(locked_keys)
+        self.waits: tuple[tuple[str, ...], ...] = ()
+
+    def clock(self) -> float:
+        return self.seconds_per_wait * len(self.waits)
+
+    async def apply(
+        self, transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
+    ) -> tuple[str, ...]:
+        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        if any(delivery_id.rsplit("-", 1)[0] in self.locked_keys for delivery_id in delivery_ids):
+            self.waits = (*self.waits, delivery_ids)
+            raise _lock_timeout()
+        return await _lock_teams(transaction, deliveries)
+
+
+@pytest.mark.asyncio
 async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_already_committed() -> None:
     ledger: Final = _TeamLedger("held", _lock_timeout(), "free-1", "held-1", "lost-1", lost_team="lost")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger))
