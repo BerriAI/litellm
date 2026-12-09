@@ -84,7 +84,7 @@ def test_buffer_memory_stays_bounded_while_a_huge_stream_passes():
         buffer.append(b"data: " + b"q" * 1000 + b"\n\n")
 
     assert buffer.total_bytes > 10_000_000
-    assert buffer.retained_bytes <= 1000
+    assert buffer.retained_bytes <= 1000 * 3 // 2
 
 
 def test_buffer_trims_newline_delimited_streams_to_whole_lines():
@@ -161,3 +161,46 @@ async def test_chunk_processor_relays_every_byte_but_logs_only_the_bounded_ends(
     logged = b"".join(route.call_args.kwargs["raw_bytes"])
     assert logged.startswith(first) and logged.endswith(last), logged
     assert len(logged) <= 400
+
+
+def test_buffer_keeps_a_final_event_larger_than_the_tail_whole():
+    # the terminal event carries the usage; it must survive even when it alone is over half the limit
+    first = _frame("response.created", {"n": 0})
+    middle = [_frame("response.output_text.delta", {"pad": "x" * 40, "n": i}) for i in range(50)]
+    completed = _frame("response.completed", {"usage": {"output_tokens": 9}, "output": "o" * 1500})
+    buffer = BoundedChunkBuffer(max_bytes=2000)
+
+    for chunk in [first, *middle, completed]:
+        buffer.append(chunk)
+
+    kept = b"".join(buffer)
+    assert buffer.truncated
+    assert kept.endswith(completed), kept[-200:]
+    assert kept.startswith(first)
+    assert buffer.retained_bytes <= 2000 * 3 // 2
+
+
+def test_buffer_keeps_the_event_before_a_small_closing_frame_whole():
+    first = _frame("message_start", {"n": 0})
+    middle = [_frame("content_block_delta", {"pad": "x" * 40, "n": i}) for i in range(50)]
+    delta = _frame("message_delta", {"usage": {"output_tokens": 9}, "pad": "o" * 1200})
+    stop = _frame("message_stop", {})
+    buffer = BoundedChunkBuffer(max_bytes=1600)
+
+    for chunk in [first, *middle, delta, stop]:
+        buffer.append(chunk)
+
+    assert b"".join(buffer).endswith(delta + stop)
+
+
+def test_buffer_keeps_a_large_final_event_when_chunks_split_it():
+    first = _frame("response.created", {"n": 0})
+    middle = [_frame("delta", {"pad": "x" * 40, "n": i}) for i in range(50)]
+    completed = _frame("response.completed", {"usage": {"output_tokens": 9}, "output": "o" * 1500})
+    stream = b"".join([first, *middle, completed])
+    buffer = BoundedChunkBuffer(max_bytes=2000)
+
+    for start in range(0, len(stream), 13):
+        buffer.append(stream[start : start + 13])
+
+    assert b"".join(buffer).endswith(completed)
