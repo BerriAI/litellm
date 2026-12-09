@@ -1653,25 +1653,27 @@ async def test_thinking_streamed_without_an_item_id_is_billed_once_when_its_whol
 
 
 @pytest.mark.asyncio
-async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_reaches_the_client_as_thinking() -> None:
-    async def provider_events() -> AsyncIterator[SimpleNamespace]:
-        yield SimpleNamespace(
-            type="response.output_item.done",
-            item={
-                "type": "reasoning",
-                "id": "rs_whole",
-                "summary": [{"type": "summary_text", "text": "Weighing which fox story fits best."}],
-                "encrypted_content": None,
-            },
-        )
+async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_is_relayed_as_thinking_and_billed_on_disconnect() -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+    frames: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").__aiter__()
+    thinking: Final = [await frames.__anext__() for _ in range(3)][-1]
 
-    upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_events(), mcp_events=[], tool_server_map={})
-    frames: Final = [frame async for frame in AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m")]
+    partial: Final = provider_stream.partial_response_on_disconnect()
+    await provider_stream.aclose()
 
-    assert [frame["delta"] for frame in frames if frame["type"] == "content_block_delta"][0] == {
-        "type": "thinking_delta",
-        "thinking": "Weighing which fox story fits best.",
-    }
+    assert thinking["delta"] == {"type": "thinking_delta", "thinking": "Weighing which fox story fits best."}
+    assert partial is not None, "thinking relayed through the MCP tool loop must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
 
 
 def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
