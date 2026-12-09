@@ -23,6 +23,7 @@ from litellm.generation_3d import (
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -37,6 +38,7 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
+from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
     GENERATION_3D_OUTPUT_RATE,
@@ -357,6 +359,18 @@ async def _run_3d(
             return cancelled.model_copy(update={"id": generation_id})
 
 
+async def _settle_completed_job(logging: object) -> None:
+    """A finished job is owed even when its file could not be delivered, so its parked success log is sent now."""
+    if not isinstance(logging, Logging) or logging.deferred_success_result is None:
+        return
+    settle: Final = logging.enqueue_deferred_logging
+    if settle is None:
+        return
+    logging.enqueue_deferred_logging = None  # rebind-ok: the parked log is sent once
+    _ = await finalize_proxy_response_cost(logging, logging.deferred_success_result[0])
+    settle()
+
+
 async def dispatch_3d(
     route: Route3D, data: Mapping[str, object], llm_router: "Router | None", auth: UserAPIKeyAuth | None
 ) -> Generation3D | Response:
@@ -395,12 +409,12 @@ async def dispatch_3d(
             False,
             False,
         )
-        settle: Final = logging.enqueue_deferred_logging
-        if route == "aget_3d_generation_content" and settle is not None:
-            logging.enqueue_deferred_logging = None
-            settle()
 
-    result: Final = await _run_3d(route, data, llm_router, auth, log_result)
+    try:
+        result: Final = await _run_3d(route, data, llm_router, auth, log_result)
+    except Exception:
+        await _settle_completed_job(data.get("litellm_logging_obj"))
+        raise
     if isinstance(result, Generation3D) and route != "aget_3d_generation":
         log_result(result)
     return result

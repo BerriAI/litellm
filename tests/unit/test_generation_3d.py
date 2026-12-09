@@ -1134,6 +1134,7 @@ async def test_completed_job_is_charged_when_its_download_fails(monkeypatch: pyt
 
     assert len(settled) == 1
     assert logging.enqueue_deferred_logging is None
+    assert logging.finalized_cost is not None
     cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
     assert cost is not None
     assert cost.amount == 10 * rate
@@ -1195,3 +1196,42 @@ async def test_logged_duration_is_not_skewed_by_the_host_utc_offset(monkeypatch:
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_delivered_download_leaves_its_charge_for_the_response_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = _deployment_router(output_cost_per_token=0.003)
+    auth: Final = UserAPIKeyAuth(token="owner")
+    with BytesIO() as buffer:
+        with ZipFile(buffer, "w") as files:
+            files.writestr("model.glb", b"model bytes")
+        archive: Final = buffer.getvalue()
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+            "content": {"file_url": "https://assets.volces.com/model.zip"},
+        }
+    )
+    respx.get("https://assets.volces.com/model.zip").respond(content=archive)
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+
+    download: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(download, "aget_3d_generation_content")
+    logging.defer_async_logging = True
+    delivered: Final = await dispatch_3d(
+        "aget_3d_generation_content", {**download, "litellm_logging_obj": logging}, router, auth
+    )
+
+    assert isinstance(delivered, Response)
+    assert delivered.body == b"model bytes"
+    assert logging.enqueue_deferred_logging is not None
+    assert logging.finalized_cost is None
