@@ -157,7 +157,7 @@ class CompletionTimeout:
         applies: it lets the agent stay silent between reads for longer, while connecting, writing, and waiting
         for a pooled connection keep the limits every other provider gets.
         """
-        resolve: Final = partial(
+        resolve_with: Final = partial(
             CompletionTimeout._resolve,
             model_timeout,
             kwargs,
@@ -166,8 +166,8 @@ class CompletionTimeout:
             stream_kind=stream_kind,
         )
         fallback: Final = CompletionTimeout._fallback_when_no_explicit_timeout
-        timeout: Final = resolve(fallback=fallback(global_timeout, custom_llm_provider))
-        any_provider_timeout: Final = resolve(fallback=fallback(global_timeout, ""))
+        timeout: Final = resolve_with(fallback=fallback(global_timeout, custom_llm_provider))
+        any_provider_timeout: Final = resolve_with(fallback=fallback(global_timeout, ""))
         if not transport or timeout == any_provider_timeout:
             return timeout
         agent_limits: Final = httpx.Timeout(timeout)
