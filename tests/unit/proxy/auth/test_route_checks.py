@@ -5184,12 +5184,20 @@ def test_dot_dot_out_of_a_denied_route_is_checked_as_the_route_it_forwards_to() 
         "/svc/public/%252e%252e/admin/users",
         "/svc/public/..\\admin/users",
         "/svc/public/%2e%2e%5Cadmin/users",
+        "/svc/a%09/%252e%252e/admin/users",
+        "/svc/a%00/%252e%252e/admin/users",
+        "/svc/a%3F/%252e%252e/admin/users",
+        "/svc/a%23/%252e%252e/admin/users",
     ],
     ids=[
         "double-encoded-dot-dot",
         "triple-encoded-dot-dot",
         "backslash-separator",
         "double-encoded-dot-dot-and-backslash",
+        "triple-encoded-dot-dot-after-an-encoded-tab",
+        "triple-encoded-dot-dot-after-an-encoded-null",
+        "triple-encoded-dot-dot-after-an-encoded-query-mark",
+        "triple-encoded-dot-dot-after-an-encoded-fragment-mark",
     ],
 )
 def test_a_path_the_upstream_may_decode_or_split_further_cannot_reach_a_denied_route(route: str) -> None:
@@ -5240,17 +5248,18 @@ def test_an_encoded_path_that_stays_inside_the_allowed_route_is_still_allowed(ro
     assert _check_route_with_registered_routes(route=route, valid_token=valid_token) is True
 
 
-def test_a_path_still_encoded_after_the_decode_limit_is_refused() -> None:
+@pytest.mark.parametrize("segment", ["public", "a%09", "a%3F"], ids=["plain", "after-an-encoded-tab", "after-an-encoded-query-mark"])
+def test_a_path_still_encoded_after_the_decode_limit_is_refused(segment: str) -> None:
     valid_token: Final = UserAPIKeyAuth(
         user_id="test_user",
         user_role=LitellmUserRoles.INTERNAL_USER.value,
         metadata={"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
     )
-    over_encoded: Final = "%" + "25" * 12 + "2e"
+    over_encoded: Final = "%" + "25" * 8 + "2e"
 
     with pytest.raises(HTTPException) as exc_info:
         _check_route_with_registered_routes(
-            route=f"/svc/public/{over_encoded}{over_encoded}/admin", valid_token=valid_token
+            route=f"/svc/{segment}/{over_encoded}{over_encoded}/admin", valid_token=valid_token
         )
 
     assert exc_info.value.status_code == 400

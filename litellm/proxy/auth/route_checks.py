@@ -3,8 +3,8 @@ import re
 from collections.abc import Collection, Iterable, Mapping
 from itertools import accumulate, chain
 from typing import Final, cast
+from urllib.parse import unquote
 
-import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
@@ -143,10 +143,7 @@ def _unclamped_subpath(subpath: str) -> str | None:
 
 
 def _url_path(path: str) -> str:
-    try:
-        return httpx.URL("/" + path.lstrip("/")).path
-    except httpx.InvalidURL:
-        return path
+    return re.split("[?#]", path, maxsplit=1)[0]
 
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
@@ -887,16 +884,17 @@ class RouteChecks:
 
         decodings: Final = tuple(
             accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda decoded, _: _url_path(decoded),
-                initial=_url_path(subpath),
+                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS - 1),
+                lambda decoded, _: unquote(decoded),
+                initial=unquote(subpath),
             )
         )
-        if _url_path(decodings[-1]) != decodings[-1]:
+        if unquote(decodings[-1]) != decodings[-1]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="The request path is percent-encoded too many times"
             )
-        readings: Final = tuple(dict.fromkeys((*decodings, *(decoded.replace("\\", "/") for decoded in decodings))))
+        paths: Final = (*decodings, *(_url_path(decoded) for decoded in decodings))
+        readings: Final = tuple(dict.fromkeys((*paths, *(path.replace("\\", "/") for path in paths))))
         resolved: Final = tuple(
             f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(reading)}" for reading in readings
         )
