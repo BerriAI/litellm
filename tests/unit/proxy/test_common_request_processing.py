@@ -16687,7 +16687,10 @@ class TestDetachedStreamFailureHook:
 class TestPostCallMaskedOutputReachesDeferredLogging:
     @pytest.mark.asyncio
     async def test_non_streaming_records_the_masked_response_before_deferred_logging_fires(self, monkeypatch):
-        from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+        from litellm.litellm_core_utils.served_output_texts import (
+            SERVED_OUTPUT_COMMENTARY_KEY,
+            SERVED_OUTPUT_TEXTS_KEY,
+        )
         from litellm.types.utils import Choices, Message, ModelResponse
 
         logging_obj = MagicMock()
@@ -16704,6 +16707,7 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
 
         def mask(data, user_api_key_dict, response):
             response.choices[0].message.content = "Card: <CREDIT_CARD>"
+            response.choices[0].message.provider_specific_fields["commentary"] = "Reading <CREDIT_CARD>."
             return response
 
         proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -16715,7 +16719,16 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
         async def fake_route_request(**kwargs):
             async def call():
                 return ModelResponse(
-                    choices=[Choices(index=0, message=Message(content="Card: 4111 1111 1111 1111", role="assistant"))]
+                    choices=[
+                        Choices(
+                            index=0,
+                            message=Message(
+                                content="Card: 4111 1111 1111 1111",
+                                role="assistant",
+                                provider_specific_fields={"commentary": "Reading 4111 1111 1111 1111."},
+                            ),
+                        )
+                    ]
                 )
 
             return call()
@@ -16737,6 +16750,7 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
 
         assert result.choices[0].message.content == "Card: <CREDIT_CARD>"
         assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == ("Card: <CREDIT_CARD>",)
+        assert recorded_at_enqueue[SERVED_OUTPUT_COMMENTARY_KEY] == ("Reading <CREDIT_CARD>.",)
 
 
 class TestStreamingResponseHeadersFollowFallback:

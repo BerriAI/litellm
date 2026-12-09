@@ -3,16 +3,19 @@ post-call guardrail rewrote rather than the provider response the proxy assemble
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
+SERVED_OUTPUT_COMMENTARY_KEY: Final = "served_output_commentary"
+SERVED_OUTPUT_KEYS: Final = (SERVED_OUTPUT_TEXTS_KEY, SERVED_OUTPUT_COMMENTARY_KEY)
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
@@ -99,12 +102,22 @@ def _responses_api_text(response: dict[str, object]) -> str | None:
     return "".join(texts) if texts else None
 
 
-def _chat_dict_texts(response: dict[str, object]) -> ServedTexts | None:
+def _chat_dict_response(response: Mapping[str, object]) -> ModelResponse | None:
     try:
         _ChatChoices.model_validate(response)
-        return _chat_texts(ModelResponse(**response))
+        return ModelResponse(**response)
     except (ValidationError, TypeError, ValueError):
         return None
+
+
+def _chat_dict_texts(response: Mapping[str, object]) -> ServedTexts | None:
+    chat_response: Final = _chat_dict_response(response)
+    return _chat_texts(chat_response) if chat_response is not None else None
+
+
+def _chat_commentary(response: ModelResponse) -> ServedTexts | None:
+    notes: Final = tuple(message_commentary(choice.message) for choice in response.choices)
+    return notes if any(note is not None for note in notes) else None
 
 
 def served_output_texts(response: object) -> ServedTexts | None:
@@ -119,6 +132,14 @@ def served_output_texts(response: object) -> ServedTexts | None:
     anthropic_text: Final = _anthropic_message_text(mapping)
     text: Final = anthropic_text if anthropic_text is not None else _responses_api_text(mapping)
     return (text,) if text is not None else None
+
+
+def served_output_commentary(response: object) -> ServedTexts | None:
+    if isinstance(response, ModelResponse):
+        return _chat_commentary(response)
+    mapping: Final = _as_json_object(response)
+    chat_response: Final = _chat_dict_response(mapping) if mapping is not None else None
+    return _chat_commentary(chat_response) if chat_response is not None else None
 
 
 def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
@@ -147,48 +168,73 @@ def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, str | None
     )
 
 
+def served_stream_output_commentary(chunks: Sequence[object]) -> ServedTexts | None:
+    notes: Final = (_chat_chunk_commentary(chunk) for chunk in chunks if isinstance(chunk, ModelResponseStream))
+    return _indexed_texts_by_choice(tuple(chain.from_iterable(notes)), separator="\n\n")
+
+
+def _chat_chunk_commentary(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
+    return tuple((choice.index or 0, message_commentary(choice.delta)) for choice in chunk.choices)
+
+
 def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, str | None], ...]:
     parsed: Final = _TextCompletionChunk.model_validate(_as_json_object(chunk))
     return tuple((choice.index or 0, choice.text) for choice in parsed.choices)
 
 
-def _joined_choice_text(indexed_texts: Sequence[tuple[int, str | None]], index: int) -> str | None:
+def _joined_choice_text(indexed_texts: Sequence[tuple[int, str | None]], index: int, separator: str) -> str | None:
     texts: Final = tuple(text for text_index, text in indexed_texts if text_index == index and text is not None)
-    return "".join(texts) if texts else None
+    return separator.join(texts) if texts else None
 
 
-def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, str | None]]) -> ServedTexts | None:
+def _indexed_texts_by_choice(
+    indexed_texts: Sequence[tuple[int, str | None]], separator: str = ""
+) -> ServedTexts | None:
     choice_count: Final = max((index + 1 for index, _ in indexed_texts), default=0)
-    texts: Final = tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count))
+    texts: Final = tuple(_joined_choice_text(indexed_texts, index, separator) for index in range(choice_count))
     return texts if any(text is not None for text in texts) else None
 
 
-def record_served_output_texts(model_call_details: dict[str, object], texts: ServedTexts | None) -> None:
-    if texts is None:
-        return
-    model_call_details[SERVED_OUTPUT_TEXTS_KEY] = texts  # rebind-ok: model_call_details is the shared kwargs bag
+def record_served_output_texts(
+    model_call_details: dict[str, object], texts: ServedTexts | None, commentary: ServedTexts | None = None
+) -> None:
+    if texts is not None:
+        model_call_details[SERVED_OUTPUT_TEXTS_KEY] = texts  # rebind-ok: model_call_details is the shared kwargs bag
+    if commentary is not None:
+        model_call_details[SERVED_OUTPUT_COMMENTARY_KEY] = commentary  # rebind-ok: the same shared kwargs bag
 
 
-def overlay_served_output_texts(
-    response_obj: dict[str, object] | str | list[object] | None, served_texts: object
-) -> dict[str, object] | str | list[object] | None:
+LoggedResponse: TypeAlias = dict[str, object] | str | list[object] | None
+
+
+def _overlay_choices(
+    response_obj: LoggedResponse, served: object, overlay_choice: Callable[[object, str | None], object]
+) -> LoggedResponse:
     if not isinstance(response_obj, dict):
         return response_obj
     logged: Final = _as_json_object(response_obj)
     if logged is None:
         return response_obj
     try:
-        texts: Final = _TEXTS.validate_python(served_texts)
+        texts: Final = _TEXTS.validate_python(served)
         choices: Final = _JSON_LIST.validate_python(logged.get("choices"))
     except ValidationError:
         return response_obj
     return {
         **logged,
         "choices": [
-            _choice_with_text(choice, texts[index]) if index < len(texts) else choice
+            overlay_choice(choice, texts[index]) if index < len(texts) else choice
             for index, choice in enumerate(choices)
         ],
     }
+
+
+def overlay_served_output_texts(response_obj: LoggedResponse, served_texts: object) -> LoggedResponse:
+    return _overlay_choices(response_obj, served_texts, _choice_with_text)
+
+
+def overlay_served_output_commentary(response_obj: LoggedResponse, served_commentary: object) -> LoggedResponse:
+    return _overlay_choices(response_obj, served_commentary, _choice_with_commentary)
 
 
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:
@@ -226,3 +272,18 @@ def _choice_with_text(choice: object, text: str | None) -> object:
             served_choice if keeps_original_output(choice_obj.get("text"), text) else _without_token_data(served_choice)
         )
     return choice
+
+
+def _choice_with_commentary(choice: object, commentary: str | None) -> object:
+    choice_obj: Final = _as_json_object(choice)
+    message: Final = _as_json_object(choice_obj.get("message")) if choice_obj is not None else None
+    fields: Final = _as_json_object(message.get("provider_specific_fields")) if message is not None else None
+    if choice_obj is None or message is None or fields is None:
+        return choice
+    if commentary is None or fields.get("commentary") == commentary:
+        return choice
+    served_fields: Final = {key: value for key, value in fields.items() if key != "commentary_annotations"}
+    return {
+        **choice_obj,
+        "message": {**message, "provider_specific_fields": {**served_fields, "commentary": commentary}},
+    }

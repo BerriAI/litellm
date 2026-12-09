@@ -133,6 +133,7 @@ from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
+    served_output_commentary,
     served_output_texts,
 )
 from litellm.litellm_core_utils.stream_cost_injection import (
@@ -4777,7 +4778,9 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
                 response=response,
             )
-            record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
+            record_served_output_texts(
+                logging_obj.model_call_details, served_output_texts(response), served_output_commentary(response)
+            )
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict
             await finalize_proxy_response_cost(
                 logging_obj,

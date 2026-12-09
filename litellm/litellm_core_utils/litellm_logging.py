@@ -210,7 +210,9 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
+    SERVED_OUTPUT_COMMENTARY_KEY,
     SERVED_OUTPUT_TEXTS_KEY,
+    overlay_served_output_commentary,
     overlay_served_output_texts,
 )
 from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
@@ -8811,7 +8813,10 @@ class StandardLoggingPayloadSetup:
         modified_final_response_obj: Final = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=kwargs,
-                result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                result=overlay_served_output_commentary(
+                    overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                    kwargs.get(SERVED_OUTPUT_COMMENTARY_KEY),
+                ),
             )
         )
 

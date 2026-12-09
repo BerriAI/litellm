@@ -31,7 +31,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
-from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
+from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_KEYS, keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.vertex_ai.common_utils import (
     redact_vertex_ai_metadata_from_litellm_params,
@@ -108,7 +108,7 @@ def redacted_model_call_details_for_custom_logger(
     if not _opted_out_of_message_logging(custom_logger):
         return model_call_details
     return {
-        **{key: value for key, value in model_call_details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **{key: value for key, value in model_call_details.items() if key not in SERVED_OUTPUT_KEYS},
         **_redacted_entries_for_opted_out_logger(model_call_details),
     }
 
@@ -1085,7 +1085,8 @@ def perform_redaction(
                 **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
             }
         )
-    model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
+    for key in SERVED_OUTPUT_KEYS:
+        model_call_details.pop(key, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(

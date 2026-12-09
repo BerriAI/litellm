@@ -6070,6 +6070,81 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     assert untouched == raw
 
 
+@pytest.mark.parametrize("stream", (False, True))
+def test_get_final_response_obj_stores_the_note_a_post_call_guardrail_served(stream: bool):
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.served_output_texts import (
+        SERVED_OUTPUT_COMMENTARY_KEY,
+        SERVED_OUTPUT_TEXTS_KEY,
+        served_output_commentary,
+        served_output_texts,
+        served_stream_output_commentary,
+        served_stream_output_texts,
+    )
+    from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
+
+    note: Final = "Checking the record for jane.doe@example.com."
+    masked_note: Final = "Checking the record for <EMAIL_ADDRESS>."
+    raw: Final = {
+        "id": "x",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": '{"ok": true}',
+                    "provider_specific_fields": {
+                        "commentary": note,
+                        "commentary_annotations": [{"type": "url_citation", "title": note}],
+                        "phase": "final_answer",
+                    },
+                },
+            }
+        ],
+    }
+    served_fields: Final = {"commentary": masked_note}
+    served_chunks: Final = (
+        ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content='{"ok": ', provider_specific_fields=served_fields))]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="true}"))]),
+    )
+    served_response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                message=Message(content='{"ok": true}', role="assistant", provider_specific_fields=served_fields),
+            )
+        ]
+    )
+    served: Final = (
+        {
+            SERVED_OUTPUT_TEXTS_KEY: served_stream_output_texts(served_chunks),
+            SERVED_OUTPUT_COMMENTARY_KEY: served_stream_output_commentary(served_chunks),
+        }
+        if stream
+        else {
+            SERVED_OUTPUT_TEXTS_KEY: served_output_texts(served_response),
+            SERVED_OUTPUT_COMMENTARY_KEY: served_output_commentary(served_response),
+        }
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
+        response_obj=raw,
+        init_response_obj=raw,
+        kwargs=served,
+    )
+
+    assert isinstance(logged, dict)
+    assert "jane.doe@example.com" not in json.dumps(logged), logged
+    assert logged["choices"][0]["message"]["content"] == '{"ok": true}'
+    assert logged["choices"][0]["message"]["provider_specific_fields"] == {
+        "commentary": masked_note,
+        "phase": "final_answer",
+    }
+
+
 def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_off(monkeypatch: pytest.MonkeyPatch):
     import litellm
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup

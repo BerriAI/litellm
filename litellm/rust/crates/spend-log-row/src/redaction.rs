@@ -22,7 +22,7 @@ use crate::py::{Dict, entries, get, get_or_none, has, text, truthy};
 
 const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
-const SERVED_OUTPUT_TEXTS_KEY: &str = "served_output_texts";
+const SERVED_OUTPUT_KEYS: [&str; 2] = ["served_output_texts", "served_output_commentary"];
 const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "thinking_blocks",
@@ -659,7 +659,9 @@ fn redacted_request(details: &Value) -> Value {
         for (field, value) in updates {
             copy.set(field, value);
         }
-        copy.remove(SERVED_OUTPUT_TEXTS_KEY);
+        for key in SERVED_OUTPUT_KEYS {
+            copy.remove(key);
+        }
         if let payload @ Value::Dict(_) = get_or_none(source, "standard_logging_object") {
             copy.set(
                 "standard_logging_object",
@@ -728,7 +730,7 @@ mod tests {
     #[test]
     fn request_bodies_keep_their_shape() {
         let body = parsed(
-            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"instructions":"x","classifier_input":{},"served_output_texts":["a"]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"instructions":"x","classifier_input":{},"served_output_texts":["a"],"served_output_commentary":["n"]}"#,
         );
         assert_eq!(
             json::dumps_compact(&redacted_request_body(&body)).unwrap(),
