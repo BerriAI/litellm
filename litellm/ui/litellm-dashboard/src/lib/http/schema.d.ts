@@ -22908,7 +22908,10 @@ export interface paths {
         /** List Chats */
         get: operations["list_chats_v1_litellm_chat_conversations_get"];
         put?: never;
-        /** Create */
+        /**
+         * Create
+         * @description Create a conversation bound to a model or A2A agent.
+         */
         post: operations["create_v1_litellm_chat_conversations_post"];
         delete?: never;
         options?: never;
@@ -22944,7 +22947,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send */
+        /**
+         * Send
+         * @description Stream a turn using the Vercel AI SDK data stream protocol.
+         */
         post: operations["send_v1_litellm_chat_vercel_ai_chat_post"];
         delete?: never;
         options?: never;
@@ -91978,7 +91984,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "text/event-stream": string;
+                };
             };
             /** @description Validation Error */
             422: {

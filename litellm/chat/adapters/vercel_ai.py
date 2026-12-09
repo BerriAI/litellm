@@ -245,6 +245,7 @@ class ChatRouterBackend:
     default_model: str | None = None
     a2a_chat: ChatBackend | None = None
     authorize_a2a: Callable[[str], Awaitable[None]] | None = None
+    authorize_model_turn: Callable[[str], Awaitable[None]] | None = None
 
     async def create(self, body: _NewChat, owner: str) -> ChatRecord:
         from fastapi import HTTPException
@@ -274,6 +275,8 @@ class ChatRouterBackend:
         if selector is None:
             raise HTTPException(422, "Choose a model")
         await _check_model(owner, selector, self.authorize_model)
+        if self.authorize_model_turn is not None:
+            await self.authorize_model_turn(selector)
         return self.chat, selector
 
 
@@ -328,6 +331,7 @@ def create_chat_router(
         owner: Annotated[str, owner_dependency],
         runtime: Annotated[ChatRouterBackend, resources_dependency],
     ) -> Mapping[str, object]:
+        """Create a conversation bound to a model or A2A agent."""
         return (await runtime.create(body, owner)).model_dump(exclude={"messages"})
 
     async def list_chats(
@@ -384,6 +388,7 @@ def create_chat_router(
         owner: Annotated[str, owner_dependency],
         runtime: Annotated[ChatRouterBackend, resources_dependency],
     ) -> StreamingResponse:
+        """Stream a turn using the Vercel AI SDK data stream protocol."""
         try:
             message_id, text = body.prompt(max_message_chars)
         except ValidationError as exc:
@@ -404,6 +409,11 @@ def create_chat_router(
         "/conversations/{chat_id}", delete, methods=["DELETE"], status_code=204, response_class=Response
     )
     router.add_api_route(
-        "/vercel-ai/chat", send, methods=["POST"], response_model=None, response_class=StreamingResponse
+        "/vercel-ai/chat",
+        send,
+        methods=["POST"],
+        response_model=None,
+        response_class=StreamingResponse,
+        responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
     )
     return router

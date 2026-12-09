@@ -11,11 +11,15 @@ from pydantic import TypeAdapter
 from litellm.chat import A2AChat, Chat
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
 from litellm.chat.tools import ChatCompletionToolParam
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
-from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, dashboard_model_billing_auth
+from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.user_api_key_auth import (
+    _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # Shared model budget checks.
+    user_api_key_auth,
+)
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
 from litellm.proxy.utils import hash_token_if_needed
@@ -27,10 +31,11 @@ _OBJECT: Final = TypeAdapter(dict[str, object])
 
 
 def _principal(auth: _Auth) -> str:
-    if auth.user_id:
-        return f"user:{auth.user_id}"
+    origin: Final = auth.dashboard_session_origin or auth
+    if origin.user_id and origin.team_id == UI_TEAM_ID and auth.impersonated_by is None:
+        return f"user:{origin.user_id}"
     if auth.api_key:
-        return f"key:{hash_token_if_needed(auth.api_key)}"
+        return json.dumps(("key", hash_token_if_needed(auth.api_key), auth.user_id, auth.team_id))
     raise HTTPException(401, "Authentication required")
 
 
@@ -92,10 +97,16 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         await can_key_call_resolved_model(model, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
 
     async def authorize_a2a(agent_id: str) -> None:
+        RouteChecks.should_call_route(f"/a2a/{agent_id}/message/stream", auth, request)
         if not await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=auth):
             raise HTTPException(403, "A2A agent unavailable")
         if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
             raise HTTPException(403, "A2A agent unavailable")
+
+    async def authorize_model_turn(model: str) -> None:
+        billing_auth: Final = await dashboard_model_billing_auth(auth, model, proxy.llm_router)
+        if not await _is_within_every_model_budget(billing_auth, proxy.model_max_budget_limiter, model):
+            raise HTTPException(429, "Model budget exceeded")
 
     async def complete(
         conversation_id: str,
@@ -154,6 +165,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         authorize_model,
         a2a_chat=A2AChat(store=store, stream=stream_a2a),
         authorize_a2a=authorize_a2a,
+        authorize_model_turn=authorize_model_turn,
     )
 
 

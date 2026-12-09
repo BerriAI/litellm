@@ -101,6 +101,35 @@ def test_router_rejects_an_invalid_principal(owner: object) -> None:
     assert response.json() == {"detail": "Authentication required"}
 
 
+def test_model_turn_budget_checks_the_saved_default_before_streaming(monkeypatch) -> None:
+    completion = AsyncMock()
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    store = InMemoryChatStore()
+    authorize_access = AsyncMock(return_value=None)
+    authorize_budget = AsyncMock(side_effect=HTTPException(429, "Model budget exceeded"))
+    runtime = ChatRouterBackend(
+        store,
+        Chat(default_model="unused", store=store),
+        authorize_access,
+        authorize_model_turn=authorize_budget,
+    )
+    app = FastAPI()
+    app.include_router(create_chat_router(principal=lambda: "owner", backend=lambda: runtime))
+    with TestClient(app) as client:
+        chat_id = client.post("/conversations", json={"default_model": "saved-model"}).json()["id"]
+        response = client.post(
+            "/vercel-ai/chat",
+            json={"id": chat_id, "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]}},
+        )
+        history = client.get(f"/conversations/{chat_id}").json()
+
+    assert response.status_code == 429, response.text
+    assert history["messages"] == []
+    authorize_budget.assert_awaited_once_with("saved-model")
+    authorize_access.assert_awaited_with("owner", "saved-model")
+    completion.assert_not_awaited()
+
+
 @pytest.mark.parametrize("version", [5, 6])
 def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, version) -> None:
     async def principal(owner: str = Header()) -> str:

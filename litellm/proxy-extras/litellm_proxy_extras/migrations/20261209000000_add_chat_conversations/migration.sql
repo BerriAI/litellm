@@ -1,4 +1,6 @@
-CREATE TABLE "LiteLLM_ChatConversation" (
+SET LOCAL lock_timeout = '10s';
+
+CREATE TABLE IF NOT EXISTS "LiteLLM_ChatConversation" (
     "owner" TEXT NOT NULL,
     "id" TEXT NOT NULL,
     "state" JSONB NOT NULL,

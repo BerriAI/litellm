@@ -176,6 +176,12 @@ function Thread({
   );
 }
 
+function chatView(id: string | null, conversation: Conversation | null, catalog: Catalog | null) {
+  if (!id) return { kind: "draft" } as const;
+  if (id !== conversation?.id || !catalog) return { kind: "loading" } as const;
+  return { kind: "thread", conversation, catalog } as const;
+}
+
 export default function ConversationsPage() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
@@ -189,7 +195,7 @@ export default function ConversationsPage() {
   const [rename, setRename] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const selected = id === conversation?.id ? conversation : null;
+  const view = chatView(id, conversation, catalog);
 
   useEffect(() => {
     if (!accessToken) return;
@@ -269,9 +275,11 @@ export default function ConversationsPage() {
 
   function saveTitle(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selected || !rename?.trim()) return;
+    if (view.kind !== "thread" || !rename?.trim()) return;
     void mutate(async () => {
-      const saved = await gateway.request<Summary>(conversationPath(selected.id), "PATCH", { title: rename.trim() });
+      const saved = await gateway.request<Summary>(conversationPath(view.conversation.id), "PATCH", {
+        title: rename.trim(),
+      });
       setConversation((current) => (current?.id === saved.id ? { ...current, ...saved } : current));
       setPage((current) =>
         current ? { ...current, items: current.items.map((item) => (item.id === saved.id ? saved : item)) } : current,
@@ -334,11 +342,11 @@ export default function ConversationsPage() {
             {error}
           </p>
         )}
-        {selected && catalog && (
+        {view.kind === "thread" && (
           <>
             <header className="flex items-center justify-between gap-2 border-b px-4 py-2">
               {rename === null ? (
-                <h2 className="truncate font-medium">{selected.title}</h2>
+                <h2 className="truncate font-medium">{view.conversation.title}</h2>
               ) : (
                 <form className="flex min-w-0 gap-2" onSubmit={saveTitle}>
                   <Input
@@ -357,7 +365,7 @@ export default function ConversationsPage() {
               )}
               {rename === null && (
                 <div className="flex gap-1">
-                  <Button size="sm" variant="ghost" onClick={() => setRename(selected.title)}>
+                  <Button size="sm" variant="ghost" onClick={() => setRename(view.conversation.title)}>
                     {t("conversationChat.rename")}
                   </Button>
                   <AlertDialog>
@@ -378,10 +386,13 @@ export default function ConversationsPage() {
                         <AlertDialogAction
                           onClick={() =>
                             void mutate(async () => {
-                              await gateway.request(conversationPath(selected.id), "DELETE");
+                              await gateway.request(conversationPath(view.conversation.id), "DELETE");
                               setPage((current) =>
                                 current
-                                  ? { ...current, items: current.items.filter((item) => item.id !== selected.id) }
+                                  ? {
+                                      ...current,
+                                      items: current.items.filter((item) => item.id !== view.conversation.id),
+                                    }
                                   : current,
                               );
                               choose(null);
@@ -397,16 +408,16 @@ export default function ConversationsPage() {
               )}
             </header>
             <Thread
-              key={selected.id}
-              conversation={selected}
-              catalog={catalog}
+              key={view.conversation.id}
+              conversation={view.conversation}
+              catalog={view.catalog}
               transport={gateway.transport}
               firstPrompt={prompt}
             />
           </>
         )}
-        {id && (!selected || !catalog) && <Skeleton className="m-6 h-24" />}
-        {!id && (
+        {view.kind === "loading" && <Skeleton className="m-6 h-24" />}
+        {view.kind === "draft" && (
           <form onSubmit={create} className="mx-auto my-auto w-full max-w-xl space-y-4 px-6 py-8">
             <div className="space-y-2">
               <h2 className="text-3xl font-semibold tracking-tight">{t("conversationChat.welcome")}</h2>
