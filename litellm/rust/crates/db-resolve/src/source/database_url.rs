@@ -51,6 +51,16 @@ impl fmt::Display for AsWritten<'_> {
 }
 
 impl DatabaseUrl {
+    /// Refuses a libpq client certificate, which neither the pool nor quaint can load.
+    pub(crate) fn check_identity(&self) -> Result<(), Error> {
+        match self.query.libpq_identity() {
+            true => Err(Error::LibpqIdentity {
+                setting: self.setting,
+            }),
+            false => Ok(()),
+        }
+    }
+
     pub fn as_written(&self) -> AsWritten<'_> {
         AsWritten(self)
     }

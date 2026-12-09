@@ -80,24 +80,31 @@ pub fn is_url(text: &str) -> bool {
 
 /// The url's nonempty pairs that libpq reads, with its trust keys written again from `tls`, the TLS the url
 /// settled on, so psycopg verifies what quaint and the Rust pool verify. libpq has no verify-if-offered
-/// mode, so such a url settles on the answer of the server its host names. A url that carries `sslkey`
-/// already speaks libpq's client certificate dialect and keeps its TLS keys as written.
+/// mode, so such a url settles on the answer of the server its host names. A url whose `sslcert` is libpq's
+/// client certificate keeps it, and keeps its trust keys as written when they already say what it settled on.
 pub fn connect_options(url: &DatabaseUrl, tls: Settled) -> ConnectOptions {
-    let client_certificate = url.query.get(Key::Sslkey).is_some();
-    let pairs = url
-        .query
+    let query = &url.query;
+    let identity = query.libpq_identity();
+    let written = query.get(Key::Sslmode);
+    let projected = LibpqTls::of(tls, written);
+    let already_written = identity
+        && projected.sslmode.as_deref() == written
+        && projected.sslrootcert.as_deref() == query.get(Key::Sslrootcert);
+    let pairs = query
         .pairs()
         .filter(|(_, value)| !value.is_empty())
         .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value.to_owned())))
         .filter(|(key, _)| key.class().read_by_libpq())
-        .filter(|(key, _)| client_certificate || !key.names_server_trust())
+        .filter(|(key, _)| {
+            already_written || !key.names_server_trust() || (*key == Key::Sslcert && identity)
+        })
         .collect();
     ConnectOptions {
         authority: url.authority.clone(),
         pairs,
-        tls: match client_certificate {
+        tls: match already_written {
             true => LibpqTls::default(),
-            false => LibpqTls::of(tls, url.query.get(Key::Sslmode)),
+            false => projected,
         },
     }
 }
@@ -131,8 +138,12 @@ mod tests {
         "postgresql://u@pooler:6543/db?connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000"
     )]
     #[case::unknown_keys_dropped(
-        "postgresql://u@writer/db?sslcrl=/crl.pem&connect_timeout=3",
+        "postgresql://u@writer/db?made_up=1&connect_timeout=3",
         "postgresql://u@writer/db?connect_timeout=3"
+    )]
+    #[case::libpq_only_tls_options_kept(
+        "postgresql://u@writer/db?sslcrl=/crl.pem&connect_timeout=3",
+        "postgresql://u@writer/db?sslcrl=%2Fcrl.pem&connect_timeout=3"
     )]
     #[case::repeated_keys_keep_their_order(
         "postgresql://u@writer/db?application_name=a&connect_timeout=3&application_name=b",
@@ -231,6 +242,18 @@ mod tests {
         "postgres://u@writer/db?connect_timeout=3"
     )]
     #[case::an_empty_query_is_dropped("postgresql://u@writer/db?", "postgresql://u@writer/db")]
+    #[case::a_client_certificate_without_a_key_uses_libpqs_default_key(
+        "postgresql://u@writer/db?sslmode=verify-full&sslrootcert=/ca&sslcert=/client&sslsni=1",
+        "postgresql://u@writer/db?sslmode=verify-full&sslrootcert=%2Fca&sslcert=%2Fclient&sslsni=1"
+    )]
+    #[case::a_client_certificate_does_not_weaken_require_with_a_root(
+        "postgresql://u@writer/db?sslmode=require&sslrootcert=/ca&sslcert=/client&sslsni=1",
+        "postgresql://u@writer/db?sslcert=%2Fclient&sslsni=1&sslrootcert=%2Fca&sslmode=verify-full"
+    )]
+    #[case::an_explicit_libpq_identity_preserves_host_verification(
+        "postgresql://u@writer/db?sslmode=verify-full&sslkey=client.key&sslaccept=accept_invalid_certs",
+        "postgresql://u@writer/db?sslkey=client.key&sslrootcert=system&sslmode=verify-full"
+    )]
     #[case::a_client_certificate_url_is_left_to_libpq(
         "postgresql://u@writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key",
         "postgresql://u@writer/db?sslmode=verify-full&sslrootcert=%2Fca.pem&sslcert=%2Fclient.crt&sslkey=%2Fclient.key"

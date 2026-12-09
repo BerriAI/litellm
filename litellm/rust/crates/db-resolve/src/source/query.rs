@@ -26,6 +26,15 @@ pub(crate) enum Key {
     Sslaccept,
     Sslcert,
     Sslrootcert,
+    Sslcrl,
+    Sslcrldir,
+    Sslsni,
+    SslMinProtocolVersion,
+    SslMaxProtocolVersion,
+    Sslcompression,
+    Sslnegotiation,
+    Requirepeer,
+    Sslcertmode,
     Sslkey,
     Sslpassword,
     Sslidentity,
@@ -52,6 +61,8 @@ pub(crate) enum TlsDialect {
     /// Read by libpq and by quaint, each its own way.
     Shared,
     Libpq,
+    /// A TLS option only libpq reads, which neither quaint nor the pool acts on.
+    LibpqOption,
     Quaint,
 }
 
@@ -85,6 +96,15 @@ impl Key {
             | Self::Sslpassword
             | Self::Gssencmode
             | Self::ChannelBinding => Class::Tls(TlsDialect::Libpq),
+            Self::Sslcrl
+            | Self::Sslcrldir
+            | Self::Sslsni
+            | Self::SslMinProtocolVersion
+            | Self::SslMaxProtocolVersion
+            | Self::Sslcompression
+            | Self::Sslnegotiation
+            | Self::Requirepeer
+            | Self::Sslcertmode => Class::Tls(TlsDialect::LibpqOption),
             Self::Sslaccept | Self::Sslidentity => {
                 Class::Tls(TlsDialect::Quaint)
             }
@@ -120,7 +140,9 @@ impl Class {
     pub(crate) const fn read_by_libpq(self) -> bool {
         matches!(
             self,
-            Self::Server | Self::Tls(TlsDialect::Shared | TlsDialect::Libpq) | Self::Session
+            Self::Server
+                | Self::Tls(TlsDialect::Shared | TlsDialect::Libpq | TlsDialect::LibpqOption)
+                | Self::Session
         )
     }
 }
@@ -129,9 +151,48 @@ impl Class {
 #[derive(Clone, Default, PartialEq, Eq, veil::Redact)]
 pub(crate) struct Query(#[redact(with = "[REDACTED]")] Vec<(String, String)>);
 
+/// The `sslmode` values only libpq reads.
+#[derive(strum::EnumString)]
+#[strum(serialize_all = "kebab-case")]
+enum LibpqOnlyMode {
+    Allow,
+    VerifyCa,
+    VerifyFull,
+}
+
 impl Query {
     pub(crate) fn from_url(url: &Url) -> Self {
         Self(url.query_pairs().into_owned().collect())
+    }
+
+    fn keys(&self) -> impl Iterator<Item = (Key, &str)> {
+        self.pairs()
+            .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value)))
+    }
+
+    /// Whether the url's TLS evidence is libpq's alone. A shared key leaves the dialect open, and a key only
+    /// quaint reads closes it.
+    fn libpq_dialect(&self) -> bool {
+        let libpq = self.keys().any(|(key, value)| match key {
+            Key::Sslrootcert | Key::Sslkey => true,
+            Key::Sslmode => value.parse::<LibpqOnlyMode>().is_ok(),
+            key => key.class() == Class::Tls(TlsDialect::LibpqOption),
+        });
+        let quaint = self
+            .keys()
+            .any(|(key, _)| key.class() == Class::Tls(TlsDialect::Quaint));
+        libpq && !quaint
+    }
+
+    /// Whether `sslcert` is libpq's client certificate rather than Prisma's CA: `sslkey` names its key, or the
+    /// url speaks only libpq and sets a TLS option only libpq reads. A verifying mode and `sslrootcert` alone
+    /// also occur in Prisma urls that pin a CA, so they do not decide it.
+    pub(crate) fn libpq_identity(&self) -> bool {
+        let option = self.keys().any(|(key, value)| {
+            !value.is_empty() && key.class() == Class::Tls(TlsDialect::LibpqOption)
+        });
+        self.get(Key::Sslkey).is_some()
+            || (self.libpq_dialect() && self.get(Key::Sslcert).is_some() && option)
     }
 
     /// Every pair as written, empty values included.
@@ -222,6 +283,23 @@ mod tests {
     use url::Url;
 
     use super::{Key, Query, SslModeText};
+
+    #[rstest]
+    #[case::a_shared_mode("sslmode=require&sslcert=client.pem", false)]
+    #[case::a_shared_key_with_channel_binding("channel_binding=prefer&sslcert=ca.pem", false)]
+    #[case::a_named_key("sslkey=client.key", true)]
+    #[case::a_libpq_option_beside_a_cert("sslcrl=crl.pem&sslcert=client.pem", true)]
+    #[case::a_libpq_mode_beside_a_cert_and_an_option("sslmode=allow&sslsni=1&sslcert=client.pem", true)]
+    #[case::a_verifying_prisma_ca_override("sslmode=verify-full&sslrootcert=ca.pem&sslcert=ca.pem", false)]
+    #[case::an_empty_option("sslsni=&sslcert=client.pem", false)]
+    #[case::a_quaint_key_closes_the_dialect("sslaccept=strict&sslsni=1&sslcert=ca.pem", false)]
+    #[case::sslidentity_is_quaints("sslidentity=c.p12&sslrootcert=ca.pem&sslsni=1&sslcert=c.pem", false)]
+    fn sslcert_is_a_libpq_client_certificate_only_on_libpq_evidence(
+        #[case] text: &str,
+        #[case] identity: bool,
+    ) {
+        assert_eq!(query(&format!("?{text}")).libpq_identity(), identity);
+    }
 
     fn query(text: &str) -> Query {
         Query::from_url(&Url::parse(&format!("postgresql://u@db/proxy{text}")).unwrap())

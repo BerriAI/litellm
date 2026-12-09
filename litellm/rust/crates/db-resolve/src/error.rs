@@ -2,6 +2,10 @@ use crate::Setting;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "{setting} specifies a libpq client certificate or private key that this consumer cannot load"
+    )]
+    LibpqIdentity { setting: Setting },
     #[error("{setting} is not a URL the database pool can read")]
     Url { setting: Setting },
     #[error("{setting} uses unsupported scheme '{scheme}', the database must be PostgreSQL")]
@@ -45,7 +49,9 @@ pub enum PgBouncerRefusal {
         "the database user cannot be named 'litellm_pgbouncer': that is the user the workers log in to the in-container PgBouncer as, and PgBouncer keeps one password per user"
     )]
     PoolUser,
-    #[error("client certificates (sslidentity) are not supported with the in-container PgBouncer")]
+    #[error(
+        "client certificates (sslidentity, or a libpq sslcert) are not supported with the in-container PgBouncer"
+    )]
     ClientIdentity,
     #[error("cannot translate the DATABASE_URL options {0} into PgBouncer settings")]
     Options(String),

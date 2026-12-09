@@ -73,7 +73,8 @@ impl Observer for PythonEvents {
 /// The url quaint, and so Prisma, connects with for `url`, read from the variable `setting` names: libpq's TLS
 /// settings written again in the keys quaint reads, with the CA it verifies against handed to
 /// `resolve_root_cert(path, host, port)` first. Text the pool cannot read is returned as written, so the
-/// client that reads it reports what is wrong.
+/// client that reads it reports what is wrong. A libpq client certificate raises `ValueError`, since quaint
+/// would load its `sslcert` as a CA.
 #[pyfunction]
 pub(crate) fn quaint_url(
     url: &str,
@@ -83,7 +84,8 @@ pub(crate) fn quaint_url(
     let Ok(parsed) = litellm_db_resolve::DatabaseUrl::parse(setting_named(setting)?, url) else {
         return Ok(url.to_owned());
     };
-    let unpinned = quaint::connect_options(&parsed);
+    let unpinned = quaint::connect_options(&parsed)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let sslcert = unpinned
         .root_cert
         .as_ref()

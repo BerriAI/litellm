@@ -6,6 +6,7 @@
 use std::fmt;
 
 use crate::{
+    Error,
     endpoint::{Rule, fold, setting},
     render,
     source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, Setting, SslModeText},
@@ -192,8 +193,13 @@ impl Unpinned {
 /// A url that asks libpq for no check quaint would skip keeps its pairs as written. Otherwise the keys that
 /// name the server's trust are dropped and written again as `QuaintTls` from the TLS the url means. A
 /// chain-only check also covers the hostname in quaint, which cannot check only the chain. Every other pair is
-/// kept as it is.
-pub fn connect_options(url: &DatabaseUrl) -> Unpinned {
+/// kept as it is. A libpq client certificate is refused, since quaint would read its `sslcert` as a CA.
+pub fn connect_options(url: &DatabaseUrl) -> Result<Unpinned, Error> {
+    url.check_identity()?;
+    Ok(rewrite(url))
+}
+
+pub(crate) fn rewrite(url: &DatabaseUrl) -> Unpinned {
     let query = &url.query;
     let tls = spelled_for_libpq(query).then(|| QuaintTls::from(&url.tls));
     let port = url
@@ -246,7 +252,19 @@ mod tests {
     };
 
     fn connect_options(url: &str) -> Unpinned {
-        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap())
+        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap()).unwrap()
+    }
+
+    #[rstest]
+    #[case::a_named_key("sslkey=/client.key&sslcert=/client.pem")]
+    #[case::a_libpq_only_option("sslsni=1&sslcert=/client.pem")]
+    fn a_libpq_client_certificate_cannot_be_written_as_a_quaint_ca(#[case] query: &str) {
+        let url = DatabaseUrl::parse(Setting::DatabaseUrl, &format!("{BASE}?{query}")).unwrap();
+
+        assert!(matches!(
+            super::connect_options(&url),
+            Err(crate::Error::LibpqIdentity { .. })
+        ));
     }
 
     fn rendered(url: &str) -> String {
