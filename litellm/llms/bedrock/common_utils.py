@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
 )
+from litellm.litellm_core_utils.model_flags import model_flag, stated_model_flags
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -376,15 +377,8 @@ def bedrock_supports_native_structured_output(
 
 def _bedrock_map_flag(model: str, key: str) -> bool | None:
     routed: Final = strip_bedrock_routing_prefix(model)
-    flags: Final = (
-        (entry or {}).get(key)
-        for entry in (
-            _model_cost_entry(f"bedrock/{routed}"),
-            _model_cost_entry(routed),
-            _model_cost_entry(split_bedrock_region_path(model)[1]),
-        )
-    )
-    return next((flag for flag in flags if isinstance(flag, bool)), None)
+    keys: Final = (f"bedrock/{routed}", routed, split_bedrock_region_path(model)[1])
+    return model_flag(key, map(_model_cost_entry, keys))
 
 
 def _bedrock_native_output_opted_out(model: str, model_info: Mapping[str, object] | None) -> bool:
@@ -1359,7 +1353,7 @@ def _bedrock_price_map_entries(model: str) -> tuple[Mapping[str, object] | None,
 
 
 def _bedrock_price_map_flag(model: str, flag: str) -> bool:
-    return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
+    return True in stated_model_flags(flag, _bedrock_price_map_entries(model))
 
 
 def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
@@ -1410,10 +1404,7 @@ def bedrock_row_rejects_stop_sequences(model: str) -> bool:
     it out too, since AWS's native endpoint applies ``stop`` to Ergo's hidden reasoning and answers with no content
     (checked live on 2026-12-04).
     """
-    return any(
-        entry is not None and entry.get("supports_stop_sequences") is False
-        for entry in _bedrock_inference_profile_entries(model)
-    )
+    return False in stated_model_flags("supports_stop_sequences", _bedrock_inference_profile_entries(model))
 
 
 def bedrock_row_rejects_sampling_params(model: str) -> bool:
@@ -1425,10 +1416,7 @@ def bedrock_row_rejects_sampling_params(model: str) -> bool:
     """
     if _is_claude_behind_any_region_prefix(model) or _OPENAI_GPT_FAMILY_RE.search(model) is not None:
         return False
-    return any(
-        entry is not None and entry.get("supports_sampling_params") is False
-        for entry in _bedrock_inference_profile_entries(model)
-    )
+    return False in stated_model_flags("supports_sampling_params", _bedrock_inference_profile_entries(model))
 
 
 def bedrock_rejects_stop_sequences(model: str) -> bool:
@@ -1449,9 +1437,8 @@ def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
     effort only there and answers 200 to the Anthropic ``thinking`` field while ignoring it (checked live on
     2026-12-02), so without the flag every effort level was a no-op.
     """
-    return any(
-        entry is not None and entry.get("supports_bedrock_converse_reasoning_effort_block") is True
-        for entry in _bedrock_inference_profile_entries(model)
+    return True in stated_model_flags(
+        "supports_bedrock_converse_reasoning_effort_block", _bedrock_inference_profile_entries(model)
     )
 
 
@@ -1461,9 +1448,8 @@ def bedrock_chat_completions_takes_reasoning_effort(model: str, effort: str) -> 
     Data-driven from the price-map ``supports_bedrock_chat_completions_<level>_reasoning_effort`` flag. GPT 5.4 and
     5.5 take ``minimal`` there while Converse answers it with a 400 (both checked live on 2026-12-05).
     """
-    return any(
-        entry is not None and entry.get(f"supports_bedrock_chat_completions_{effort}_reasoning_effort") is True
-        for entry in _bedrock_inference_profile_entries(model)
+    return True in stated_model_flags(
+        f"supports_bedrock_chat_completions_{effort}_reasoning_effort", _bedrock_inference_profile_entries(model)
     )
 
 
@@ -1494,10 +1480,9 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     ``supports_bedrock_converse_tool_result_images`` to false when Bedrock
     rejects that image and it has to sit beside the tool result instead.
     """
-    entries: Final = tuple(entry for entry in _bedrock_price_map_entries(model) if entry is not None)
-    if not entries:
-        return True
-    return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
+    return False not in stated_model_flags(
+        "supports_bedrock_converse_tool_result_images", _bedrock_price_map_entries(model)
+    )
 
 
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
@@ -1524,13 +1509,11 @@ def _bedrock_invoke_body_flag_entries(model: str) -> tuple[Mapping[str, object],
 
 
 def bedrock_invoke_takes_messages(model: str) -> bool:
-    entries: Final = _bedrock_invoke_body_flag_entries(model)
-    return not any(entry.get("supports_bedrock_invoke_messages") is False for entry in entries)
+    return False not in stated_model_flags("supports_bedrock_invoke_messages", _bedrock_invoke_body_flag_entries(model))
 
 
 def bedrock_invoke_takes_prompt(model: str) -> bool:
-    entries: Final = _bedrock_invoke_body_flag_entries(model)
-    return any(entry.get("supports_bedrock_invoke_prompt") is True for entry in entries)
+    return True in stated_model_flags("supports_bedrock_invoke_prompt", _bedrock_invoke_body_flag_entries(model))
 
 
 def bedrock_model_is_openai_gpt(model: str) -> bool:
@@ -1884,10 +1867,8 @@ def _is_claude_behind_any_region_prefix(model: str) -> bool:
 
 
 def bedrock_converse_supports_parallel_tool_use_config(model: str) -> bool:
-    return any(
-        (litellm.model_cost.get(candidate) or {}).get("supports_parallel_tool_use_config") is True
-        for candidate in (model, get_bedrock_base_model(model))
-    )
+    rows: Final = map(_model_cost_entry, (model, get_bedrock_base_model(model)))
+    return True in stated_model_flags("supports_parallel_tool_use_config", rows)
 
 
 def bedrock_model_accepts_cache_points(
@@ -2625,9 +2606,7 @@ def _bedrock_cost_map_flag(
     model: str, flag: str, model_cost_entry: Callable[[str], Mapping[str, object] | None]
 ) -> bool | None:
     keys: Final = (f"bedrock/{model}", *_bedrock_model_info_candidates(model))
-    entries: Final = (model_cost_entry(key) for key in keys)
-    values: Final = (entry.get(flag) for entry in entries if entry is not None)
-    return next((value for value in values if isinstance(value, bool)), None)
+    return model_flag(flag, map(model_cost_entry, keys))
 
 
 def bedrock_refuses_logit_bias(
