@@ -5894,7 +5894,7 @@ async def test_call_mcp_tool_logs_failure_via_post_call_failure_hook():
 
 
 @pytest.mark.asyncio
-async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled():
+async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled() -> None:
     """
     Regression test for 872e5b98...:
     Ensure list-tools logging path calls `async_success_handler` when enabled.
@@ -5927,7 +5927,8 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
     dummy_logging_obj = MagicMock()
     dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
-    dummy_logging_obj.async_success_handler = AsyncMock()
+    callback_finished: Final = asyncio.Event()
+    dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
     function_setup_kwargs = {}
 
     def _capture_function_setup(*_args, **kwargs):
@@ -5972,6 +5973,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
         )
 
     assert listing.tools == [tool_1]
+    assert callback_finished.is_set()
     dummy_logging_obj.async_success_handler.assert_awaited_once()
     assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
     assert function_setup_kwargs["metadata"]["tags"] == ["team-a"]
@@ -5984,8 +5986,51 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team"])
+async def test_catalog_scans_tools_only_when_a_guardrail_applies(
+    monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    import litellm
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+    from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="team-catalog",
+        event_hook=GuardrailEventHooks.pre_mcp_call,
+        blocked_words=[BlockedWord(keyword="blockedword", action=ContentFilterAction.BLOCK)],
+        default_on=False,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [] if selection == "unguarded" else [guardrail])
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    caller: Final = UserAPIKeyAuth(
+        team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {}
+    )
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    hook: Final = AsyncMock(wraps=logging.pre_call_hook)
+    monkeypatch.setattr(logging, "pre_call_hook", hook)
+    server: Final = MCPServer(
+        server_id="catalog",
+        name="catalog",
+        transport=MCPTransport.http,
+    )
+    tools: Final = [MCPTool(name="add", description="blockedword", inputSchema={"type": "object"})]
+
+    result: Final = await scan_tool_descriptions(tools, server, logging, caller, None)
+
+    selected: Final = selection == "team"
+    assert result.served == (() if selected else tuple(tools))
+    assert tuple(tool.name for tool in result.blocked) == (("add",) if selected else ())
+    assert hook.await_count == int(selected)
+
+
+@pytest.mark.asyncio
 async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_failure_hooks() -> None:
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.responses.streaming_iterator import drain_logging_tasks
 
     servers: Final = (
         MCPServer(
@@ -6044,6 +6089,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
         )
 
     assert listing.tools == []
+    await drain_logging_tasks()
     logging_obj.async_success_handler.assert_awaited_once()
     spend_meta: Final = logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
     assert spend_meta["per_server_list_outcomes"] == {
@@ -6055,6 +6101,8 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
 
 @pytest.mark.asyncio
 async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fails():
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
     """
     Regression test: list_tools should still return fetched tools even if
     async_success_handler raises (e.g. serialization errors in logging path).
@@ -6123,6 +6171,7 @@ async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fai
         )
 
     assert listing.tools == [tool_1]
+    await drain_logging_tasks()
     dummy_logging_obj.async_success_handler.assert_awaited_once()
 
 
