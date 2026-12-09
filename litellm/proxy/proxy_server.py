@@ -1082,6 +1082,9 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
+from litellm.proxy.spend_tracking.external_usage.endpoints import (
+    router as external_usage_router,
+)
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -12216,6 +12219,20 @@ class ProxyStartupEvent:
         global prisma_client
         global proxy_logging_obj
         global user_api_key_cache
+
+        from litellm.proxy.spend_tracking.external_usage.service import external_usage_settings, pull_external_usage
+
+        external_usage: Final = external_usage_settings(general_settings_view())
+        if prisma_client is not None and external_usage.admin_sources:
+            scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+                pull_external_usage,
+                "interval",
+                hours=1,
+                args=(prisma_client, external_usage),
+                id="external_usage_pull",
+                replace_existing=True,
+                max_instances=1,
+            )
 
         ########################################################
         # CloudZero Background Job
@@ -23799,6 +23816,7 @@ app.include_router(organization_router)
 app.include_router(customer_router)
 app.include_router(management_v1_router)
 app.include_router(spend_management_router)
+app.include_router(external_usage_router)
 app.include_router(caching_router)
 app.include_router(analytics_router)
 app.include_router(callback_management_endpoints_router)
