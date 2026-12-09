@@ -588,7 +588,10 @@ impl<H: RouterHost> Call<'_, H> {
                 _ => Arc::from([]),
             };
             level.target.failover_excluded = excluded;
-            match self.run_fallbacks(&mut level, vec![failover], &error).await {
+            match self
+                .run_fallbacks(&mut level, vec![failover], &error, failed_id.as_deref())
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(Some(raised)) if ends_call(&raised) => return Err(raised),
                 Err(raised)
@@ -612,7 +615,10 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_hop_error = match self.run_fallbacks(&mut level, targets, &error).await {
+        let last_hop_error = match self
+            .run_fallbacks(&mut level, targets, &error, failed_id.as_deref())
+            .await
+        {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) => return Err(raised),
             Err(raised) => raised,
@@ -657,6 +663,7 @@ impl<H: RouterHost> Call<'_, H> {
         level: &'a mut Level<'_>,
         targets: Vec<Next>,
         error: &'a Error,
+        failed_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -731,6 +738,7 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                 };
                 let mut alias_targets = None;
+                let mut alias_excluded = None;
                 if chain.attempted.contains(&tried) {
                     if !matches!(tried, Tried::Target(FallbackTarget::Name(_)))
                         || group == target.routed.as_deref().unwrap_or(&target.group)
@@ -757,7 +765,44 @@ impl<H: RouterHost> Call<'_, H> {
                         .fallback_targets(&alias_level, None, None, error)
                         .0
                         .filter(|nested| *nested != targets);
-                    if alias_targets.is_none() {
+                    if let Some(id) = failed_id {
+                        let members: Vec<_> =
+                            group_members(snapshot, &group, request.listing_team_id.as_deref())
+                                .into_iter()
+                                .filter(|d| d.listed_for_team(request.listing_team_id.as_deref()))
+                                .collect();
+                        let skip_batch_only = skips_batch_only(request, &members);
+                        let ids: Vec<_> = members
+                            .iter()
+                            .filter(|d| !skip_batch_only || !d.serves_only_batches())
+                            .map(|d| d.id.clone())
+                            .collect();
+                        let excluded = |member: &String| {
+                            target.excluded.contains(member)
+                                || target.failover_excluded.contains(member)
+                        };
+                        if ids.iter().any(|member| member == id)
+                            && ids.iter().any(|member| member != id && !excluded(member))
+                            && let Ok(cooling) = self.health().cooling(&ids, !skip_batch_only).await
+                            && cooling.iter().any(|(cooled, _)| cooled == id)
+                            && ids.iter().any(|member| {
+                                member != id
+                                    && !excluded(member)
+                                    && !cooling.iter().any(|(cooled, _)| cooled == member)
+                            })
+                        {
+                            alias_excluded = Some(
+                                [target.excluded.as_ref(), target.failover_excluded.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .cloned()
+                                    .chain(std::iter::once(id.to_owned()))
+                                    .collect::<Arc<[_]>>(),
+                            );
+                            alias_targets = None;
+                        }
+                    }
+                    if alias_targets.is_none() && alias_excluded.is_none() {
                         continue;
                     }
                 }
@@ -810,7 +855,7 @@ impl<H: RouterHost> Call<'_, H> {
                 });
                 let excluded = match next {
                     Next::Failover(_, excluded) => excluded.clone(),
-                    _ => target.excluded.clone(),
+                    _ => alias_excluded.unwrap_or_else(|| target.excluded.clone()),
                 };
                 let next = Target {
                     group: group.clone(),
@@ -843,7 +888,10 @@ impl<H: RouterHost> Call<'_, H> {
                             chain,
                         };
                         match alias_targets {
-                            Some(targets) => self.run_fallbacks(&mut level, targets, error).await,
+                            Some(targets) => {
+                                self.run_fallbacks(&mut level, targets, error, failed_id)
+                                    .await
+                            }
                             None => self.with_fallbacks(level).await.map_err(Some),
                         }
                     }

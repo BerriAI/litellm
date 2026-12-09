@@ -508,6 +508,36 @@ async fn an_alias_fallback_can_reach_the_resolved_groups_own_backup() {
     assert_eq!(host.selected(), ["p1", "b1"]);
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_alias_fallback_can_reach_another_deployment_in_the_resolved_group(
+    config: RouterConfig,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![rate_limited()]));
+    let result = router(
+        config,
+        json!({
+            "num_retries": 0,
+            "model_group_alias": {"public": "primary"},
+            "fallbacks": [{"public": ["primary"]}],
+        }),
+        host.clone(),
+    )
+    .call(
+        Op::from("acompletion"),
+        RouterRequest {
+            model: "public".to_owned(),
+            ..request()
+        },
+    )
+    .await;
+
+    let selected = host.selected();
+    assert!(matches!(selected.as_slice(), [failed, served] if failed != served));
+    assert_eq!(event_count(&host, "CooldownSet"), 1);
+    assert_eq!(result.unwrap().deployment_id, selected[1]);
+}
+
 /// `primary` at order 1, its second deployment at order 2 when `tiered`, and two other groups.
 fn tiers(tiered: bool) -> RouterConfig {
     let second = if tiered { "primary" } else { "unused" };
