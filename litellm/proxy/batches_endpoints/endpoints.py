@@ -754,11 +754,10 @@ async def retrieve_batch(
         if accounting_metadata:
             _litellm_metadata_of(data).update(accounting_metadata)
         elif not unified_batch_id:
-            recorded_cost: Final = await recorded_unmanaged_batch_cost(
+            # Set on the logging object, not in request metadata, which every logging callback receives
+            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
                 batch_id, prisma_client, user_api_key_dict.team_id
             )
-            # Handed to the logging object itself: request metadata is passed on to logging callbacks
-            litellm_logging_obj.recorded_batch_cost = recorded_cost
         poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
