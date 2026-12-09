@@ -18,6 +18,7 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -39,21 +40,23 @@ class GuardrailPayloadResult(NamedTuple):
     changes: GenericGuardrailAPIInputs
 
 
-def _reuse_unchanged_payload(original: object, rewritten: object) -> object:
+def _reuse_unchanged_payload(original: object, rewritten: object, depth: int = DEFAULT_MAX_RECURSE_DEPTH) -> object:
+    if depth <= 0:
+        return rewritten
     if original == rewritten:
         return original
     original_fields: Final = _dict_or_none(original)
     rewritten_fields: Final = _dict_or_none(rewritten)
     if original_fields is not None and rewritten_fields is not None:
         return {
-            key: _reuse_unchanged_payload(original_fields[key], value) if key in original_fields else value
+            key: _reuse_unchanged_payload(original_fields[key], value, depth - 1) if key in original_fields else value
             for key, value in rewritten_fields.items()
         }
     original_items: Final = _list_or_none(original)
     rewritten_items: Final = _list_or_none(rewritten)
     if original_items is not None and rewritten_items is not None and len(original_items) == len(rewritten_items):
         return [
-            _reuse_unchanged_payload(before, after)
+            _reuse_unchanged_payload(before, after, depth - 1)
             for before, after in zip(original_items, rewritten_items, strict=True)
         ]
     return rewritten

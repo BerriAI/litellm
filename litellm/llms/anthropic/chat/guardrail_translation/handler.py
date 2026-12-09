@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequen
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain, filterfalse, groupby, repeat
+from itertools import chain, filterfalse, groupby, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
@@ -1294,13 +1294,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     )
                 )
 
-            raw_messages: Final = list_field(request_fields, "messages")
-            requires_system_hoist: Final = (
-                bool(raw_messages) and self._is_system(raw_messages[0]) and not all(map(self._is_system, raw_messages))
-            )
-            guardrailed_structured_messages: Final = (
-                guardrail_result.returned if requires_system_hoist else guardrailed_inputs
-            ).get("structured_messages")
+            guardrailed_structured_messages: Final = guardrailed_inputs.get("structured_messages")
             if guardrailed_structured_messages is not None:
                 self._write_back_structured_messages(
                     data,
@@ -1332,6 +1326,11 @@ class AnthropicMessagesHandler(BaseTranslation):
                     responses=guardrailed_texts,
                     scanned=scanned,
                 )
+                raw_messages: Final = list_field(request_fields, "messages")
+                leading_systems: Final = tuple(takewhile(self._is_system, raw_messages))
+                if leading_systems and len(leading_systems) < len(raw_messages):
+                    self._fold_leading_systems_into_top_level(data, leading_systems, include_existing_system=True)
+                    data["messages"] = list(raw_messages[len(leading_systems) :])
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 

@@ -1734,6 +1734,20 @@ class TestAnthropicMessagesHandlerInputProcessing:
         assert [m["role"] for m in data["messages"]] == ["user"]
 
     @pytest.mark.asyncio
+    async def test_text_only_masking_preserves_leading_system_hoist(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "prohibited correction"}]}
+        data = {
+            "model": "claude-3-5-sonnet-20241022",
+            "messages": [{"role": "system", "content": "Use short answers."}, user],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=MockMaskingGuardrail())
+
+        assert data["system"] == [{"type": "text", "text": "Use short answers."}]
+        assert data["messages"] == [{"role": "user", "content": [{"type": "text", "text": "[MASKED]"}]}]
+        assert data["messages"][0] is user
+
+    @pytest.mark.asyncio
     async def test_masked_midturn_system_after_user_stays_in_messages(self):
         handler = AnthropicMessagesHandler()
         guardrail = MockStructuredMaskingGuardrail()
