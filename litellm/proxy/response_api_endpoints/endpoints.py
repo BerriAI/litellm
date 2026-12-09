@@ -149,6 +149,7 @@ from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.token_count import TokenCountSourceFields
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, CallTypes, TokenCountResponse
 from litellm.utils import get_base_model_from_metadata
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging
@@ -452,6 +453,7 @@ async def responses_api(
 
     native_data_generator: Final = partial(select_data_generator, responses_stream_errors=True)
     data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
+    _reject_zdr_background(data, llm_router, user_api_key_dict.team_id)
 
     # Check if polling via cache should be used for this request
     from litellm.proxy.response_polling.polling_handler import (
@@ -503,6 +505,7 @@ async def responses_api(
                 llm_router=llm_router,
             )
             responses_request: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
+            _reject_zdr_background(responses_request, llm_router, user_api_key_dict.team_id)
             raise_if_required_body_param_missing(route_type="aresponses", data=responses_request, llm_router=llm_router)
             refused_input: Final = background_responses_input_error(responses_request)
             if refused_input is not None:
@@ -1229,6 +1232,24 @@ def _caller_may_address_response(
     except HTTPException:
         return False
     return True
+
+
+def _reject_zdr_background(data: Mapping[str, object], router: Router | None, team_id: str | None) -> None:
+    if not ZeroDataRetentionPolicy.requests_background(data):
+        return
+    model: Final = data.get("model")
+    deployments: Final = (
+        router.registry().deployments(model, source="group", team_id=team_id) or ()
+        if router is not None and isinstance(model, str)
+        else ()
+    )
+    if litellm.zdr is True or any(
+        ZeroDataRetentionPolicy.requires_enforcement(
+            False, as_str_mapping((as_str_mapping(deployment) or {}).get("litellm_params")) or {}
+        )
+        for deployment in deployments
+    ):
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.BACKGROUND_REFUSAL)
 
 
 def _without_managed_background_marker(request_data: Mapping[str, object]) -> Mapping[str, object]:

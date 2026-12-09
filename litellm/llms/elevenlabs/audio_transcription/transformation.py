@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from typing import Final, Protocol
+from urllib.parse import urlencode
 
 from httpx import Headers, Response
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -26,7 +27,7 @@ from ...base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
 )
-from ..common_utils import ElevenLabsException
+from ..common_utils import ElevenLabsException, enable_logging_query
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
@@ -160,7 +161,11 @@ class ElevenLabsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             raise ElevenLabsException(
                 status_code=400, message="ElevenLabs model_id must match the model this request uses"
             )
-        encoded: Final = {key: _form_value_if_encodable(value) for key, value in requested.items() if key != "model_id"}
+        encoded: Final = {
+            key: _form_value_if_encodable(value)
+            for key, value in requested.items()
+            if key not in {"model_id", "enable_logging"}
+        }
         if not drop_params and any(value is None for value in encoded.values()):
             raise ElevenLabsException(
                 status_code=400, message="ElevenLabs form value cannot be encoded as JSON or text"
@@ -230,7 +235,9 @@ class ElevenLabsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     ) -> str:
         if api_base is None:
             api_base = get_secret_str("ELEVENLABS_API_BASE") or "https://api.elevenlabs.io"
-        return join_api_base(api_base, "v1/speech-to-text")
+        url: Final = join_api_base(api_base, "v1/speech-to-text")
+        query: Final = enable_logging_query(optional_params.get("enable_logging"), optional_params.get("extra_body"))
+        return f"{url}?{urlencode(query)}" if query else url
 
     def validate_environment(
         self,

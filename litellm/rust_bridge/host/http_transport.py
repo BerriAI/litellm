@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Final
 
+from litellm.zero_data_retention.receipt import capturing_outbound_request
+
 
 def uses_aiohttp_transport() -> bool:
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -26,6 +28,7 @@ def sends_through_python(client: object, timeout: object = None) -> bool:
 
     return (
         isinstance(client, AsyncHTTPHandler)
+        or capturing_outbound_request()
         or detectors.unsupported_tls()
         or rsa_key_exchange_and_chacha20_excluded()
         or _non_positive_timeout(timeout)

@@ -6,7 +6,9 @@
 //! a pattern added to `SensitiveDataMasker`, a header added to the client IP list.
 
 /// `SpendLogsMetadata.__annotations__`, in order: the keys of the stored metadata JSON.
-pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
+pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 70] = [
+    "zdr",
+    "zdr_controls",
     "user_api_key_customer_org_id",
     "user_api_key_app_id",
     "user_api_key_app_group_id",

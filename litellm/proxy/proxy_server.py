@@ -1153,6 +1153,7 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     update_spend,
 )
 from litellm.proxy.video_endpoints.endpoints import router as video_router
+from litellm.proxy.zdr_endpoints import router as zdr_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -1242,6 +1243,7 @@ from litellm.types.utils import (
     StandardLoggingPayload,
 )
 from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 try:
     from litellm._version import version
@@ -6919,6 +6921,8 @@ class ProxyConfig:
             # ANSI escape code for blue text
             blue_color_code: Final = "\033[94m"
             reset_color_code: Final = "\033[0m"
+            if "zdr" in litellm_settings and not isinstance(litellm_settings["zdr"], bool):
+                raise ValueError("litellm_settings.zdr must be a boolean")
             for key, value in litellm_settings.items():
                 if key == "cache" and value is True:
                     print_startup_message(f"\n{blue_color_code}Setting Cache on Proxy{reset_color_code}")
@@ -14170,6 +14174,12 @@ async def audio_speech(
                 request_data=data,
                 hidden_params=hidden_params,
             )
+            custom_headers.update(
+                {
+                    key: str(value)
+                    for key, value in (as_str_mapping(hidden_params.get("additional_headers")) or {}).items()
+                }
+            )
 
             # Call response headers hook (matches audio_transcription behavior)
             callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -15015,6 +15025,8 @@ async def create_assistant(
 
     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data = {}  # ensure data always dict
     try:
@@ -15168,6 +15180,8 @@ async def create_threads(
 
     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:
@@ -15317,6 +15331,8 @@ async def add_messages(
 
     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:
@@ -15467,6 +15483,8 @@ async def run_thread(
 
     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:
@@ -22327,6 +22345,10 @@ class GeneralSettingsUILiteLLMFieldSpec(TypedDict):
 
 
 _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFieldSpec]] = {
+    "zdr": {
+        "type": "Boolean",
+        "description": "Require Zero Data Retention controls on supported inference requests.",
+    },
     "budget_exceeded_throttle_percentage": {
         "type": "Float",
         "description": (
@@ -23840,6 +23862,7 @@ app.include_router(ui_discovery_endpoints_router)
 app.include_router(agent_skills_discovery_router)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.
 app.include_router(google_router)
+app.include_router(zdr_router)
 
 attach_lazy_features(app)
 app.router.routes = hot_routes_first(app.router.routes)

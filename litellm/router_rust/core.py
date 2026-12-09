@@ -36,8 +36,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
+from litellm._uuid import uuid
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, UnknownPreviousResponseError
+from litellm.exceptions import BadGatewayError, MissingResponsesMessageRoleError, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -80,6 +81,7 @@ from litellm.litellm_core_utils.total_deadline import (
     current_total_deadline,
     enforce_total_timeout_scope,
 )
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
@@ -315,6 +317,8 @@ from litellm.types.router import (
 )
 from litellm.types.semantic_cache import semantic_cache_policy
 from litellm.types.utils import CooldownDeploymentInfo, LlmProviders
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
+from litellm.zero_data_retention.receipt import capture_outbound_request
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -3158,6 +3162,7 @@ class RustCore(
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[_Driver, Mapping[str, object]]":
         """Drive ``call`` to its ``done`` or ``failed`` step, answering every step on the host.
         ``cut_deployment`` is the attempt whose stream failed, for a recovery call, and
@@ -3173,6 +3178,7 @@ class RustCore(
             fresh=fresh,
             passthrough=passthrough,
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             return await self._run_steps(driver, call)
@@ -3243,6 +3249,7 @@ class RustCore(
         *,
         fresh: bool = False,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[_Driver, Mapping[str, object]]":
         driver: Final = _Driver(
             self,
@@ -3253,6 +3260,7 @@ class RustCore(
             sync=True,
             fresh=fresh,
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             return self._run_sync_steps(driver, call)
@@ -3339,6 +3347,7 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> object:
         """The fallback walk for a stream that failed before content: the fallback's response with the
         router's headers, or the error the walk ended on. ``caller_key_origin`` is where the failed stream's
@@ -3351,6 +3360,7 @@ class RustCore(
             origin.get("deployment_id"),
             (_origin_level(origin), failure),
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
@@ -3365,6 +3375,7 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> object:
         call: Final = self._recovery_call(recovery, op, request, origin, failure)
         driver, step = self._run_sync(
@@ -3374,6 +3385,7 @@ class RustCore(
             origin.get("deployment_id"),
             (_origin_level(origin), failure),
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
@@ -3387,13 +3399,19 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[object, int, int] | BaseException":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
         when no retry ran)."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
         driver, step = await self._run(
-            plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
+            plan_for(op),
+            call,
+            request,
+            origin.get("deployment_id"),
+            caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             await await_all(driver.outcomes.take_pending())
@@ -4537,7 +4555,6 @@ def _log_refused_pick(request: Mapping[str, object], error: BaseException) -> No
 
 def _log_refused_image_pick(request: Mapping[str, object], error: BaseException) -> None:
     """``_aimage_generation``'s refused pick, for a request with no logging object of its own."""
-    from litellm._uuid import uuid
     from litellm.router_rust.invoke.endpoints import ROUTING_KEYS
     from litellm.utils import (
         Rules,
@@ -4758,6 +4775,7 @@ class _Driver:
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> None:
         self._core: Final = core
         self._sync: Final = sync
@@ -4801,6 +4819,7 @@ class _Driver:
         # or a recovery call from a failed stream whose deployment is not among them).
         self._cache_lock: Mapping[str, object] | None = None
         self._cache_lock_known: bool = False
+        self._zdr_required: bool = zdr_required
         # A sync attempt's stream is reading its first chunk, so a failure now is the stream's to log.
         self._reading_first_chunk: bool = False
         self._attempts: int = 0
@@ -5361,6 +5380,26 @@ class _Driver:
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
         request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        import litellm
+
+        self._zdr_required = self._zdr_required or ZeroDataRetentionPolicy.requires_enforcement(
+            litellm.zdr is True, params
+        )
+        logging_obj: Final = self._request.get("litellm_logging_obj")
+        if self._zdr_required:
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
+            if isinstance(logging_obj, Logging) and logging_obj.zdr_controls is None:
+                logging_obj.zdr_controls = ""
+        if self._zdr_required and (
+            ZeroDataRetentionPolicy.has_destination_override(self._request)
+            or ZeroDataRetentionPolicy.has_destination_override(request)
+        ):
+            raise litellm.BadRequestError(
+                message="Zero Data Retention requires a configured deployment without request destination overrides",
+                model=requested,
+                llm_provider=None,
+            )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -5370,11 +5409,13 @@ class _Driver:
             requested=requested,
             fallback_model_group=shape.fallback_model_group,
             authenticated=self._request,
+            zdr_required=self._zdr_required,
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
         shaped: Final = shape_attempt_kwargs(call.kwargs, deployment)
         # The walk's metadata for the attempt's level (retries, fallback hops) and its hop kwargs.
         call.kwargs = self._walk.stamp(step, shaped, shape) if self._plan.stamps_walk else shaped
+        self._apply_zdr(call, params)
         field: Final = self._plan.metadata_field
         if isinstance(call.served, dict) and field in call.kwargs:
             call.served[field] = call.kwargs[field]
@@ -5383,6 +5424,42 @@ class _Driver:
         if call.refused is None:
             self._core._endpoints.counters.started(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         return deployment, call, request
+
+    def _apply_zdr(self, call: AttemptCall, deployment_params: Mapping[str, object]) -> None:
+        import litellm
+        from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider, inferred_provider
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        if not self._zdr_required:
+            return
+        configured_model: Final = deployment_params.get("model")
+        configured_provider: Final = deployment_params.get("custom_llm_provider")
+        model: Final = configured_model if isinstance(configured_model, str) else None
+        provider: Final = declared_provider(
+            model,
+            configured_provider if isinstance(configured_provider, str) else None,
+        ) or inferred_provider(model)
+        if provider is None:
+            raise litellm.BadRequestError(
+                message="Zero Data Retention requires a configured deployment with a known provider",
+                model=call.model_name,
+                llm_provider=None,
+            )
+        kwargs, control = ZeroDataRetentionPolicy.apply(
+            request=call.kwargs,
+            deployment=deployment_params,
+            provider=provider,
+            model=call.model_name,
+            route=self._plan.endpoint,
+        )
+        call_id: Final = kwargs.get("litellm_call_id")
+        call.kwargs = (  # rebind-ok: dispatch the deployment attempt with applied ZDR controls
+            kwargs if isinstance(call_id, str) else {**kwargs, "litellm_call_id": str(uuid.uuid4())}
+        )
+        call.zdr_control = control  # rebind-ok: the attempt carries evidence to its response
+        logging_obj: Final = call.kwargs.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            logging_obj.zdr_controls = control
 
     def _configured_cache_lock(self) -> Mapping[str, object] | None:
         """The lock of the deployment a failed stream ran on, for its recovery call, else of every
@@ -5460,6 +5537,7 @@ class _Driver:
             slot=slot,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
+            zdr_required=self._zdr_required,
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
@@ -5721,6 +5799,14 @@ class _Driver:
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
         try:
+            import litellm
+
+            if litellm.zdr is True or self._zdr_required:
+                raise litellm.BadRequestError(
+                    message="Zero Data Retention requires a configured deployment",
+                    model=name,
+                    llm_provider=None,
+                )
             answered: Final = await passthrough(self._request if params is None else {**self._request, **params}, name)
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
@@ -5920,29 +6006,36 @@ class _Driver:
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
                 first_output: Final = first_output_deadline(self._op, self._request, call.kwargs)
-                pending: Final[object] = (
-                    self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
-                        _with_target_order(call.kwargs, step.get("target_order")),
-                        call.model_name,
-                        self._request.get("specific_deployment"),
+                with capture_outbound_request(call.zdr_control) as capture:
+                    pending: Final[object] = (
+                        self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
+                            _with_target_order(call.kwargs, step.get("target_order")),
+                            call.model_name,
+                            self._request.get("specific_deployment"),
+                        )
+                        if self._plan.kind == "create_file"
+                        else host.invoke(call.host_op)(**compacted)
                     )
-                    if self._plan.kind == "create_file"
-                    else host.invoke(call.host_op)(**compacted)
-                )
-                # The generic helper awaits whatever the handler returns, as the Python router does.
-                awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
-                answered: Final[object] = await answered_before(pending, first_output) if awaited else pending  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # see above
-                if isinstance(answered, FirstOutputMissed):
-                    reading_stream = self._stream_attempt(step, call.kwargs, slot)  # rebind-ok: logs the expiry
-                    raise first_output_expiry(reading_stream, answered)
-                logs_failure = False  # rebind-ok: see above
-                in_call = False  # rebind-ok: see above
-                self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                stream: Final = self._stream_attempt(step, call.kwargs, slot)
-                logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
-                in_call = True  # rebind-ok: see above
-                reading_stream = stream  # rebind-ok: None until the attempt opens a stream
-                response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                    # The generic helper awaits whatever the handler returns, as the Python router does.
+                    awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
+                    answered: Final[object] = await answered_before(pending, first_output) if awaited else pending  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # see above
+                    if isinstance(answered, FirstOutputMissed):
+                        reading_stream = self._stream_attempt(step, call.kwargs, slot)  # rebind-ok: logs the expiry
+                        raise first_output_expiry(reading_stream, answered)
+                    logs_failure = False  # rebind-ok: see above
+                    in_call = False  # rebind-ok: see above
+                    self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
+                    stream: Final = self._stream_attempt(step, call.kwargs, slot)
+                    logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
+                    in_call = True  # rebind-ok: see above
+                    reading_stream = stream  # rebind-ok: None until the attempt opens a stream
+                    response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                    call_id: Final = call.kwargs.get("litellm_call_id")
+                    if capture is not None and call.zdr_control is not None and isinstance(call_id, str):
+                        call.zdr_receipt = capture.sign(
+                            call_id=call_id, model=call.model_name, provider=call.zdr_control.partition(":")[0]
+                        )
+                    await self._require_zdr_receipt(call, response)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
@@ -5977,6 +6070,19 @@ class _Driver:
             await self._core.repin_after_success(stream.logged(), response)
         await self._count_realtime_session(call, stream)
         return served
+
+    @staticmethod
+    async def _require_zdr_receipt(call: AttemptCall, response: object) -> None:
+        control: Final = call.zdr_control
+        if control is None or call.zdr_receipt is not None:
+            return
+        with contextlib.suppress(Exception):
+            await aclose_if_supported(response)
+        raise BadGatewayError(
+            message="Zero Data Retention could not verify the outbound provider request.",
+            model=call.model_name,
+            llm_provider=control.partition(":")[0],
+        )
 
     async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
@@ -6131,6 +6237,12 @@ class _Driver:
         apply_quality_router_decision_headers(additional, kwargs)
         additional.update(complexity_router_decision_headers(kwargs))
         ignored: Final = self._latest_call[1].ignored_cache_controls if self._latest_call is not None else ()
+        zdr_control: Final = self._latest_call[1].zdr_control if self._latest_call is not None else None
+        receipt: Final = self._latest_call[1].zdr_receipt if self._latest_call is not None else None
+        if zdr_control is not None and receipt is not None:
+            additional["x-litellm-zdr"] = "enforced"
+            additional["x-litellm-zdr-controls"] = zdr_control
+            additional["x-litellm-zdr-receipt"] = receipt
         if ignored:
             additional[IGNORED_CACHE_CONTROLS_HEADER] = ",".join(ignored)
         return response

@@ -290,6 +290,28 @@ it("should delete only the Default setting and retain explicit false and zero", 
   ]);
 });
 
+it("updates gateway Zero Data Retention from the General tab", async () => {
+  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+    {
+      field_name: "zdr",
+      field_type: "Boolean",
+      field_value: false,
+      field_description: "Require Zero Data Retention controls on supported inference requests.",
+      stored_in_db: false,
+    },
+  ]);
+  vi.mocked(updateConfigFieldSetting).mockClear();
+  const user = userEvent.setup();
+  renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+  await user.click(screen.getByRole("tab", { name: "General" }));
+  const toggle = await screen.findByRole("switch", { name: "Zero Data Retention" });
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  const row = screen.getByRole("row", { name: /Zero Data Retention/ });
+  await user.click(within(row).getByRole("button", { name: "Update" }));
+  expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([["token", "zdr", true]]);
+});
+
 it("keeps a new baggage mapping unsaved until every field the backend requires is filled in", async () => {
   vi.mocked(getGeneralSettingsCall).mockResolvedValue([
     {

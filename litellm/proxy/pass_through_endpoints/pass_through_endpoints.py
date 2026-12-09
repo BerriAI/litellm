@@ -212,6 +212,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 from .llm_provider_handlers.gemini_passthrough_logging_handler import is_code_assist_generation
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
@@ -1687,6 +1688,11 @@ async def _opaque_passthrough_response(
     )
 
 
+def require_zdr_compatible_passthrough() -> None:
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.PASSTHROUGH_REFUSAL)
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -1752,6 +1758,7 @@ async def pass_through_request(
     #########################################################
     # Initialize variables
     #########################################################
+    require_zdr_compatible_passthrough()
     litellm_call_id: Final = str(uuid.uuid4())
     builtin_provider_route: Final = not request_dispatched_to_pass_through_endpoint(request)
     url: httpx.URL | None = None
@@ -2050,7 +2057,6 @@ async def pass_through_request(
             and request.method == "GET"
             and proxy_logging_obj.get_proxy_hook("managed_files") is not None
         ):
-            from litellm.proxy.auth.auth_utils import get_request_route
             from litellm.proxy.pass_through_endpoints.managed_id_rewriter import (
                 is_passthrough_list_route,
                 list_passthrough_ids_from_db,
@@ -2466,7 +2472,6 @@ async def pass_through_request(
             )
             _passthrough_managed_hook = proxy_logging_obj.get_proxy_hook("managed_files")
             if _passthrough_managed_hook is not None:
-                from litellm.proxy.auth.auth_utils import get_request_route
                 from litellm.proxy.pass_through_endpoints.managed_id_rewriter import (
                     rewrite_response_ids,
                 )
@@ -2835,6 +2840,7 @@ def create_pass_through_route(
             user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
             subpath: str = "",  # captures sub-paths when include_subpath=True
         ):
+            require_zdr_compatible_passthrough()
             return await chat_completion_pass_through_endpoint(
                 fastapi_response=fastapi_response,
                 request=request,
@@ -2859,6 +2865,7 @@ def create_pass_through_route(
             )
 
             path: Final = get_request_route(request)
+            require_zdr_compatible_passthrough()
 
             # Parse request data based on content type
             (
@@ -3438,6 +3445,17 @@ async def refuse_websocket(websocket: WebSocket, refusal: WebsocketFrameModelRef
     await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=_refusal_close_reason(refusal.message))
 
 
+async def refuse_zdr_websocket(websocket: WebSocket, *, accept: bool) -> bool:
+    if litellm.zdr is not True:
+        return False
+    if accept:
+        await websocket.accept()
+    await refuse_websocket(
+        websocket, WebsocketFrameModelRefused(ZeroDataRetentionPolicy.PASSTHROUGH_REFUSAL, "invalid_request_error")
+    )
+    return True
+
+
 def _stamp_billed_turn(kwargs: Mapping[str, object], turn: _TurnAuthorization) -> None:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
     metadata: Final = None if litellm_params is None else litellm_params.get("metadata")
@@ -3544,6 +3562,8 @@ async def _relay_client_frame(
     ledger: _WebsocketTurnLedger,
 ) -> _ForwardClientFrame | _RefuseClientFrame:
     verdict: Final = await _client_frame_verdict(websocket, checked_frame, gate)
+    if await refuse_zdr_websocket(websocket, accept=False):
+        return _ZDR_RELAY_REFUSAL
     match verdict:
         case _RefuseClientFrame(refusal=refusal):
             await refuse_websocket(websocket, refusal)
@@ -3553,6 +3573,13 @@ async def _relay_client_frame(
         case _ForwardClientFrame():
             await upstream_ws.send(forwarded_frame)
     return verdict
+
+
+_ZDR_RELAY_REFUSAL: Final = _RefuseClientFrame(
+    refusal=WebsocketFrameModelRefused(
+        message=ZeroDataRetentionPolicy.PASSTHROUGH_REFUSAL, error_type="invalid_request_error"
+    )
+)
 
 
 _UNDECODABLE_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(
@@ -3635,6 +3662,9 @@ async def websocket_passthrough_request(
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
         PassthroughStandardLoggingPayload,
     )
+
+    if await refuse_zdr_websocket(websocket, accept=accept_websocket):
+        return
 
     # Initialize tracking variables
     start_time: Final = datetime.now()

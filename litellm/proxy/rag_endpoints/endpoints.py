@@ -83,6 +83,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rag import RAGIngestResponse
 from litellm.types.utils import Choices, ModelResponse
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 if TYPE_CHECKING:
     from litellm import Router
@@ -892,6 +893,8 @@ async def rag_ingest(
         version,
     )
 
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     try:
         # Parse request
         ingest_options, file_data, file_url, file_id = await parse_rag_ingest_request(

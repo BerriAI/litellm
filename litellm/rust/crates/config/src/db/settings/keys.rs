@@ -218,4 +218,5 @@ pub(super) const STORED_LITELLM_SETTINGS: &[&str] = &[
     "responses",
     "success_callback",
     "turn_off_message_logging",
+    "zdr",
 ];

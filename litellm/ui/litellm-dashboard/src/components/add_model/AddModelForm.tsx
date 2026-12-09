@@ -44,6 +44,7 @@ import { toast } from "@/lib/toast";
 import { isProxyAdminRole } from "@/utils/roles";
 import { useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ZeroDataRetentionSwitch } from "../model-edit/ZeroDataRetention";
 
 interface AddModelFormProps {
   form: UseFormReturn<MountedFormValues>; // For the Add Model tab
@@ -492,6 +493,11 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                           </MountedFormField>
                         </>
                       )}
+                      <MountedFormField label={t("zeroDataRetention.label")} name="zdr" className="mb-4">
+                        {({ id, value, onChange }) => (
+                          <ZeroDataRetentionSwitch id={id} checked={value === true} onChange={onChange} />
+                        )}
+                      </MountedFormField>
                       <AdvancedSettings
                         showAdvancedSettings={showAdvancedSettings}
                         setShowAdvancedSettings={setShowAdvancedSettings}

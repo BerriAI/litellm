@@ -6,6 +6,20 @@ vi.mock("../networking", () => ({
 }));
 
 describe("prepareModelAddRequest", () => {
+  it.each([false, true])("persists the Zero Data Retention switch as %s", async (zdr) => {
+    const deployments = await prepareModelAddRequest(
+      {
+        model_mappings: [{ public_name: "chat", litellm_model: "openai/gpt-4o-mini" }],
+        zdr,
+        litellm_extra_params: JSON.stringify({ zdr: !zdr }),
+      },
+      "token",
+      null,
+    );
+
+    expect(deployments?.[0].litellmParamsObj).toEqual({ model: "openai/gpt-4o-mini", zdr });
+  });
+
   it("returns deployment data for the most basic form", async () => {
     const formValues = {
       model_mappings: [

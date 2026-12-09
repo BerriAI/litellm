@@ -561,7 +561,8 @@
       "public_model_groups_links",
       "responses",
       "success_callback",
-      "turn_off_message_logging"
+      "turn_off_message_logging",
+      "zdr"
     ],
     "ui_settings": [
       "allow_agents_for_team_admins",

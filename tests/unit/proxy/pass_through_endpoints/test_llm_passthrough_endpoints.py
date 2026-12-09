@@ -10,7 +10,7 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import litellm
@@ -22,8 +22,114 @@ from litellm.proxy.utils import hash_token
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
-
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/gemini/v1beta/models",
+        "/vertex_ai/v1/projects",
+        "/vertex-ai/v1/projects",
+        "/vertex_ai/discovery/v1/projects",
+        "/anthropic/v1/messages",
+        "/openai/v1/chat/completions",
+        "/openai_passthrough/v1/responses",
+        "/elevenlabs/v1/speech-to-text",
+        "/azure/openai/deployments/chat/completions",
+        "/bedrock/model/example/invoke",
+        "/cohere/v2/chat",
+        "/mistral/v1/chat/completions",
+        "/openrouter/api/v1/chat/completions",
+        "/vllm/v1/chat/completions",
+        "/assemblyai/v2/transcript",
+        "/configured-relay",
+        "/unlisted-provider-relay",
+    ],
+)
+def test_global_zdr_rejects_provider_passthrough(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router
+    from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import router as openai_router
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_route
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.include_router(openai_router)
+    app.add_api_route(
+        "/elevenlabs/v1/speech-to-text",
+        create_pass_through_route("/elevenlabs/v1/speech-to-text", "https://api.elevenlabs.io/v1/speech-to-text"),
+        methods=["POST"],
+    )
+    app.add_api_route(
+        "/configured-relay", create_pass_through_route("/configured-relay", "https://example.com"), methods=["POST"]
+    )
+    app.add_api_route(
+        "/unlisted-provider-relay",
+        create_pass_through_route("/unlisted-provider-relay", "https://example.com", custom_llm_provider="unlisted"),
+        methods=["POST"],
+    )
+    response: Final = TestClient(app).post(path, json={})
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "detail": "Zero Data Retention does not support provider pass-through; use a supported routed endpoint."
+    }
+
+
+@pytest.mark.parametrize("path", ["/v1/files", "/v1/batches"])
+def test_global_zdr_rejects_uploads(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.batches_endpoints.endpoints import router as batches_router
+    from litellm.proxy.openai_files_endpoints.files_endpoints import router as files_router
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    app: Final = FastAPI()
+    app.include_router(batches_router)
+    app.include_router(files_router)
+    client: Final = TestClient(app)
+    response: Final = (
+        client.post(path, data={"purpose": "batch"}, files={"file": ("requests.jsonl", b"{}")})
+        if path == "/v1/files"
+        else client.post(path, json={})
+    )
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Zero Data Retention does not support file uploads or batch creation."}
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/rag/ingest", {"file_url": "https://example.com/document.pdf"}),
+        ("/v1/vector_stores", {"name": "private", "target_model_names": ["model"]}),
+        ("/v1/vector_stores/example/files", {"file_id": "example"}),
+        ("/v1/fine_tuning/jobs", {"training_file": "example", "model": "model"}),
+        ("/v1/assistants", {}),
+        ("/v1/threads", {}),
+        ("/v1/threads/example/messages", {}),
+        ("/v1/threads/example/runs", {}),
+        ("/v1/live/sessions", {}),
+    ],
+)
+def test_global_zdr_rejects_provider_resource_creation(
+    path: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
+    from litellm.proxy.rag_endpoints.endpoints import router as rag_router
+    from litellm.proxy.realtime_endpoints.live_endpoints import router as live_router
+    from litellm.proxy.vector_store_endpoints.endpoints import router as vector_store_router
+    from litellm.proxy.vector_store_files_endpoints.endpoints import router as vector_store_files_router
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    app: Final = FastAPI()
+    for router in (
+        fine_tuning_router, rag_router, vector_store_router, vector_store_files_router, proxy_server.router, live_router
+    ):
+        app.include_router(router)
+    response: Final = TestClient(app).post(path, json=body)
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Zero Data Retention does not support creating provider resources."}
 
 
 def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):

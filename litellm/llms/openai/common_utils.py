@@ -45,6 +45,7 @@ from litellm.llms.custom_httpx.http_handler import (
     http2_enabled,
 )
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
+from litellm.zero_data_retention.receipt import accept_retention_response, hash_retention_request
 
 
 def _is_plain_dict(value: object) -> bool:
@@ -654,6 +655,7 @@ class BaseOpenAILLM:
             follow_redirects=True,
             http2=http2_enabled(),
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks={"request": [hash_retention_request], "response": [accept_retention_response]},
         )
 
     @classmethod

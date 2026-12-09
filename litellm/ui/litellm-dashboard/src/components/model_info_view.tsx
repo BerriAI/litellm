@@ -15,6 +15,7 @@ import { usePtuCostAttributionEnabled } from "@/app/(dashboard)/hooks/uiSettings
 import { ArrowLeft, CheckIcon, CopyIcon, Info } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ZeroDataRetentionBadge } from "./model-edit/ZeroDataRetention";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
 import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
@@ -284,6 +285,7 @@ export default function ModelInfoView({
         max_retries: values.max_retries,
         timeout: values.timeout,
         stream_timeout: values.stream_timeout,
+        zdr: values.zdr,
         tags: values.tags,
       };
 
@@ -545,6 +547,7 @@ export default function ModelInfoView({
           <h2 className="text-xl font-semibold">
             {t("modelInfoView.header.publicModelName", { name: getDisplayModelName(modelData) })}
           </h2>
+          <ZeroDataRetentionBadge enabled={modelData.litellm_params?.zdr === true} />
           <div className="flex items-center cursor-pointer">
             <span className="text-sm text-muted-foreground font-mono">{modelData.model_info.id}</span>
             <Button

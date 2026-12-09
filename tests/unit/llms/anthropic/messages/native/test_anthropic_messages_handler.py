@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import litellm
 from litellm.anthropic_interface import messages
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
+from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.anthropic.messages.native import handler as python_messages
@@ -32,6 +34,7 @@ from litellm.types.utils import (
     ModelResponse,
     StandardLoggingPayloadErrorInformation,
 )
+from litellm.zero_data_retention.receipt import receipt_signer
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 
@@ -457,6 +460,42 @@ _ANTHROPIC_MESSAGE: Final = {
     "stop_sequence": None,
     "usage": {"input_tokens": 1, "output_tokens": 1},
 }
+
+
+@pytest.mark.asyncio
+async def test_routed_anthropic_messages_signs_the_upstream_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://anthropic.example",
+                    "zdr": True,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("https://anthropic.example/v1/messages").mock(
+            return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE)
+        )
+        response: Final = await router.anthropic_messages(
+            model="claude", max_tokens=16, messages=[{"role": "user", "content": "Hi"}], litellm_call_id="message-call"
+        )
+    sent: Final = route.calls.last.request
+    url: Final = str(sent.url).encode()
+    headers: Final = get_hidden_params_dict(response)["additional_headers"]
+    assert headers["x-litellm-zdr"] == "enforced"
+    claims: Final = receipt_signer().verify(headers["x-litellm-zdr-receipt"])
+    assert claims is not None
+    assert claims["call_id"] == "message-call"
+    assert claims["controls"] == "anthropic:deployment-attested"
+    assert claims["outbound_sha256"] == hashlib.sha256(len(url).to_bytes(8, "big") + url + sent.content).hexdigest()
 
 
 @pytest.mark.asyncio

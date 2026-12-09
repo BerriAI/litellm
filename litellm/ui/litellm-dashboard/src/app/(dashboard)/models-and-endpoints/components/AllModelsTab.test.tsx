@@ -11,6 +11,8 @@ import { CREATED_BY_COLUMN_ID, STATUS_COLUMN_ID, toServerSortField } from "./Mod
 const mockModelDeleteCall = vi.fn().mockResolvedValue({});
 const mockModelPatchUpdateCall = vi.fn().mockResolvedValue({});
 vi.mock("@/components/networking", () => ({
+  proxyBaseUrl: "",
+  apiClient: { get: vi.fn().mockResolvedValue({ enabled: false }) },
   serverRootPath: "/",
   modelDeleteCall: (...args: unknown[]) => mockModelDeleteCall(...args),
   modelPatchUpdateCall: (...args: unknown[]) => mockModelPatchUpdateCall(...args),

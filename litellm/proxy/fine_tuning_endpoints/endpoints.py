@@ -25,6 +25,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
 )
 from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.types.utils import LiteLLMFineTuningJob
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 router: Final = APIRouter()
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -118,6 +119,8 @@ async def create_fine_tuning_job(
         version,
     )
 
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     data = fine_tuning_request.model_dump(exclude_none=True)
     try:
         if premium_user is not True:

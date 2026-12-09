@@ -49,6 +49,32 @@ from tests._support.clock_loops import AutojumpClockLoop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gateway", [True, False])
+async def test_zdr_rejects_background_before_redis_polling_state(
+    monkeypatch: pytest.MonkeyPatch, gateway: bool
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "private", "litellm_params": {"model": "openai/example", "zdr": not gateway}}]
+    )
+    redis: Final = AsyncMock()
+    monkeypatch.setattr(litellm, "zdr", gateway)
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "polling_via_cache_enabled", "all")
+    monkeypatch.setattr(ps, "redis_usage_cache", redis)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+        result: Final = await client.post(
+            "/v1/responses", json={"model": "private", "input": "hello", "background": True}
+        )
+    assert result.status_code == 400, result.text
+    assert "Zero Data Retention: background responses are not supported" in result.text
+    assert redis.mock_calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
 @pytest.mark.parametrize(
     ("request_input", "param"),

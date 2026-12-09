@@ -36,6 +36,30 @@ def test_should_reject_dot_segment_elevenlabs_voice_id():
         )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_speech_sends_zero_retention_as_a_query_parameter(respx_mock: respx.MockRouter, stream: bool) -> None:
+    api_base: Final = "https://api.eu.residency.elevenlabs.io"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/v1/text-to-speech/.*").mock(
+        return_value=httpx.Response(status_code=200, content=b"audio", headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="elevenlabs/eleven_multilingual_v2",
+        input="hello",
+        voice="voice-id",
+        api_base=api_base,
+        api_key="<API_KEY>",
+        stream=stream,
+        enable_logging=False,
+        extra_body={"enable_logging": True},
+    )
+
+    request: Final = route.calls.last.request
+    expected_path: Final = "/v1/text-to-speech/voice-id/stream" if stream else "/v1/text-to-speech/voice-id"
+    assert request.url == httpx.URL(f"{api_base}{expected_path}?enable_logging=false")
+    assert json.loads(request.content) == {"text": "hello", "model_id": "eleven_multilingual_v2"}
+
+
 def test_speech_keeps_an_internal_prefixed_kwarg_out_of_the_elevenlabs_request(respx_mock: respx.MockRouter) -> None:
     api_base: Final = "http://localhost:12346"
     mock_route: Final = respx_mock.post(url__regex=rf"{api_base}/v1/text-to-speech/.*").mock(

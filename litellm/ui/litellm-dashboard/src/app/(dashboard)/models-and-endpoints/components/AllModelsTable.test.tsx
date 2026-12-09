@@ -6,6 +6,10 @@ import { ModelData } from "@/components/model_dashboard/types";
 
 import { AllModelsTable } from "./AllModelsTable";
 
+vi.mock("@/components/model-edit/ZeroDataRetention", () => ({
+  ZeroDataRetentionBadge: ({ enabled }: { enabled: boolean }) => (enabled ? <span>ZDR</span> : null),
+}));
+
 const makeModel = (overrides: Partial<ModelData> = {}): ModelData =>
   ({
     model_name: "gpt-4-public",

@@ -99,6 +99,7 @@ const SettingValueEditor: React.FC<{
   if (setting.field_type === "Boolean") {
     return (
       <Switch
+        aria-label={setting.field_name === "zdr" ? t("zeroDataRetention.label") : setting.field_name}
         checked={setting.field_value === true || setting.field_value === "true"}
         onCheckedChange={(checked) => onChange(setting.field_name, checked)}
       />
@@ -365,7 +366,9 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                     .map((value, index) => (
                       <TableRow key={index}>
                         <TableCell className="whitespace-normal">
-                          <p className="break-words">{value.field_name}</p>
+                          <p className="break-words">
+                            {value.field_name === "zdr" ? t("zeroDataRetention.label") : value.field_name}
+                          </p>
                           <p
                             style={{
                               fontSize: "0.65rem",
