@@ -2112,34 +2112,50 @@ def test_deployment_flag_written_as_string_routes_like_the_boolean(
         model, params, None, {flag: parsed}
     )
 
+
 @pytest.mark.parametrize(
     "reasoning_effort, deployment_levels, route",
     [
         ("minimal", None, "converse"),
         ({"effort": "minimal"}, None, "converse"),
         ("low", None, "chat_completions"),
-        ({"effort": "low"}, None, "chat_completions"),
+        ({"effort": "low"}, None, "converse"),
+        ({"effort": "none"}, None, "converse"),
         ("minimal", ["minimal", "low"], "chat_completions"),
+        ({"effort": "low"}, ["minimal", "low"], "converse"),
+        ("minimal", [], "converse"),
+        ("minimal", ["not-a-level"], "converse"),
     ],
 )
 def test_deployment_flag_keeps_effort_the_catalog_leaves_out_on_converse(
-    local_cost_map: None,
-    monkeypatch: pytest.MonkeyPatch,
-    reasoning_effort: object,
-    deployment_levels: list[str] | None,
-    route: str,
+    local_cost_map: None, reasoning_effort: object, deployment_levels: list[str] | None, route: str
 ) -> None:
     flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
-    for model_id in ("us.moonshotai.kimi-k3.1", "moonshotai.kimi-k3.1"):
-        monkeypatch.setitem(
-            litellm.model_cost,
-            model_id,
-            {**litellm.model_cost[model_id], flag: False, "reasoning_effort_levels": ["low", "high"]},
-        )
     levels: Final = {} if deployment_levels is None else {"reasoning_effort_levels": deployment_levels}
     params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": reasoning_effort}
     model_info: Final = {flag: True, **levels}
     assert bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, model_info) == route
+
+
+def test_deployment_flag_route_ignores_effort_levels_another_deployment_lists(local_cost_map: None) -> None:
+    flagged_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "kimi-flagged",
+                "litellm_params": {"model": "bedrock/chat_completions/us.moonshotai.kimi-k3.1"},
+                "model_info": flagged_info,
+            },
+            {
+                "model_name": "kimi-own-levels",
+                "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3.1"},
+                "model_info": {"reasoning_effort_levels": ["minimal", "low", "medium", "high"]},
+            },
+        ]
+    )
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "minimal"}
+    route: Final = bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, flagged_info)
+    assert route == "converse"
 
 
 def test_gpt_oss_response_format_goes_to_converse_with_json_tool_call(local_cost_map, fake_aws_env):

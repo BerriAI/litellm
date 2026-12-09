@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -258,8 +259,6 @@ def get_cached_model_info():
 
 @functools.lru_cache(maxsize=1)
 def _get_local_model_cost_map() -> dict:
-    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-
     return GetModelCostMap.load_local_model_cost_map()
 
 
@@ -1353,36 +1352,33 @@ def _cost_map_row_names_a_provider(key: str) -> bool:
     return entry is not None and entry.get("litellm_provider") is not None
 
 
+def _bedrock_price_map_keys(model: str) -> tuple[str, ...]:
+    return (model, strip_bedrock_routing_prefix(model), split_bedrock_region_path(model)[1])
+
+
 def _bedrock_price_map_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
-    return tuple(
-        _model_cost_entry(key)
-        for key in (model, strip_bedrock_routing_prefix(model), split_bedrock_region_path(model)[1])
-    )
+    return tuple(_model_cost_entry(key) for key in _bedrock_price_map_keys(model))
 
 
 def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
 
 
-def _lists_effort_levels(raw: object) -> bool:
-    return isinstance(raw, Sequence) and not isinstance(raw, (str, bytes))
+def _loaded_catalog_reasoning_effort_levels(model: str) -> tuple[Sequence[object], ...]:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(key) for key in _bedrock_price_map_keys(model))
+    rows: Final = (catalog.get(key) for key in keys if key is not None)
+    listed: Final = (as_object_list(row.get("reasoning_effort_levels")) for row in rows if row is not None)
+    return tuple(levels for levels in listed if levels is not None)
 
 
-def _catalog_leaves_out_reasoning_effort(
-    model: str, reasoning_effort: object, model_info: Mapping[str, object] | None
-) -> bool:
-    if _lists_effort_levels((model_info or {}).get("reasoning_effort_levels")):
+def _catalog_leaves_out_reasoning_effort(model: str, level: str, model_info: Mapping[str, object] | None) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+
+    if deployment_reasoning_effort_levels(model_info):
         return False
-    fields: Final = as_str_mapping(reasoning_effort)
-    level: Final = fields.get("effort") if fields is not None else reasoning_effort
-    catalog_levels: Final = tuple(
-        levels
-        for levels in (
-            as_object_list(entry.get("reasoning_effort_levels")) for entry in _bedrock_price_map_entries(model) if entry
-        )
-        if levels is not None
-    )
-    return isinstance(level, str) and bool(catalog_levels) and all(level not in levels for levels in catalog_levels)
+    catalog_levels: Final = _loaded_catalog_reasoning_effort_levels(model)
+    return bool(catalog_levels) and all(level not in levels for levels in catalog_levels)
 
 
 def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
@@ -1611,6 +1607,20 @@ def _bedrock_body_needs_converse(model: str, params: Mapping[str, object]) -> bo
     )
 
 
+def _flagged_tool_call_needs_converse(
+    model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
+) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body"))
+    if extra_body is not None and _bedrock_body_needs_converse(model, extra_body):
+        return True
+    reasoning_effort: Final = request_params.get("reasoning_effort")
+    if reasoning_effort is None:
+        return False
+    return not isinstance(reasoning_effort, str) or _catalog_leaves_out_reasoning_effort(
+        model, reasoning_effort, model_info
+    )
+
+
 def bedrock_request_needs_converse(
     model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None = None
 ) -> bool:
@@ -1630,8 +1640,9 @@ def bedrock_request_needs_converse(
     written onto the Converse body,
     function tools (``tools`` or legacy ``functions``) on a model without
     ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` (a boolean in the deployment's
-    ``model_info`` overrides the catalog's, though a deployment's ``true`` keeps a ``reasoning_effort`` the
-    catalog's ``reasoning_effort_levels`` leave out on Converse unless the deployment lists its own levels) are
+    ``model_info`` overrides the catalog's, though a deployment's ``true`` keeps an object ``reasoning_effort``,
+    and one the loaded catalog's ``reasoning_effort_levels`` leave out when the deployment lists none of its own,
+    on Converse) are
     rejected there unless ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
     ``{"type": "json_schema", "json_schema": ...}`` (a pydantic model is converted to that) on a model with
     ``supports_bedrock_runtime_chat_completions_response_format``: a schema on any other model is only
@@ -1651,10 +1662,7 @@ def bedrock_request_needs_converse(
         return True
     catalog_serves: Final = bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
     if declared is True and not catalog_serves:
-        extra_body: Final = as_str_mapping(request_params.get("extra_body"))
-        return (extra_body is not None and _bedrock_body_needs_converse(model, extra_body)) or (
-            _catalog_leaves_out_reasoning_effort(model, request_params.get("reasoning_effort"), model_info)
-        )
+        return _flagged_tool_call_needs_converse(model, request_params, model_info)
     return not catalog_serves
 
 
