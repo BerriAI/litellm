@@ -24,12 +24,13 @@ import { ArtifactShareDialog } from "./ArtifactShareDialog";
 import { ArtifactsTable } from "./ArtifactsTable";
 
 interface ArtifactsViewProps {
-  accessToken: string | null;
+  scope: string;
+  enabled: boolean;
 }
 
 const ARTIFACT_LIST_KEY = "artifactList" as const;
 
-export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
+export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
   const [sharing, setSharing] = useState<Artifact | null>(null);
@@ -37,26 +38,30 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
 
   const queryClient = useQueryClient();
   const listQuery = {
-    queryKey: [ARTIFACT_LIST_KEY],
+    queryKey: [ARTIFACT_LIST_KEY, scope],
     queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam),
     initialPageParam: 0,
     getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
       return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
     },
-    enabled: !!accessToken,
+    enabled,
     retry: false,
   };
   const { data, error, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteQuery(listQuery);
   const turnedOff = error instanceof ApiError && error.status === 404;
   const invalidateList = useCallback(
-    () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY] }),
-    [queryClient],
+    () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY, scope] }),
+    [queryClient, scope],
   );
 
   const shareMutation = useMutation({
-    mutationFn: (args: { artifactId: string; visibility: ArtifactVisibility; shareWith: string[] }) => {
-      return updateArtifactSharing(args.artifactId, { visibility: args.visibility, share_with: args.shareWith });
+    mutationFn: (args: { artifact: Artifact; visibility: ArtifactVisibility; shareWith: string[] }) => {
+      return updateArtifactSharing(args.artifact.artifact_id, {
+        visibility: args.visibility,
+        share_with: args.shareWith,
+        expected_updated_at: args.artifact.updated_at,
+      });
     },
     onSuccess: (artifact) => {
       toast.success(t("artifacts.view.toasts.shared", { name: artifact.title }));
@@ -64,6 +69,10 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
       invalidateList();
     },
     onError: (error: Error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        setSharing(null);
+        void invalidateList();
+      }
       toast.error(t("artifacts.view.toasts.shareFailed", { error: error.message }));
     },
   });
@@ -83,9 +92,9 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
 
   const rows = useMemo(() => {
     const wanted = search.trim().toLowerCase();
-    const loaded = data?.pages.flatMap((page) => page.artifacts) ?? [];
+    const loaded = enabled ? data?.pages.flatMap((page) => page.artifacts) ?? [] : [];
     return wanted ? loaded.filter((artifact) => artifact.title.toLowerCase().includes(wanted)) : loaded;
-  }, [data, search]);
+  }, [data, enabled, search]);
 
   return (
     <>
@@ -129,6 +138,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
       </PageContent>
 
       <ArtifactShareDialog
+        scope={scope}
         key={sharing?.artifact_id ?? "closed"}
         artifact={sharing}
         allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
@@ -137,7 +147,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
         onClose={() => setSharing(null)}
         onSave={(nextVisibility, shareWith) => {
           if (sharing) {
-            shareMutation.mutate({ artifactId: sharing.artifact_id, visibility: nextVisibility, shareWith });
+            shareMutation.mutate({ artifact: sharing, visibility: nextVisibility, shareWith });
           }
         }}
       />

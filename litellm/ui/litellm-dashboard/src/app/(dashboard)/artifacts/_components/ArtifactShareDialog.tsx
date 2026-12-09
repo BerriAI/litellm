@@ -22,6 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { selectableVisibilities } from "../utils";
 
 interface ArtifactShareDialogProps {
+  scope: string;
   artifact: Artifact | null;
   allowPublicLinks: boolean;
   allowSharingWithEveryone: boolean;
@@ -39,6 +40,7 @@ const toOption = (user: ArtifactRecipient): SearchSelectOption => ({
 });
 
 export function ArtifactShareDialog({
+  scope,
   artifact,
   allowPublicLinks,
   allowSharingWithEveryone,
@@ -51,7 +53,7 @@ export function ArtifactShareDialog({
   const [recipients, setRecipients] = useState<ArtifactRecipient[]>(artifact?.shared_with ?? []);
   const [search, setSearch] = useState("");
   const userSearch = {
-    queryKey: [INVITABLE_USERS_KEY, search],
+    queryKey: [INVITABLE_USERS_KEY, scope, search],
     queryFn: () => searchInvitableUsers(search),
     enabled: !!artifact,
     retry: false,

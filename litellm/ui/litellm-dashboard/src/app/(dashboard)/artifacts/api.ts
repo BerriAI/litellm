@@ -23,7 +23,7 @@ export const openArtifact = async (artifactId: string, signedIn: boolean): Promi
 
 export const updateArtifactSharing = async (
   artifactId: string,
-  body: { visibility: ArtifactVisibility; share_with: string[] },
+  body: components["schemas"]["ArtifactSharingUpdate"],
 ): Promise<Artifact> => {
   const { data } = await fetchClient.PATCH("/artifact/{artifact_id}", {
     params: { path: { artifact_id: artifactId } },

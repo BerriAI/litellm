@@ -1982,7 +1982,7 @@
         "titleFiltered": "No matching artifacts",
         "title": "No artifacts yet",
         "descriptionFiltered": "No artifact title matches this search.",
-        "description": "Pages published with the publish_artifact MCP tool will appear here."
+        "description": "Pages published with the litellm_publish_artifact MCP tool will appear here."
       },
       "loading": "Loading artifacts…",
       "searchPlaceholder": "Search titles…",

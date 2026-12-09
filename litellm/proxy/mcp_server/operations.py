@@ -3112,15 +3112,32 @@ async def _fire_mcp_tool_call_logging(
     stripped before the dict is handed to ``post_call_failure_hook``
     callbacks.
     """
-    from litellm.proxy.proxy_server import proxy_logging_obj
+    checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
+    return await _log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
 
+
+async def _apply_mcp_result_callbacks(
+    logging_obj: LiteLLMLoggingObj, result: CallToolResult, start_time: datetime, end_time: datetime
+) -> CallToolResult:
     logging_obj.post_call(original_response=result)
-    result = await logging_obj.async_post_mcp_tool_call_hook(
+    return await logging_obj.async_post_mcp_tool_call_hook(
         kwargs=logging_obj.model_call_details,
         response_obj=result,
         start_time=start_time,
         end_time=end_time,
     )
+
+
+async def _log_mcp_tool_result(
+    logging_obj: LiteLLMLoggingObj,
+    result: CallToolResult,
+    start_time: datetime,
+    end_time: datetime,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    request_data: Mapping[str, object] | None,
+) -> CallToolResult:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
     logging_obj.call_type = CallTypes.call_mcp_tool.value
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
@@ -3152,16 +3169,7 @@ async def _fire_mcp_tool_call_logging(
 @dataclass(frozen=True)
 class GatewayNativeToolRun:
     result: CallToolResult
-    undo: Callable[[], Awaitable[None]] | None = None
-
-
-async def _undone(ran: GatewayNativeToolRun, name: str) -> None:
-    if ran.undo is None:
-        return
-    try:
-        await ran.undo()
-    except Exception:
-        verbose_logger.exception("Could not undo the gateway tool call %s after a guardrail rejected its result", name)
+    commit: Callable[[], Awaitable[CallToolResult | None]] | None = None
 
 
 async def call_gateway_native_tool(
@@ -3181,8 +3189,7 @@ async def call_gateway_native_tool(
     pre-call hook against this log entry, so a call that skipped the logging would hold it until it expired.
 
     ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
-    large to keep. ``run`` gets the arguments as the guardrails left them. Its ``undo`` runs when a
-    ``post_mcp_call`` guardrail rejects the result, for a tool that can take its change back.
+    large to keep. ``run`` gets the arguments as the guardrails left them. Its optional commit runs only after both output checks approve.
     """
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
@@ -3233,6 +3240,9 @@ async def call_gateway_native_tool(
         MCP_SERVER_GUARDRAILS_KEY: list[str](),
     }
     try:
+        await _enforce_mcp_server_rate_limit(
+            user_api_key_auth, MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+        )
         try:
             modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
                 user_api_key_dict=user_api_key_auth,
@@ -3259,28 +3269,23 @@ async def call_gateway_native_tool(
             litellm_logging_obj=logging_obj,
         )
         ran: Final = await run(guarded_arguments)
-        try:
-            result: Final = await _run_post_mcp_call_guardrails(
-                result=ran.result,
-                litellm_logging_obj=logging_obj,
-                original_auth=user_api_key_auth,
-                guardrail_auth=None,
-                request_data=request_data,
-                server_guardrails=(),
-            )
-        except Exception:
-            await _undone(ran, name)
-            raise
+        result: Final = await _run_post_mcp_call_guardrails(
+            result=ran.result,
+            litellm_logging_obj=logging_obj,
+            original_auth=user_api_key_auth,
+            guardrail_auth=None,
+            request_data=request_data,
+            server_guardrails=(),
+        )
+        end_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
+        accepted: Final = not result.is_error
+        checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
+        refused: Final = await ran.commit() if ran.commit is not None and accepted and not checked.is_error else None
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
         raise
-    return await _fire_mcp_tool_call_logging(
-        logging_obj=logging_obj,
-        result=result,
-        start_time=start_time,
-        end_time=datetime.now(),  # noqa: DTZ005  # matches the logging pipeline start time
-        user_api_key_auth=user_api_key_auth,
-        request_data=request_data,
+    return await _log_mcp_tool_result(
+        logging_obj, refused or checked, start_time, end_time, user_api_key_auth, request_data
     )
 
 
@@ -3908,7 +3913,7 @@ async def _execute_handle_list_tools(
         )
         from mcp.types import Tool
 
-        from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACT_TOOL_NAMES, artifact_tool_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3941,11 +3946,9 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        if params.cursor is None:
-            return result.model_copy(
-                update={"tools": [*(await artifact_tool_definitions(user_api_key_auth, mcp_servers)), *result.tools]}
-            )
-        return result
+        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers) if params.cursor is None else ()
+        upstream: Final = (tool for tool in result.tools if tool.name not in ARTIFACT_TOOL_NAMES)
+        return result.model_copy(update={"tools": [*native, *upstream]})
     except MCPError:
         raise
     except HTTPException as e:

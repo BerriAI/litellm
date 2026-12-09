@@ -150,6 +150,20 @@ describe("Artifacts page", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
   });
 
+  it("clears the previous account's list and open sharing dialog when the account changes", async () => {
+    const user = userEvent.setup();
+    const page = renderPage();
+    await openShareDialog(user);
+    expect(await screen.findByLabelText("Invite people")).toBeInTheDocument();
+    vi.stubGlobal("fetch", vi.fn(async () => json({ artifacts: [], has_more: false })));
+    useAuthorizedMock.mockReturnValue({ accessToken: "second-test-token", userId: "u2", userRole: "Internal User" });
+
+    page.rerender(<Artifacts />);
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: HOSTILE_TITLE })).not.toBeInTheDocument();
+  });
+
   it("saves the people picked in the share dialog as a PATCH with their user IDs", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -165,7 +179,11 @@ describe("Artifacts page", () => {
 
     await waitFor(() =>
       expect(requests("PATCH")).toEqual([
-        { method: "PATCH", path: "/artifact/art-1", body: { visibility: "private", share_with: ["u-ana", "u-bo"] } },
+        {
+          method: "PATCH",
+          path: "/artifact/art-1",
+          body: { expected_updated_at: OWNED.updated_at, visibility: "private", share_with: ["u-ana", "u-bo"] },
+        },
       ]),
     );
   });
@@ -180,7 +198,9 @@ describe("Artifacts page", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(requests("PATCH").map((request) => request.body)).toEqual([{ visibility: "private", share_with: [] }]),
+      expect(requests("PATCH").map((request) => request.body)).toEqual([
+        { expected_updated_at: OWNED.updated_at, visibility: "private", share_with: [] },
+      ]),
     );
   });
 

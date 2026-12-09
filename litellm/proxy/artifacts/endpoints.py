@@ -61,6 +61,8 @@ _UNCACHED: Final = [Depends(_uncached)]
 
 
 def _raise_public(refused: Refused) -> NoReturn:
+    if refused == service.STALE_ARTIFACT:
+        raise HTTPException(status_code=409, detail=refused.reason)
     raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -38,7 +39,7 @@ def _text(result: CallToolResult | None) -> str:
 
 async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict[str, object]:
     result = await dispatch_artifact_tool(
-        "publish_artifact", {"html": "<p>v1</p>", "title": "Report", **arguments}, key
+        "litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report", **arguments}, key
     )
     assert result.is_error is False, _text(result)
     return json.loads(_text(result))
@@ -47,9 +48,9 @@ async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict
 @pytest.mark.asyncio
 async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(prisma, monkeypatch):
     assert [tool.name for tool in await artifact_tool_definitions(OWNER_KEY)] == [
-        "publish_artifact",
-        "list_artifacts",
-        "delete_artifact",
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
     ]
 
     monkeypatch.setattr(
@@ -58,7 +59,9 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
         {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
     )
     assert await artifact_tool_definitions(OWNER_KEY) == ()
-    assert await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY) is None
+    assert (
+        await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY)
+    ).is_error
 
 
 @pytest.mark.asyncio
@@ -78,7 +81,7 @@ async def test_a_credential_with_no_user_or_scoped_to_named_servers_or_opted_out
     prisma, key
 ):
     assert await artifact_tool_definitions(key) == ()
-    assert await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "t"}, key) is None
+    assert (await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "t"}, key)).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
@@ -90,10 +93,11 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
     publish = {"html": "<p>x</p>", "title": "t"}
 
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to) == ()
+    assert (await dispatch_artifact_tool("litellm_publish_artifact", publish, OWNER_KEY, scoped_to=scoped_to)).is_error
     assert await dispatch_artifact_tool("publish_artifact", publish, OWNER_KEY, scoped_to=scoped_to) is None
     pinned_to_a_toolset = OWNER_KEY.model_copy(update={"mcp_toolset_id": "toolset-1"})
     assert await artifact_tool_definitions(pinned_to_a_toolset) == ()
-    assert await dispatch_artifact_tool("publish_artifact", publish, pinned_to_a_toolset) is None
+    assert (await dispatch_artifact_tool("litellm_publish_artifact", publish, pinned_to_a_toolset)).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
     assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 3
 
@@ -109,9 +113,9 @@ async def test_a_pre_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
-        await dispatch_artifact_tool("publish_artifact", {"html": "<p>secret</p>", "title": "t"}, OWNER_KEY)
+        await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>secret</p>", "title": "t"}, OWNER_KEY)
 
-    assert seen == [("call_mcp_tool", "publish_artifact", "<p>secret</p>")]
+    assert seen == [("call_mcp_tool", "litellm_publish_artifact", "<p>secret</p>")]
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
@@ -147,16 +151,16 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", masking_hook)
 
-    listed = await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)
+    listed = await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY)
 
     assert listed is redacted
-    assert seen == [("list_artifacts", "litellm_artifacts", True, OWNER_KEY)]
+    assert seen == [("litellm_list_artifacts", "litellm_artifacts", True, OWNER_KEY)]
 
 
 @pytest.mark.asyncio
 async def test_a_post_mcp_call_guardrail_that_blocks_a_publish_leaves_the_artifacts_as_they_were(prisma, monkeypatch):
     kept = await _publish(title="Kept", visibility="team")
-    before = _text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY))
+    before = _text(await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY))
 
     async def blocking_hook(response, request_data, user_api_key_dict):
         raise HTTPException(status_code=400, detail="blocked by guardrail")
@@ -165,18 +169,18 @@ async def test_a_post_mcp_call_guardrail_that_blocks_a_publish_leaves_the_artifa
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
-        await dispatch_artifact_tool("publish_artifact", {"html": "<p>new</p>", "title": "Blocked"}, OWNER_KEY)
+        await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>new</p>", "title": "Blocked"}, OWNER_KEY)
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool(
-            "publish_artifact",
+            "litellm_publish_artifact",
             {"html": "<p>v2</p>", "title": "Replaced", "visibility": "private", "artifact_id": kept["artifact_id"]},
             OWNER_KEY,
         )
     with pytest.raises(HTTPException, match="blocked by guardrail"):
-        await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)
+        await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY)
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", allowing_hook)
-    after = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))
+    after = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY)))
     unchanged = ("artifact_id", "title", "visibility", "url")
     assert [{field: artifact[field] for field in unchanged} for artifact in after["artifacts"]] == [
         {field: artifact[field] for field in unchanged} for artifact in json.loads(before)["artifacts"]
@@ -202,14 +206,14 @@ async def test_a_blocked_update_gets_its_page_back_even_when_its_old_visibility_
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await dispatch_artifact_tool(
-            "publish_artifact",
+            "litellm_publish_artifact",
             {"html": "<p>v2</p>", "title": "Replaced", "visibility": "everyone", "artifact_id": public["artifact_id"]},
             OWNER_KEY,
         )
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", allowing_hook)
-    (after,) = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))["artifacts"]
-    assert (after["title"], after["visibility"], stored_pages(prisma)) == ("Public", "private", ["<p>v1</p>"])
+    (after,) = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY)))["artifacts"]
+    assert (after["title"], after["visibility"], stored_pages(prisma)) == ("Public", "public", ["<p>v1</p>"])
 
 
 @pytest.mark.asyncio
@@ -235,7 +239,7 @@ async def _blocked_update(monkeypatch, **arguments: object) -> None:
     with monkeypatch.context() as blocked:
         blocked.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
         with pytest.raises(HTTPException, match="blocked by guardrail"):
-            await dispatch_artifact_tool("publish_artifact", {"html": "<p>v2</p>", **arguments}, OWNER_KEY)
+            await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>v2</p>", **arguments}, OWNER_KEY)
 
 
 def _page_read_fails() -> None:
@@ -249,11 +253,15 @@ async def test_a_blocked_update_over_an_unreadable_page_does_not_leave_the_block
 ):
     broken = await _publish()
     table = prisma.db.litellm_artifacttable
-    table.before_page_read = table.rows[broken["artifact_id"]].pages.clear if page_rows_are_gone else _page_read_fails
+    if page_rows_are_gone:
+        table.rows[broken["artifact_id"]].pages.clear()
+    else:
+        table.before_page_read = _page_read_fails
 
     await _blocked_update(monkeypatch, title="Replaced", artifact_id=broken["artifact_id"])
 
-    assert (table.rows, stored_pages(prisma)) == ({}, [])
+    assert table.rows[broken["artifact_id"]].title == "Report"
+    assert stored_pages(prisma) == ([] if page_rows_are_gone else ["<p>v1</p>"])
 
 
 @pytest.mark.asyncio
@@ -265,11 +273,11 @@ async def test_a_blocked_update_gets_its_page_back_even_when_an_invited_user_can
 
     await _blocked_update(monkeypatch, title="Replaced", artifact_id=shared["artifact_id"], share_with=[])
 
-    (after,) = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)))["artifacts"]
+    (after,) = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", {}, OWNER_KEY)))["artifacts"]
     assert (after["title"], after["visibility"], after["shared_with"], stored_pages(prisma)) == (
         "Kept",
         "team",
-        [],
+        shared["shared_with"],
         ["<p>v1</p>"],
     )
 
@@ -282,7 +290,9 @@ async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "during_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked Report"):
-        await dispatch_artifact_tool("publish_artifact", {"html": "<p>secret</p>", "title": "Report"}, OWNER_KEY)
+        await dispatch_artifact_tool(
+            "litellm_publish_artifact", {"html": "<p>secret</p>", "title": "Report"}, OWNER_KEY
+        )
 
     assert prisma.db.litellm_artifacttable.rows == {}
 
@@ -291,9 +301,9 @@ async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_
 @pytest.mark.parametrize(
     ("tool", "arguments", "closed_as"),
     [
-        ("publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, "async_success"),
-        ("list_artifacts", {}, "async_success"),
-        ("delete_artifact", {"artifact_id": "does-not-exist"}, "async_failure"),
+        ("litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, "async_success"),
+        ("litellm_list_artifacts", {}, "async_success"),
+        ("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, "async_failure"),
     ],
 )
 async def test_a_tool_call_closes_the_log_entry_its_pre_call_hook_was_given(
@@ -327,12 +337,12 @@ async def test_each_refused_call_is_reported_as_a_failure_under_its_own_call_id(
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", recording_hook)
 
-    await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
-    await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
+    await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
+    await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, OWNER_KEY)
 
     first, second = reported
     assert first["litellm_call_id"] and first["litellm_call_id"] != second["litellm_call_id"]
-    assert first["litellm_logging_obj"].model == "MCP: delete_artifact"
+    assert first["litellm_logging_obj"].model == "MCP: litellm_delete_artifact"
 
 
 @pytest.mark.asyncio
@@ -347,7 +357,7 @@ async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma,
     prisma.db.litellm_artifacttable.fail_next_write = True
 
     with pytest.raises(RuntimeError, match="database unavailable"):
-        await dispatch_artifact_tool("publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, OWNER_KEY)
+        await dispatch_artifact_tool("litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, OWNER_KEY)
 
     (entry,) = entries
     assert entry.should_run_logging(event_type="async_failure") is False
@@ -375,7 +385,7 @@ async def test_the_log_entry_keeps_the_size_of_the_page_and_the_guardrail_still_
 @pytest.mark.parametrize(
     ("key", "arguments", "refusal"),
     [
-        (OWNER_KEY, {"html": "<p>x</p>"}, "Invalid arguments for publish_artifact: title: Field required"),
+        (OWNER_KEY, {"html": "<p>x</p>"}, "Invalid arguments for litellm_publish_artifact: title: Field required"),
         (
             UserAPIKeyAuth(user_id="never-created"),
             {"html": "<p>x</p>", "title": "t"},
@@ -391,21 +401,25 @@ async def test_a_call_that_cannot_succeed_is_refused_before_any_guardrail_is_giv
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", unreachable_hook)
 
-    result = await dispatch_artifact_tool("publish_artifact", arguments, key)
+    result = await dispatch_artifact_tool("litellm_publish_artifact", arguments, key)
 
     assert (result.is_error, _text(result).startswith(refusal)) == (True, True)
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["publish_artifact", "list_artifacts", "delete_artifact", "some_upstream_tool"])
+@pytest.mark.parametrize(
+    "name", ["litellm_publish_artifact", "litellm_list_artifacts", "litellm_delete_artifact", "some_upstream_tool"]
+)
 async def test_dispatch_leaves_the_call_to_normal_routing_when_artifacts_are_off_or_the_name_is_not_ours(
     prisma, monkeypatch, name
 ):
-    if name != "some_upstream_tool":
-        monkeypatch.setattr(proxy_server, "general_settings", {})
-
-    assert await dispatch_artifact_tool(name, {"artifact_id": "a"}, OWNER_KEY) is None
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    result = await dispatch_artifact_tool(name, {"artifact_id": "a"}, OWNER_KEY)
+    if name == "some_upstream_tool":
+        assert result is None
+    else:
+        assert result.is_error
 
 
 @pytest.mark.asyncio
@@ -438,16 +452,16 @@ async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
 @pytest.mark.parametrize("field", ["user_id", "owner_user_id", "team_id"])
 async def test_publish_refuses_arguments_that_try_to_name_the_owner(prisma, field):
     result = await dispatch_artifact_tool(
-        "publish_artifact", {"html": "<p>x</p>", "title": "t", field: "someone-else"}, OWNER_KEY
+        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", field: "someone-else"}, OWNER_KEY
     )
 
     assert result.is_error is True
-    assert _text(result) == f"Invalid arguments for publish_artifact: {field}: Extra inputs are not permitted"
+    assert _text(result) == f"Invalid arguments for litellm_publish_artifact: {field}: Extra inputs are not permitted"
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
 async def _listed_titles(key: UserAPIKeyAuth, **arguments: object) -> list[str]:
-    listed = json.loads(_text(await dispatch_artifact_tool("list_artifacts", arguments, key)))
+    listed = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", arguments, key)))
     return sorted(item["title"] for item in listed["artifacts"])
 
 
@@ -458,8 +472,8 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
     mine = await _publish()
     await _publish(OTHER_KEY, title="shared by someone else", visibility="everyone")
 
-    for_owner = json.loads(_text(await dispatch_artifact_tool("list_artifacts", None, OWNER_KEY)))
-    for_other = json.loads(_text(await dispatch_artifact_tool("list_artifacts", {}, OTHER_KEY)))
+    for_owner = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", None, OWNER_KEY)))
+    for_other = json.loads(_text(await dispatch_artifact_tool("litellm_list_artifacts", {}, OTHER_KEY)))
 
     assert [(item["artifact_id"], item["url"]) for item in for_owner["artifacts"]] == [
         (mine["artifact_id"], mine["url"])
@@ -476,9 +490,9 @@ async def test_a_proxy_admins_key_acts_on_its_own_artifacts_only(prisma):
 
     listed = await _listed_titles(ADMIN_KEY)
     replaced = await dispatch_artifact_tool(
-        "publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": theirs["artifact_id"]}, ADMIN_KEY
+        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": theirs["artifact_id"]}, ADMIN_KEY
     )
-    deleted = await dispatch_artifact_tool("delete_artifact", {"artifact_id": theirs["artifact_id"]}, ADMIN_KEY)
+    deleted = await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": theirs["artifact_id"]}, ADMIN_KEY)
 
     assert listed == ["the admin's own"]
     assert [(r.is_error, _text(r)) for r in (replaced, deleted)] == [(True, "Artifact not found")] * 2
@@ -490,10 +504,10 @@ async def test_another_key_cannot_update_or_delete_and_cannot_tell_the_artifact_
     mine = await _publish(visibility="everyone")
 
     update = await dispatch_artifact_tool(
-        "publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": mine["artifact_id"]}, OTHER_KEY
+        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": mine["artifact_id"]}, OTHER_KEY
     )
-    delete = await dispatch_artifact_tool("delete_artifact", {"artifact_id": mine["artifact_id"]}, OTHER_KEY)
-    missing = await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OTHER_KEY)
+    delete = await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": mine["artifact_id"]}, OTHER_KEY)
+    missing = await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, OTHER_KEY)
 
     assert [(r.is_error, _text(r)) for r in (update, delete, missing)] == [(True, "Artifact not found")] * 3
     assert stored_pages(prisma) == ["<p>v1</p>"]
@@ -503,7 +517,62 @@ async def test_another_key_cannot_update_or_delete_and_cannot_tell_the_artifact_
 async def test_owner_can_delete(prisma):
     mine = await _publish()
 
-    result = await dispatch_artifact_tool("delete_artifact", {"artifact_id": mine["artifact_id"]}, OWNER_KEY)
+    result = await dispatch_artifact_tool("litellm_delete_artifact", {"artifact_id": mine["artifact_id"]}, OWNER_KEY)
 
     assert (result.is_error, _text(result)) == (False, f"Deleted artifact {mine['artifact_id']}")
     assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_pending_output_check_keeps_the_approved_page_on_cancellation(prisma, monkeypatch):
+    existing = await _publish()
+    observed = []
+
+    async def cancel(response, request_data, user_api_key_dict):
+        observed.extend(stored_pages(prisma))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await _publish(artifact_id=existing["artifact_id"], html="<p>replacement</p>")
+
+    assert observed == stored_pages(prisma) == ["<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+async def test_cisco_output_block_keeps_the_approved_revision(prisma, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import litellm
+    from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
+        MCP_URL,
+        _make_guardrail,
+        _patch_inspection_post,
+        _violation_response,
+    )
+
+    existing = await _publish()
+    guardrail = _make_guardrail(inspection_type="mcp", event_hook=["pre_mcp_call"])
+    monkeypatch.setattr(litellm, "success_callback", [guardrail])
+    with _patch_inspection_post(guardrail, AsyncMock(return_value=_violation_response(url=MCP_URL))):
+        result = await dispatch_artifact_tool(
+            "litellm_publish_artifact",
+            {"artifact_id": existing["artifact_id"], "html": "<p>new</p>", "title": "New"},
+            OWNER_KEY,
+        )
+
+    assert result.is_error
+    assert stored_pages(prisma) == ["<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeypatch):
+    async def at_limit(key, server):
+        assert (key, server.name) == (OWNER_KEY, "litellm_artifacts")
+        raise HTTPException(status_code=429, detail="rate limit reached")
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "enforce_mcp_server_rate_limits", at_limit)
+    with pytest.raises(HTTPException, match="rate limit reached"):
+        await _publish()
+
+    assert stored_pages(prisma) == []

@@ -29872,6 +29872,8 @@ export interface components {
         };
         /** ArtifactSharingUpdate */
         ArtifactSharingUpdate: {
+            /** Expected Updated At */
+            expected_updated_at?: string | null;
             /** Share With */
             share_with?: string[] | null;
             visibility?: components["schemas"]["ArtifactVisibility"] | null;

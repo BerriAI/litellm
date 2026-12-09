@@ -1950,7 +1950,7 @@
         "titleFiltered": "没有匹配的制品",
         "title": "暂无制品",
         "descriptionFiltered": "没有制品标题符合此搜索。",
-        "description": "使用 publish_artifact MCP 工具发布的页面将显示在这里。"
+        "description": "使用 litellm_publish_artifact MCP 工具发布的页面将显示在这里。"
       },
       "loading": "正在加载制品…",
       "searchPlaceholder": "搜索标题…",

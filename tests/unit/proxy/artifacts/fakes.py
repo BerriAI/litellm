@@ -210,11 +210,11 @@ class FakeTransaction:
         if "FOR UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
-            return [] if row is None else [{"storage_url": row.storage_url}]
+            return [] if row is None else [{"storage_url": row.storage_url, "updated_at": row.updated_at}]
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
-            {"user_id": user_id}
+            {"user_id": user_id, "user_email": self.users[user_id].get("user_email")}
             for user_id in user_ids
             if user_id in self.users and (inviter is None or orgs & set(self.users[user_id].get("orgs", ())))
         ]
