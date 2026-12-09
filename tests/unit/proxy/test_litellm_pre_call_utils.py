@@ -8029,7 +8029,9 @@ async def test_stamped_messages_keep_private_fields_out_of_proxy_request_snapsho
     assert private_fields.isdisjoint(data["proxy_server_request"]["body"])
 
 
-@pytest.mark.parametrize("dropped", ("metadata", "extra_body"))
+@pytest.mark.parametrize(
+    "dropped", ("metadata", "extra_body", "metadata.user_id", "extra_body.metadata", "extra_body.metadata.user_id")
+)
 def test_converse_claude_stamp_survives_additional_drop_params(dropped: str) -> None:
     from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
     from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
@@ -8048,7 +8050,13 @@ def test_converse_claude_stamp_survives_additional_drop_params(dropped: str) -> 
         )
 
     assert (outbound["extra_body"], outbound["additional_drop_params"]) == (
-        {"metadata": {"user_id": "authenticated-id"}, **({"top_k": 3} if dropped == "metadata" else {})},
+        {
+            "metadata": {
+                "user_id": "authenticated-id",
+                **({"trace": "caller"} if dropped.endswith(".user_id") else {}),
+            },
+            **({} if dropped == "extra_body" else {"top_k": 3}),
+        },
         ["top_p"],
     )
 

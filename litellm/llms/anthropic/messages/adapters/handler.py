@@ -1,7 +1,8 @@
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -18,6 +19,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import with_caller_message_count
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -572,6 +574,19 @@ def _record_bridged_model_response(logging_obj: LiteLLMLoggingObject | None, com
         logging_obj.record_bridged_model_response(completion_response)
 
 
+_CONVERSE_STAMP_PROBE: Final[Mapping[str, object]] = MappingProxyType(
+    {"metadata": {"user_id": ""}, "extra_body": {"metadata": {"user_id": ""}}}
+)
+
+
+def _drops_converse_stamp(param: object) -> bool:
+    if not isinstance(param, str):
+        return False
+    return param in _CONVERSE_STAMP_PROBE or delete_nested_value(_CONVERSE_STAMP_PROBE, param) != dict(
+        _CONVERSE_STAMP_PROBE
+    )
+
+
 class LiteLLMMessagesToCompletionTransformationHandler:
     @staticmethod
     def _route_openai_thinking_to_responses_api_if_needed(
@@ -1000,18 +1015,27 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             ).startswith("anthropic.claude")
         ):
             converse_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params")) or []
-            dropped: Final = frozenset(param for param in converse_drops if isinstance(param, str))
+            stamp_drops: Final = [param for param in converse_drops if _drops_converse_stamp(param)]
             extra_body: Final = (
-                {} if "extra_body" in dropped else as_str_mapping(completion_kwargs.get("extra_body")) or {}
+                as_str_mapping(
+                    reduce(
+                        delete_nested_value,
+                        (param for param in stamp_drops if isinstance(param, str)),
+                        {"extra_body": as_str_mapping(completion_kwargs.get("extra_body")) or {}},
+                    ).get("extra_body")
+                )
+                or {}
             )
-            extra_metadata: Final = {} if "metadata" in dropped else as_str_mapping(extra_body.get("metadata")) or {}
+            extra_metadata: Final = (
+                {} if "metadata" in stamp_drops else as_str_mapping(extra_body.get("metadata")) or {}
+            )
             completion_kwargs["extra_body"] = {
                 **{key: value for key, value in extra_body.items() if key != "user"},
                 "metadata": {**extra_metadata, "user_id": stamp.key_hash},
             }
-            if not dropped.isdisjoint({"extra_body", "metadata"}):
+            if stamp_drops:
                 completion_kwargs["additional_drop_params"] = [
-                    param for param in converse_drops if param not in {"extra_body", "metadata"}
+                    param for param in converse_drops if param not in stamp_drops
                 ]
             completion_kwargs.pop("user", None)
         elif stamp is not None:
