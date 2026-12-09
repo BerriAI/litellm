@@ -205,15 +205,15 @@ def inferred_provider(model: str, api_base: str | None) -> str | None:
     return provider
 
 
-def clamped_max_tokens(positional: Mapping[str, object], kwargs: Mapping[str, object]) -> object | None:
-    requested: Final = {**positional, **kwargs}
-    unclamped: Final = requested.get("max_tokens")
-    clamp_max_tokens(requested.get("model"), (), requested, CallTypes.anthropic_messages.value)
-    clamped: Final = requested.get("max_tokens")
-    if clamped == unclamped:
-        return None
-    cache.remember_unclamped(kwargs.get("litellm_logging_obj"), unclamped)
-    return clamped
+def modify_max_tokens(
+    model: object,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],  # mutable-ok: the call's keyword view, rewritten in place as `@client` does
+) -> None:
+    unclamped: Final = kwargs.get("max_tokens")
+    clamp_max_tokens(model, args, kwargs, CallTypes.anthropic_messages.value)
+    if kwargs.get("max_tokens") != unclamped:
+        cache.remember_unclamped(kwargs.get("litellm_logging_obj"), unclamped)
 
 
 def _anthropic_metadata(params: Mapping[str, object]) -> Mapping[str, object]:

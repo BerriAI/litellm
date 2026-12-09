@@ -217,7 +217,7 @@ del provider
                 .cast_into::<PyDict>()
                 .unwrap();
             let empty = PyDict::new(py);
-            let mut host = OcrPythonHost::new(RequestView::new(&empty, &empty, &empty).unwrap());
+            let mut host = OcrPythonHost::new(RequestView::new(&empty, &empty).unwrap());
             assert!(host.decode_request(py, &kwargs).unwrap().caller_token);
             locals.del_item("kwargs").unwrap();
             drop(kwargs);

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, TypeVar, cast  # noqa: TID251  # narrows caller-owned containers without copying them
 
@@ -71,15 +71,13 @@ class NativeCall:
     """A public call as Python bound it.
 
     ``base`` is the positional arguments by name plus the signature defaults, with no caller
-    keyword in it, and ``positional`` the same without the defaults. ``kwargs`` is the caller's
-    keyword dict, which callbacks may rewrite before the request is decoded. The call the public
-    function sees is ``kwargs`` laid over ``base``.
+    keyword in it. ``kwargs`` is the caller's keyword dict, which callbacks may rewrite before
+    the request is decoded. The call the public function sees is ``kwargs`` laid over ``base``.
     """
 
     args: tuple[object, ...]
     kwargs: Mapping[str, object]
     base: Mapping[str, object]
-    positional: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def resolved(self) -> Mapping[str, object]:
@@ -117,10 +115,9 @@ class AsyncFlag:
 
 
 def native_call(legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]) -> NativeCall:
-    bound: Final = legacy.bind_partial(*args)
-    positional: Final = _without_bags(legacy, bound.arguments)
-    bound.apply_defaults()
-    return NativeCall(args=args, kwargs=kwargs, base=_without_bags(legacy, bound.arguments), positional=positional)
+    positional: Final = legacy.bind_partial(*args)
+    positional.apply_defaults()
+    return NativeCall(args=args, kwargs=kwargs, base=_without_bags(legacy, positional.arguments))
 
 
 NativeResultT = TypeVar("NativeResultT")

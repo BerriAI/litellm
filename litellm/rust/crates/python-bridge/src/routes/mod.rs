@@ -24,8 +24,7 @@ use pyo3::{
 use serde_json::{Map, Value};
 
 /// The public call as Python bound it: `base` holds the positional arguments by name plus
-/// the signature defaults, `positional` the same without the defaults, `kwargs` the caller's
-/// keyword dict.
+/// the signature defaults, `kwargs` the caller's keyword dict.
 #[derive(FromPyObject)]
 pub(crate) struct RustCall<'py> {
     #[pyo3(attribute)]
@@ -34,8 +33,6 @@ pub(crate) struct RustCall<'py> {
     kwargs: Bound<'py, PyDict>,
     #[pyo3(attribute, from_py_with = mapping_dict)]
     base: Bound<'py, PyDict>,
-    #[pyo3(attribute, from_py_with = mapping_dict)]
-    positional: Bound<'py, PyDict>,
 }
 
 impl<'py> RustCall<'py> {
@@ -46,7 +43,7 @@ impl<'py> RustCall<'py> {
 
     /// The view a route host reads its arguments from.
     fn view(&self) -> PyResult<RequestView> {
-        RequestView::new(&self.base, &self.positional, &self.kwargs)
+        RequestView::new(&self.base, &self.kwargs)
     }
 }
 
@@ -57,19 +54,13 @@ pub(crate) struct RequestView(Option<RequestDicts>);
 
 struct RequestDicts {
     base: Py<PyDict>,
-    positional: Py<PyDict>,
     request: Py<PyDict>,
 }
 
 impl RequestView {
-    pub(crate) fn new(
-        base: &Bound<'_, PyDict>,
-        positional: &Bound<'_, PyDict>,
-        kwargs: &Bound<'_, PyDict>,
-    ) -> PyResult<Self> {
+    pub(crate) fn new(base: &Bound<'_, PyDict>, kwargs: &Bound<'_, PyDict>) -> PyResult<Self> {
         Ok(Self(Some(RequestDicts {
             base: base.clone().unbind(),
-            positional: positional.clone().unbind(),
             request: effective_py_args(base, kwargs)?.unbind(),
         })))
     }
@@ -92,14 +83,6 @@ impl RequestView {
 
     pub(crate) fn request<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyDict>> {
         Ok(self.dicts()?.request.bind(py))
-    }
-
-    pub(crate) fn cache_arguments<'py>(
-        &self,
-        py: Python<'py>,
-        arguments: &Bound<'py, PyDict>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        effective_py_args(self.dicts()?.positional.bind(py), arguments)
     }
 
     pub(crate) fn argument<'py>(
@@ -136,7 +119,6 @@ impl RequestView {
             return Ok(());
         };
         visit.call(&dicts.base)?;
-        visit.call(&dicts.positional)?;
         visit.call(&dicts.request)
     }
 }
@@ -254,7 +236,6 @@ mod tests {
             .unwrap();
         attributes.set_item("kwargs", &fields).unwrap();
         attributes.set_item("base", PyDict::new(py)).unwrap();
-        attributes.set_item("positional", PyDict::new(py)).unwrap();
         py.import("types")
             .unwrap()
             .getattr("SimpleNamespace")
@@ -288,9 +269,7 @@ mod tests {
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let mut view =
-                super::RequestView::new(&dict(py, base), &dict(py, "{}"), &dict(py, kwargs))
-                    .unwrap();
+            let mut view = super::RequestView::new(&dict(py, base), &dict(py, kwargs)).unwrap();
             let prepared = dict(py, prepared);
             view.resolve(py, &prepared).unwrap();
             let value = view

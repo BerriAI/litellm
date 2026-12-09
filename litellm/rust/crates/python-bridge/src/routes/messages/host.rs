@@ -1290,10 +1290,7 @@ impl PythonBinding for MessagesPythonHost {
             .import(ROUTE_HOST_MODULE)
             .and_then(|module| module.call_method0("cached_function"))
             .map_err(InvokeError::Python)?;
-        let cache = self
-            .view
-            .cache_arguments(py, arguments)
-            .and_then(|keyed| crate::cache::configure(&mut self.cache, py, &keyed, &function))
+        let cache = crate::cache::configure(&mut self.cache, py, arguments, &function)
             .map_err(InvokeError::Python)?;
         let effective = self
             .view
@@ -1304,7 +1301,7 @@ impl PythonBinding for MessagesPythonHost {
             .safeguards
             .configure(py, &effective)
             .map_err(InvokeError::Python)?;
-        self.requested_stream = effective
+        self.requested_stream = arguments
             .get_item("stream")
             .map_err(InvokeError::Python)?
             .is_some_and(|stream| stream.is(pyo3::types::PyBool::new(py, true)));
