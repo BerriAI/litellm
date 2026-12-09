@@ -873,11 +873,16 @@ def _terminal_chat_annotations(
     messages: Final = tuple(item for item in _json_list(output) or () if _json_field(item, "type") == "message")
     visible_messages: Final = messages[:1] if structured_output else messages
     parts: Final = chain.from_iterable(_json_list(_json_field(item, "content")) or () for item in visible_messages)
-    visible_parts: Final = tuple(part for part in parts if _json_field(part, "type") == "output_text")
-    texts: Final = tuple(_json_field(part, "text") for part in visible_parts)
+    visible_parts: Final = tuple(part for part in parts if _json_field(part, "type") in ("output_text", "refusal"))
+    texts: Final = tuple(
+        _json_field(part, "refusal" if _json_field(part, "type") == "refusal" else "text") for part in visible_parts
+    )
     offsets: Final = tuple(accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0))
     citations: Final = tuple(
-        _convert_annotations_to_chat_format(_json_list(_json_field(part, "annotations"))) for part in visible_parts
+        _convert_annotations_to_chat_format(_json_list(_json_field(part, "annotations")))
+        if _json_field(part, "type") == "output_text"
+        else ((), ())
+        for part in visible_parts
     )
     shifted: Final = _shifted_annotations((chat for chat, _ in citations), offsets)
     shifted_provider: Final = _shifted_provider_annotations((other for _, other in citations), offsets)

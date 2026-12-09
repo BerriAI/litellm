@@ -8835,6 +8835,46 @@ def test_responses_bridge_offsets_file_citations_in_joined_text(stream: bool) ->
     assert annotations == {"annotations": [{**file, "index": 8}, {**container, "start_index": 4, "end_index": 8}]}
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_bridge_citation_offsets_follow_visible_refusal_text(stream: bool) -> None:
+    url: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 4,
+        "url": "https://example.com/source",
+        "title": "Source",
+    }
+    item: Final = {
+        "type": "message",
+        "id": "msg_citations",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": "refusal", "refusal": "No. "},
+            {"type": "output_text", "text": "More", "annotations": [url], "logprobs": []},
+        ],
+    }
+    if stream:
+        iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True)
+        events: Final = (
+            {"type": "response.refusal.delta", "delta": "No. ", "output_index": 0, "content_index": 0},
+            {"type": "response.output_text.delta", "delta": "More", "output_index": 0, "content_index": 1},
+            {"type": "response.completed", "response": {"output": [item]}},
+        )
+        result: Final = litellm.stream_chunk_builder(
+            [iterator.chunk_parser(event) for event in events], messages=[{"role": "user", "content": "Cite sources"}]
+        )
+        assert isinstance(result, ModelResponse)
+        message: Final = result.choices[0].message
+    else:
+        message: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+            (ResponseOutputMessage.model_validate(item),)
+        )[0].message
+    offset: Final = len("No. ") if stream else 0
+    assert message.content == ("No. More" if stream else "More")
+    assert message.annotations == [{**url, "start_index": offset, "end_index": offset + 4}]
+
+
 def test_structured_chat_stream_preserves_citations_from_every_part_of_first_message() -> None:
     first: Final = {"type": "file_citation", "file_id": "file-first", "filename": "first.txt", "index": 1}
     second: Final = {"type": "file_citation", "file_id": "file-second", "filename": "second.txt", "index": 1}
