@@ -361,6 +361,77 @@ async def reserve_budget_for_request(
     )
 
 
+async def reserve_pattern_tool_fee(
+    tags: tuple[str, ...], fee: float, caller: UserAPIKeyAuth | None
+) -> dict[str, object] | None:  # mutable-ok: the spend callback settles the shared reservation
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj, user_api_key_cache
+
+    settings: Final = general_settings_view()
+    if not tags or fee <= 0 or settings.get("disable_budget_reservation") is True:
+        return None
+    counters: Final = await _get_tag_budget_counters({}, prisma_client, user_api_key_cache, proxy_logging_obj, tags)
+    identity: Final = caller.model_copy(deep=False) if caller is not None else UserAPIKeyAuth()
+    return await _native_budget_plan(
+        counters=counters,
+        valid_token=identity,
+        reservation_cost=apply_customer_cost_margin_to_estimate(
+            fee, key_customer_cost_margin(identity, identity.customer_hierarchy)
+        )
+        or fee,
+        input_token_counts={},
+        input_cost=None,
+        fail_closed_budget_enforcement=settings.get("fail_closed_budget_enforcement") is True,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+
+async def reserve_pattern_inference(
+    tags: tuple[str, ...],
+    inference: Mapping[str, object],
+    route: str,
+    models: Sequence[str],
+    llm_router: Router | None,
+    caller: UserAPIKeyAuth | None,
+) -> dict[str, object] | None:  # mutable-ok: the spend callback settles the shared reservation
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj, user_api_key_cache
+
+    settings: Final = general_settings_view()
+    if not tags or not models or settings.get("disable_budget_reservation") is True:
+        return None
+    counters: Final = await _get_tag_budget_counters({}, prisma_client, user_api_key_cache, proxy_logging_obj, tags)
+    if not counters:
+        return None
+    identity: Final = caller.model_copy(deep=False) if caller is not None else UserAPIKeyAuth()
+    estimates: Final = await asyncio.gather(
+        *(
+            _estimate_hold({**inference, "model": model}, route, llm_router, identity.team_id, None, None)
+            for model in models
+        )
+    )
+    hold: Final = _largest_hold(estimates)
+    rerank_fee: Final = (
+        max((_rerank_query_fee(model, llm_router) for model in models), default=0.0) if route == "/rerank" else 0.0
+    )
+    margin: Final = key_customer_cost_margin(identity, identity.customer_hierarchy)
+    cost: Final = apply_customer_cost_margin_to_estimate(max(hold.reservation_cost or 0.0, rerank_fee), margin)
+    if not cost:
+        return None
+    return await _native_budget_plan(
+        counters=counters,
+        valid_token=identity,
+        reservation_cost=cost,
+        input_token_counts=hold.input_token_counts,
+        input_cost=apply_customer_cost_margin_to_estimate(hold.input_cost, margin),
+        fail_closed_budget_enforcement=settings.get("fail_closed_budget_enforcement") is True,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+
+def _rerank_query_fee(model: str, llm_router: Router | None) -> float:
+    deployments: Final = _get_serving_deployments(model, llm_router)
+    return max((_to_float(item.model_info.get("input_cost_per_query")) or 0.0 for item in deployments), default=0.0)
+
+
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:
     """Every body a generateContent request with `extra_body` can reach the provider as. A Gemini deployment merges
     it over the top-level fields it names, a config under any of its names included, while the completion adapter

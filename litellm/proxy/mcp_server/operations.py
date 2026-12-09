@@ -5,8 +5,8 @@ import time
 import traceback
 import types
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -55,12 +55,18 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    budget_reservation_from_metadata,
+    set_item,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -69,7 +75,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.common_utils.semantic_text_index import SearchSpendMetadata
+from litellm.proxy.common_utils.semantic_text_index import SearchSpendMetadata, SpendMetadataScope
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     get_chain_id_from_headers,
@@ -182,6 +188,8 @@ from litellm.types.mcp import (
     without_header,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPInfo, MCPServer
+from litellm.types.proxy.request_tag_mappings import PATTERN_BUDGET_TAG_PREFIX
+from litellm.types.router import BaggageMappedTagsStamp
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
 from litellm.utils import Rules, client, function_setup
 
@@ -2264,7 +2272,65 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    try:
+        result: Final = await GatewayOperations().execute(operation, context)
+    except BaseException:
+        await _release_mcp_tool_pattern_hold(logging_obj)
+        raise
+    if isinstance(result, InputRequiredResult) or result.is_error:
+        await _release_mcp_tool_pattern_hold(logging_obj)
+    return result
+
+
+def _mcp_tool_pattern_budget_metadata(logging_obj: LiteLLMLoggingObj | None) -> Mapping[str, object] | None:
+    params: Final = as_str_mapping(attribute_or_none(logging_obj, "litellm_params")) or {}
+    return next(
+        (
+            metadata
+            for key in ("litellm_metadata", "metadata")
+            if (metadata := as_str_mapping(params.get(key))) is not None
+            and isinstance(metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY), BaggageMappedTagsStamp)
+        ),
+        None,
+    )
+
+
+async def _reserve_mcp_tool_pattern_hold(
+    logging_obj: LiteLLMLoggingObj | None,
+    tool_call: StandardLoggingMCPToolCall,
+    caller: UserAPIKeyAuth | None,
+) -> None:
+    from litellm.cost.tools.mcp import mcp_tool_cost_per_query
+    from litellm.exceptions import BudgetExceededError
+    from litellm.proxy.spend_tracking.budget_reservation import reserve_pattern_tool_fee
+
+    metadata: Final = _mcp_tool_pattern_budget_metadata(logging_obj)
+    if metadata is None or not isinstance(metadata, dict):
+        return
+    stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
+    if not isinstance(stamp, BaggageMappedTagsStamp):
+        return
+    tags: Final = tuple(tag for tag in stamp.tags if tag.startswith(PATTERN_BUDGET_TAG_PREFIX))
+    fee: Final = mcp_tool_cost_per_query(tool_call.get("mcp_server_cost_info"), tool_call.get("name", ""))
+    try:
+        reservation: Final = await reserve_pattern_tool_fee(tags, fee, caller)
+    except BudgetExceededError as error:
+        detail: Final = error.message if caller is not None and caller.api_key else "Request budget exceeded"
+        raise HTTPException(error.status_code, detail) from None
+    if reservation is not None:
+        set_item(metadata, "user_api_key_budget_reservation", reservation)
+
+
+async def _release_mcp_tool_pattern_hold(logging_obj: LiteLLMLoggingObj | None) -> None:
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    metadata: Final = _mcp_tool_pattern_budget_metadata(logging_obj)
+    if metadata is not None:
+        reservation: Final = budget_reservation_from_metadata(
+            {"user_api_key_budget_reservation": metadata.get("user_api_key_budget_reservation")}
+        )
+        await release_or_invalidate_budget_reservation(reservation)
 
 
 async def _execute_mcp_tool(
@@ -2450,6 +2516,9 @@ async def _execute_mcp_tool(
         standard_logging_mcp_tool_call["mcp_server_cost_info"] = (mcp_server.mcp_info or {}).get("mcp_server_cost_info")
         if litellm_logging_obj:
             litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
+        await _reserve_mcp_tool_pattern_hold(
+            litellm_logging_obj, standard_logging_mcp_tool_call, effective_guardrail_auth
+        )
 
         # BYOK: retrieve the stored per-user credential.  A single DB call
         # both checks existence and fetches the value, avoiding a double query.
@@ -3046,19 +3115,28 @@ async def _fire_mcp_tool_call_logging(
     """
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    logging_obj.post_call(original_response=result)
-    result = await logging_obj.async_post_mcp_tool_call_hook(
-        kwargs=logging_obj.model_call_details,
-        response_obj=result,
-        start_time=start_time,
-        end_time=end_time,
-    )
+    try:
+        logging_obj.post_call(original_response=result)
+        result = await logging_obj.async_post_mcp_tool_call_hook(
+            kwargs=logging_obj.model_call_details,
+            response_obj=result,
+            start_time=start_time,
+            end_time=end_time,
+        )
+    except BaseException:
+        await _release_mcp_tool_pattern_hold(logging_obj)
+        raise
     logging_obj.call_type = CallTypes.call_mcp_tool.value
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
-        await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+        try:
+            await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+        except BaseException:
+            await _release_mcp_tool_pattern_hold(logging_obj)
+            raise
         return result
 
+    await _release_mcp_tool_pattern_hold(logging_obj)
     logging_obj.mark_logging_complete(event_type="sync_success")
     logging_obj.mark_logging_complete(event_type="async_success")
     tool_error: Final = MCPToolResultError(error_message)
@@ -3727,7 +3805,7 @@ async def _mcp_request_with_pattern_budget(
     if is_zero_cost_mcp_tool_call("/mcp", resolved_body or body):
         return request
     headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
-    await _check_mcp_pattern_budget(request, body, context.user_api_key_auth, settings, resolved_body, headers)
+    await check_mcp_pattern_budget(request, body, context.user_api_key_auth, settings, resolved_body, headers)
     return request
 
 
@@ -3739,7 +3817,7 @@ def _mcp_pattern_envelope(params: CallToolRequestParams, context: OperationConte
     }
 
 
-async def _check_mcp_pattern_budget(
+async def check_mcp_pattern_budget(
     request: Request,
     body: Mapping[str, object],
     user_api_key_auth: UserAPIKeyAuth | None,
@@ -3775,6 +3853,7 @@ async def _check_mcp_pattern_budget(
         raise HTTPException(error.status_code, error.message) from None
 
 
+@asynccontextmanager
 async def mcp_search_spend_metadata(
     request: Request,
     outer_body: Mapping[str, object],
@@ -3783,35 +3862,98 @@ async def mcp_search_spend_metadata(
     inference: Mapping[str, object],
     *,
     pattern_headers: Mapping[str, str] | None = None,
-) -> Mapping[str, object]:
-    from litellm.proxy.auth.auth_checks import is_model_cost_zero
-    from litellm.proxy.proxy_server import general_settings_view, llm_router
+) -> AsyncIterator[Mapping[str, object]]:
+    from litellm.proxy.proxy_server import general_settings_view
 
     settings: Final = general_settings_view()
-    if not settings.get("request_pattern_tag_mappings") or (
-        "input" in inference and is_model_cost_zero(model, llm_router)
-    ):
-        return {}
+    route: Final = "/rerank" if "documents" in inference else "/embeddings"
+    if not settings.get("request_pattern_tag_mappings") or mcp_inference_is_free(model, rerank=route == "/rerank"):
+        yield {}
+        return
     sub_call: Final = Request({**request.scope, "state": {}})
-    await _check_mcp_pattern_budget(sub_call, outer_body, caller, settings, inference, pattern_headers)
-    if not LiteLLMProxyRequestSetup.authenticated_mapped_tags(sub_call):
-        return {}
+    await check_mcp_pattern_budget(sub_call, outer_body, caller, settings, inference, pattern_headers)
+    tags: Final = LiteLLMProxyRequestSetup.authenticated_mapped_tags(sub_call)
+    if not tags:
+        yield {}
+        return
     inherited: Final = LiteLLMProxyRequestSetup.get_inherited_tags(caller) if caller is not None else ()
     metadata: Final = dict[str, object](tags=list(inherited))
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(sub_call, {"metadata": metadata}, metadata_key="metadata")
-    return metadata
+    async with mcp_inference_pattern_hold(tags, caller, model, route, inference) as reservation:
+        yield {**metadata, **reservation}
 
 
-async def _streamable_mcp_search_spend_metadata(
+def _mcp_inference_models(model: str) -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_utils import router_fallback_model_names
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None:
+        return (model,)
+    fallback_types: Final = ("general", "context_window", "content_policy")
+    served_model: Final = llm_router.registry().resolve(model)
+    return tuple(
+        dict.fromkeys(
+            (
+                model,
+                *router_fallback_model_names(model, llm_router, fallback_types),
+                *router_fallback_model_names(served_model, llm_router, fallback_types),
+            )
+        )
+    )
+
+
+def mcp_inference_is_free(model: str, *, rerank: bool = False) -> bool:
+    from litellm.proxy.auth.auth_checks import is_model_cost_zero, is_rerank_model_cost_zero
+    from litellm.proxy.proxy_server import llm_router
+
+    is_free: Final = is_rerank_model_cost_zero if rerank else is_model_cost_zero
+    return all(is_free(target, llm_router) for target in _mcp_inference_models(model))
+
+
+@asynccontextmanager
+async def mcp_inference_pattern_hold(
+    matched_tags: tuple[str, ...],
+    caller: UserAPIKeyAuth | None,
+    model: str,
+    route: str,
+    inference: Mapping[str, object],
+) -> AsyncIterator[Mapping[str, object]]:
+    from litellm.exceptions import BudgetExceededError
+    from litellm.proxy.proxy_server import llm_router
+    from litellm.proxy.spend_tracking.budget_reservation import (
+        release_cancelled_budget_reservation,
+        release_unbound_budget_reservation,
+        reserve_pattern_inference,
+    )
+
+    tags: Final = tuple(tag for tag in matched_tags if tag.startswith(PATTERN_BUDGET_TAG_PREFIX))
+    try:
+        reservation: Final = await reserve_pattern_inference(
+            tags, inference, route, _mcp_inference_models(model) if tags else (), llm_router, caller
+        )
+    except BudgetExceededError as error:
+        detail: Final = error.message if caller is not None and caller.api_key else "Request budget exceeded"
+        raise HTTPException(error.status_code, detail) from None
+    try:
+        yield {} if reservation is None else {"user_api_key_budget_reservation": reservation}
+    except asyncio.CancelledError:
+        await release_cancelled_budget_reservation(reservation)
+        raise
+    finally:
+        if reservation is not None:
+            await release_unbound_budget_reservation(reservation)
+
+
+def _streamable_mcp_search_spend_metadata(
     params: CallToolRequestParams, context: OperationContext, model: str, inference: Mapping[str, object]
-) -> Mapping[str, object]:
+) -> SpendMetadataScope:
     from starlette.datastructures import Headers
 
     request: Final = build_synthetic_mcp_request(
         path="/mcp/tools/call", raw_headers=context.raw_headers, client_ip=context.client_ip
     )
     headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
-    return await mcp_search_spend_metadata(
+    return mcp_search_spend_metadata(
         request,
         _mcp_pattern_envelope(params, context),
         context.user_api_key_auth,

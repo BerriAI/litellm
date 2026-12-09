@@ -8,16 +8,79 @@ through the proxy router / guardrails, and the end-to-end
 """
 
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from mcp.types import CreateMessageResult, ErrorData
+from fastapi import HTTPException
+from mcp.types import CreateMessageRequestParams, CreateMessageResult, ErrorData, SamplingMessage, TextContent
 
 from litellm.proxy.mcp_server.sampling_handler import (
     _build_completion_kwargs,
     _run_guardrails_and_call_llm,
     handle_sampling_create_message,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", (False, True))
+async def test_sampling_enforces_and_attributes_matching_pattern_budget(
+    monkeypatch: pytest.MonkeyPatch, exhausted: bool
+) -> None:
+    import litellm
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.proxy._prisma import prisma_with_empty_config
+
+    tag: Final = "litellm:budget:sampling"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag,
+            spend=2.0 if exhausted else 0.0,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="sampling", max_budget=1.0),
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "user-agent", "pattern": "sample/*", "tag": tag}
+            ]
+        },
+    )
+    upstream: Final = AsyncMock(
+        return_value=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "sample result"}}])
+    )
+    monkeypatch.setattr(litellm, "acompletion", upstream)
+    params: Final = CreateMessageRequestParams(
+        messages=[SamplingMessage(role="user", content=TextContent(type="text", text="hello"))], max_tokens=8
+    )
+    request: Final = handle_sampling_create_message(
+        context=SimpleNamespace(),
+        params=params,
+        default_model="qa-sampling",
+        user_api_key_auth=UserAPIKeyAuth(api_key="qa-key", user_role=LitellmUserRoles.PROXY_ADMIN),
+        raw_headers={"user-agent": "sample/1"},
+    )
+    if exhausted:
+        with pytest.raises(HTTPException, match=f"Tag={tag}") as error:
+            await request
+        assert error.value.status_code == 422
+        upstream.assert_not_awaited()
+        return
+    assert isinstance(await request, CreateMessageResult)
+    assert upstream.await_args.kwargs["metadata"]["tags"] == [tag]
 
 
 def _params(**overrides):

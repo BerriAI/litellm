@@ -38,7 +38,9 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import length_of, require_attributes
+from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, length_of, require_attributes
+from litellm.types.router import BaggageMappedTagsStamp
 
 # Guard imports that require the mcp package
 try:
@@ -1079,10 +1081,21 @@ async def _build_completion_kwargs(
     completion_kwargs["metadata"] = {"mcp_metadata": params.metadata} if params.metadata else {}
 
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-    from litellm.proxy.proxy_server import proxy_config
+    from litellm.proxy.mcp_server.operations import check_mcp_pattern_budget, mcp_inference_is_free
+    from litellm.proxy.proxy_server import general_settings_view, proxy_config
 
     completion_kwargs["user"] = getattr(user_api_key_auth, "user_id", None)
     _dummy_request: Final = _build_sampling_request(raw_headers=raw_headers, client_ip=client_ip)
+    settings: Final = general_settings_view()
+    if settings.get("request_pattern_tag_mappings") and not mcp_inference_is_free(model):
+        await check_mcp_pattern_budget(
+            _dummy_request,
+            {"method": "sampling/createMessage", "params": params.model_dump(mode="json", by_alias=True)},
+            user_api_key_auth,
+            settings,
+            completion_kwargs,
+            raw_headers,
+        )
     return await add_litellm_data_to_request(
         data=completion_kwargs,
         request=_dummy_request,
@@ -1118,15 +1131,19 @@ async def _run_guardrails_and_call_llm(
         raise
 
     import litellm
+    from litellm.proxy.mcp_server.operations import mcp_inference_pattern_hold
+    from litellm.proxy.proxy_server import llm_router
 
-    try:
-        from litellm.proxy.proxy_server import llm_router
-
-        if llm_router is not None:
-            return await _AcompletionCall(fn=llm_router.acompletion).fn(**completion_kwargs)
-        return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
-    except ImportError:
-        return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
+    route: Final = _AcompletionCall(fn=llm_router.acompletion if llm_router is not None else litellm.acompletion)
+    metadata: Final = as_str_mapping(completion_kwargs.get("metadata")) or {}
+    stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
+    model: Final = completion_kwargs.get("model")
+    if not isinstance(stamp, BaggageMappedTagsStamp) or not isinstance(model, str):
+        return await route.fn(**completion_kwargs)
+    async with mcp_inference_pattern_hold(
+        stamp.tags, user_api_key_auth, model, "/chat/completions", completion_kwargs
+    ) as reservation:
+        return await route.fn(**{**completion_kwargs, "metadata": {**metadata, **reservation}})
 
 
 async def handle_sampling_create_message(

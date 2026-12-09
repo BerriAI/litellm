@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from itertools import chain, islice
 from types import MappingProxyType
@@ -33,7 +34,14 @@ class Embedder(Protocol):
     def __call__(self, texts: Sequence[str]) -> Awaitable[Sequence[Vector]]: ...
 
 
-SearchSpendMetadata: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[Mapping[str, object]]]
+SpendMetadataScope: TypeAlias = AbstractAsyncContextManager[Mapping[str, object]]
+SearchSpendMetadata: TypeAlias = Callable[[str, Mapping[str, object]], SpendMetadataScope]
+
+
+def search_spend_scope(
+    scope_for: SearchSpendMetadata | None, model: str, inference: Mapping[str, object]
+) -> SpendMetadataScope:
+    return nullcontext(MappingProxyType({})) if scope_for is None else scope_for(model, inference)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,23 +111,21 @@ def router_embedder(
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         inference: Final = {"model": embedding_model, "input": list(texts)}
-        request: Final = {
-            **inference,
-            "metadata": {
-                **embedding_spend_metadata(user_api_key_dict),
-                **(await spend_metadata_for(embedding_model, inference) if spend_metadata_for is not None else {}),
-            },
-        }
-        processed: Final = _EmbeddingRequest.model_validate(
-            await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
+        async with search_spend_scope(spend_metadata_for, embedding_model, inference) as spend_metadata:
+            request: Final = {
+                **inference,
+                "metadata": {**embedding_spend_metadata(user_api_key_dict), **spend_metadata},
+            }
+            processed: Final = _EmbeddingRequest.model_validate(
+                await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
+                )
             )
-        )
-        response: Final = await router.aembedding(
-            model=processed.model,
-            input=list(processed.input),
-            metadata=processed.metadata,
-        )
+            response: Final = await router.aembedding(
+                model=processed.model,
+                input=list(processed.input),
+                metadata=processed.metadata,
+            )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 
     return embed

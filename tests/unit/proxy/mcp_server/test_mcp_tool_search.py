@@ -70,19 +70,28 @@ def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_name,uses_embeddings,over_budget,rest,reranks",
+    "tool_name,uses_embeddings,over_budget,rest,rerank_price,fallback_price",
     [
-        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, False),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False, False),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, False, False, False),
-        (AGENT_SEARCH_TOOL_NAME, True, True, False, False),
-        (SKILL_SEARCH_TOOL_NAME, True, True, False, False),
-        (MCP_TOOL_SEARCH_TOOL_NAME, True, True, True, False),
-        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, True),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, None, None),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False, None, None),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, False, False, None, None),
+        (AGENT_SEARCH_TOOL_NAME, True, True, False, None, None),
+        (SKILL_SEARCH_TOOL_NAME, True, True, False, None, None),
+        (MCP_TOOL_SEARCH_TOOL_NAME, True, True, True, None, None),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, 0.5, None),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False, 0.0, None),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False, None, 0.5),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False, None, 0.0),
     ],
 )
 async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it_runs_a_model(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool, rest: bool, reranks: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    uses_embeddings: bool,
+    over_budget: bool,
+    rest: bool,
+    rerank_price: float | None,
+    fallback_price: float | None,
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
     from starlette.requests import Request
@@ -115,15 +124,39 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         {
             "model_name": model,
             "litellm_params": {"model": "cohere/qa-rerank", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
-            "model_info": {"mode": "rerank", "input_cost_per_query": 0.5},
+            "model_info": {"mode": "rerank", "input_cost_per_query": rerank_price},
         }
-        if reranks
-        else {"model_name": model, "litellm_params": {"model": f"openai/{model}"}}
+        if rerank_price is not None
+        else {
+            "model_name": model,
+            "litellm_params": {
+                "model": f"openai/{model}",
+                **({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0} if fallback_price is not None else {}),
+            },
+        }
     )
-    router: Final = litellm.Router(model_list=[deployment])
+    fallback: Final = f"{model}-fallback"
+    router: Final = (
+        litellm.Router(model_list=[deployment])
+        if fallback_price is None
+        else litellm.Router(
+            model_list=[
+                deployment,
+                {
+                    "model_name": fallback,
+                    "litellm_params": {
+                        "model": f"openai/{fallback}",
+                        "input_cost_per_token": fallback_price,
+                        "output_cost_per_token": 0.0,
+                    },
+                },
+            ],
+            fallbacks=[{model: [fallback]}],
+        )
+    )
 
     async def embed(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> object:
-        assert metadata["tags"] == ["qa-inherited", tag]
+        assert metadata.get("tags") == (None if fallback_price == 0 else ["qa-inherited", tag])
         return SimpleNamespace(model_dump=lambda: {"data": [{"embedding": [1.0]} for _ in input]})
 
     embedding: Final = AsyncMock(side_effect=embed)
@@ -145,7 +178,7 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     settings: Final = {
         **({"embedding_model": model} if uses_embeddings else {}),
-        **({"rerank_model": model} if reranks else {}),
+        **({"rerank_model": model} if rerank_price is not None else {}),
     }
     monkeypatch.setattr(litellm, "mcp_tool_search", settings)
     monkeypatch.setattr(litellm, "agent_search_embedding_model", model)
@@ -200,11 +233,12 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     )
 
     assert isinstance(result, CallToolResult)
-    assert result.is_error is (uses_embeddings and over_budget)
+    blocked: Final = over_budget and fallback_price != 0
+    assert result.is_error is (uses_embeddings and blocked)
     if result.is_error:
         assert f"Tag={tag}" in result.content[0].text
-    assert embedding.await_count == int(uses_embeddings and not over_budget)
-    rerank.assert_not_awaited()
+    assert embedding.await_count == int(uses_embeddings and not blocked)
+    assert rerank.await_count == int(rerank_price == 0)
 
 
 SAMPLE_TOOLS = _make_tools(

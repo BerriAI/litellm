@@ -2467,10 +2467,16 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
         """Every tag key, team and project policy contributes, in that order, without repeats"""
-        key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
-        team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
-        project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        return tuple(dict.fromkeys(tag for tag in (*key_tags, *team_tags, *project_tags) if not is_system_tag(tag)))
+        slots: Final = (
+            as_str_mapping(user_api_key_dict.metadata),
+            as_str_mapping(user_api_key_dict.team_metadata),
+            as_str_mapping(user_api_key_dict.project_metadata),
+        )
+        groups: Final = tuple((slot or {}).get("tags") for slot in slots)
+        values: Final = itertools.chain.from_iterable(
+            _CLIENT_TAGS_ADAPTER.validate_python(group) for group in groups if isinstance(group, (list, tuple))
+        )
+        return tuple(dict.fromkeys(tag for tag in values if isinstance(tag, str) and not is_system_tag(tag)))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:

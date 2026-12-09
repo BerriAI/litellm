@@ -666,6 +666,23 @@ def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryRe
 _is_model_cost_zero: Final = is_model_cost_zero
 
 
+def is_rerank_model_cost_zero(model: str, llm_router: RegistryReader | None) -> bool:
+    if llm_router is None or not is_model_cost_zero(model, llm_router):
+        return False
+    deployments: Final = _deployments_served_for(model, llm_router)
+    return bool(deployments) and all(_rerank_deployment_has_no_query_cost(item, llm_router) for item in deployments)
+
+
+def _rerank_deployment_has_no_query_cost(deployment: DeploymentTypedDict, llm_router: RegistryReader) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or _NO_MODEL_INFO
+    deployment_id: Final = model_info.get("id")
+    model: Final = deployment["litellm_params"].get("model")
+    if not isinstance(deployment_id, str) or model is None:
+        return False
+    pricing: Final = llm_router.registry().deployment_model_info(deployment_id, model, cached=True)
+    return pricing is not None and pricing.get("input_cost_per_query") in (None, 0)
+
+
 _NO_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
 
 

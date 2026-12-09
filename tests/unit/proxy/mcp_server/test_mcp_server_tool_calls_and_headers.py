@@ -251,6 +251,90 @@ async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(
 
 
 @pytest.mark.asyncio
+async def test_mcp_paid_tool_holds_pattern_budget_until_the_upstream_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+    from tests.unit.proxy._prisma import prisma_with_empty_config
+
+    tag: Final = "litellm:budget:tool-hold"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag,
+            spend=0.0,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="tool-hold", max_budget=0.5),
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    manager: Final = mcp_server_manager.MCPServerManager()
+    manager.config_mcp_servers = {
+        "qa_tools": MCPServer(
+            server_id="qa_tools",
+            name="qa_tools",
+            url="https://example.invalid/mcp",
+            transport=MCPTransport.http,
+            mcp_info={"mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 0.5}}},
+        )
+    }
+    manager.tool_name_to_mcp_server_name_mapping = {"paid": "qa_tools"}
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "spend_counter_store", SpendCounterStore(connect(None).spend_counters()))
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "user-agent", "pattern": "tool/*", "tag": tag}
+            ]
+        },
+    )
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def upstream(**kwargs: object) -> CallToolResult:  # kwargs-ok: stands in for the upstream dispatch boundary
+        started.set()
+        await finish.wait()
+        return CallToolResult(content=[TextContent(type="text", text="upstream error")], is_error=True)
+
+    monkeypatch.setattr(  # test-quality-ok: substitute the upstream I/O boundary
+        mcp_operations, "_handle_managed_mcp_tool", upstream
+    )
+    auth: Final = UserAPIKeyAuth(api_key="qa-key", user_role=LitellmUserRoles.PROXY_ADMIN)
+    context: Final = OperationContext(auth, mcp_servers=("qa_tools",), raw_headers={"user-agent": "tool/1"})
+    call: Final = CallToolRequest(params=CallToolRequestParams(name="paid", arguments={}))
+    gateway: Final = mcp_operations.GatewayOperations()
+    first: Final = asyncio.create_task(gateway.execute(call, context))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        second: Final = await asyncio.wait_for(gateway.execute(call, context), timeout=5)
+        assert isinstance(second, CallToolResult) and second.is_error
+        assert isinstance(second.content[0], TextContent) and f"Tag={tag}" in second.content[0].text
+    finally:
+        finish.set()
+        await first
+
+    result: Final = await gateway.execute(call, context)
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert result.content == [TextContent(type="text", text="upstream error")]
+
+
+@pytest.mark.asyncio
 async def test_mcp_server_tool_call_forwards_client_headers_to_logging(_mcp_request_ctx):
     """The MCP protocol path must hand the connection's client headers to the pre-call
     pipeline, so logging callbacks and guardrails see them the way the REST path does."""

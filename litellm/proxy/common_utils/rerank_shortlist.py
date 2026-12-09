@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
@@ -13,7 +14,11 @@ from pydantic import ConfigDict
 from litellm.constants import LITELLM_CLIENT_DISCONNECT_DETAIL
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.litellm_core_utils.total_deadline import within_deadline
-from litellm.proxy.common_utils.semantic_text_index import SearchSpendMetadata, embedding_spend_metadata
+from litellm.proxy.common_utils.semantic_text_index import (
+    SearchSpendMetadata,
+    embedding_spend_metadata,
+    search_spend_scope,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CallTypes
 
@@ -256,56 +261,56 @@ def router_reranker(
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
         inference: Final = {"model": rerank_model, "query": query, "documents": list(documents)}
-        spend_metadata: Final = (
-            await within_deadline(deadline, spend_metadata_for(rerank_model, inference))
-            if spend_metadata_for is not None
-            else dict[str, object]()
-        )
-        request: Final = {
-            **logging_fields,
-            **inference,
-            "metadata": {
-                **embedding_spend_metadata(user_api_key_dict),
-                **_model_budget_metadata(user_api_key_dict),
-                **_caller_request_metadata(user_api_key_dict, request_headers),
-                **spend_metadata,
-            },
-        }
-        await within_deadline(
-            deadline,
-            move_guardrails_to_metadata(
-                data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
-            ),
-        )
-        hooked: Final = await reported(  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook returns an untyped dict
-            within_deadline(
+        async with AsyncExitStack() as spend_scope:
+            spend_metadata: Final = await within_deadline(
                 deadline,
-                proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # its overloads take and return an untyped dict
-                    user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
-                ),
-            ),
-            request,
-        )
-
-        async def call_route() -> object:
-            processed: Final = _RerankRequest.model_validate(hooked)
-            region: Final = user_api_key_dict.allowed_model_region
-            return await within_deadline(
+                spend_scope.enter_async_context(search_spend_scope(spend_metadata_for, rerank_model, inference)),
+            )
+            request: Final = {
+                **logging_fields,
+                **inference,
+                "metadata": {
+                    **embedding_spend_metadata(user_api_key_dict),
+                    **_model_budget_metadata(user_api_key_dict),
+                    **_caller_request_metadata(user_api_key_dict, request_headers),
+                    **spend_metadata,
+                },
+            }
+            await within_deadline(
                 deadline,
-                route(
-                    {
-                        **logging_fields,
-                        "model": processed.model,
-                        "query": processed.query,
-                        "documents": list(processed.documents),
-                        "top_n": len(processed.documents),
-                        "metadata": processed.metadata,
-                        **({} if region is None else {"allowed_model_region": region}),
-                    }
+                move_guardrails_to_metadata(
+                    data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
                 ),
             )
+            hooked: Final = await reported(  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook returns an untyped dict
+                within_deadline(
+                    deadline,
+                    proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # its overloads take and return an untyped dict
+                        user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
+                    ),
+                ),
+                request,
+            )
 
-        response: Final = await reported(call_route(), hooked)  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict
+            async def call_route() -> object:
+                processed: Final = _RerankRequest.model_validate(hooked)
+                region: Final = user_api_key_dict.allowed_model_region
+                return await within_deadline(
+                    deadline,
+                    route(
+                        {
+                            **logging_fields,
+                            "model": processed.model,
+                            "query": processed.query,
+                            "documents": list(processed.documents),
+                            "top_n": len(processed.documents),
+                            "metadata": processed.metadata,
+                            **({} if region is None else {"allowed_model_region": region}),
+                        }
+                    ),
+                )
+
+            response: Final = await reported(call_route(), hooked)  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict
         return tuple(
             RerankScore(index=result.index, score=result.relevance_score)
             for result in _RerankData.model_validate(response).results
