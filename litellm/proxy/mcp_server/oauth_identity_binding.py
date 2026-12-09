@@ -127,15 +127,17 @@ async def _discover_jwks_url(issuer: str) -> str:
     return jwks_uri
 
 
+def _kid(key: Mapping[str, object]) -> object:
+    return key.get("kid") if isinstance(key, Mapping) else None  # pyright: ignore[reportUnnecessaryIsInstance]  # a served JWKS can hold null or a string
+
+
 def _loadable_keys(keys: Sequence[Mapping[str, object]]) -> "Iterator[jwt.PyJWK]":
     for key in keys:
         try:
             yield jwt.PyJWK(dict(key))
         except Exception as exc:  # noqa: BLE001  # a key PyJWT cannot load verifies no token, so it is not a match
             verbose_logger.warning(
-                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)",
-                key.get("kid") if isinstance(key, Mapping) else None,  # pyright: ignore[reportUnnecessaryIsInstance]  # a fetched JWKS entry is unvalidated JSON
-                type(exc).__name__,
+                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)", _kid(key), type(exc).__name__
             )
 
 
@@ -144,7 +146,7 @@ def _select_signing_keys(
 ) -> "tuple[jwt.PyJWK, ...] | _BindingRejection":
     header: Final = jwt.get_unverified_header(id_token)
     kid: Final = header.get("kid")
-    candidates: Final = tuple(keys[:1]) if kid is None else tuple(key for key in keys if key.get("kid") == kid)
+    candidates: Final = tuple(keys[:1]) if kid is None else tuple(key for key in keys if _kid(key) == kid)
     if not candidates:
         return _BindingRejection(
             code="oauth_identity_binding_failed",

@@ -1152,8 +1152,8 @@ async def test_no_key_verifying_the_signature_is_reported_like_any_other_id_toke
     )
 
 
-async def _kidless_outcome(keys: list[object], mode: str) -> str | None:
-    """``accepted``, the refusal, or what audit mode returned, for a token with no ``kid`` against a fetched set."""
+async def _fetched_set_outcome(keys: list[object], mode: str, kid: str | None = None) -> str | None:
+    """``accepted``, the refusal, or what audit mode returned, for a token naming ``kid`` against a fetched set."""
 
     async def fetched(_binding: MCPOAuthIdentityBinding) -> list[object]:
         return keys
@@ -1161,7 +1161,7 @@ async def _kidless_outcome(keys: list[object], mode: str) -> str | None:
     try:
         result: Final = await enforce_oauth_identity_binding(
             server=_server(mode=mode, principal_claim="sub", caller_field="user_id"),
-            token_response={"access_token": "at", "id_token": _token_signed_by(_PRIVATE_KEY, kid=None)},
+            token_response={"access_token": "at", "id_token": _token_signed_by(_PRIVATE_KEY, kid=kid)},
             litellm_user_id="user-a",
             grant_type="authorization_code",
             expected_nonce="test-nonce",
@@ -1185,13 +1185,13 @@ async def test_fetched_entry_that_is_not_a_jwk_object_refuses_the_token_as_an_in
     unreadable_token: Final = await _sign_in_outcome("not-a-jwt", [_public_jwk(_PRIVATE_KEY)], "jwks_url")
     keys: Final = [entry, _public_jwk(_PRIVATE_KEY)] if followed_by_a_good_key else [entry]
 
-    assert await _kidless_outcome(keys, "enforce") == unreadable_token
+    assert await _fetched_set_outcome(keys, "enforce") == unreadable_token
 
 
 @pytest.mark.asyncio
 @_NOT_A_JWK
 async def test_fetched_entry_that_is_not_a_jwk_object_after_the_first_key_does_not_affect_a_token_without_a_kid(entry):
-    assert await _kidless_outcome([_public_jwk(_PRIVATE_KEY), entry], "enforce") == "accepted"
+    assert await _fetched_set_outcome([_public_jwk(_PRIVATE_KEY), entry], "enforce") == "accepted"
 
 
 @pytest.mark.asyncio
@@ -1203,6 +1203,48 @@ async def test_audit_mode_does_not_raise_on_a_fetched_entry_that_is_not_a_jwk_ob
     keys: Final = [entry, _public_jwk(_PRIVATE_KEY)] if followed_by_a_good_key else [entry]
 
     with caplog.at_level("WARNING"):
-        assert await _kidless_outcome(keys, "audit") is None
+        assert await _fetched_set_outcome(keys, "audit") is None
 
     assert "oauth_identity_binding audit" in caplog.text
+
+
+_AROUND_THE_NAMED_KEY: Final = pytest.mark.parametrize(
+    "keys",
+    [[_public_jwk(_PRIVATE_KEY), None], [_public_jwk(_PRIVATE_KEY), "x"], [None, _public_jwk(_PRIVATE_KEY)]],
+    ids=["null-after", "string-after", "null-before"],
+)
+
+
+@pytest.mark.asyncio
+@_AROUND_THE_NAMED_KEY
+async def test_fetched_entries_that_are_not_jwk_objects_do_not_hide_the_key_the_token_names(keys):
+    alone: Final = await _fetched_set_outcome([_public_jwk(_PRIVATE_KEY)], "enforce", KID)
+
+    assert alone == "accepted"
+    assert await _fetched_set_outcome(keys, "enforce", KID) == alone
+
+
+@pytest.mark.asyncio
+async def test_fetched_set_of_only_entries_that_are_not_jwk_objects_holds_no_key_the_token_names():
+    empty_set: Final = await _fetched_set_outcome([], "enforce", KID)
+    another_kid: Final = await _fetched_set_outcome([_public_jwk(_PRIVATE_KEY, "another")], "enforce", KID)
+
+    outcome: Final = await _fetched_set_outcome([None, "x"], "enforce", KID)
+
+    assert empty_set.startswith(_REFUSED)
+    assert outcome == empty_set == another_kid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys",
+    [
+        [_public_jwk(_PRIVATE_KEY), None],
+        [_public_jwk(_PRIVATE_KEY), "x"],
+        [None, _public_jwk(_PRIVATE_KEY)],
+        [None, "x"],
+    ],
+    ids=["null-after", "string-after", "null-before", "no-jwk-objects"],
+)
+async def test_audit_mode_does_not_raise_on_entries_that_are_not_jwk_objects_for_a_token_naming_a_kid(keys):
+    assert await _fetched_set_outcome(keys, "audit", KID) is None
