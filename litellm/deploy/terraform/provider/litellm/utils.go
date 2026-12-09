@@ -108,10 +108,14 @@ func MakeRequest(client *Client, method, endpoint string, body interface{}) (*ht
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
+	for name, value := range client.Headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", client.APIKey)
+	req.Header.Set("accept", "application/json")
 
-	return client.httpClient.Do(req)
+	return client.do(req)
 }
 
 // Helper functions to handle potential nil values from the API response

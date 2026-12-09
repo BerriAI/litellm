@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -18,6 +19,7 @@ const keyStatusDeleted = "deleted"
 type Client struct {
 	APIBase            string
 	APIKey             string
+	Headers            map[string]string
 	httpClient         *http.Client
 	InsecureSkipVerify bool
 }
@@ -44,9 +46,33 @@ func NewClient(apiBase, apiKey string, insecureSkipVerify bool) *Client {
 	return &Client{
 		APIBase:            apiBase,
 		APIKey:             apiKey,
-		httpClient:         &http.Client{Transport: tr},
+		httpClient:         &http.Client{Transport: tr, CheckRedirect: refuseCrossHostRedirect},
 		InsecureSkipVerify: insecureSkipVerify,
 	}
+}
+
+func refuseCrossHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Host != via[0].URL.Host {
+		return fmt.Errorf("refusing to follow a %d redirect to another host; set api_base to the URL LiteLLM serves on, and check that headers satisfy any authenticating proxy in front of it", req.Response.StatusCode)
+	}
+	if req.URL.Scheme != "https" && via[len(via)-1].URL.Scheme == "https" {
+		return fmt.Errorf("refusing to follow a %d redirect from https to %s", req.Response.StatusCode, req.URL.Scheme)
+	}
+	return nil
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.httpClient.Do(req)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		requested := *req.URL
+		requested.RawQuery = ""
+		urlErr.URL = requested.Redacted()
+	}
+	return resp, err
 }
 
 // Organization member methods
@@ -442,11 +468,14 @@ func (c *Client) sendRequest(method, path string, body interface{}) (map[string]
 		return nil, fmt.Errorf("error creating request: %v", err)
 	}
 
+	for name, value := range c.Headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", c.APIKey)
 	req.Header.Set("accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("error making request: %v", err)
 	}

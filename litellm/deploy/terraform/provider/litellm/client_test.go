@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 func TestSendRequestAcceptsFullSuccessRange(t *testing.T) {
@@ -59,6 +61,145 @@ func TestSendRequestAcceptsFullSuccessRange(t *testing.T) {
 				t.Errorf("result[value] = %v, want %q", result["value"], tt.wantValue)
 			}
 		})
+	}
+}
+
+func TestProviderHeadersAreSentWithoutReplacingTheProvidersOwn(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, Provider().Schema, map[string]interface{}{
+		"api_base": srv.URL,
+		"api_key":  "test-key",
+		"headers": map[string]interface{}{
+			"X-Gateway-Header": "from-provider-config",
+			"x-api-key":        "not-the-key",
+			"Accept":           "text/html",
+		},
+	})
+	meta, err := providerConfigure(d)
+	if err != nil {
+		t.Fatalf("providerConfigure returned error: %v", err)
+	}
+	client := meta.(*Client)
+
+	requests := map[string]func() error{
+		"sendRequest": func() error {
+			_, err := client.sendRequest("GET", "/whatever", nil)
+			return err
+		},
+		"MakeRequest": func() error {
+			resp, err := MakeRequest(client, "GET", "/whatever", nil)
+			if err == nil {
+				resp.Body.Close()
+			}
+			return err
+		},
+	}
+	for name, send := range requests {
+		t.Run(name, func(t *testing.T) {
+			got = nil
+			if err := send(); err != nil {
+				t.Fatalf("request returned error: %v", err)
+			}
+			if v := got.Get("X-Gateway-Header"); v != "from-provider-config" {
+				t.Errorf("X-Gateway-Header = %q, want %q", v, "from-provider-config")
+			}
+			if v := got.Get("x-api-key"); v != "test-key" {
+				t.Errorf("x-api-key = %q, want the provider's api_key", v)
+			}
+			if v := got.Get("Accept"); v != "application/json" {
+				t.Errorf("Accept = %q, want %q", v, "application/json")
+			}
+		})
+	}
+}
+
+func TestRedirectsMayNotLeaveTheHostOrDropTLS(t *testing.T) {
+	redirect := func(from, to string) error {
+		first := httptest.NewRequest("GET", from, nil)
+		next := httptest.NewRequest("GET", to, nil)
+		next.Response = &http.Response{StatusCode: http.StatusFound}
+		return refuseCrossHostRedirect(next, []*http.Request{first})
+	}
+
+	allowed := map[string][2]string{
+		"same host":             {"https://litellm.example.com/team/info", "https://litellm.example.com/v2/team/info"},
+		"http to https upgrade": {"http://litellm.example.com/team/info", "https://litellm.example.com/team/info"},
+	}
+	for name, urls := range allowed {
+		if err := redirect(urls[0], urls[1]); err != nil {
+			t.Errorf("%s: redirect refused: %v", name, err)
+		}
+	}
+
+	refused := map[string][2]string{
+		"another host":            {"https://litellm.example.com/team/info", "https://login.example.net/"},
+		"https to http downgrade": {"https://litellm.example.com/team/info", "http://litellm.example.com/team/info"},
+		"another port":            {"https://litellm.example.com/team/info", "https://litellm.example.com:8443/team/info"},
+		"lookalike unicode host":  {"https://litellm.example.com/team/info", "https://lİtellm.example.com/team/info"},
+		"malformed punycode host": {"https://litellm.example.com/team/info", "https://xn--litellm-.example.com/team/info"},
+	}
+	for name, urls := range refused {
+		if err := redirect(urls[0], urls[1]); err == nil {
+			t.Errorf("%s: redirect followed, want it refused", name)
+		}
+	}
+}
+
+func TestProviderHeadersAreNotSentToARedirectsOtherHost(t *testing.T) {
+	var reached bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+	}))
+	defer other.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/oauth/start?state=oauth-state", http.StatusFound)
+	}))
+	defer gateway.Close()
+
+	client := NewClient(gateway.URL, "test-key", false)
+	client.Headers = map[string]string{"X-Gateway-Header": "from-provider-config"}
+
+	_, err := client.sendRequest("GET", "/team/info", nil)
+	if err == nil {
+		t.Error("sendRequest followed the redirect, want an error")
+	} else if strings.Contains(err.Error(), "oauth") {
+		t.Errorf("sendRequest error leaks the redirect's URL: %v", err)
+	}
+	resp, err := MakeRequest(client, "GET", "/team/info", nil)
+	if err == nil {
+		resp.Body.Close()
+		t.Error("MakeRequest followed the redirect, want an error")
+	} else if strings.Contains(err.Error(), "oauth") {
+		t.Errorf("MakeRequest error leaks the redirect's URL: %v", err)
+	}
+	if reached {
+		t.Error("the redirect's other host received a request")
+	}
+}
+
+func TestRequestErrorsLeaveOutTheQueryString(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+	client := NewClient(srv.URL, "test-key", false)
+
+	_, err := client.sendRequest("GET", "/key/info?key=virtual-key-value", nil)
+	if err == nil {
+		t.Fatal("sendRequest to a closed server succeeded, want an error")
+	}
+	if strings.Contains(err.Error(), "virtual-key-value") {
+		t.Errorf("sendRequest error leaks the query string: %v", err)
+	}
+	if _, err := MakeRequest(client, "GET", "/key/info?key=virtual-key-value", nil); err == nil {
+		t.Fatal("MakeRequest to a closed server succeeded, want an error")
+	} else if strings.Contains(err.Error(), "virtual-key-value") {
+		t.Errorf("MakeRequest error leaks the query string: %v", err)
 	}
 }
 
