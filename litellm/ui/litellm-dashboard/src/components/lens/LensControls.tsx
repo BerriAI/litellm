@@ -10,6 +10,8 @@ import lensSymbol from "../../../public/assets/logos/lens-symbol.svg";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TabsTrigger } from "@/components/ui/tabs";
@@ -69,17 +71,16 @@ function useGatewayCollection(kind?: "team" | "key", entityId?: string | null) {
     retry: false,
   };
   const rule = useQuery(ruleQuery);
-  const keysLocked = mine.data?.can_change_keys === false;
   const decision = mode === null ? undefined : rule.data?.[0]?.effective;
   const byDefault = mode === null ? service?.configured ?? false : mode === "everyone";
   return {
-    managed: mode !== null,
+    mode,
     decision,
     /** Whether Lens collects with these switches: the gateway's answer for a saved key or team, else a prediction. */
     enabled: (policy: LensPolicy, teamPolicy: LensPolicy) =>
       decision?.enabled ?? (mode !== "paused" && effectiveLensEnabled(policy, teamPolicy, byDefault)),
-    /** Whether the viewer is kept from changing this switch. */
-    locked: (scope: "team" | "key") => mode === "paused" || (scope === "key" && keysLocked),
+    /** A paused gateway collects nothing, and once a default is saved only an administrator changes a switch. */
+    locked: mode === "paused" || mine.data?.can_change_switches === false,
   };
 }
 
@@ -124,11 +125,12 @@ function useLensControlState({
   const [saving, setSaving] = useState(false);
   const enabled = gateway.enabled(policy, teamPolicy);
   const inherited = kind === "key" && policy === null;
-  const canReset = kind === "key" && policy !== null && canEdit;
+  const hasOwnSwitch = kind === "key" && policy !== null;
+  const canReset = hasOwnSwitch && canEdit && !gateway.locked;
   const inheritedUnavailable = inherited && teamPolicyStatus !== "ready";
   const connectionUnavailable = isPending || isError;
   const unavailable = saving || connectionUnavailable || inheritedUnavailable;
-  const disabled = !canEdit || unavailable || gateway.locked(kind);
+  const disabled = !canEdit || unavailable || gateway.locked;
   const loadingPolicy = isPending || (inherited && teamPolicyStatus === "loading");
   const unknownTeamPolicy = inherited && teamPolicyStatus === "error";
   const unknownGlobalPolicy = policy === null && teamPolicy === null && isError;
@@ -221,7 +223,7 @@ export function LensControls(props: LensControlsProps) {
             onClick={() => void updatePolicy(null)}
             disabled={saving || teamPolicyStatus !== "ready"}
           >
-            {gateway.managed ? t("lensCollection.inheritRule") : t("lensControls.useTeam")}
+            {gateway.mode ? t("lensCollection.inheritRule") : t("lensControls.useTeam")}
           </Button>
         )}
       </div>
@@ -236,6 +238,65 @@ export function LensControls(props: LensControlsProps) {
   );
 }
 
+/** On a gateway with a saved default a new key or team follows the Lens settings unless an administrator sets its
+ * switch here. Nothing is predicted, because user and organization rules also decide. */
+function ManagedCreateField({
+  mode,
+  locked,
+  policy,
+  onChange,
+}: {
+  mode: "selected" | "everyone" | "paused";
+  locked: boolean;
+  policy: LensPolicy;
+  onChange: (policy: LensPolicy) => void;
+}) {
+  const { t } = useTranslation();
+  const id = useId();
+  const choices = [
+    { value: "on", label: t("lensControls.on") },
+    { value: "off", label: t("lensControls.off") },
+  ];
+  if (locked)
+    return (
+      <p className="mb-6 text-xs text-muted-foreground">
+        {mode === "paused" ? t("lensCollection.formPaused") : t("lensCollection.keyInherits")}
+      </p>
+    );
+  return (
+    <div className="mb-6 space-y-2 rounded-md border border-border p-3 text-sm">
+      <div className="flex items-center justify-between gap-3">
+        <Label htmlFor={id}>{t("lensCollection.override")}</Label>
+        <Switch
+          id={id}
+          checked={policy !== null}
+          onCheckedChange={(set) => onChange(set ? mode === "selected" : null)}
+        />
+      </div>
+      {policy !== null && (
+        <Select
+          value={policy ? "on" : "off"}
+          items={choices}
+          onValueChange={(value) => {
+            if (value) onChange(value === "on");
+          }}
+        >
+          <SelectTrigger aria-label={t("lensCollection.rule")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {choices.map((choice) => (
+              <SelectItem key={choice.value} value={choice.value}>
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+    </div>
+  );
+}
+
 export function LensCreateField({
   policy,
   teamPolicy = null,
@@ -243,13 +304,15 @@ export function LensCreateField({
 }: {
   policy: LensPolicy;
   teamPolicy?: LensPolicy;
-  onChange: (enabled: boolean) => void;
+  onChange: (policy: LensPolicy) => void;
 }) {
   const { t } = useTranslation();
   const { data: service, isPending, isError } = $api.useQuery("get", "/lens/service", undefined, { staleTime: 30_000 });
   const gateway = useGatewayCollection();
-  const enabled = gateway.enabled(policy, teamPolicy);
+  const enabled = effectiveLensEnabled(policy, teamPolicy, service?.configured ?? false);
   const status = statusKey(enabled, isPending, isError);
+  if (gateway.mode)
+    return <ManagedCreateField mode={gateway.mode} locked={gateway.locked} policy={policy} onChange={onChange} />;
   return (
     <div className="mb-6 flex items-center gap-3 rounded-md border border-border p-3">
       <LensSymbol />
@@ -263,7 +326,7 @@ export function LensCreateField({
         aria-label={t("lensControls.title")}
         checked={enabled}
         onCheckedChange={onChange}
-        disabled={isPending || isError || gateway.locked("key")}
+        disabled={isPending || isError}
       />
     </div>
   );

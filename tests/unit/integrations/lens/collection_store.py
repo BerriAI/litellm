@@ -1,7 +1,6 @@
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Final
 
 from litellm.integrations.lens.collection import CollectionSettings
@@ -26,7 +25,7 @@ class StoredKey:
 
 class CollectionStore:
     """Stands in for the gateway database: the settings row, the keys, teams, users, and organizations a setting can
-    name, who opted out, and the setting that lets dashboard users choose their own Lens collection."""
+    name, and who opted out or was excluded."""
 
     def __init__(
         self,
@@ -44,14 +43,9 @@ class CollectionStore:
         self.organizations: Final = dict(organizations or {})
         self.opted_out: Final[set[str]] = set()
         self.excluded: Final[set[str]] = set()
-        self.self_service = False
         self.available = True
         self.reads = 0
         self.writer_db: Final = self
-        self.litellm_uisettings: Final = self
-
-    async def find_unique(self, *, where: Mapping[str, str]) -> object:
-        return SimpleNamespace(ui_settings={"allow_lens_self_opt_out": self.self_service})
 
     def _described(self, scope: str, entity_id: str) -> dict[str, object]:
         key: Final = self.keys.get(entity_id) if scope == "key" else None
@@ -77,11 +71,12 @@ class CollectionStore:
             "team_rule": team.lens_enabled if team is not None else None,
         }
 
-    def _every_setting(self, saved: str, limit: int, offset: int) -> list[dict[str, object]]:
+    def _every_setting(self, saved: str, limit: int, offset: int, kind: object) -> list[dict[str, object]]:
         named: Final = [(row["scope"], row["id"]) for row in json.loads(saved)]
         teams: Final = [("team", team_id) for team_id, team in self.teams.items() if team.lens_enabled is not None]
         keys: Final = [("key", token) for token, key in self.keys.items() if key.lens_enabled is not None]
-        rows: Final = [self._described(scope, entity_id) for scope, entity_id in (*named, *teams, *keys)]
+        every: Final = [entry for entry in (*named, *teams, *keys) if kind is None or entry[0] == kind]
+        rows: Final = [self._described(scope, entity_id) for scope, entity_id in every]
         rows.sort(key=lambda row: (_SCOPE_ORDER.index(str(row["scope"])), str(row["name"]), str(row["id"])))
         return rows[offset : offset + limit]
 
@@ -106,7 +101,7 @@ class CollectionStore:
         elif statement.startswith("UPDATE"):
             return self._change_rule(statement, str(args[1]), *args[2:])
         elif "UNION ALL" in statement:
-            return self._every_setting(str(args[0]), int(str(args[1])), int(str(args[2])))
+            return self._every_setting(str(args[0]), int(str(args[1])), int(str(args[2])), args[3])
         elif "jsonb_to_recordset" in statement:
             return [self._described(row["scope"], row["id"]) for row in json.loads(str(args[0]))]
         elif "team_id IS DISTINCT FROM $2" in statement:

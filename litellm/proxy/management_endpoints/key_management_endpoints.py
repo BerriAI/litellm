@@ -55,7 +55,6 @@ from litellm.integrations.lens.policy import (
     LENS_ENABLED_METADATA_KEY,
     lens_logging_metadata_error,
     lens_switch_changed,
-    lens_switch_off,
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -1080,11 +1079,10 @@ def raise_on_logging_credential_change(
         raise HTTPException(status_code=rejection.status_code, detail={"error": rejection.message})
 
 
-async def raise_on_lens_switch_change(
+def raise_on_lens_switch_change(
     requested_metadata: object, existing_key_row: LiteLLM_VerificationToken | None, user_api_key_dict: UserAPIKeyAuth
 ) -> None:
-    """On a gateway that manages Lens collection, an administrator changes a key's Lens switch. Whoever else may edit
-    the key can turn it off, and only once dashboard users are allowed to opt out of Lens collection."""
+    """On a gateway that manages Lens collection, only a gateway administrator changes a key's Lens switch."""
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
     stored_metadata: Final = (
@@ -1092,17 +1090,7 @@ async def raise_on_lens_switch_change(
         if existing_key_row is None
         else _StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata
     )
-    requested: Final = as_str_mapping(requested_metadata)
-    if not lens_switch_changed(requested, as_str_mapping(stored_metadata)):
-        return
-    from litellm.proxy.proxy_server import prisma_client
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
-
-    if not lens_switch_off(requested):
-        raise HTTPException(
-            status_code=403, detail={"error": "Only a gateway administrator can turn Lens collection on for a key."}
-        )
-    if not await lens_self_opt_out_allowed(prisma_client):
+    if lens_switch_changed(as_str_mapping(requested_metadata), as_str_mapping(stored_metadata)):
         raise HTTPException(
             status_code=403, detail={"error": "Only a gateway administrator can change Lens collection for a key."}
         )
@@ -1792,7 +1780,7 @@ async def _common_key_generation_helper(
         validate_semantic_cache_metadata(requested_metadata)
     raise_on_invalid_key_metadata(data.metadata)
     raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
-    await raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
+    raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
 
     enforce_budget_throttle_is_admin_only(data=data, stored_throttle=None, user_api_key_dict=user_api_key_dict)
 
@@ -3582,7 +3570,7 @@ async def prepare_key_update_data(
             LENS_ENABLED_METADATA_KEY: data.lens_enabled,
         }
     if user_api_key_dict is not None and "metadata" in data_json:
-        await raise_on_lens_switch_change(
+        raise_on_lens_switch_change(
             _StoredKeyMetadata.model_validate(data_json).metadata, existing_key_row, user_api_key_dict
         )
     data_json.pop("key", None)

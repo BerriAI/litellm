@@ -55,7 +55,7 @@
     "effective": "收集中",
     "search": "按名称搜索",
     "dataPrivacy": "数据与隐私",
-    "optOutHelp": "用户可在账户菜单或 Lens 中退出收集，并可更改其所管理密钥的 Lens 开关。已保存的退出设置始终生效。",
+    "optOutHelp": "用户可在账户菜单或 Lens 中退出收集。已保存的退出设置始终生效。",
     "settings": "Lens 设置",
     "collectionTab": "跟踪收集",
     "privacyTab": "隐私",
@@ -71,7 +71,10 @@
     "manageHelp": "管理网关发送到 Lens 的请求。",
     "memberHelp": "管理 Lens 如何收集你的网关请求。",
     "yourApps": "你的应用",
-    "inheritRule": "使用继承设置"
+    "inheritRule": "使用继承设置",
+    "keyInherits": "Lens 收集遵循网关的 Lens 设置。",
+    "override": "为此资源设置 Lens 收集",
+    "formPaused": "此网关的 Lens 收集已暂停。"
   },
   "lensControls": {
     "title": "Lens",

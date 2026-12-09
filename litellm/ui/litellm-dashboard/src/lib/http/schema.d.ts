@@ -9844,7 +9844,7 @@ export interface paths {
         /**
          * My Collection
          * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
-         *     may turn the Lens switch off on a key. Only an administrator turns one on.
+         *     may change the Lens switch on a key or team. Once a default is saved only an administrator may.
          */
         get: operations["my_collection_lens_collection_me_get"];
         put?: never;
@@ -9864,8 +9864,8 @@ export interface paths {
         };
         /**
          * Collection Rules
-         * @description An administrator sees every key, team, user, and organization that has its own setting, or one of them by
-         *     kind and id. Anyone else sees their own virtual keys, or one of them by id.
+         * @description An administrator sees every key, team, user, and organization that has its own setting, narrowed to one kind
+         *     when asked, or one of them by kind and id. Anyone else sees their own virtual keys, or one of them by id.
          */
         get: operations["collection_rules_lens_collection_rules_get"];
         put?: never;
@@ -43774,8 +43774,8 @@ export interface components {
         };
         /** MyCollection */
         MyCollection: {
-            /** Can Change Keys */
-            can_change_keys: boolean;
+            /** Can Change Switches */
+            can_change_switches: boolean;
             /** Enabled */
             enabled: boolean;
             /** Gateway Default */

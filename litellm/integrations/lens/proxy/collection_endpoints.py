@@ -21,6 +21,7 @@ from litellm.integrations.lens.collection import (
     collection_state,
     decide,
     lens_callback_settings,
+    message_capture,
     read_settings,
     save_rule,
     save_settings,
@@ -28,7 +29,6 @@ from litellm.integrations.lens.collection import (
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
-from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -73,7 +73,7 @@ class EffectiveCollection(BaseModel):
 
 class MyCollection(EffectiveCollection):
     gateway_default: CollectionMode | None
-    can_change_keys: bool
+    can_change_switches: bool
 
 
 class EntityRule(BaseModel):
@@ -124,20 +124,22 @@ LEFT JOIN "LiteLLM_VerificationToken" k ON r.scope = 'key' AND k.token = r.id
 LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = CASE r.scope WHEN 'team' THEN r.id WHEN 'key' THEN k.team_id END
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = CASE r.scope WHEN 'user' THEN r.id WHEN 'key' THEN k.user_id END
 LEFT JOIN "LiteLLM_OrganizationTable" o ON r.scope = 'organization' AND o.organization_id = r.id
-ORDER BY array_position(ARRAY['organization','team','user','key'], r.scope), name NULLS LAST, r.id"""
+{narrowed}ORDER BY array_position(ARRAY['organization','team','user','key'], r.scope), name NULLS LAST, r.id"""
 _NAMED: Final = _DESCRIBE.format(
-    source="(SELECT s.scope, s.id FROM jsonb_to_recordset($1::jsonb) AS s(scope text, id text))"
+    source="(SELECT s.scope, s.id FROM jsonb_to_recordset($1::jsonb) AS s(scope text, id text))", narrowed=""
 )
 _OWN_KEYS: Final = _DESCRIBE.format(
     source="""(SELECT 'key'::text AS scope, token AS id FROM "LiteLLM_VerificationToken"
-WHERE user_id = $1 AND team_id IS DISTINCT FROM $2 ORDER BY token LIMIT $3 OFFSET $4)"""
+WHERE user_id = $1 AND team_id IS DISTINCT FROM $2 ORDER BY token LIMIT $3 OFFSET $4)""",
+    narrowed="",
 )
 _EVERY_SETTING: Final = (
     _DESCRIBE.format(
         source="""(SELECT s.scope, s.id FROM jsonb_to_recordset($1::jsonb) AS s(scope text, id text)
 UNION ALL SELECT 'team', team_id FROM "LiteLLM_TeamTable" WHERE jsonb_typeof(metadata->'lens_enabled') = 'boolean'
 UNION ALL SELECT 'key', token FROM "LiteLLM_VerificationToken"
-WHERE jsonb_typeof(metadata->'lens_enabled') = 'boolean')"""
+WHERE jsonb_typeof(metadata->'lens_enabled') = 'boolean')""",
+        narrowed="WHERE $4::text IS NULL OR r.scope = $4\n",
     )
     + " LIMIT $2 OFFSET $3"
 )
@@ -162,9 +164,9 @@ def _state() -> CollectionState:
 
 
 def _status(stored: CollectionSettings) -> GatewayCollection:
-    locked: Final = capture_locked()
+    """message_content is what Lens receives, including when the deployment's own configuration decides it."""
     return GatewayCollection(
-        mode=stored.mode, message_content=stored.message_content is True and not locked, content_locked=locked
+        mode=stored.mode, message_content=message_capture(stored) is not False, content_locked=capture_locked()
     )
 
 
@@ -262,8 +264,8 @@ async def collection_rules(
     offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
 ) -> tuple[EntityRule, ...]:
-    """An administrator sees every key, team, user, and organization that has its own setting, or one of them by
-    kind and id. Anyone else sees their own virtual keys, or one of them by id."""
+    """An administrator sees every key, team, user, and organization that has its own setting, narrowed to one kind
+    when asked, or one of them by kind and id. Anyone else sees their own virtual keys, or one of them by id."""
     state: Final = _state()
     settings: Final = await read_settings(state.writer)
     if kind is not None and entity_id is not None:
@@ -274,7 +276,7 @@ async def collection_rules(
             raise HTTPException(403, "Only your own virtual keys are available.")
         return (_rule(settings, entity),)
     if auth.user_role == LitellmUserRoles.PROXY_ADMIN:
-        every: Final = await state.writer.query_raw(_EVERY_SETTING, _saved_rules(settings), limit, offset)
+        every: Final = await state.writer.query_raw(_EVERY_SETTING, _saved_rules(settings), limit, offset, kind)
         return tuple(_rule(settings, row) for row in _ENTITIES.validate_python(every))
     if kind != "key":
         raise HTTPException(403, "Only your own virtual keys are available.")
@@ -304,17 +306,13 @@ async def set_collection_rule(kind: RuleScope, entity_id: str, change: RuleChang
 @router.get("/me")
 async def my_collection(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> MyCollection:
     """Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
-    may turn the Lens switch off on a key. Only an administrator turns one on."""
+    may change the Lens switch on a key or team. Once a default is saved only an administrator may."""
     from litellm.proxy.proxy_server import prisma_client
 
     owner: Final = _dashboard_owner(auth)
     state: Final = _state()
     settings: Final = await read_settings(state.writer)
-    can_change_keys: Final = (
-        auth.user_role == LitellmUserRoles.PROXY_ADMIN
-        or settings.mode is None
-        or await lens_self_opt_out_allowed(prisma_client)
-    )
+    can_change_switches: Final = auth.user_role == LitellmUserRoles.PROXY_ADMIN or settings.mode is None
     privacy: Final = (
         await UserRepository(prisma_client, use_writer=True).lens_privacy(owner) if prisma_client is not None else None
     )
@@ -324,5 +322,8 @@ async def my_collection(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_aut
         else _effective(settings, Subject(user=owner))
     )
     return MyCollection(
-        enabled=mine.enabled, source=mine.source, gateway_default=settings.mode, can_change_keys=can_change_keys
+        enabled=mine.enabled,
+        source=mine.source,
+        gateway_default=settings.mode,
+        can_change_switches=can_change_switches,
     )

@@ -12,6 +12,7 @@ from litellm.integrations.lens.proxy import collection_endpoints
 from litellm.proxy._types import LiteLLM_VerificationToken
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints.key_management_endpoints import raise_on_lens_switch_change
+from litellm.proxy.management_helpers.team_metadata_validation import validate_team_metadata_if_configured
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.integrations.lens.collection_store import CollectionStore, StoredKey, StoredTeam
@@ -123,16 +124,30 @@ def test_the_first_saved_default_keeps_what_a_configured_lens_callback_already_c
     assert state.settings == CollectionSettings(mode="paused", message_content=not captures)
 
 
-def test_a_deployment_that_turns_message_logging_off_decides_message_capture(
-    lens_collection: Callable[..., CollectionState], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("turned_off", "environment", "saved", "shown"),
+    ((True, None, True, False), (False, "false", True, False), (False, "SPAN_AND_EVENT", False, True)),
+    ids=("message-logging-turned-off", "environment-says-false", "environment-forces-capture-on"),
+)
+def test_a_deployment_that_decides_message_capture_locks_the_switch_and_shows_what_lens_receives(
+    turned_off: bool,
+    environment: str | None,
+    saved: bool,
+    shown: bool,
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
-    lens_collection(store=_gateway(CollectionSettings(mode="everyone", message_content=True)))
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    if environment is not None:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", environment)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turned_off)
+    monkeypatch.setattr(litellm, "callback_settings", {})
+    lens_collection(store=_gateway(CollectionSettings(mode="everyone", message_content=saved)))
     admin: Final = _client(_ADMIN)
     change: Final = admin.put("/lens/collection/content", json={"enabled": True})
     assert admin.get("/lens/collection").json() == {
         "mode": "everyone",
-        "message_content": False,
+        "message_content": shown,
         "content_locked": True,
     }
     assert (change.status_code, change.json()["detail"]) == (
@@ -214,6 +229,8 @@ def test_an_administrator_sees_every_key_team_user_and_organization_that_has_its
         _row("key", "key-plain", "Notebook", None, False, "user")
     ]
     assert admin.get("/lens/collection/rules?kind=team&entity_id=team-on").json() == [everything[1]]
+    assert tuple(admin.get("/lens/collection/rules?kind=key").json()) == everything[3:]
+    assert tuple(admin.get("/lens/collection/rules?kind=user&limit=1").json()) == everything[2:3]
 
 
 def test_the_keys_of_someone_who_opted_out_or_was_excluded_are_shown_as_not_collected(
@@ -265,98 +282,120 @@ def test_a_member_sees_their_own_keys_and_nothing_else(lens_collection: Callable
 
 
 @pytest.mark.parametrize(
-    ("caller", "mode", "users_may_choose", "opted_out", "expected"),
+    ("caller", "mode", "opted_out", "expected"),
     (
-        (_ADMIN, "selected", False, False, (False, "gateway", "selected", True)),
-        (_MEMBER, "selected", False, False, (False, "gateway", "selected", False)),
-        (_MEMBER, "selected", True, False, (False, "gateway", "selected", True)),
-        (_MEMBER, "everyone", False, True, (False, "optedOut", "everyone", False)),
-        (_MEMBER, "paused", True, False, (False, "paused", "paused", True)),
-        (_MEMBER, None, False, False, (True, "unconfigured", None, True)),
+        (_ADMIN, "selected", False, (False, "gateway", "selected", True)),
+        (_MEMBER, "selected", False, (False, "gateway", "selected", False)),
+        (_MEMBER, "everyone", True, (False, "optedOut", "everyone", False)),
+        (_MEMBER, "paused", False, (False, "paused", "paused", False)),
+        (_MEMBER, None, False, (True, "unconfigured", None, True)),
     ),
-    ids=(
-        "administrator",
-        "member",
-        "member-allowed-to-choose",
-        "member-who-opted-out",
-        "paused-gateway",
-        "no-saved-default",
-    ),
+    ids=("administrator", "member", "member-who-opted-out", "paused-gateway", "no-saved-default"),
 )
-def test_a_dashboard_user_learns_whether_they_are_collected_and_whether_they_may_switch_a_key(
+def test_a_dashboard_user_learns_whether_they_are_collected_and_whether_they_may_change_a_switch(
     caller: UserAPIKeyAuth,
     mode: CollectionMode | None,
-    users_may_choose: bool,
     opted_out: bool,
     expected: tuple[bool, str, str | None, bool],
     lens_collection: Callable[..., CollectionState],
 ) -> None:
     store: Final = _gateway(CollectionSettings(mode=mode))
-    store.self_service = users_may_choose
     if opted_out:
         store.opted_out.add("member")
     lens_collection(store=store)
     mine: Final = _client(caller).get("/lens/collection/me").json()
-    assert (mine["enabled"], mine["source"], mine["gateway_default"], mine["can_change_keys"]) == expected
+    assert (mine["enabled"], mine["source"], mine["gateway_default"], mine["can_change_switches"]) == expected
 
 
-_ANY_CHANGE: Final = "Only a gateway administrator can change Lens collection for a key."
-_TURNING_ON: Final = "Only a gateway administrator can turn Lens collection on for a key."
+@pytest.mark.parametrize(
+    ("role", "mode", "requested", "stored", "allowed"),
+    (
+        (LitellmUserRoles.INTERNAL_USER, "selected", {"lens_enabled": True}, None, False),
+        (LitellmUserRoles.INTERNAL_USER, "everyone", {"lens_enabled": False}, None, False),
+        (LitellmUserRoles.INTERNAL_USER, "everyone", {"note": "kept"}, {"lens_enabled": False}, False),
+        (LitellmUserRoles.ORG_ADMIN, "selected", {"lens_enabled": True}, {"lens_enabled": False}, False),
+        (LitellmUserRoles.INTERNAL_USER, "selected", {"lens_enabled": False}, {"lens_enabled": False}, True),
+        (LitellmUserRoles.INTERNAL_USER, "selected", {"note": "kept"}, None, True),
+        (LitellmUserRoles.INTERNAL_USER, None, {"lens_enabled": True}, None, True),
+        (LitellmUserRoles.PROXY_ADMIN, "selected", {"lens_enabled": True}, {"lens_enabled": False}, True),
+    ),
+    ids=(
+        "member-turns-it-on",
+        "member-turns-it-off",
+        "member-drops-the-switch",
+        "organization-admin-turns-it-on",
+        "member-resends-the-same-switch",
+        "member-changes-other-metadata",
+        "no-saved-default",
+        "gateway-administrator",
+    ),
+)
+def test_on_a_managed_gateway_only_a_gateway_administrator_changes_a_keys_lens_switch(
+    role: LitellmUserRoles,
+    mode: CollectionMode | None,
+    requested: dict[str, object],
+    stored: dict[str, object] | None,
+    allowed: bool,
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    lens_collection(store=_gateway(CollectionSettings(mode=mode)))
+    existing: Final = None if stored is None else LiteLLM_VerificationToken(token="hashed-key", metadata=stored)
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="member")
+
+    if allowed:
+        raise_on_lens_switch_change(requested, existing, caller)
+        return
+    with pytest.raises(HTTPException) as refused:
+        raise_on_lens_switch_change(requested, existing, caller)
+    assert (refused.value.status_code, refused.value.detail) == (
+        403,
+        {"error": "Only a gateway administrator can change Lens collection for a key."},
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("role", "mode", "users_may_opt_out", "requested", "stored", "refusal"),
+    ("role", "mode", "requested", "stored", "allowed"),
     (
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": True}, None, _TURNING_ON),
-        (LitellmUserRoles.INTERNAL_USER, "everyone", False, {"lens_enabled": False}, None, _ANY_CHANGE),
-        (LitellmUserRoles.INTERNAL_USER, "everyone", True, {"lens_enabled": False}, None, None),
-        (LitellmUserRoles.INTERNAL_USER, "selected", True, {"lens_enabled": True}, None, _TURNING_ON),
+        (LitellmUserRoles.ORG_ADMIN, "selected", {"lens_enabled": True}, None, False),
+        (LitellmUserRoles.ORG_ADMIN, "everyone", {"owner": "kept"}, {"lens_enabled": False}, False),
         (
-            LitellmUserRoles.INTERNAL_USER,
+            LitellmUserRoles.ORG_ADMIN,
             "selected",
-            True,
-            {"lens_enabled": True},
+            {"owner": "kept", "lens_enabled": False},
             {"lens_enabled": False},
-            _TURNING_ON,
+            True,
         ),
-        (LitellmUserRoles.INTERNAL_USER, "selected", True, {"note": "kept"}, {"lens_enabled": False}, _TURNING_ON),
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"lens_enabled": False}, {"lens_enabled": False}, None),
-        (LitellmUserRoles.INTERNAL_USER, "selected", False, {"note": "kept"}, None, None),
-        (LitellmUserRoles.INTERNAL_USER, None, False, {"lens_enabled": True}, None, None),
-        (LitellmUserRoles.PROXY_ADMIN, "selected", False, {"lens_enabled": True}, {"lens_enabled": False}, None),
+        (LitellmUserRoles.ORG_ADMIN, None, {"lens_enabled": True}, None, True),
+        (LitellmUserRoles.PROXY_ADMIN, "selected", {"lens_enabled": True}, None, True),
     ),
     ids=(
-        "member-turns-it-on",
-        "member-turns-it-off-without-permission",
-        "member-opts-out-with-permission",
-        "member-with-permission-turns-it-on",
-        "member-with-permission-reverses-an-off",
-        "member-with-permission-drops-an-off",
-        "member-resends-the-same-switch",
-        "member-changes-other-metadata",
+        "organization-admin-turns-it-on",
+        "organization-admin-drops-an-off",
+        "organization-admin-keeps-the-switch",
         "no-saved-default",
-        "administrator",
+        "gateway-administrator",
     ),
 )
-async def test_on_a_managed_gateway_a_member_can_only_turn_a_keys_lens_switch_off_and_only_when_opting_out_is_allowed(
+async def test_on_a_managed_gateway_only_a_gateway_administrator_changes_a_teams_lens_switch(
     role: LitellmUserRoles,
     mode: CollectionMode | None,
-    users_may_opt_out: bool,
     requested: dict[str, object],
     stored: dict[str, object] | None,
-    refusal: str | None,
+    allowed: bool,
     lens_collection: Callable[..., CollectionState],
 ) -> None:
-    store: Final = _gateway(CollectionSettings(mode=mode))
-    store.self_service = users_may_opt_out
-    lens_collection(store=store)
-    existing: Final = None if stored is None else LiteLLM_VerificationToken(token="hashed-key", metadata=stored)
+    lens_collection(store=_gateway(CollectionSettings(mode=mode)))
     caller: Final = UserAPIKeyAuth(user_role=role, user_id="member")
+    operation: Final = "create" if stored is None else "update"
+    check: Final = validate_team_metadata_if_configured(operation, requested, stored, "team-on", "Research", caller)
 
-    if refusal is None:
-        await raise_on_lens_switch_change(requested, existing, caller)
+    if allowed:
+        await check
         return
     with pytest.raises(HTTPException) as refused:
-        await raise_on_lens_switch_change(requested, existing, caller)
-    assert (refused.value.status_code, refused.value.detail) == (403, {"error": refusal})
+        await check
+    assert (refused.value.status_code, refused.value.detail) == (
+        403,
+        {"error": "Only a gateway administrator can change Lens collection for a team."},
+    )

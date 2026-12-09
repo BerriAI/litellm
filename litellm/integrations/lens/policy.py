@@ -68,10 +68,6 @@ def lens_switch_changed(requested: Mapping[str, object] | None, stored: Mapping[
     return saved_collection() is not None and _enabled_override(requested) != _enabled_override(stored)
 
 
-def lens_switch_off(metadata: Mapping[str, object] | None) -> bool:
-    return _enabled_override(metadata) is False
-
-
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
     state: Final = collection_state()
     if state is not None and state.settings is None:
