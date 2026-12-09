@@ -15,12 +15,6 @@ pub(crate) enum SslAccept {
     AcceptInvalidCerts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Check {
-    Chain,
-    ChainAndHost,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaFile(pub(crate) PathBuf);
 
@@ -40,9 +34,9 @@ impl Roots {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Verify {
-    pub check: Check,
-    pub roots: Roots,
+pub(crate) enum Verify {
+    Chain(CaFile),
+    ChainAndHost(Roots),
 }
 
 /// TLS that sqlx, libpq, and PgBouncer can express.
@@ -95,26 +89,27 @@ impl Pending {
 
 impl Requested {
     pub(crate) fn read(query: &Query) -> Self {
-        let mode = query.ssl_mode();
-        let libpq_check = match mode {
-            SslModeText::VerifyCa => Some(Check::Chain),
-            SslModeText::VerifyFull => Some(Check::ChainAndHost),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::Require
-            | SslModeText::Unknown => None,
+        let quaint_cert = query.get(Key::Sslcert);
+        let libpq_root = query.get(Key::Sslrootcert);
+        let system = quaint_cert.is_none() && libpq_root == Some("system");
+        let mode = match query.ssl_mode() {
+            SslModeText::Disable => SslModeText::Disable,
+            _ if system => SslModeText::VerifyFull,
+            mode => mode,
         };
-        let libpq_root_cert = query.get(Key::Sslrootcert);
         let strict = query.last(Key::Sslaccept).map_or(
-            libpq_check.is_some() || libpq_root_cert.is_some(),
+            matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull) || libpq_root.is_some(),
             |accept| accept.parse() != Ok(SslAccept::AcceptInvalidCerts),
         );
-        let verify = strict.then(|| Verify {
-            check: libpq_check.unwrap_or(Check::ChainAndHost),
-            roots: query
-                .get(Key::Sslcert)
-                .or(libpq_root_cert)
-                .map_or(Roots::System, |path| Roots::File(CaFile(path.into()))),
+        let verify = strict.then(|| {
+            match quaint_cert
+                .or(libpq_root.filter(|_| !system))
+                .map(|path| CaFile(path.into()))
+            {
+                Some(file) if mode == SslModeText::VerifyCa => Verify::Chain(file),
+                Some(file) => Verify::ChainAndHost(Roots::File(file)),
+                None => Verify::ChainAndHost(Roots::System),
+            }
         });
         match (mode, verify) {
             (SslModeText::Disable, _) => Self::Tls(Tls::Off),
@@ -145,16 +140,10 @@ impl Tls {
             Self::Off => (SslMode::Disable, None),
             Self::IfOffered => (SslMode::Prefer, None),
             Self::Required(None) => (SslMode::Require, None),
-            Self::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
-        }
-    }
-}
-
-impl From<Check> for SslMode {
-    fn from(check: Check) -> Self {
-        match check {
-            Check::Chain => Self::VerifyCa,
-            Check::ChainAndHost => Self::VerifyFull,
+            Self::Required(Some(Verify::Chain(CaFile(file)))) => (SslMode::VerifyCa, Some(file)),
+            Self::Required(Some(Verify::ChainAndHost(roots))) => {
+                (SslMode::VerifyFull, roots.file())
+            }
         }
     }
 }

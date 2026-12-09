@@ -161,7 +161,7 @@ fn libpq_tls(
     if let Requested::Tls(Tls::Required(Some(verify))) = request
         && !has(Key::Sslrootcert)
         && pairs.iter().filter(|(key, _)| *key == Key::Sslcert).count() == 1
-        && verify.check == crate::tls::Check::ChainAndHost
+        && matches!(verify, crate::tls::Verify::ChainAndHost(_))
     {
         let projected = LibpqTls::from(Tls::Required(Some(verify.clone())));
         return rest.chain(projected.pairs()).collect();
