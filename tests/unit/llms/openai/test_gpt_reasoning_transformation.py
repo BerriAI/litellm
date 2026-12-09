@@ -13,6 +13,7 @@ from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.llms.openai.openai import OpenAIConfig
+from litellm.types.utils import shared_backend_model_info
 from litellm.utils import (
     is_explicitly_disabled_factory,
     peek_reasoning_summary_aliases,
@@ -1821,6 +1822,28 @@ def test_a_name_outside_the_gpt_5_to_9_id_shape_keeps_max_tokens(model: str):
     params: Final = litellm.get_optional_params(model=model, custom_llm_provider="openai", max_tokens=100)
     assert params["max_tokens"] == 100
     assert "max_completion_tokens" not in params
+
+
+@pytest.mark.parametrize(
+    ("model", "deployment_flag", "sent", "not_sent"),
+    [
+        ("gpt-5.5", False, "max_completion_tokens", "max_tokens"),
+        ("gpt-7", False, "max_completion_tokens", "max_tokens"),
+        ("gpt-4o", True, "max_tokens", "max_completion_tokens"),
+    ],
+)
+def test_one_deployments_max_tokens_rename_flag_does_not_change_the_request_of_other_callers(
+    model: str, deployment_flag: bool, sent: str, not_sent: str
+):
+    another_teams_deployment: Final = {"id": "another-teams-deployment", "requires_max_completion_tokens": deployment_flag}
+    litellm.register_model(
+        {f"openai/{model}": {"litellm_provider": "openai", **shared_backend_model_info(another_teams_deployment)}}
+    )
+
+    params: Final = litellm.get_optional_params(model=model, custom_llm_provider="openai", max_tokens=100)
+
+    assert params[sent] == 100, params
+    assert not_sent not in params, params
 
 
 class _ModelListAnswersEverything(OpenAIGPT5Config):

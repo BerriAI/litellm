@@ -6372,11 +6372,15 @@ def catalog_declared_flag(model: str, custom_llm_provider: str | None, key: str)
 
 def declared_requires_max_completion_tokens(model: str, custom_llm_provider: str | None) -> bool | None:
     try:
-        return get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True).get(
-            "requires_max_completion_tokens"
-        )
+        key: Final = get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)[
+            "key"
+        ]
     except Exception:  # noqa: BLE001  # a name the model list cannot resolve declares nothing
         return None
+    shipped: Final = GetModelCostMap.loaded_model_cost_map().get(key)
+    rules: Final = match_capability_generalizations(key) if shipped is None else mapped_model_fill_missing(key, shipped)
+    declared: Final = {**(rules or {}), **(shipped or {})}.get("requires_max_completion_tokens")
+    return declared if isinstance(declared, bool) else None
 
 
 def _dropped_reasoning_warning(model: str, custom_llm_provider: str | None) -> str:
