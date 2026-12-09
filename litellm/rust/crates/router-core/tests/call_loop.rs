@@ -5098,6 +5098,57 @@ async fn a_dict_target_without_a_model_serves_the_group_that_failed_again(config
     );
 }
 
+#[rstest]
+#[case::the_routers_content_policy_list(
+    json!({"content_policy_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    None,
+    FailureKind::ContentPolicyViolation,
+    "p2"
+)]
+#[case::the_routers_context_window_list(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    None,
+    FailureKind::ContextWindowExceeded,
+    "p2"
+)]
+#[case::a_router_target_without_an_order(
+    json!({"content_policy_fallbacks": [{"primary": [{"model": "primary", "temperature": 0.5}]}]}),
+    None,
+    FailureKind::ContentPolicyViolation,
+    "p1"
+)]
+#[case::a_list_the_request_passed(
+    json!({}),
+    Some(json!([{"primary": [{"model": "primary", "_target_order": 2}]}])),
+    FailureKind::ContentPolicyViolation,
+    "p1"
+)]
+#[tokio::test]
+async fn a_dict_target_pins_its_order_level_only_from_the_routers_own_lists(
+    #[case] settings: Value,
+    #[case] passed: Option<Value>,
+    #[case] kind: FailureKind,
+    #[case] served_by: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure(kind, 400)]));
+    let mut dynamic = json!({"num_retries": 0});
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    let router = router(tiers(true), dynamic, host.clone());
+    let request = RouterRequest {
+        content_policy_fallbacks: passed.map(|list| Some(fallback_list(list))),
+        ..request()
+    };
+    let response = router.call(Op::from("acompletion"), request).await.unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("primary", 1)
+    );
+    assert_eq!(host.selected(), ["p1", served_by]);
+}
+
 fn weighted_failover() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [
