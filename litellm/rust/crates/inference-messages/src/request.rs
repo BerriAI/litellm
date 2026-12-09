@@ -178,11 +178,20 @@ pub(super) async fn provider_call(
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
 
-    let effective = effective_request(
-        provider,
-        MessagesRequest { model, ..body },
-        &shaping,
-        &transform_context,
+    let request = MessagesRequest { model, ..body };
+    let (system_paths, remaining_paths) = if shaping.settings.drops_unsupported_params {
+        split_indexed_system_paths(&shaping.settings.additional_drop_params)
+    } else {
+        (Vec::new(), shaping.settings.additional_drop_params.clone())
+    };
+    let request = without_additional_drop_params(request, &system_paths)?;
+    let effective = apply_request_transforms(
+        request,
+        &TransformInputs {
+            provider,
+            shaping: &shaping,
+            context: &transform_context,
+        },
     )?;
     let logged_params = logged_params(config, &effective, &transform_context)?;
     let requested_pricing = RequestedPricing {
@@ -190,8 +199,7 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed =
-        without_additional_drop_params(effective, &shaping.settings.additional_drop_params)?;
+    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -332,31 +340,54 @@ pub(super) async fn provider_call(
     })
 }
 
-/// The request as it takes effect, before auth or any provider rewrite, and what the call logs:
-/// - Shape: the config cleans up the messages, validates `metadata` and sets the thinking
-///   auto-summary
-/// - Trim: the top-level `additional_drop_params` are dropped; nested paths go after logging
-/// - Gate: effort is clamped, and params the model or provider does not support are dropped or
-///   rejected
-fn effective_request(
+struct TransformInputs<'a> {
     provider: MessagesProvider,
+    shaping: &'a MessagesShaping,
+    context: &'a MessagesTransformContext,
+}
+
+type RequestTransform = fn(MessagesRequest, &TransformInputs<'_>) -> Result<MessagesRequest, Error>;
+
+/// The edits a request takes before it is logged, in Python's handler order.
+const REQUEST_TRANSFORMS: [RequestTransform; 3] =
+    [normalize, drop_top_level_params, gate_optional_params];
+
+fn apply_request_transforms(
     request: MessagesRequest,
-    shaping: &MessagesShaping,
-    context: &MessagesTransformContext,
+    inputs: &TransformInputs<'_>,
 ) -> Result<MessagesRequest, Error> {
-    let shaped = provider
+    REQUEST_TRANSFORMS
+        .into_iter()
+        .try_fold(request, |request, transform| transform(request, inputs))
+}
+
+fn normalize(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    Ok(inputs
+        .provider
         .config()
-        .shape_request(request, shaping.settings.shape_options())?;
-    requested_optional_params(
-        without_dropped_keys(
-            shaped,
-            &top_level_paths(&shaping.settings.additional_drop_params),
-            provider,
-            context,
-        )?,
-        provider,
-        context,
+        .shape_request(request, inputs.shaping.settings.shape_options())?)
+}
+
+fn drop_top_level_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    without_dropped_keys(
+        request,
+        &top_level_paths(&inputs.shaping.settings.additional_drop_params),
+        inputs.provider,
+        inputs.context,
     )
+}
+
+fn gate_optional_params(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    requested_optional_params(request, inputs.provider, inputs.context)
 }
 
 struct CallAuthInput<'a> {
@@ -441,6 +472,12 @@ fn top_level_paths(paths: &[String]) -> Vec<String> {
         .filter(|path| !path.contains(['.', '[']))
         .cloned()
         .collect()
+}
+
+fn split_indexed_system_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    paths.iter().cloned().partition(|path| {
+        litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system")
+    })
 }
 
 fn without_additional_drop_params(
@@ -1500,6 +1537,64 @@ mod tests {
             wire_body(with_messages(fields), shaping).await,
             Ok(with_messages(expected_fields))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_keep_their_original_system_target(shaping: MessagesShaping) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec!["system[1].cache_control".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [
+                {"type": "text", "text": 7},
+                {"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ]
+        });
+        let sent = wire_body(body, shaping).await.unwrap();
+
+        assert_eq!(
+            sent["system"],
+            json!([
+                {"type": "text", "text": "keep"},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_do_not_hide_invalid_system_text_without_drop_unsupported_params(
+        shaping: MessagesShaping,
+    ) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params: vec!["system[0]".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": 7}]
+        });
+
+        assert!(matches!(
+            wire_body(body, shaping).await,
+            Err(Error::Llm(litellm_llms::Error::InvalidRequest(_)))
+        ));
     }
 
     #[rstest]

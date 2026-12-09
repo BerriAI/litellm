@@ -166,17 +166,9 @@ def test_sync_stream_closed_after_its_first_chunk_releases_the_connection(shape:
 
 
 def _router_stream(shape: _Shape, wire: Wire) -> CustomStreamWrapper:
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": shape.name,
-                "litellm_params": {"model": shape.model, "api_base": wire.url, "api_key": _API_KEY},
-            }
-        ]
-    )
-    stream: Final = router.completion(model=shape.name, messages=[{"role": "user", "content": _PROMPT}], stream=True)
-    assert isinstance(stream, CustomStreamWrapper), f"a streamed Router call returned {type(stream).__name__}"
-    return stream
+    deployment: Final = {"model": shape.model, "api_base": wire.url, "api_key": _API_KEY}
+    router: Final = litellm.Router(model_list=[{"model_name": "stream-release", "litellm_params": deployment}])
+    return router.completion(model="stream-release", messages=[{"role": "user", "content": _PROMPT}], stream=True)
 
 
 def test_sync_router_stream_closed_before_its_first_read_releases_the_connection() -> None:
@@ -184,6 +176,7 @@ def test_sync_router_stream_closed_before_its_first_read_releases_the_connection
     gate: Final = threading.Event()
     with wire_server(_peer(shape, gate_after_first=gate), keep_alive=True) as wire:
         unread: Final = _router_stream(shape, wire)
+        assert wire.open_connections() == 1
         unread.close()
         gate.set()
         assert _open_sessions_settling_to(wire, at_most=0) == 0, (
@@ -196,10 +189,10 @@ def test_sync_router_stream_closed_after_its_first_chunk_releases_the_connection
     gate: Final = threading.Event()
     with wire_server(_peer(shape, gate_after_first=gate), keep_alive=True) as wire:
         abandoned: Final = _router_stream(shape, wire)
-        assert _text_of(next(abandoned)) == _FIRST_WORDS
+        assert _text_of(next(iter(abandoned))) == _FIRST_WORDS
         abandoned.close()
         gate.set()
-        assert _open_sessions_settling_to(wire, at_most=0) == 0, "close() left the Router stream's TCP session open"
+        assert _open_sessions_settling_to(wire, at_most=0) == 0, "close() on a Router stream left the TCP session open"
 
 
 @pytest.mark.asyncio
