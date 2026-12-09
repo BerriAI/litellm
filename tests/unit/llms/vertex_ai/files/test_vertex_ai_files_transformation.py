@@ -2653,6 +2653,23 @@ class TestVertexClaudeBatch:
         assert bad_row["response"] is None
         assert bad_row["error"]["code"] == "transformation_error"
 
+    @pytest.mark.respx(assert_all_called=False)
+    def test_claude_row_uploads_its_https_image_inline_from_the_download(self, config, respx_mock, monkeypatch):
+        monkeypatch.setattr(litellm, "user_url_validation", False)
+        respx_mock.get("https://claude-media.example/inline/cat.gif").mock(
+            return_value=httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+        )
+        image: Final = {"type": "image_url", "image_url": {"url": "https://claude-media.example/inline/cat.gif"}}
+
+        (row,) = _uploaded_rows(
+            config,
+            CLAUDE_DEPLOYMENT,
+            [_claude_chat_entry("r1", "", max_tokens=10, messages=[{"role": "user", "content": [image]}])],
+        )
+
+        source: Final = {"type": "base64", "media_type": "image/gif", "data": base64.b64encode(b"GIF89a").decode()}
+        assert row["request"]["messages"] == [{"role": "user", "content": [{"type": "image", "source": source}]}]
+
     def test_claude_line_without_custom_id_is_a_400_at_upload(self, config):
         from litellm.llms.vertex_ai.common_utils import VertexAIError
 
@@ -3680,6 +3697,46 @@ def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
         "because checking line 4 would fetch its media",
     ]
     assert "keys ['a.b']" in problems[1]
+
+
+@pytest.mark.parametrize(
+    "media_part",
+    [
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": "https://claude-media.example/cat.png"}}, id="image_url"
+        ),
+        pytest.param({"type": "file", "file": {"file_data": "https://claude-media.example/doc.pdf"}}, id="file_data"),
+        pytest.param({"type": "file", "file": {"file_id": "gs://my-bucket/doc"}}, id="gcs_file_id"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+def test_claude_lines_after_a_refused_line_are_checked_without_fetching_their_media(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    media_part: Mapping[str, object],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    media: Final = respx_mock.route(host="claude-media.example").mock(
+        return_value=httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+    )
+    entries: Final = [
+        _schema_entry(_string_properties_schema("@type")),
+        _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": "user", "content": [dict(media_part)]}]),
+        _claude_chat_entry(None, "hi", max_tokens=5),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert not media.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 3 could not be converted to a Vertex AI request",
+    ]
+    assert "custom_id is required on Claude lines" in problems[1]
 
 
 def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
