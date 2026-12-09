@@ -1999,11 +1999,9 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     )
     citation_fields: Final = {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
-    thought_signatures: Final = [
-        signature
-        for fields in provider_field_dicts
-        for signature in as_object_list(fields.get("thought_signatures")) or ()
-    ]
+    thought_signatures: Final = list(
+        chain.from_iterable(as_object_list(fields.get("thought_signatures")) or () for fields in provider_field_dicts)
+    )
     combined_provider_fields: Final = {
         key: value
         for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
