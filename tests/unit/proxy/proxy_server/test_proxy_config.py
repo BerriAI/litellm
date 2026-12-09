@@ -2616,6 +2616,76 @@ async def test_ProxyConfig__init_search_tools_in_db_keeps_loaded_tools_whose_par
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig_reload_guardrails_and_policies_from_db_loads_guardrails_before_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    pc = ProxyConfig()
+    loaded: list[str] = []  # mutable-ok: records the load order
+    db = MagicMock()
+
+    async def _load_guardrails(prisma_client: object) -> None:
+        assert prisma_client is db
+        loaded.append("guardrails")
+
+    async def _load_policies(prisma_client: object) -> None:
+        assert prisma_client is db
+        loaded.append("policies")
+
+    monkeypatch.setattr(pc, "_init_guardrails_in_db", _load_guardrails)
+    monkeypatch.setattr(pc, "_init_policies_in_db", _load_policies)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+
+    await pc.reload_guardrails_and_policies_from_db()
+
+    assert loaded == ["guardrails", "policies"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("supported_db_objects", "guardrails_loaded", "policies_loaded"),
+    [(["models"], False, False), (["guardrails"], True, False), (["policies"], False, True)],
+)
+async def test_ProxyConfig_reload_guardrails_and_policies_from_db_honors_supported_db_objects(
+    monkeypatch: pytest.MonkeyPatch, supported_db_objects: list[str], guardrails_loaded: bool, policies_loaded: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    pc = ProxyConfig()
+    load_guardrails = AsyncMock()
+    load_policies = AsyncMock()
+    monkeypatch.setattr(pc, "_init_guardrails_in_db", load_guardrails)
+    monkeypatch.setattr(pc, "_init_policies_in_db", load_policies)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_db_objects})
+
+    await pc.reload_guardrails_and_policies_from_db()
+
+    assert load_guardrails.await_count == int(guardrails_loaded)
+    assert load_policies.await_count == int(policies_loaded)
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_reload_guardrails_and_policies_from_db_noops_without_prisma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    pc = ProxyConfig()
+    load_guardrails = AsyncMock()
+    load_policies = AsyncMock()
+    monkeypatch.setattr(pc, "_init_guardrails_in_db", load_guardrails)
+    monkeypatch.setattr(pc, "_init_policies_in_db", load_policies)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    await pc.reload_guardrails_and_policies_from_db()
+
+    load_guardrails.assert_not_awaited()
+    load_policies.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_reload_search_tools_from_db_refreshes_router(monkeypatch):
     from litellm.proxy import proxy_server
 
