@@ -7731,7 +7731,7 @@ class TestGuardrailBlockedResponsesShape:
     """A pre_call block raises ModifyResponseException before any provider call.
 
     The reply must satisfy the Responses API contract the request selected:
-    stream=true answers SSE ending in one response.completed whose output[0] is
+    stream=true answers SSE ending in one response.incomplete whose output[0] is
     a completed assistant message item with output_text content, and a plain
     POST answers JSON with the same item, both with the usage the blocked call
     consumed (zero for pre_call)."""
@@ -7745,7 +7745,7 @@ class TestGuardrailBlockedResponsesShape:
         _assert_blocked_output_item(body["output"][0], BLOCK_MESSAGE)
         assert body["usage"]["total_tokens"] == 0
 
-    def test_stream_block_answers_sse_with_completed_event(self):
+    def test_stream_block_answers_sse_with_incomplete_event(self):
         response = _post_blocked_responses(None, payload={"stream": True})
 
         assert response.status_code == 200, response.text
@@ -7754,10 +7754,10 @@ class TestGuardrailBlockedResponsesShape:
         assert "[DONE]" not in frames
         events = [json.loads(frame) for frame in frames]
         types = [event["type"] for event in events]
-        assert types[-1] == "response.completed"
+        assert types[-1] == "response.incomplete"
         assert [line[7:] for line in response.text.splitlines() if line.startswith("event: ")] == types
         assert "response.created" in types
-        completed = [event for event in events if event["type"] == "response.completed"]
+        completed = [event for event in events if event["type"] == "response.incomplete"]
         assert len(completed) == 1
         completed_response = completed[0]["response"]
         _assert_blocked_output_item(completed_response["output"][0], BLOCK_MESSAGE)
@@ -7783,7 +7783,7 @@ class TestGuardrailBlockedResponsesShape:
         assert response.status_code == 200, response.text
         frames = _sse_data_frames(response.text)
         assert "[DONE]" not in frames
-        completed = [json.loads(frame) for frame in frames if json.loads(frame)["type"] == "response.completed"]
+        completed = [json.loads(frame) for frame in frames if json.loads(frame)["type"] == "response.incomplete"]
         usage = completed[0]["response"]["usage"]
         assert usage["input_tokens"] == 14
         assert usage["output_tokens"] == 20

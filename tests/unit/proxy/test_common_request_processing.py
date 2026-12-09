@@ -15558,7 +15558,7 @@ def test_ttft_keepalive_ends_a_late_responses_passthrough_block_with_the_block_r
         completed: Final = json.loads(frames[-1].split("\n", 1)[1].removeprefix("data: "))
 
         assert collected[0] == TTFT_PING
-        assert (names[0], names[-1]) == ("event: response.created", "event: response.completed")
+        assert (names[0], names[-1]) == ("event: response.created", "event: response.incomplete")
         assert "event: error" not in names
         assert completed["response"]["output"][0]["content"][0]["text"] == "blocked by policy"
 
