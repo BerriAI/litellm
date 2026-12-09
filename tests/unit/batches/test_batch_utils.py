@@ -1563,6 +1563,66 @@ def test_anthropic_usage_conversion_includes_cache_tokens():
     assert usage.prompt_tokens_details.cache_creation_tokens == 2000
 
 
+def _anthropic_batch_cost(
+    model: str, iterations: list[dict[str, object]], model_info: ModelInfo | None = None
+) -> float:
+    usage: Final = {**_anthropic_usage(100, 20), "iterations": iterations}
+    return bu._aggregate_batch_cost_usage_models(
+        entries=[_anthropic_succeeded_row(model=model, usage=usage)],
+        custom_llm_provider="anthropic",
+        model_info=model_info,
+    ).cost
+
+
+def test_anthropic_batch_line_bills_advisor_iteration_at_the_advisor_model_batch_rates():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = "claude-opus-5-5"
+    executor_iteration: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor_tokens: Final = {"input_tokens": 1000, "output_tokens": 500}
+
+    with_advisor: Final = _anthropic_batch_cost(
+        executor, [executor_iteration, {"type": "advisor_message", "model": advisor, **advisor_tokens}]
+    )
+
+    assert with_advisor == pytest.approx(
+        _anthropic_batch_cost(executor, [executor_iteration])
+        + _anthropic_batch_cost(advisor, [{"type": "message", **advisor_tokens}])
+    )
+    assert with_advisor != pytest.approx(
+        _anthropic_batch_cost(executor, [executor_iteration, {"type": "message", **advisor_tokens}])
+    )
+
+
+def test_anthropic_batch_line_bills_advisor_iteration_at_the_rates_a_deployment_sets_for_itself():
+    executor: Final = "claude-sonnet-5-5"
+    deployment_rates: Final = ModelInfo(
+        key="lit-advisor-batch",
+        max_tokens=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        input_cost_per_token=2e-6,
+        output_cost_per_token=2e-6,
+        input_cost_per_token_batches=1e-6,
+        output_cost_per_token_batches=1e-6,
+        litellm_provider="anthropic",
+        mode="chat",
+    )
+    tokens: Final = {"input_tokens": 1000, "output_tokens": 500}
+
+    def cost(iteration_type: str) -> float:
+        return _anthropic_batch_cost(
+            executor,
+            [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                {"type": iteration_type, "model": "claude-opus-5-5", **tokens},
+            ],
+            deployment_rates,
+        )
+
+    assert cost("advisor_message") == pytest.approx(cost("message"))
+    assert cost("advisor_message") > 0
+
+
 def test_bedrock_model_output_line_success_check():
     row = {
         "recordId": "1",
