@@ -4056,6 +4056,28 @@ class TestStructuredMessagesWriteBack:
         assert replayed_call_ids == [signed_tool_id]
 
     @pytest.mark.asyncio
+    async def test_full_conversion_never_copies_one_signature_onto_calls_sharing_its_call_id(self):
+        signature: Final = "Ab+/" * 200
+        signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", signature)
+        call_id: Final = responses_call_id(signed_tool_id)
+        unsigned_call: Final = {"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": "{}"}
+        signed_call: Final = {**unsigned_call, "id": openai_shaped_tool_call_item_id("function_call", signed_tool_id)}
+        data: Final = {
+            "model": "gemini/gemini-3.5-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                signed_call,
+                *[unsigned_call] * 39,
+                {"type": "function_call_output", "call_id": call_id, "output": "14C"},
+                {"role": "user", "content": "Thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
+
+        assert json.dumps(result["input"]).count(signature) <= 1
+
+    @pytest.mark.asyncio
     async def test_same_inputs_object_back_keeps_the_text_mapping(self):
         handler = OpenAIResponsesHandler()
         original_input = [

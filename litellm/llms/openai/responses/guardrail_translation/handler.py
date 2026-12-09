@@ -33,6 +33,7 @@ import copy
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import (
     AsyncIterable,
     Awaitable,
@@ -1261,33 +1262,46 @@ def _patch_or_convert_request_fields(
     )
 
 
-def _signed_item_id_entry(item: object) -> tuple[tuple[object, str], str] | None:
+def _tool_call_key(item: object) -> tuple[object, str] | None:
     fields: Final = as_str_mapping(item)
-    if fields is None:
+    call_id: Final = fields.get("call_id") if fields is not None else None
+    return (fields.get("type"), call_id) if fields is not None and isinstance(call_id, str) else None
+
+
+def _keys_seen_once(items: Sequence[object]) -> frozenset[tuple[object, str]]:
+    counts: Final = Counter(key for key in map(_tool_call_key, items) if key is not None)
+    return frozenset(key for key, count in counts.items() if count == 1)
+
+
+def _signed_item_id_entry(
+    item: object, unique_keys: frozenset[tuple[object, str]]
+) -> tuple[tuple[object, str], str] | None:
+    key: Final = _tool_call_key(item)
+    fields: Final = as_str_mapping(item)
+    signed_id: Final = signed_item_id_field(fields).get("id") if fields is not None else None
+    if key is None or key not in unique_keys or signed_id is None:
         return None
-    signed_id: Final = signed_item_id_field(fields).get("id")
-    call_id: Final = fields.get("call_id")
-    if signed_id is None or not isinstance(call_id, str):
-        return None
-    return (fields.get("type"), call_id), signed_id
+    return key, signed_id
 
 
 def _with_signed_item_id(item: object, signed_item_ids: Mapping[tuple[object, str], str]) -> object:
     fields: Final = as_str_mapping(item)
-    call_id: Final = fields.get("call_id") if fields is not None else None
-    signed_id: Final = (
-        signed_item_ids.get((fields.get("type"), call_id)) if fields is not None and isinstance(call_id, str) else None
-    )
+    key: Final = _tool_call_key(item)
+    signed_id: Final = signed_item_ids.get(key) if key is not None else None
     if fields is None or signed_id is None or fields.get("id") is not None:
         return item
     return {**fields, "id": signed_id}
 
 
 def _with_signed_item_ids_restored(input_items: Sequence[object], raw_input: object) -> tuple[object, ...]:
-    """Gives each rebuilt tool call back the item id its original carried, so a Gemini thought signature survives."""
+    """Gives a rebuilt tool call back the item id its original carried, so a Gemini thought signature survives.
+
+    Only a call whose type and call_id match exactly one original item and one rebuilt item gets it, so one
+    signature is never copied onto many calls."""
     raw_items: Final = _RAW_ITEMS_ADAPTER.validate_python(raw_input) if isinstance(raw_input, list) else ()
+    unique_keys: Final = _keys_seen_once(raw_items) & _keys_seen_once(input_items)
     signed_item_ids: Final = MappingProxyType(
-        dict(entry for entry in map(_signed_item_id_entry, raw_items) if entry is not None)
+        dict(entry for entry in map(partial(_signed_item_id_entry, unique_keys=unique_keys), raw_items) if entry)
     )
     if not signed_item_ids:
         return tuple(input_items)
