@@ -3972,6 +3972,7 @@ dependencies = [
  "indexmap 2.14.2",
  "litellm-callbacks",
  "litellm-callbacks-prometheus",
+ "litellm-circuit-breaker",
  "litellm-python-compat",
  "memmap2",
  "rstest",
@@ -4064,6 +4065,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rstest",
+ "strum",
 ]
 
 [[package]]
@@ -4194,13 +4196,12 @@ dependencies = [
  "litellm-secrets",
  "percent-encoding",
  "rstest",
- "serde",
- "serde_json",
  "shlex",
  "strum",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "veil",
 ]
 
 [[package]]
@@ -5230,6 +5231,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "litellm-auth-types",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-secret-value",
  "rstest",

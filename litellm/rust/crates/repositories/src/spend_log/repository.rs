@@ -14,13 +14,14 @@ use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, Utc};
 use litellm_db::Call;
-use litellm_db::{Error, Statements};
+use litellm_db::Error;
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
-use sqlx::{PgConnection, types::Json};
+use sqlx::types::Json;
 
 use super::queries;
 use super::record::{SpendLogDelivery, SpendLogRecord, SpendLogWrite};
+use crate::database::{Connections, DefaultSchema, Session};
 use crate::{Database, Side};
 
 const WINDOW_SPEND: Call = Call {
@@ -65,9 +66,11 @@ impl SpendLogRepository {
     ) -> Result<f64, litellm_db::Error> {
         let since = since.naive_utc();
         self.database
-            .run(WINDOW_SPEND, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::window_spend(session.executor(), owner, owner_id, since).await
+            .run(WINDOW_SPEND, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                        queries::window_spend(db, owner, owner_id, since).await
+                    })
             })
             .await
     }
@@ -105,34 +108,28 @@ impl SpendLogRepository {
         let logged = if logs.is_empty() {
             0
         } else {
-            queries::insert_spend_log_rows(session.executor(), json_text(&logs)?)
+            session
+                .query(DefaultSchema::SearchPath, async |db| {
+                    queries::insert_spend_log_rows(db, json_text(&logs)?).await
+                })
                 .await?
                 .len()
         };
         if ledger.is_empty() {
             return Ok(logged);
         }
-        let named = session.names_statements();
-        let accepted =
-            commit_ledger(session.connection(), named, &ledger, transaction_timeout).await?;
-        Ok(logged + accepted)
+        Ok(logged + commit_ledger(&mut session, &ledger, transaction_timeout).await?)
     }
 }
 
-/// Commits `writes` on `connection` as one transaction, giving up with `TransactionTimedOut`
-/// after `timeout` so a stuck commit cannot hold the flush forever.
 async fn commit_ledger(
-    connection: &mut PgConnection,
-    named: bool,
+    session: &mut Session<'_>,
     writes: &[&SpendLogWrite],
     timeout: Duration,
 ) -> Result<usize, Error> {
-    let commit = async {
-        let mut transaction = sqlx::Connection::begin(connection).await?;
-        let accepted = write_ledger(&mut transaction, named, writes).await?;
-        transaction.commit().await?;
-        Ok(accepted)
-    };
+    let commit = session.transaction(DefaultSchema::SearchPath, async |tx| {
+        write_ledger(tx, writes).await
+    });
     tokio::time::timeout(timeout, commit)
         .await
         .unwrap_or(Err(Error::TransactionTimedOut))
@@ -172,8 +169,7 @@ fn first_write_per_delivery<'a>(
 /// delivery id wins, a delivery already stored is skipped, and only the logs of accepted
 /// deliveries are written. Returns how many deliveries were accepted.
 async fn write_ledger(
-    connection: &mut PgConnection,
-    named: bool,
+    transaction: &mut impl Connections,
     writes: &[&SpendLogWrite],
 ) -> Result<usize, Error> {
     let ledger = first_write_per_delivery(writes);
@@ -181,11 +177,11 @@ async fn write_ledger(
         return Ok(0);
     }
     let deliveries: Vec<&SpendLogDelivery> = ledger.iter().map(|(delivery, _)| *delivery).collect();
-    let accepted = queries::insert_spend_log_deliveries(
-        Statements::new(&mut *connection, named),
-        json(&deliveries)?,
-    )
-    .await?;
+    let accepted = transaction
+        .with(Side::Writer, async |db| {
+            queries::insert_spend_log_deliveries(db, json(&deliveries)?).await
+        })
+        .await?;
     let settled_once: Vec<String> = deliveries
         .iter()
         .filter(|delivery| delivery.is_batch && accepted.contains(&delivery.delivery_id))
@@ -194,18 +190,18 @@ async fn write_ledger(
     let charged_by_legacy = if settled_once.is_empty() {
         Vec::new()
     } else {
-        queries::spend_log_jobs_charged_by_legacy(
-            Statements::new(&mut *connection, named),
-            &settled_once,
-        )
-        .await?
+        transaction
+            .with(Side::Writer, async |db| {
+                queries::spend_log_jobs_charged_by_legacy(db, &settled_once).await
+            })
+            .await?
     };
     if !charged_by_legacy.is_empty() {
-        queries::delete_spend_log_deliveries(
-            Statements::new(&mut *connection, named),
-            &charged_by_legacy,
-        )
-        .await?;
+        transaction
+            .with(Side::Writer, async |db| {
+                queries::delete_spend_log_deliveries(db, &charged_by_legacy).await
+            })
+            .await?;
     }
     let kept = |delivery_id: &String| {
         accepted.contains(delivery_id) && !charged_by_legacy.contains(delivery_id)
@@ -216,7 +212,10 @@ async fn write_ledger(
         .filter_map(|(_, write)| write.log.as_ref())
         .collect();
     if !logs.is_empty() {
-        queries::insert_spend_log_rows(Statements::new(&mut *connection, named), json_text(&logs)?)
+        transaction
+            .with(Side::Writer, async |db| {
+                queries::insert_spend_log_rows(db, json_text(&logs)?).await
+            })
             .await?;
     }
     Ok(accepted.iter().filter(|id| kept(id)).count())
@@ -235,8 +234,18 @@ mod tests {
     use super::{commit_ledger, first_write_per_delivery, json_text, queries, write_ledger};
     use crate::{
         spend_log::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite},
-        test_support::database_pool,
+        test_support::{OneTransaction, database_pool},
     };
+
+    async fn session(pool: &PgPool) -> Result<super::Session<'static>, sqlx::Error> {
+        Ok(super::Session::new(
+            litellm_db::Checkout {
+                connection: pool.acquire().await?,
+                schema: None,
+            },
+            true,
+        ))
+    }
 
     fn at(text: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").expect("timestamp parses")
@@ -315,6 +324,90 @@ mod tests {
             write("delivery-a", "ledger-a-replayed", true),
             write("delivery-c", "ledger-c", false),
         ]
+    }
+
+    struct NoEvents;
+
+    impl litellm_db::Observer for NoEvents {
+        fn record(&self, _: litellm_db::QueryEvent) {}
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn spend_logs_are_written_and_summed_in_the_schema_the_role_selects()
+    -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let postgres = litellm_db_testing::MigratedPostgres::start().await?;
+        postgres
+            .pool()
+            .execute(
+                r#"CREATE SCHEMA accounting;
+                CREATE TABLE accounting."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
+                CREATE TABLE accounting."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
+                ALTER ROLE postgres IN DATABASE postgres SET search_path = accounting, public"#,
+            )
+            .await?;
+        let (endpoint, _) = litellm_db_resolve::interpret(
+            litellm_db_resolve::WRITER_URL,
+            postgres.url(),
+            &litellm_db_resolve::Overlay {
+                limits: litellm_db_resolve::Limits {
+                    max_connections: litellm_db_resolve::Rule::OverUrl(2),
+                    acquire_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
+                    connect_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
+                    idle_timeout: litellm_db_resolve::Rule::UnderUrl(None),
+                    socket_timeout: litellm_db_resolve::Rule::UnderUrl(None),
+                },
+                unnamed_statements: false,
+                session_timeouts: Vec::new(),
+                client_identity: None,
+            },
+        )
+        .await?;
+        let repository = super::SpendLogRepository::new(crate::Database::new(
+            litellm_db::Pools::new(&endpoint, None)?,
+            std::sync::Arc::new(NoEvents),
+            None,
+            endpoint.names_statements(),
+        ));
+
+        let written = repository
+            .insert_with_deliveries(
+                &[
+                    SpendLogWrite {
+                        log: Some(row("plain")),
+                        delivery: None,
+                    },
+                    write("delivery", "charged", true),
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        let window = repository
+            .find_window_spend(
+                super::SpendLogOwner::Key,
+                "hashed",
+                chrono::DateTime::UNIX_EPOCH,
+            )
+            .await?;
+        let counts = postgres
+            .pool()
+            .fetch_one(
+                r#"SELECT (SELECT count(*) FROM accounting."LiteLLM_SpendLogs"),
+                (SELECT count(*) FROM public."LiteLLM_SpendLogs")"#,
+            )
+            .await?;
+
+        assert_eq!(
+            (
+                written,
+                window,
+                counts.try_get::<i64, _>(0)?,
+                counts.try_get::<i64, _>(1)?
+            ),
+            (2, 1.0, 2, 0)
+        );
+        Ok(())
     }
 
     #[rstest]
@@ -405,8 +498,14 @@ mod tests {
         let pool = database_pool?;
         let mut tx = pool.begin().await?;
         let writes: Vec<&SpendLogWrite> = ledger.iter().collect();
-        assert_eq!(write_ledger(&mut tx, true, &writes).await?, 3);
-        assert_eq!(write_ledger(&mut tx, true, &writes).await?, 0);
+        assert_eq!(
+            write_ledger(&mut OneTransaction(&mut tx), &writes).await?,
+            3
+        );
+        assert_eq!(
+            write_ledger(&mut OneTransaction(&mut tx), &writes).await?,
+            0
+        );
         let every_id = [
             "delivery-a",
             "delivery-b",
@@ -458,7 +557,7 @@ mod tests {
                 is_batch: true,
             }),
         };
-        let accepted = write_ledger(&mut tx, true, &[&job]).await?;
+        let accepted = write_ledger(&mut OneTransaction(&mut tx), &[&job]).await?;
         assert_eq!(accepted, expected_deliveries.len());
         assert_eq!(
             ids(&mut *tx, DELIVERIES, &["job-1"]).await?,
@@ -478,25 +577,19 @@ mod tests {
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;
-        let mut outer = pool.begin().await?;
+        let mut writer = session(&pool).await?;
         let mut poisoned = write("delivery-bad", "bad", true);
         poisoned.log = Some(bad);
         let good = write("delivery-good", "good", true);
-        let error = commit_ledger(
-            &mut outer,
-            true,
-            &[&good, &poisoned],
-            Duration::from_secs(60),
-        )
-        .await
-        .expect_err("the poisoned row must fail the ledger");
+        let error = commit_ledger(&mut writer, &[&good, &poisoned], Duration::from_secs(60))
+            .await
+            .expect_err("the poisoned row must fail the ledger");
         assert_eq!(error.kind(), ErrorKind::DataRejected);
         assert!(
-            ids(&mut *outer, DELIVERIES, &["delivery-good", "delivery-bad"])
+            ids(&pool, DELIVERIES, &["delivery-good", "delivery-bad"])
                 .await?
                 .is_empty()
         );
-        outer.rollback().await?;
         Ok(())
     }
 
@@ -509,9 +602,9 @@ mod tests {
         let pool = database_pool?;
         let held = write("delivery-timeout", "timeout", true);
         let mut holder = pool.begin().await?;
-        write_ledger(&mut holder, true, &[&held]).await?;
-        let mut waiter = pool.acquire().await?;
-        let result = commit_ledger(&mut waiter, true, &[&held], Duration::from_millis(200)).await;
+        write_ledger(&mut OneTransaction(&mut holder), &[&held]).await?;
+        let mut waiter = session(&pool).await?;
+        let result = commit_ledger(&mut waiter, &[&held], Duration::from_millis(200)).await;
         holder.rollback().await?;
         assert!(matches!(result, Err(Error::TransactionTimedOut)));
         assert!(
@@ -519,7 +612,6 @@ mod tests {
                 .await?
                 .is_empty()
         );
-        waiter.close().await?;
         Ok(())
     }
 }

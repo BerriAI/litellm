@@ -527,6 +527,13 @@ const menuGroups: MenuGroup[] = [
             roles: all_admin_roles,
           },
           {
+            key: "lens-settings",
+            page: "lens-settings",
+            label: "shell.nav.items.lensSettings",
+            icon: <Aperture {...ICON} />,
+            roles: all_admin_roles,
+          },
+          {
             key: "cost-tracking",
             page: "cost-tracking",
             label: "shell.nav.items.costTracking",

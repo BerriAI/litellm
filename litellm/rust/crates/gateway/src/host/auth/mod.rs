@@ -799,7 +799,7 @@ pub(crate) mod keys;
 
 #[cfg(test)]
 #[path = "../../../tests/jwt/mod.rs"]
-mod jwt;
+pub(crate) mod jwt;
 
 #[cfg(test)]
 mod tests {
@@ -1688,7 +1688,9 @@ mod tests {
     /// One gateway pod as `AppState` builds its auth for `config`, over the database `held`.
     async fn pod_for(config: &Config, held: &Held) -> Auth<RustRows> {
         let resources = crate::Resources::build(config).unwrap();
-        let clients = crate::redis::connect(config, &resources).await.unwrap();
+        let clients = crate::redis::connect(config, &resources, None)
+            .await
+            .unwrap();
         let cache = crate::state::auth_cache(config, &clients, litellm_redis_store::system_clock());
         let store = crate::state::auth_store(
             Arc::new(cache),
@@ -1787,7 +1789,9 @@ mod tests {
         let config = coordinated(&redis, shared);
         let gateway = pod_for(&config, &held).await;
         let resources = crate::Resources::build(&config).unwrap();
-        let clients = crate::redis::connect(&config, &resources).await.unwrap();
+        let clients = crate::redis::connect(&config, &resources, None)
+            .await
+            .unwrap();
         let another_pod =
             crate::state::auth_cache(&config, &clients, litellm_redis_store::system_clock());
         let channel = CacheInvalidation::new(
@@ -1815,7 +1819,9 @@ mod tests {
         let redis = RedisServer::start().await.unwrap();
         let config = sharing(&redis);
         let resources = crate::Resources::build(&config).unwrap();
-        let clients = crate::redis::connect(&config, &resources).await.unwrap();
+        let clients = crate::redis::connect(&config, &resources, None)
+            .await
+            .unwrap();
         let elapsed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let now = {
             let elapsed = elapsed.clone();

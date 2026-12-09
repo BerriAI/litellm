@@ -17,6 +17,7 @@ mod prompt_estimate;
 mod redis;
 mod reload;
 mod resources;
+mod services;
 mod state;
 mod stored;
 #[cfg(test)]
@@ -54,6 +55,7 @@ use std::{path::Path, sync::Arc};
 
 use axum::Router;
 
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -66,6 +68,8 @@ use litellm_model_catalog::{BUNDLED_REGISTRY, Catalog};
 use litellm_redis_store::{Remote, active_teams::ActiveTeams, rate_limits::RateLimits};
 use litellm_router_core::registry::DeploymentFilter;
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
+
+use crate::services::ProviderCalls;
 
 /// The config at `path`, its `os.environ/` references read from the process environment, with
 /// the config the proxy stores in its database layered in when `store_model_in_db` is on.
@@ -130,6 +134,7 @@ pub async fn build_inference(
         spend_log,
         &FlushSupervisor::default(),
         None,
+        None,
     )
     .await
 }
@@ -153,6 +158,7 @@ pub(crate) async fn inference_over(
     spend_log: Option<&SpendLog>,
     flushes: &FlushSupervisor,
     metrics: Option<&Arc<Metrics>>,
+    services: Option<Arc<Services>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -199,13 +205,14 @@ pub(crate) async fn inference_over(
     let callbacks = Callbacks::new(
         budget_check
             .iter()
-            .map(BudgetCheck::to_registered)
+            .map(|check| check.to_registered().as_python_auth_check())
             .chain(configured)
             .chain([key_limiter.to_registered()])
             .chain(spend_log.map(SpendLog::to_registered))
             .collect(),
     )?
-    .logging_over(router.clone());
+    .logging_over(router.clone())
+    .recording_into(services.clone());
     let gateway = Gateway::new(
         resources.core.clone(),
         resources.http.clone(),
@@ -229,6 +236,10 @@ pub(crate) async fn inference_over(
     });
     let gateway = match redis::response_caching(config, redis) {
         Some(caching) => gateway.with_cache(caching),
+        None => gateway,
+    };
+    let gateway = match services {
+        Some(services) => gateway.with_exchange_observer(Arc::new(ProviderCalls { services })),
         None => gateway,
     };
     Ok(Inference {
