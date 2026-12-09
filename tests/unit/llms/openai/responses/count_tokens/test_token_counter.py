@@ -16,6 +16,7 @@ from litellm.llms.anthropic.messages.context_management.constants import CLEARED
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.proxy.anthropic_endpoints.endpoints import _count_tokens_body_options
 from litellm.proxy.proxy_server import _deployment_with_request_drop_settings
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 
@@ -98,6 +99,8 @@ async def test_count_explicit_null_overrides_match_routed_generation(
 
 CALLER_RULES: Final = "Caller rule: answer in plain words."
 DEPLOYMENT_RULES: Final = "Deployment rule: keep every reply short."
+OVER_CAP_RULES: Final = "r" * (RESPONSES_INSTRUCTIONS_MAX_LENGTH + 1)
+MARKED_SYSTEM: Final = ({"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}},)
 
 
 @pytest.mark.asyncio
@@ -116,13 +119,20 @@ DEPLOYMENT_RULES: Final = "Deployment rule: keep every reply short."
         ({"instructions": DEPLOYMENT_RULES, "truncation": "auto"}, {}, "Be brief."),
         ({"instructions": DEPLOYMENT_RULES}, {"instructions": CALLER_RULES, "truncation": "auto"}, "Be brief."),
         ({"instructions": DEPLOYMENT_RULES}, {}, None),
+        ({}, {"instructions": OVER_CAP_RULES[1:]}, "Be brief."),
+        ({}, {"instructions": CALLER_RULES}, MARKED_SYSTEM),
+        ({}, {"instructions": CALLER_RULES, "conversation": "conv_old"}, MARKED_SYSTEM),
+        ({}, {"instructions": CALLER_RULES, "truncation": "auto"}, MARKED_SYSTEM),
+        ({"drop_params": True}, {"instructions": CALLER_RULES, "truncation": "auto"}, MARKED_SYSTEM),
+        ({"instructions": DEPLOYMENT_RULES}, {"truncation": "auto"}, MARKED_SYSTEM),
+        ({"instructions": DEPLOYMENT_RULES, "truncation": "auto"}, {}, MARKED_SYSTEM),
     ],
 )
 async def test_count_sends_the_instructions_routed_generation_sends(
     monkeypatch: pytest.MonkeyPatch,
     configured: Mapping[str, object],
     requested: Mapping[str, JsonValue],
-    system: str | None,
+    system: str | tuple[Mapping[str, JsonValue], ...] | None,
 ) -> None:
     generated, counted = await _generated_and_counted(monkeypatch, configured, requested, system)
 
@@ -169,17 +179,79 @@ async def test_count_leaves_out_the_instructions_a_drop_setting_strips_from_gene
     assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
 
 
-async def _generated_and_counted(
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested", "system"),
+    [
+        ({}, {"instructions": OVER_CAP_RULES}, "Be brief."),
+        ({}, {"extra_body": {"instructions": OVER_CAP_RULES}}, "Be brief."),
+        ({}, {"instructions": OVER_CAP_RULES, "truncation": "auto"}, "Be brief."),
+        ({}, {"instructions": OVER_CAP_RULES[1:], "truncation": "auto"}, "Be brief."),
+        ({"instructions": OVER_CAP_RULES}, {}, None),
+    ],
+)
+async def test_count_moves_instructions_over_the_length_cap_into_input_as_generation_does(
     monkeypatch: pytest.MonkeyPatch,
     configured: Mapping[str, object],
     requested: Mapping[str, JsonValue],
     system: str | None,
+) -> None:
+    generated, counted = await _generated_and_counted(monkeypatch, configured, requested, system)
+
+    assert "instructions" not in generated
+    assert ("instructions" in counted, counted["input"]) == (False, generated["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "supports_breakpoint", "sibling_supports_breakpoint"),
+    [
+        ("openai/gpt-6.2-sol", True, False),
+        ("openai/gpt-6.2-sol", False, True),
+        ("openai/qa-custom-model", True, None),
+    ],
+)
+async def test_count_places_a_cache_marked_system_prompt_where_generation_does_for_the_deployment(
+    monkeypatch: pytest.MonkeyPatch, model: str, supports_breakpoint: bool, sibling_supports_breakpoint: bool | None
+) -> None:
+    generated, counted = await _generated_and_counted(
+        monkeypatch,
+        {"model": model},
+        {"instructions": CALLER_RULES, "truncation": "auto"},
+        MARKED_SYSTEM,
+        {"supports_openai_prompt_cache_breakpoint": supports_breakpoint},
+        None
+        if sibling_supports_breakpoint is None
+        else {"supports_openai_prompt_cache_breakpoint": sibling_supports_breakpoint},
+    )
+
+    assert (generated["instructions"] == CALLER_RULES) == supports_breakpoint
+    assert (counted.get("instructions"), counted["input"]) == (generated["instructions"], generated["input"])
+
+
+async def _generated_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+    system: str | tuple[Mapping[str, JsonValue], ...] | None,
+    model_info: Mapping[str, JsonValue] | None = None,
+    sibling_model_info: Mapping[str, JsonValue] | None = None,
 ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    params: Final = {"model": "openai/gpt-6.2-sol", "api_key": "sk-test", **configured}
-    router: Final = litellm.Router(model_list=[{"model_name": "qa-rules", "litellm_params": params}], num_retries=0)
+    params: Final = {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", **configured}
+    configured_deployment: Final = {"litellm_params": params} | (
+        {} if model_info is None else {"model_info": model_info}
+    )
+    siblings: Final = (
+        ()
+        if sibling_model_info is None
+        else ({"model_name": "qa-sibling", "litellm_params": params, "model_info": sibling_model_info},)
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "qa-rules", **configured_deployment}, *siblings], num_retries=0
+    )
     messages: Final = [{"role": "user", "content": "hi"}]
-    system_kwargs: Final = {} if system is None else {"system": system}
+    system_kwargs: Final = {} if system is None else {"system": system if isinstance(system, str) else list(system)}
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=GENERATED_RESPONSE)
@@ -189,16 +261,16 @@ async def _generated_and_counted(
         )
         generated: Final = json.loads(generation.calls.last.request.content)
         deployment: Final = _deployment_with_request_drop_settings(
-            {"litellm_params": params}, _count_tokens_body_options(requested, False)["request_litellm_params"]
+            configured_deployment, _count_tokens_body_options(requested, False)["request_litellm_params"]
         )
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
         await OpenAITokenCounter().count_tokens(
-            model_to_use="gpt-6.2-sol",
+            model_to_use=str(params["model"]).removeprefix("openai/"),
             messages=messages,
             contents=None,
             deployment=deployment,
-            request_model="openai/gpt-6.2-sol",
-            system=system,
+            request_model=str(params["model"]),
+            system=system_kwargs.get("system"),
             messages_format="anthropic",
         )
     return generated, json.loads(route.calls.last.request.content)
@@ -563,6 +635,26 @@ async def test_openai_format_sends_a_list_system_as_its_text(monkeypatch: pytest
         "model": "gpt-4o",
         "input": [{"role": "user", "content": "hi"}],
         "instructions": "Be brief.\nAnswer in English.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_format_moves_a_system_prompt_over_the_length_cap_into_input_as_the_chat_bridge_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = await _sent_count_body(
+        monkeypatch,
+        [{"role": "system", "content": OVER_CAP_RULES}, {"role": "user", "content": "hi"}],
+        system=None,
+        messages_format="openai",
+    )
+
+    assert sent == {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "system", "content": [{"type": "input_text", "text": OVER_CAP_RULES}]},
+            {"role": "user", "content": "hi"},
+        ],
     }
 
 

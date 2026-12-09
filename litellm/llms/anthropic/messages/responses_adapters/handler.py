@@ -354,6 +354,14 @@ def _rewritten_blocks(content: object, rewrite: BlockRewrite) -> Sequence[Mappin
         return ()
 
 
+def _rewritten_system_blocks(system: object, block_rewrite: BlockRewrite | None) -> Sequence[Mapping[str, object]]:
+    return _rewritten_blocks(system, block_rewrite) if block_rewrite else ()
+
+
+def sent_system(system: object, model: str, forwarded_kwargs: Mapping[str, object]) -> object:
+    return list(_rewritten_system_blocks(system, _prompt_cache_block_rewrite(model, forwarded_kwargs))) or system
+
+
 def _content_blocks(content: object) -> Sequence[Mapping[str, object]]:
     if isinstance(content, str):
         return ({"type": "text", "text": content},)
@@ -608,7 +616,7 @@ def _build_responses_kwargs(
         if block_rewrite
         else messages
     )
-    request_system: Final = (list(_rewritten_blocks(system, block_rewrite)) or system) if block_rewrite else system
+    request_system: Final = list(_rewritten_system_blocks(system, block_rewrite)) or system
 
     # Build a typed AnthropicMessagesRequest for the adapter
     request_data: Final[AnthropicMessagesRequest] = {

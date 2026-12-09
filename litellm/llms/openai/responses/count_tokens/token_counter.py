@@ -22,6 +22,7 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     count_messages_as_sent,
     preserves_system_instructions,
     sent_instructions,
+    sent_system,
 )
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
@@ -42,6 +43,7 @@ from litellm.llms.openai.workload_identity import (
     openai_static_api_key,
     resolve_openai_workload_identity_config,
 )
+from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 # Global handler instance - reuse across all token counting requests
@@ -93,6 +95,21 @@ def _count_credential(deployment: Mapping[str, object] | None, model_label: str)
     )
 
 
+def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    return {
+        **litellm_params,
+        "custom_llm_provider": LlmProviders.OPENAI.value,
+        "model_info": None if deployment is None else deployment.get("model_info"),
+    }
+
+
+def _sent_request_parts(parts: ResponsesCountRequestParts) -> ResponsesCountRequestParts:
+    input_items, instructions, tools, text = parts
+    sent: Final = with_long_instructions_in_input({"input": list(input_items), "instructions": instructions})
+    return OpenAICountTokensConfig.count_request_parts(sent.get("input"), sent.get("instructions"), tools, text)
+
+
 def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
     return TokenCountResponse(
         total_tokens=0,
@@ -130,7 +147,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                     OpenAICountTokensConfig.anthropic_messages_to_responses_input(
                         model=model_to_use,
                         messages=messages,
-                        system=system,
+                        system=sent_system(system, model_to_use, request_params),
                         tools=tools,
                         output_format=output_format,
                         preserve_system_instructions=preserves_system_instructions(request_params),
@@ -213,14 +230,16 @@ class OpenAITokenCounter(BaseTokenCounter):
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
 
-        input_items, instructions, counted_tools, text = self._responses_request_parts(
-            model_to_use=model_to_use,
-            messages=sent_messages,
-            tools=tools,
-            system=system,
-            messages_format=messages_format,
-            output_format=output_format,
-            request_params=as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {},
+        input_items, instructions, counted_tools, text = _sent_request_parts(
+            self._responses_request_parts(
+                model_to_use=model_to_use,
+                messages=sent_messages,
+                tools=tools,
+                system=system,
+                messages_format=messages_format,
+                output_format=output_format,
+                request_params=_generation_kwargs(deployment),
+            )
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting

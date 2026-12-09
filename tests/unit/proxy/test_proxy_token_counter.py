@@ -9630,3 +9630,143 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     )
 
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
+
+
+_AZURE_BASE: Final = "https://unused.openai.azure.com"
+_AZURE_RULES: Final = "\n".join(f"Rule {line}: answer the question in plain words." for line in range(40))
+_AZURE_GENERATED: Final = {
+    "id": "resp_azure_rules",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.1-codex",
+    "output": [
+        {
+            "id": "msg_azure_rules",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "QA_OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+def _azure_deployment(
+    model: str, model_info: Mapping[str, object], configured: Mapping[str, object] = MappingProxyType({})
+) -> dict[str, object]:
+    return {
+        "model_name": "azure-rules",
+        "litellm_params": {
+            "model": model,
+            "api_key": "<API_KEY>",
+            "api_base": _AZURE_BASE,
+            "api_version": "2025-04-01-preview",
+            **configured,
+        },
+        "model_info": dict(model_info),
+    }
+
+
+async def _azure_generated_instructions(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> str | None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(model_list=[deployment], num_retries=0)
+    with respx.mock:
+        generation: Final = respx.post(url__startswith=f"{_AZURE_BASE}/openai/responses").mock(
+            return_value=httpx.Response(200, json=_AZURE_GENERATED)
+        )
+        await router.aanthropic_messages(
+            model="azure-rules",
+            max_tokens=64,
+            system="Be brief.",
+            messages=[{"role": "user", "content": "hi"}],
+            **requested,
+        )
+    body: Final = json.loads(generation.calls.last.request.content)
+    instructions: Final = body.get("instructions") if isinstance(body, dict) else None
+    assert instructions is None or isinstance(instructions, str)
+    return instructions
+
+
+async def _azure_counted_tokens(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> object:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    response: Final = await anthropic_count_tokens(
+        _json_request(
+            {
+                "model": "azure-rules",
+                "system": "Be brief.",
+                "messages": [{"role": "user", "content": "hi"}],
+                **requested,
+            },
+            "python-httpx/0.28.1",
+        ),
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(response, dict) and response["litellm_count_source"] == "local_estimate"
+    return response["input_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("azure/gpt-5.1-codex-2025-11-13", {}),
+        ("azure/gpt-4o", {"mode": "responses"}),
+        ("azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"}),
+    ],
+    ids=["responses_only_model", "pinned_to_responses", "messages_to_responses_bridge"],
+)
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        ({}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}}),
+        ({"instructions": _AZURE_RULES}, {}),
+        ({}, {"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}),
+        ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["instructions"]}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["extra_body.instructions"]}),
+        ({}, {"instructions": "Be kind.", "extra_body": {"instructions": _AZURE_RULES}}),
+        ({"instructions": "Be kind."}, {"extra_body": {"instructions": _AZURE_RULES}}),
+    ],
+)
+async def test_azure_responses_count_estimates_the_instructions_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    model_info: Mapping[str, object],
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+) -> None:
+    sent: Final = await _azure_generated_instructions(
+        monkeypatch, _azure_deployment(model, model_info, configured), requested
+    )
+    bare: Final = _azure_deployment(model, model_info)
+
+    counted: Final = await _azure_counted_tokens(
+        monkeypatch, _azure_deployment(model, model_info, configured), requested
+    )
+    plain: Final = await _azure_counted_tokens(monkeypatch, bare, {})
+    expected: Final = (
+        plain
+        if sent is None
+        else await _azure_counted_tokens(monkeypatch, bare, {"instructions": sent})
+    )
+
+    assert isinstance(counted, int) and isinstance(plain, int)
+    assert (counted, counted > plain) == (expected, sent is not None)
+
+
+@pytest.mark.asyncio
+async def test_azure_chat_count_leaves_out_the_instructions_chat_completions_does_not_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = _azure_deployment("azure/gpt-4o", {})
+
+    assert await _azure_counted_tokens(
+        monkeypatch, deployment, {"instructions": _AZURE_RULES}
+    ) == await _azure_counted_tokens(monkeypatch, deployment, {})

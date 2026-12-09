@@ -16659,6 +16659,45 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     return message
 
 
+_CHAT_INSTRUCTIONS_DROPS: Final = frozenset({"instructions", "extra_body.instructions"})
+
+
+def _chat_bridge_instructions(params: Mapping[str, object]) -> str | None:
+    if drop_policy(params).additional_drop_params & _CHAT_INSTRUCTIONS_DROPS:
+        return None
+    top_level: Final = params.get("instructions")
+    instructions: Final = (
+        top_level if top_level is not None else (as_str_mapping(params.get("extra_body")) or {}).get("instructions")
+    )
+    return instructions if isinstance(instructions, str) else None
+
+
+def _chat_ends_in_responses(deployment: _TokenCountDeployment, request_model: str) -> bool:
+    from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
+
+    params: Final = deployment.get("litellm_params", {})
+    return chat_completion_ends_in_responses_api(
+        _non_empty_str(params.get("model")) or request_model,
+        _non_empty_str(params.get("custom_llm_provider")),
+        deployment.get("model_info"),
+        api_base=_deployment_api_base(deployment),
+    )
+
+
+def _bridged_instructions(
+    route: Target | None, deployment: _TokenCountDeployment, request_model: str, params: Mapping[str, object]
+) -> str | None:
+    from litellm.llms.anthropic.messages.responses_adapters.handler import sent_instructions
+
+    match route:
+        case Target.RESPONSES:
+            return sent_instructions(None, params)
+        case Target.CHAT_COMPLETIONS if _chat_ends_in_responses(deployment, request_model):
+            return _chat_bridge_instructions(params)
+        case _:
+            return None
+
+
 @router.post(
     "/utils/token_counter",
     tags=["llm utils"],
@@ -17194,13 +17233,21 @@ async def _count_request_tokens(
             _with_get(model_info).get("custom_tokenizer", None),
         )
     system_message: Final = _system_message(local_system)
+    leading_messages: Final = tuple(
+        message
+        for message in (
+            system_message,
+            _system_message(_bridged_instructions(route, deployment_view, request.model, count_litellm_params)),
+        )
+        if message is not None
+    )
     prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
         Sequence[AllMessageValues] | None,
         [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else local_messages),
     )
     counted_messages: Final = (
-        typed_messages if typed_messages is None or system_message is None else (system_message, *typed_messages)
+        typed_messages if typed_messages is None or not leading_messages else (*leading_messages, *typed_messages)
     )
     counted_tool_choice: Final = sent_tool_choice if counted_messages is not None else None
     counted_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
