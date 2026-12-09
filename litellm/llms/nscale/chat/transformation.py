@@ -1,14 +1,54 @@
+from collections.abc import Mapping, Sequence
 from typing import Final
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 
 _TOOL_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
 _TOOLS_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
 _PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+class _ForcedFunction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str | None = None
+
+
+class _ForcedChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str | None = None
+    function: _ForcedFunction | None = None
+
+
+_CHOICE_ADAPTER: Final = TypeAdapter(_ForcedChoice)
+_KEPT_TOOLS_ADAPTER: Final = TypeAdapter(tuple[_ForcedChoice, ...])
+
+
+def _parsed_tools(raw: object) -> list[dict[str, object]] | None:  # mutable-ok: pydantic returns the parsed JSON array
+    try:
+        return _TOOLS_ADAPTER.validate_python(raw)
+    except ValidationError:
+        return None
+
+
+def _choice_names_a_kept_tool(tool_choice: object, function_tools: Sequence[Mapping[str, object]]) -> bool:
+    try:
+        choice: Final = _CHOICE_ADAPTER.validate_python(tool_choice)
+    except ValidationError:
+        return True
+    try:
+        kept: Final = _KEPT_TOOLS_ADAPTER.validate_python(function_tools)
+    except ValidationError:
+        return True
+    kept_names: Final = frozenset(tool.function.name for tool in kept if tool.function is not None)
+    return choice.type == "function" and choice.function is not None and choice.function.name in kept_names
 
 
 class NscaleConfig(OpenAIGPTConfig):
@@ -69,6 +109,9 @@ class NscaleConfig(OpenAIGPTConfig):
             "parallel_tool_calls",
         ]
 
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops"
+
     def map_openai_params(
         self,
         non_default_params: dict[str, object],  # mutable-ok: must match the base class signature
@@ -81,13 +124,22 @@ class NscaleConfig(OpenAIGPTConfig):
                 non_default_params, optional_params, model, drop_params
             )
         )
-        if "tools" not in mapped or not (litellm.drop_params is True or drop_params):
+        if "tools" not in mapped:
             return mapped
-        try:
-            tools: Final = _TOOLS_ADAPTER.validate_python(mapped["tools"])
-        except ValidationError:
+        tools: Final = _parsed_tools(mapped["tools"])
+        function_tools: Final = [tool for tool in tools or () if tool.get("type") == "function"]
+        if tools is not None and len(function_tools) == len(tools) > 0:
             return mapped
-        function_tools: Final = [tool for tool in tools if tool.get("type") == "function"]
-        dropped: Final = frozenset[str]() if function_tools else _TOOL_PARAMS
-        kept: Final = {name: value for name, value in mapped.items() if name not in dropped}
-        return {**kept, "tools": function_tools} if function_tools else kept
+        if not (litellm.drop_params is True or drop_params):
+            raise UnsupportedParamsError(
+                message='nscale only supports a non-empty tools list where every tool has type "function". '
+                "Set drop_params to true to drop the other tools.",
+                model=model,
+                llm_provider="nscale",
+            )
+        if not function_tools:
+            return {name: value for name, value in mapped.items() if name not in _TOOL_PARAMS}
+        kept: Final = {**mapped, "tools": function_tools}
+        if _choice_names_a_kept_tool(mapped.get("tool_choice"), function_tools):
+            return kept
+        return {name: value for name, value in kept.items() if name != "tool_choice"}

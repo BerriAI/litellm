@@ -114,11 +114,50 @@ def test_nscale_drop_params_keeps_only_function_tools(tools, expected_tools):
     assert optional_params["seed"] == 7
 
 
-def test_nscale_forwards_non_function_tools_without_drop_params():
-    tools: Final = [{"type": "custom", "custom": {"name": "shell"}}]
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [],
+        [{"type": "custom", "custom": {"name": "shell"}}],
+        [{"function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}],
+        [_FUNCTION_TOOL, {"type": "web_search_preview"}],
+    ],
+)
+def test_nscale_rejects_tools_that_are_not_explicit_function_tools_without_drop_params(tools):
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", tools=tools)
+
+
+def test_nscale_drop_params_drops_a_tool_with_no_type():
+    untyped_tool: Final = {"function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}
 
     optional_params: Final = litellm.get_optional_params(
-        model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", tools=tools
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[untyped_tool, _FUNCTION_TOOL],
     )
 
-    assert optional_params["tools"] == tools
+    assert optional_params["tools"] == [_FUNCTION_TOOL]
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "kept"),
+    [
+        ({"type": "function", "function": {"name": "get_weather"}}, True),
+        ({"type": "custom", "custom": {"name": "shell"}}, False),
+        ({"type": "function", "function": {"name": "shell"}}, False),
+        ("required", True),
+    ],
+)
+def test_nscale_drop_params_drops_a_forced_choice_of_a_dropped_tool(tool_choice, kept):
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[{"type": "custom", "custom": {"name": "shell"}}, _FUNCTION_TOOL],
+        tool_choice=tool_choice,
+    )
+
+    assert optional_params["tools"] == [_FUNCTION_TOOL]
+    assert optional_params.get("tool_choice") == (tool_choice if kept else None)
