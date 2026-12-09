@@ -182,10 +182,15 @@ class KeyBudgetApprovalService:
             if "budget_approval_enabled" in key_meta
             else team_meta.get("budget_approval_enabled")
         )
+        liteadmin_ready: Final = bool(
+            _safe_str(os.getenv("LITELLM_ADMIN_AGENT_URL"))
+            and _safe_str(os.getenv("ADMIN_AGENT_SERVICE_TOKEN"))
+            and approver_target
+        )
         is_enabled: Final = (
             bool(enabled_flag)
             if isinstance(enabled_flag, bool)
-            else bool(webhook_url or (bot_token and approver_target))
+            else bool(liteadmin_ready or webhook_url or (bot_token and approver_target))
         )
         public_base_url: Final = (
             _safe_str(os.getenv("LITELLM_PUBLIC_BASE_URL"))
@@ -231,7 +236,7 @@ class KeyBudgetApprovalService:
             if bool(premium_user):
                 return True
         except Exception:  # noqa: BLE001  # standalone unit test without proxy_server booted
-            pass
+            verbose_proxy_logger.debug("proxy_server.premium_user unavailable; falling back to LITELLM_LICENSE")
         return bool(_safe_str(os.getenv("LITELLM_LICENSE")))
 
     async def _count_all_time_requests(self) -> int:
@@ -492,10 +497,10 @@ class KeyBudgetApprovalService:
         return _AUDIT_ADAPTER.validate_python(rows)
 
     def _db(self) -> object:
-        return getattr(self._prisma_client, "db")
+        return self._prisma_client.db  # pyright: ignore[reportAttributeAccessIssue]  # PrismaClient exposes .db
 
     def _request_table(self) -> object:
-        return getattr(self._db(), "litellm_keybudgetincreaserequest")
+        return self._db().litellm_keybudgetincreaserequest  # pyright: ignore[reportAttributeAccessIssue]  # Prisma model table
 
     async def _has_open_request(self, *, token: str, current_max_budget: float) -> bool:
         count: Final[int] = await self._request_table().count(
@@ -605,20 +610,34 @@ class KeyBudgetApprovalService:
         chart_url: str,
     ) -> tuple[str | None, str | None] | None:
         payload: Final = self._slack_blocks.build_pending_payload(request, chart_url=chart_url)
+        liteadmin_url: Final = _safe_str(os.getenv("LITELLM_ADMIN_AGENT_URL"))
+        liteadmin_token: Final = _safe_str(os.getenv("ADMIN_AGENT_SERVICE_TOKEN"))
+        if liteadmin_url and liteadmin_token and config.approver_slack_target:
+            liteadmin_result: Final = await self._post_json(
+                url=f"{liteadmin_url.rstrip('/')}/internal/liteadmin/budget-approvals",
+                payload={
+                    "channel": config.approver_slack_target,
+                    "request_id": request.request_id,
+                    "payload": payload,
+                },
+                headers={"X-LiteLLM-Admin-Agent-Token": liteadmin_token},
+            )
+            if isinstance(liteadmin_result, dict):
+                return (_safe_str(liteadmin_result.get("channel")), _safe_str(liteadmin_result.get("ts")))
         if config.slack_bot_token and config.approver_slack_target:
             bot_payload: Final = {**payload, "channel": config.approver_slack_target}
-            result: Final = await self._post_json(
+            bot_result: Final = await self._post_json(
                 url="https://slack.com/api/chat.postMessage",
                 payload=bot_payload,
                 headers={"Authorization": f"Bearer {config.slack_bot_token}"},
             )
-            if isinstance(result, dict):
-                return (_safe_str(result.get("channel")), _safe_str(result.get("ts")))
+            if isinstance(bot_result, dict):
+                return (_safe_str(bot_result.get("channel")), _safe_str(bot_result.get("ts")))
             return None
         if config.slack_webhook_url:
-            result = await self._post_json(url=config.slack_webhook_url, payload=payload)
-            if isinstance(result, dict):
-                return (_safe_str(result.get("channel")), _safe_str(result.get("ts")))
+            webhook_result: Final = await self._post_json(url=config.slack_webhook_url, payload=payload)
+            if isinstance(webhook_result, dict):
+                return (_safe_str(webhook_result.get("channel")), _safe_str(webhook_result.get("ts")))
             return (config.approver_slack_target, None)
         return None
 
@@ -636,9 +655,10 @@ class KeyBudgetApprovalService:
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     response = await client.post(url, json=dict(payload), headers=headers)
             response.raise_for_status()
-            if response.headers.get("content-type", "").startswith("application/json"):
-                return response.json()
-            return None
         except Exception as exc:  # noqa: BLE001  # Slack delivery failure must not break proxy request path
             verbose_proxy_logger.warning("Budget approval Slack delivery failed: %s", exc)
+            return None
+        else:
+            if response.headers.get("content-type", "").startswith("application/json"):
+                return response.json()
             return None

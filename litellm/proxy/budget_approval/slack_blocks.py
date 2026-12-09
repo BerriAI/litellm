@@ -15,7 +15,7 @@ def _format_usd(amount: float) -> str:
 
 def _utilization_bar(current_spend: float, max_budget: float, width: int = 12) -> str:
     pct: Final = (current_spend / max_budget) * 100.0 if max_budget > 0 else 0.0
-    filled: Final = min(width, int(round((min(pct, 100.0) / 100.0) * width)))
+    filled: Final = min(width, round((min(pct, 100.0) / 100.0) * width))
     return f"`{'█' * filled}{'░' * (width - filled)}` *{pct:.1f}%*"
 
 
