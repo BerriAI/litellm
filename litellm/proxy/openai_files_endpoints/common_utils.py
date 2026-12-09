@@ -43,7 +43,6 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -2121,6 +2120,10 @@ class _CostRowMetadata(BaseModel):
 
 
 def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost | None:
+    # Imported inside the function because SDK code (file_id_utils, batch_utils) loads this module for its
+    # file-id helpers, and customer_cost_margin pulls in proxy modules that need fastapi.
+    from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+
     row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
     surcharges: Final = row_metadata.model_extra or {}
     cost_breakdown: Final = _CostRowBreakdown.model_validate(surcharges.get("cost_breakdown") or {})
