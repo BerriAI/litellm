@@ -2397,11 +2397,7 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
-@pytest.mark.parametrize(
-    "extra_body",
-    ["abc", ["x"], "", [], 0, False],
-    ids=["string", "list", "empty-string", "empty-list", "zero", "false"],
-)
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
 def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
     monkeypatch.setattr(litellm, "drop_params", False)
 
@@ -2416,11 +2412,7 @@ def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(e
         )
 
 
-@pytest.mark.parametrize(
-    "extra_body",
-    ["abc", ["x"], "", [], 0, False],
-    ids=["string", "list", "empty-string", "empty-list", "zero", "false"],
-)
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
 @pytest.mark.parametrize(
     ("global_drop_params", "litellm_params"),
     [(False, {"drop_params": True}), (True, {})],
@@ -2438,6 +2430,28 @@ def test_transform_request_drops_a_non_object_extra_body_under_drop_params(
             messages=[{"role": "user", "content": "Reply with the single word: ok"}],
             optional_params=optional_params,
             litellm_params=dict(litellm_params),
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [None, "", [], 0, False],
+    ids=["null", "empty-string", "empty-list", "zero", "false"],
+)
+def test_transform_request_reads_an_empty_extra_body_as_absent_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params={},
             headers={},
             litellm_logging_obj=logging_obj,
         )

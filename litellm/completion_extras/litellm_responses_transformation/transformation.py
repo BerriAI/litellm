@@ -1601,7 +1601,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             )
         preserve_system_instructions: Final = any(params.get("truncation") == "auto" for params in sent_params)
         sent_extra_body: Final = request_params.get("extra_body")
-        if sent_extra_body is not None and as_str_mapping(sent_extra_body) is None:
+        if sent_extra_body and as_str_mapping(sent_extra_body) is None:
             if not (litellm_params.get("drop_params") or litellm.drop_params):
                 raise litellm.UnsupportedParamsError(
                     message=(
