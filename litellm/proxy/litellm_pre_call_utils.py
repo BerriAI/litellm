@@ -2428,7 +2428,7 @@ class LiteLLMProxyRequestSetup:
             user_api_key_user_max_budget=user_api_key_dict.user_max_budget,
             user_api_key_team_spend=user_api_key_dict.team_spend,
             user_api_key_team_max_budget=user_api_key_dict.team_max_budget,
-            user_api_key_team_id=user_api_key_dict.team_id,
+            user_api_key_team_id=user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id,
             user_api_key_project_id=user_api_key_dict.project_id,
             user_api_key_project_alias=user_api_key_dict.project_alias,
             user_api_key_user_id=user_api_key_dict.user_id,
