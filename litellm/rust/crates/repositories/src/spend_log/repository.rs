@@ -347,7 +347,7 @@ mod tests {
             )
             .await?;
         let (endpoint, _) = litellm_db_resolve::interpret(
-            litellm_db_resolve::WRITER_URL,
+            litellm_db_resolve::Setting::DatabaseUrl,
             postgres.url(),
             &litellm_db_resolve::Overlay {
                 limits: litellm_db_resolve::Limits {

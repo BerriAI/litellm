@@ -1,14 +1,13 @@
-#[derive(Debug, thiserror::Error)]
+use crate::Setting;
+
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("{setting} is not a URL the database pool can read")]
-    Url { setting: &'static str },
+    Url { setting: Setting },
     #[error("{setting} uses unsupported scheme '{scheme}', the database must be PostgreSQL")]
-    Scheme {
-        setting: &'static str,
-        scheme: String,
-    },
+    Scheme { setting: Setting, scheme: String },
     #[error("{setting} must name a host and a user")]
-    Incomplete { setting: &'static str },
+    Incomplete { setting: Setting },
     #[error("invalid database setting {setting}: expected {expected}")]
     Invalid { setting: String, expected: Expected },
     #[error("{variable} asks for a minted database token, which the Rust gateway cannot mint yet")]
