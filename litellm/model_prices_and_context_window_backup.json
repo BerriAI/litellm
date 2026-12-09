@@ -54516,6 +54516,10 @@
         "supports_function_calling": true,
         "supports_tool_choice": true
     },
+    "nvidia_nim/thinkingmachines/inkling-2-mini": {
+        "litellm_provider": "nvidia_nim",
+        "source": "https://integrate.api.nvidia.com/v1/models"
+    },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
         "max_input_tokens": 1048576,
