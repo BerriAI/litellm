@@ -6,17 +6,20 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 from prisma.errors import PrismaError
 
 from litellm._service_logger import ServiceTypes
+from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils import litellm_logging
 from litellm.proxy._types import AlertType, CallInfo, Litellm_EntityType
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
 
 
@@ -377,3 +380,54 @@ async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispa
     dispatched: Final = [(call.kwargs["type"], call.kwargs["user_info"].team_id) for call in webhook.await_args_list]
     assert dispatched == [("team_budget", "shared-team")]
     assert [call.kwargs["type"] for call in email.await_args_list] == ["max_budget_alert", "team_budget"]
+
+
+class _SharedCounterRedis(RedisCache):
+    def __init__(self) -> None:
+        self.counts: dict[str, float] = {}  # mutable-ok: stands in for the Redis server both workers write to
+
+    async def async_increment(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double skips the span
+        self, key: str, value: float, ttl: int | None = None, **kwargs: object
+    ) -> float:
+        self.counts[key] = self.counts.get(key, 0) + value
+        return self.counts[key]
+
+
+def _shared_by_router(worker: ProxyLogging, redis: RedisCache) -> None:
+    worker.share_budget_alert_claims(redis)
+
+
+def _shared_by_coordination(worker: ProxyLogging, redis: RedisCache) -> None:
+    worker.update_values(redis_cache=redis)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share", (_shared_by_router, _shared_by_coordination))
+async def test_two_workers_sharing_redis_send_one_team_member_threshold_email(
+    mock_callbacks_disabled: object,
+    monkeypatch: pytest.MonkeyPatch,
+    share: Callable[[ProxyLogging, RedisCache], None],
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    for provider in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_HOST"):
+        monkeypatch.delenv(provider, raising=False)
+    redis: Final = _SharedCounterRedis()
+    workers: Final = (ProxyLogging(user_api_key_cache=UserApiKeyCache()), ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    member: Final = CallInfo(
+        user_id="member",
+        team_id="team",
+        user_email="member@example.com",
+        spend=6.0,
+        max_budget=10.0,
+        event_group=Litellm_EntityType.TEAM_MEMBER,
+        max_budget_alert_emails={"50": []},
+    )
+    with patch.object(BaseEmailLogger, "send_email", new_callable=AsyncMock) as send_email:
+        for worker in workers:
+            share(worker, redis)
+            assert worker.email_logging_instance is not None
+            await worker.email_logging_instance.budget_alerts(type="max_budget_alert", user_info=member)
+
+    assert [call.kwargs["to_email"] for call in send_email.await_args_list] == [["member@example.com"]]
+    assert redis.counts == {"email_budget_alerts:max_budget_alert:50:team_member:member:team": 2}

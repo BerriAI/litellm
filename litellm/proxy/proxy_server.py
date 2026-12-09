@@ -7668,6 +7668,8 @@ class ProxyConfig:
 
         if redis_usage_cache is not None and router.health().store.redis_cache is None:
             router.apply(ChangeSet(redis_cache=redis_usage_cache))
+        elif redis_usage_cache is None and (router_redis_cache := router.health().store.redis_cache) is not None:
+            proxy_logging_obj.share_budget_alert_claims(router_redis_cache)
 
         from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
