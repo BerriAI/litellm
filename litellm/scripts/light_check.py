@@ -26,7 +26,13 @@ from typing import Final, NamedTuple
 
 from default_branch import resolve_base_ref
 from lint_base_counts import resolve_base_point
-from type_check_gate import ANY_CAPS, TYPECHECK_ENV_DIR, ensure_typecheck_env, node_options_with_heap
+from type_check_gate import (
+    ANY_CAPS,
+    BASEDPYRIGHT_THREADS,
+    TYPECHECK_ENV_DIR,
+    ensure_typecheck_env,
+    node_options_with_heap,
+)
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 SCRIPTS: Final = "litellm/scripts"
@@ -206,6 +212,8 @@ def _basedpyright(root: Path, files: Sequence[str]) -> tuple[Finding, ...]:
             str(root / "pyproject.toml"),
             "--pythonpath",
             str(bin_dir / "python"),
+            "--threads",
+            str(BASEDPYRIGHT_THREADS),
             *files,
         ),
         root,
@@ -233,11 +241,20 @@ CHECKS: Final = (
 )
 
 
+_CI_FORMAT_SKIPPED: Final = re.compile(
+    r"^litellm/(enterprise|ui|vscode-extension|rust|proxy-extras|packaging|cli|scripts|runtime)/"
+)
+
+
+def format_targets(files: Sequence[str]) -> tuple[str, ...]:
+    return tuple(f for f in files if _is_litellm(f) and not _CI_FORMAT_SKIPPED.match(f))
+
+
 def unformatted(files: Sequence[str], root: Path = REPO_ROOT) -> tuple[str, ...]:
-    targets: Final = tuple(f for f in files if _is_litellm(f))
+    targets: Final = format_targets(files)
     if not targets:
         return ()
-    out: Final = _run(("ruff", "format", "--check", "--force-exclude", "--exclude", "/enterprise/", *targets), root)
+    out: Final = _run(("ruff", "format", "--check", "--exclude", "/enterprise/", *targets), root)
     return tuple(
         line.removeprefix("Would reformat: ") for line in out.splitlines() if line.startswith("Would reformat")
     )

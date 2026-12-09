@@ -46,3 +46,8 @@ def test_a_breach_with_no_finding_on_a_changed_line_still_says_so() -> None:
     found: Final = light.breaches("basedpyright", (finding,), (), {"litellm/a.py": frozenset({2})})
     assert "reportArgumentType: 0 -> 1" in light.render(found[0])
     assert "none sit on a changed line" in light.render(found[0])
+
+
+def test_format_targets_match_the_files_ci_formats() -> None:
+    files: Final = ("litellm/deploy/a.py", "litellm/cli/b.py", "litellm/scripts/c.py", "litellm/main.py", "tests/t.py")
+    assert light.format_targets(files) == ("litellm/deploy/a.py", "litellm/main.py")
