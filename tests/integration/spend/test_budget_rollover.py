@@ -564,8 +564,10 @@ def test_key_default_tier_close_resets_a_customer_that_spent_before_the_key_was_
         )
 
 
+@pytest.mark.parametrize("holder_regenerates", [False, True], ids=["holder_keeps_the_value", "holder_regenerates"])
 def test_key_default_tier_close_keeps_a_customer_of_another_key_that_reuses_a_regenerated_key_value(
     rollover_proxy: Gateway,
+    holder_regenerates: bool,
 ) -> None:
     proxy: Final = rollover_proxy
     with proxy.scenario() as scenario:
@@ -600,7 +602,7 @@ def test_key_default_tier_close_keeps_a_customer_of_another_key_that_reuses_a_re
                 scenario.delete_key, string_value(proxy.post("/key/regenerate", {"key": retired})["key"])
             )
         reused_value: Final = closing_keys[1]
-        scenario.cleanups.callback(scenario.delete_key, reused_value)
+        scenario.cleanups.callback(proxy.request, "POST", "/key/delete", {"keys": [reused_value]})
         proxy.post(
             "/key/generate", {"key": reused_value, "models": [model], "metadata": {"end_user_budget_id": other_tier}}
         )
@@ -620,6 +622,12 @@ def test_key_default_tier_close_keeps_a_customer_of_another_key_that_reuses_a_re
                 seconds=70,
             )
         spent_on_the_other_tier: Final = _customer_spend(proxy, other_customer)
+        holder_key: Final = (
+            string_value(proxy.post("/key/regenerate", {"key": reused_value})["key"])
+            if holder_regenerates
+            else reused_value
+        )
+        scenario.cleanups.callback(proxy.request, "POST", "/key/delete", {"keys": [holder_key]})
 
         _member_close_period(proxy, closing_tier)
 
@@ -629,4 +637,4 @@ def test_key_default_tier_close_keeps_a_customer_of_another_key_that_reuses_a_re
             seconds=30,
         )
         assert _customer_spend(proxy, other_customer) == spent_on_the_other_tier
-        assert chat(other_customer, reused_value) == 422
+        assert chat(other_customer, holder_key) == 422

@@ -466,7 +466,9 @@ _KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
     """JOIN "LiteLLM_DeletedVerificationToken" former ON former.token = daily.api_key """
     """JOIN "LiteLLM_VerificationToken" token ON token.key_id = former.key_id """
     """WHERE daily.end_user_id = ANY($1::text[]) """
-    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key)"""
+    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key) """
+    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" later """
+    """WHERE later.token = former.token AND later.deleted_at > former.deleted_at)"""
     """) spent WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
 )
 
