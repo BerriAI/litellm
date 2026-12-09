@@ -174,7 +174,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             del headers[name]  # rebind-ok: the resolved identity labels replace a caller-set labels header
         if labels_header is not None:
             headers[VERTEX_LABELS_HEADER] = labels_header  # rebind-ok: outbound headers are returned by mutation
-        data: Final = super().transform_request(
+        data: Final[dict[str, object]] = super().transform_request(  # mutable-ok: edits the request
             model=model,
             messages=messages,
             optional_params=optional_params,
@@ -246,6 +246,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
+        data["messages"] = data.pop("messages")
         return data
 
     def uses_native_structured_output(self, model: str) -> bool:
