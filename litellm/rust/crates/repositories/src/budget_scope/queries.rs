@@ -1,5 +1,5 @@
 //! `LiteLLM_BudgetScope` reads and writes, and the spend a scope's counter is rebuilt from in
-//! `LiteLLM_DailyTeamSpend`.
+//! `LiteLLM_DailyScopeSpend`.
 
 use litellm_budget_scopes::{GroupBy, ScopeMatch, ScopePolicy};
 use serde::Serialize;
@@ -227,7 +227,7 @@ pub(super) async fn team_organization(
     )
 }
 
-/// Which `LiteLLM_DailyTeamSpend` rows to sum, over the days `[start, end)` as ISO dates. An
+/// Which `LiteLLM_DailyScopeSpend` rows to sum, over the days `[start, end)` as ISO dates. An
 /// absent filter keeps every row, and `untagged` keeps rows that name no AI tool.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpendFilter {
@@ -316,11 +316,11 @@ mod tests {
         )]
         let result = sqlx::query(
             r#"
-            INSERT INTO "LiteLLM_DailyTeamSpend" (
-                id, team_id, user_id, ai_tool, date, api_key, spend, api_requests,
+            INSERT INTO "LiteLLM_DailyScopeSpend" (
+                id, team_id, user_id, ai_tool, date, spend, api_requests,
                 successful_requests, prompt_tokens, completion_tokens, updated_at
             )
-            VALUES (gen_random_uuid()::text, 'scope-queries-team', $2, $3, $1, 'key', $4, 1, 1, 3, 4,
+            VALUES (gen_random_uuid()::text, 'scope-queries-team', $2, $3, $1, $4, 1, 1, 3, 4,
                     CURRENT_TIMESTAMP)
             "#,
         )

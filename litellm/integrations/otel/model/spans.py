@@ -323,6 +323,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_DailyEndUserSpend",
         "LiteLLM_DailyAgentSpend",
         "LiteLLM_DailyTeamSpend",
+        "LiteLLM_DailyScopeSpend",
         "LiteLLM_DailyCustomerMemberSpend",
         "LiteLLM_DailyTagSpend",
         "LiteLLM_ProxyWorkerHeartbeat",

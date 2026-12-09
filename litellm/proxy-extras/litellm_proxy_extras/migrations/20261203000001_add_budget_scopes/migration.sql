@@ -20,10 +20,3 @@ CREATE INDEX IF NOT EXISTS "LiteLLM_BudgetScope_anchor_type_anchor_id_idx" ON "L
 CREATE INDEX IF NOT EXISTS "LiteLLM_BudgetScope_budget_id_idx" ON "LiteLLM_BudgetScope"("budget_id");
 
 ALTER TABLE "LiteLLM_SpendLogs" ADD COLUMN IF NOT EXISTS "ai_tool" TEXT;
-ALTER TABLE "LiteLLM_DailyTeamSpend"
-    ADD COLUMN IF NOT EXISTS "user_id" TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS "ai_tool" TEXT NOT NULL DEFAULT '';
-
-CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_DailyTeamSpend_dimensions_key"
-    ON "LiteLLM_DailyTeamSpend"("team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint", "user_id", "ai_tool");
-DROP INDEX IF EXISTS "LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key";

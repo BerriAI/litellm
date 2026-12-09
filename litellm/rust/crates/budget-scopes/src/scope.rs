@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 
 /// The request attributes a scope can match in this version. A counter is rebuilt from
-/// `LiteLLM_DailyTeamSpend`, so only what that table records can be matched.
+/// `LiteLLM_DailyScopeSpend`, so only what that table records can be matched.
 const DIMENSIONS: [&str; 4] = ["team_id", "ai_tool", "org_id", "user_id"];
 
 /// What a request must carry to fall under a scope. Dimensions are ANDed, the values of one

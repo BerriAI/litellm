@@ -834,3 +834,47 @@ def test_receipts_without_customer_identity_do_not_create_customer_daily_rows() 
         "metadata": {"accounting_entities": {"api_key": "key"}},
     }
     assert not tuple(item for item in project(row) if item.table == "LiteLLM_DailyCustomerMemberSpend")
+
+
+def test_team_spend_keeps_its_released_key_and_the_member_and_tool_go_to_scope_spend() -> None:
+    row: Final[Mapping[str, object]] = {
+        "request_id": "scoped",
+        "startTime": _NOW,
+        "api_key": "key",
+        "user": "alice",
+        "team_id": "team",
+        "ai_tool": "codex",
+        "model": "unpriced-projection-test",
+        "model_group": "group",
+        "custom_llm_provider": "openai",
+        "spend": 0.5,
+        "prompt_tokens": 3,
+        "completion_tokens": 4,
+        "metadata": "{}",
+    }
+    projected: Final = {item.table: item for item in project(row)}
+
+    assert tuple(column for column, _ in projected["LiteLLM_DailyTeamSpend"].key) == (
+        "team_id",
+        "date",
+        "api_key",
+        "model",
+        "custom_llm_provider",
+        "mcp_namespaced_tool_name",
+        "endpoint",
+    )
+    assert projected["LiteLLM_DailyScopeSpend"].key == (
+        ("date", "2026-11-02"),
+        ("team_id", "team"),
+        ("user_id", "alice"),
+        ("ai_tool", "codex"),
+    )
+    assert projected["LiteLLM_DailyScopeSpend"].increments == (
+        ("spend", 0.5),
+        ("prompt_tokens", 3),
+        ("completion_tokens", 4),
+        ("api_requests", 1),
+        ("successful_requests", 1),
+        ("failed_requests", 0),
+    )
+    assert "LiteLLM_DailyScopeSpend" not in {item.table for item in project({**row, "team_id": None})}
