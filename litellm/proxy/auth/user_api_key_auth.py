@@ -1666,7 +1666,7 @@ async def user_api_key_auth_websocket_with_model(
     # never reaches the fallback.
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
-        "method": "GET",
+        "method": "WEBSOCKET" if fixed_model else "GET",
         FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,

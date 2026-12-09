@@ -276,7 +276,7 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
                 "    - path: /soniox\n"
                 f"      target: {http_peer.url}/test\n"
                 "      auth: true\n"
-                "      methods: [POST]\n",
+                "      methods: [GET, POST]\n",
             )
         )
         with (
@@ -370,6 +370,8 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             assert exhausted.value.response.status_code == 403
 
             http_key: Final = scenario.key(allowed_passthrough_routes=["/soniox"])
+            ungranted_http: Final = proxy.request("GET", "/soniox", key=alias_key)
+            assert ungranted_http.status_code == 403, ungranted_http.text
             http_response: Final = proxy.request("POST", "/soniox", {}, key=http_key, headers={"tags": tag})
             assert (http_response.status_code, http_response.json()) == (200, {"source": "http passthrough"})
             tagged_http: Final = proxy.request("POST", "/soniox", {}, key=http_key, headers={"x-litellm-tags": tag})
