@@ -49,12 +49,16 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
+)
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
 )
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import acreate_batch
 from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from litellm.router import Router
@@ -3606,6 +3610,52 @@ async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills
     metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
     assert metadata.get("batch_ignore_default_logging") is left_to_the_poller
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cost_is_recorded", "priced_again"),
+    ((True, False), (False, True)),
+    ids=("skipped_once_its_cost_is_recorded", "priced_while_no_cost_is_recorded"),
+)
+async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_recorded(
+    retrieve_harness: RetrieveHarness, cost_is_recorded: bool, priced_again: bool
+):
+    """A retrieve of an already billed raw batch must not read its output file again to price it."""
+    recorded_cost: Final = RecordedBatchCost(
+        cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
+        return_value=MagicMock(
+            spend=0.42,
+            status="success",
+            call_type="aretrieve_batch",
+            model="gemini-2.5-flash",
+            prompt_tokens=20,
+            completion_tokens=18,
+            total_tokens=38,
+            metadata=None,
+            team_id=None,
+        )
+        if cost_is_recorded
+        else None
+    )
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", prisma_client),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
+
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) == (
+        None if priced_again else recorded_cost.model_dump()
+    )
+    assert metadata.get("batch_ignore_default_logging") is not True
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is None
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

@@ -2,17 +2,26 @@
 Cost calculation for search providers.
 """
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm import verbose_logger
+from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
+from litellm.cost.shared.model_resolution import configured_search_cost_per_query
+from litellm.cost.shared.response_costs import adjusted_stored_cost, model_is_none_error
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.utils import get_model_info
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
@@ -151,3 +160,126 @@ def search_provider_cost_per_query(
 
     total_cost: Final = number_of_queries * cost_per_query
     return (total_cost, 0.0)  # (input_cost, output_cost)
+
+
+def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:
+    query: Final = optional_params.get("query") if optional_params is not None else None
+    return len(query) if isinstance(query, list) else 1
+
+
+def _hidden_region_name(hidden_params: object, region_name: str | None) -> str | None:
+    hidden_region_name: Final = require_attributes(
+        ATTRIBUTE_VALUE.validate_python(hidden_params), SupportsGetWithDefault, "get"
+    ).get("region_name", NO_HIDDEN_VALUE)
+    return hidden_region_name if hidden_region_name is None or isinstance(hidden_region_name, str) else region_name
+
+
+def _inferred_model_and_provider(model: str) -> tuple[str, str | None]:
+    try:
+        stripped_model, provider, _, _ = litellm.get_llm_provider(model=model)
+    except Exception as e:  # noqa: BLE001  # a model name with no known provider is still priced by its name
+        verbose_logger.debug("search_cost() - Error inferring custom_llm_provider - %s", e)
+        return model, None
+    return stripped_model, provider
+
+
+def _priced_search_cost(
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    region_name: str | None,
+    completion_response: object | None,
+    optional_params: Mapping[str, object] | None,
+    configured_cost_per_query: float | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+) -> float:
+    number_of_queries: Final = _number_of_queries(optional_params)
+    search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
+    query_cost, output_cost = (
+        (number_of_queries * configured_cost_per_query, 0.0)
+        if configured_cost_per_query is not None
+        else search_provider_cost_per_query(
+            model=search_model,
+            custom_llm_provider=custom_llm_provider,
+            number_of_queries=number_of_queries,
+            optional_params=optional_params,
+            search_response=completion_response if isinstance(completion_response, SearchResponse) else None,
+        )
+    )
+    return adjusted_stored_cost(
+        original_cost=query_cost + output_cost,
+        prompt_cost=query_cost,
+        completion_cost=output_cost,
+        tool_cost=0.0,
+        additional_costs=None,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=custom_llm_provider,
+        model=model,
+        discount_model=model,
+        region_name=region_name,
+        litellm_logging_obj=litellm_logging_obj,
+        usage=None,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=None,
+        custom_cost_per_token=None,
+        bedrock_model_info=None,
+        api_base=None,
+        api_key=None,
+    )
+
+
+def search_cost(
+    *,
+    model_candidates: Sequence[str | None],
+    primary_candidate_count: int,
+    completion_response: object | None,
+    response_carries_usage: bool,
+    custom_llm_provider: str | None,
+    pricing_provider: str | None,
+    region_name: str | None,
+    optional_params: Mapping[str, object] | None,
+    custom_pricing: bool | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+) -> float:
+    """Price a search call per query, trying each model name candidate in order and returning the first that prices.
+
+    A deployment's `input_cost_per_query` wins over the cost map when the call has custom pricing. A provider
+    inferred from one candidate's model name carries over to the candidates after it.
+    """
+    configured_cost_per_query: Final = configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
+    hidden_params: Final[object] = (
+        getattr(completion_response, "_hidden_params", None) if response_carries_usage else None
+    )
+    provider = custom_llm_provider  # rebind-ok: a provider found for one candidate carries over to the next
+    for idx, candidate in enumerate(model_candidates):
+        try:
+            if hidden_params is not None:
+                provider = pricing_provider or require_attributes(hidden_params, SupportsGetWithDefault, "get").get(
+                    "custom_llm_provider", provider or None
+                )
+            if candidate is None:
+                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+            model, provider = _inferred_model_and_provider(candidate) if provider is None else (candidate, provider)
+            return _priced_search_cost(
+                model=model,
+                custom_llm_provider=provider,  # pyright: ignore[reportArgumentType]  # hidden params are untyped
+                region_name=(
+                    _hidden_region_name(hidden_params, region_name) if hidden_params is not None else region_name
+                ),
+                completion_response=completion_response,
+                optional_params=optional_params,
+                configured_cost_per_query=configured_cost_per_query,
+                service_tier=service_tier,
+                data_residency=data_residency,
+                litellm_logging_obj=litellm_logging_obj,
+            )
+        except Exception as e:
+            verbose_logger.debug("search_cost() - Error calculating cost for model=%s - %s", candidate, e)
+            if idx == len(model_candidates) - 1 or (idx == primary_candidate_count - 1 and provider != "ai21_chat"):
+                raise
+    raise ValueError(f"Unable to calculate search cost for received potential model names - {model_candidates}")

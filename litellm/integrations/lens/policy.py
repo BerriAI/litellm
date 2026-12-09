@@ -6,6 +6,14 @@ from typing import TYPE_CHECKING, Final, TypeVar
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.integrations.lens.collection import (
+    UNMANAGED,
+    Subject,
+    collection_state,
+    decide,
+    message_capture,
+    saved_collection,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -20,8 +28,11 @@ LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
 
 @dataclass(frozen=True, slots=True)
 class LensLoggingPolicy:
+    """message_content is None while the deployment's own logging setting decides what a trace carries."""
+
     enabled: bool
     owner_id: str | None = None
+    message_content: bool | None = None
 
 
 class LensLoggingSettings(BaseModel):
@@ -52,15 +63,23 @@ def _enabled_override(metadata: Mapping[str, object] | None) -> bool | None:
         return None
 
 
+def lens_switch_changed(requested: Mapping[str, object] | None, stored: Mapping[str, object] | None) -> bool:
+    """Whether a metadata write changes a key's Lens switch on a gateway that manages collection."""
+    return saved_collection() is not None and _enabled_override(requested) != _enabled_override(stored)
+
+
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
+    state: Final = collection_state()
+    if state is not None and state.settings is None:
+        return False
     authenticated: Final = _AuthMetadata.model_validate(auth)
-    key_override: Final = _enabled_override(authenticated.metadata)
-    if key_override is not None:
-        return key_override
-    team_default: Final = _enabled_override(authenticated.team_metadata)
-    if team_default is not None:
-        return team_default
-    return True
+    subject: Final = Subject(
+        key_rule=_enabled_override(authenticated.metadata),
+        user=auth.user_id,
+        team_rule=_enabled_override(authenticated.team_metadata),
+        organization=auth.org_id,
+    )
+    return decide(saved_collection() or UNMANAGED, subject).enabled
 
 
 def _authenticated_key(metadata: object) -> UserAPIKeyAuth | None:
@@ -73,7 +92,12 @@ def _authenticated_key(metadata: object) -> UserAPIKeyAuth | None:
 
 def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     owner: Final = auth.user_id if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
-    return LensLoggingPolicy(enabled=lens_logging_enabled(auth), owner_id=owner)
+    saved: Final = saved_collection()
+    return LensLoggingPolicy(
+        enabled=lens_logging_enabled(auth),
+        owner_id=owner,
+        message_content=message_capture(saved) if saved is not None else None,
+    )
 
 
 def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
@@ -82,7 +106,22 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     if auth is not None:
         return lens_policy_for_auth(auth)
     policy: Final = params.get(LENS_LOGGING_POLICY_PARAM)
-    return policy if isinstance(policy, LensLoggingPolicy) else LensLoggingPolicy(enabled=True)
+    if isinstance(policy, LensLoggingPolicy):
+        return policy
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    metadata_policy: Final = metadata.get(LENS_LOGGING_POLICY_PARAM)
+    return metadata_policy if isinstance(metadata_policy, LensLoggingPolicy) else _unowned_policy()
+
+
+def _unowned_policy() -> LensLoggingPolicy:
+    """A call with no authenticated key, such as a health check, follows the gateway default once one is saved."""
+    state: Final = collection_state()
+    if state is not None and state.settings is None:
+        return LensLoggingPolicy(enabled=False)
+    saved: Final = saved_collection()
+    if saved is None:
+        return LensLoggingPolicy(enabled=True)
+    return LensLoggingPolicy(enabled=saved.mode == "everyone", message_content=message_capture(saved))
 
 
 _T = TypeVar("_T")
