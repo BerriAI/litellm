@@ -714,6 +714,7 @@ def _verify_hook_selectors_unchanged(
     expected_requested_model: str | None,
     expected_targets: tuple[str, ...],
     expected_requested_targets: tuple[str, ...],
+    expected_target_storage: str | None,
 ) -> Mapping[str, object]:
     request_view: Final = as_str_mapping(raw_data)
     if request_view is None:
@@ -746,10 +747,71 @@ def _verify_hook_selectors_unchanged(
             code=400,
         )
 
+    if _selector_field_changed(request_view, field_name="target_storage", expected_value=expected_target_storage):
+        raise ProxyException(
+            message=(
+                "Pre-call hooks on /v1/files cannot rewrite `target_storage`; "
+                "return an error or raise an exception to reject the upload instead."
+            ),
+            type="invalid_request_error",
+            param="target_storage",
+            code=400,
+        )
+
     return _merge_upload_request_metadata(
         as_str_mapping(request_view.get("litellm_metadata")),
         as_str_mapping(request_view.get("metadata")),
     )
+
+
+_FIRST_RECORD_CHUNK_BYTES: Final = 64 * 1024
+_MAX_FIRST_RECORD_BYTES: Final = 2 * 1024 * 1024
+
+
+def _first_nonblank_line_from_bytes(raw_bytes: bytes | bytearray) -> bytes | None:
+    scan_limit: Final = min(len(raw_bytes), _MAX_FIRST_RECORD_BYTES * 8)
+    for offset in range(0, scan_limit, _FIRST_RECORD_CHUNK_BYTES):
+        chunk = bytes(raw_bytes[offset : offset + _FIRST_RECORD_CHUNK_BYTES])
+        stripped_chunk = chunk.lstrip()
+        if not stripped_chunk:
+            continue
+        start_idx = offset + (len(chunk) - len(stripped_chunk))
+        window = bytes(raw_bytes[start_idx : start_idx + _MAX_FIRST_RECORD_BYTES + 1])
+        newline_pos = window.find(b"\n")
+        if newline_pos != -1:
+            return window[:newline_pos]
+        if len(window) <= _MAX_FIRST_RECORD_BYTES:
+            return window
+        return None
+    return None
+
+
+def _first_nonblank_line_from_stream(stream: BinaryIO) -> bytes | None:
+    stream.seek(0)
+    try:
+        pending: Final = bytearray()
+        started: Final = list[bool]()
+        for _ in range(0, _MAX_FIRST_RECORD_BYTES * 8, _FIRST_RECORD_CHUNK_BYTES):
+            chunk = stream.read(_FIRST_RECORD_CHUNK_BYTES)
+            if not chunk:
+                return bytes(pending) if pending else None
+            effective = chunk if started else chunk.lstrip()
+            if not effective:
+                continue
+            if not started:
+                started.append(True)
+            newline_pos = effective.find(b"\n")
+            if newline_pos != -1:
+                if len(pending) + newline_pos > _MAX_FIRST_RECORD_BYTES:
+                    return None
+                pending.extend(effective[:newline_pos])
+                return bytes(pending)
+            if len(pending) + len(effective) > _MAX_FIRST_RECORD_BYTES:
+                return None
+            pending.extend(effective)
+        return None
+    finally:
+        stream.seek(0)
 
 
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
@@ -762,13 +824,11 @@ def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
     difference makes this return None, which silently sends the batch to the default provider.
     """
     try:
-        if isinstance(file_source, (bytes, bytearray)):
-            first_record: bytes | None = next((line for line in file_source.splitlines() if line.strip()), None)
-        else:
-            # lazily, so a batch file that can be gigabytes is not read past its first record
-            file_source.seek(0)
-            first_record = next((line for line in file_source if line.strip()), None)
-            file_source.seek(0)
+        first_record: Final = (
+            _first_nonblank_line_from_bytes(file_source)
+            if isinstance(file_source, (bytes, bytearray))
+            else _first_nonblank_line_from_stream(file_source)
+        )
         return None if first_record is None else json.loads(first_record.strip())
     except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError):
         return None
@@ -872,8 +932,8 @@ async def route_create_file(
     model: str | None = None,
     target_storage: str | None = "default",
     *,
-    pre_resolved_executed_model: str | None = None,
-    executed_model_resolved: bool = False,
+    approved_model: str | None = None,
+    approved_targets: tuple[str, ...] | None = None,
 ) -> OpenAIFileObject:
     """
     Route file creation request to the appropriate provider.
@@ -889,12 +949,8 @@ async def route_create_file(
     explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
     if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
         _raise_reserved_litellm_db_storage_error()
-    executed_model: Final = (
-        pre_resolved_executed_model
-        if executed_model_resolved
-        else await _litellm_executed_batch_input_model(
-            llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
-        )
+    executed_model: Final = await _litellm_executed_batch_input_model(
+        llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
     )
     storage: Final = explicit_storage or (LITELLM_DB_STORAGE_BACKEND_NAME if executed_model is not None else None)
     if storage is not None:
@@ -918,6 +974,22 @@ async def route_create_file(
 
     # NEW: Handle model-based routing (no DB required)
     if model is not None:
+        actual_model: Final = _resolve_credential_upload_model_name(
+            model,
+            llm_router,
+            user_api_key_dict.team_id,
+            use_team_credentials=False,
+        )
+        if approved_model is not None and actual_model != approved_model:
+            raise ProxyException(
+                message=(
+                    f"Model '{model}' resolved to '{actual_model}' after upstream Files API capability check, "
+                    f"which differs from hook-evaluated destination '{approved_model}'."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            )
         # Get credentials from model_list via router
         credentials: Final = await get_authorized_credentials_for_model(
             llm_router=llm_router,
@@ -965,6 +1037,28 @@ async def route_create_file(
     # Handle managed files (supports loadbalancing via llm_router.acreate_file)
     # Priority: Check for managed files BEFORE deprecated loadbalancing
     if target_model_names_list:
+        if approved_targets is not None:
+            actual_targets: Final = tuple(
+                dict.fromkeys(
+                    _resolve_router_upload_model_name(
+                        target,
+                        llm_router,
+                        user_api_key_dict.team_id,
+                        is_executed_batch_target=False,
+                    )
+                    for target in target_model_names_list
+                )
+            )
+            if actual_targets != approved_targets:
+                raise ProxyException(
+                    message=(
+                        "Target model routing destination changed after upstream Files API capability check; "
+                        "pass the destination model group explicitly in `target_model_names`."
+                    ),
+                    type="invalid_request_error",
+                    param="target_model_names",
+                    code=400,
+                )
         managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
         if managed_files_obj is None:
             raise ProxyException(
@@ -996,7 +1090,10 @@ async def route_create_file(
             user_api_key_dict=user_api_key_dict,
         )
     # EXISTING: Deprecated loadbalancing approach (for backwards compatibility when not using managed files)
-    if litellm.enable_loadbalancing_on_batch_endpoints is True and is_router_model and router_model is not None:
+    use_legacy_batch_loadbalancing: Final = (
+        purpose == "batch" and litellm.enable_loadbalancing_on_batch_endpoints is True
+    )
+    if use_legacy_batch_loadbalancing and is_router_model and router_model is not None:
         loadbalanced_file: Final = await _deprecated_loadbalanced_create_file(
             llm_router=llm_router,
             router_model=router_model,
@@ -1089,11 +1186,11 @@ async def create_file(
 
     Supports Identical Params as: https://platform.openai.com/docs/api-reference/files/create
 
-    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, router-resolved
-    `model` and `target_model_names`, and the raw caller selectors in `requested_model` and
-    `requested_target_model_names`. Selectors are read-only in upload hooks: hooks may inspect
-    them and return an error or raise an exception to reject the upload, while mutating selector
-    fields is rejected with HTTP 400.
+    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, explicit
+    `target_storage` overrides, destination-resolved `model` and `target_model_names`, and the
+    raw caller selectors in `requested_model` and `requested_target_model_names`. Selectors and
+    `target_storage` are read-only in upload hooks: hooks may inspect them and return an error or
+    raise an exception to reject the upload, while mutating them is rejected with HTTP 400.
 
     Example Curl
     ```
@@ -1314,17 +1411,10 @@ async def create_file(
         explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
         if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
             _raise_reserved_litellm_db_storage_error()
-        pre_resolved_executed_model: Final = await _litellm_executed_batch_input_model(
-            llm_router,
-            purpose,
-            model_param,
-            target_model_names_list,
-            user_api_key_dict,
-            explicit_storage,
-        )
         expected_hook_targets: Final = tuple(target_model_names_list)
         uses_legacy_batch_router: Final = (
-            litellm.enable_loadbalancing_on_batch_endpoints is True
+            purpose == "batch"
+            and litellm.enable_loadbalancing_on_batch_endpoints is True
             and model_param is None
             and not expected_hook_targets
             and explicit_storage is None
@@ -1345,6 +1435,7 @@ async def create_file(
         hook_requested_model: Final = (
             model_param if model_param is not None else (router_model if is_router_model else None)
         )
+        uses_executed_batch_storage: Final = purpose == "batch" and explicit_storage is None
         expected_resolved_targets: Final = (
             tuple(
                 dict.fromkeys(
@@ -1352,7 +1443,12 @@ async def create_file(
                         target,
                         llm_router,
                         user_api_key_dict.team_id,
-                        is_executed_batch_target=(pre_resolved_executed_model == target),
+                        is_executed_batch_target=(
+                            uses_executed_batch_storage
+                            and model_param is None
+                            and llm_router is not None
+                            and _names_a_litellm_executed_provider(llm_router, target, user_api_key_dict.team_id)
+                        ),
                     )
                     for target in expected_hook_targets
                 )
@@ -1361,26 +1457,37 @@ async def create_file(
             else ()
         )
         expected_resolved_model: Final = (
-            _resolve_credential_upload_model_name(
-                model_param,
-                llm_router,
-                user_api_key_dict.team_id,
-                use_team_credentials=(pre_resolved_executed_model == model_param),
-            )
-            if model_param is not None
+            None
+            if explicit_storage is not None
             else (
-                _resolve_router_upload_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
-                if hook_requested_model is not None
-                else None
+                _resolve_credential_upload_model_name(
+                    model_param,
+                    llm_router,
+                    user_api_key_dict.team_id,
+                    use_team_credentials=(
+                        uses_executed_batch_storage
+                        and llm_router is not None
+                        and _names_a_litellm_executed_provider(llm_router, model_param, user_api_key_dict.team_id)
+                    ),
+                )
+                if model_param is not None
+                else (
+                    _resolve_router_upload_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
+                    if hook_requested_model is not None
+                    else None
+                )
             )
         )
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        if explicit_storage is not None:
+            data["target_storage"] = explicit_storage
         if expected_hook_targets:
             data["target_model_names"] = list(expected_resolved_targets)
             data["requested_target_model_names"] = list(expected_hook_targets)
-        if hook_requested_model is not None:
+        if expected_resolved_model is not None:
             data["model"] = expected_resolved_model
+        if hook_requested_model is not None:
             data["requested_model"] = hook_requested_model
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -1394,13 +1501,23 @@ async def create_file(
             expected_requested_model=hook_requested_model,
             expected_targets=expected_resolved_targets,
             expected_requested_targets=expected_hook_targets,
+            expected_target_storage=explicit_storage,
         )
         for hook_key in (
-            ("purpose", "file", "target_model_names", "requested_target_model_names", "model", "requested_model")
+            (
+                "purpose",
+                "file",
+                "target_storage",
+                "target_model_names",
+                "requested_target_model_names",
+                "model",
+                "requested_model",
+            )
             if passthrough
             else (
                 "purpose",
                 "file",
+                "target_storage",
                 "target_model_names",
                 "requested_target_model_names",
                 "model",
@@ -1503,8 +1620,8 @@ async def create_file(
             custom_llm_provider=custom_llm_provider,
             model=model_param,
             target_storage=target_storage,
-            pre_resolved_executed_model=pre_resolved_executed_model,
-            executed_model_resolved=True,
+            approved_model=expected_resolved_model,
+            approved_targets=expected_resolved_targets,
         )
 
         if response is None:
