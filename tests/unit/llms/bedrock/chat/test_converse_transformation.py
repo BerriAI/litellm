@@ -10660,6 +10660,48 @@ def test_mid_conversation_system_after_multiple_tool_results():
     assert out_messages[5]["content"] == "done"
 
 
+@pytest.mark.parametrize("cache_order", [False, True])
+def test_converse_system_run_reads_each_role_a_bounded_number_of_times(cache_order: bool) -> None:
+    class Reminder(dict):
+        role_reads = 0
+
+        def get(self, key, default=None):
+            if key == "role":
+                self.role_reads += 1
+            return super().get(key, default)
+
+    config: Final = AmazonConverseConfig()
+    reminders: Final = tuple(Reminder(role="system", content=f"reminder {i}") for i in range(40))
+    assistant: Final = {
+        "role": "assistant",
+        "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+    }
+    result: Final = {"role": "tool", "tool_call_id": "call_a", "content": "result"}
+    messages: Final = [assistant, *reminders, result]
+
+    if cache_order:
+        assert config.cache_message_order(messages) == (assistant, result, *reminders)
+    else:
+        assert config._transform_system_message(messages) == (
+            [
+                assistant,
+                result,
+                *(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": CONVERTED_SYSTEM_NOTE},
+                            {"type": "text", "text": reminder["content"]},
+                        ],
+                    }
+                    for reminder in reminders
+                ),
+            ],
+            [],
+        )
+    assert max(reminder.role_reads for reminder in reminders) <= 4
+
+
 def test_mid_conversation_system_reorders_around_a_pydantic_assistant_tool_call():
     config = AmazonConverseConfig()
     assistant = litellm.Message(

@@ -8,7 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain, takewhile
+from itertools import chain, groupby, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -2058,19 +2058,6 @@ class AmazonConverseConfig(BaseConfig):
         first_part: Final = next(iter(parts_of(message_field(message, "content"))), None)
         return message_field(first_part, "type") == "tool_result"
 
-    def _system_run_before(self, messages: Sequence[AllMessageValues], index: int) -> Sequence[AllMessageValues]:
-        start: Final = next(
-            (j + 1 for j in range(index - 1, -1, -1) if not is_system_message(messages[j])),
-            0,
-        )
-        return messages[start:index]
-
-    def _system_run_end(self, messages: Sequence[AllMessageValues], index: int) -> int:
-        return next(
-            (j for j in range(index, len(messages)) if not is_system_message(messages[j])),
-            len(messages),
-        )
-
     @staticmethod
     def _keeps_the_full_input_check(
         messages: Sequence[AllMessageValues], optional_params: Mapping[str, object], *, guards_user_input: bool
@@ -2110,9 +2097,7 @@ class AmazonConverseConfig(BaseConfig):
         too, so a user turn right before them stays in the wrap.
         """
         remaining: Final = messages[_leading_system_count(messages) :]
-        reordered: Final = chain.from_iterable(
-            self._reordered_around_tool_results(remaining, index) for index in range(len(remaining))
-        )
+        reordered: Final = self._in_converse_order(remaining)
         ends_as_a_user_turn: Final = (
             _becomes_a_user_turn_with_tool_results_as_text
             if litellm.bedrock_neutralize_orphaned_tool_blocks
@@ -2123,7 +2108,7 @@ class AmazonConverseConfig(BaseConfig):
         return trailing if any(map(_is_user_turn, trailing)) else ()
 
     def _reordered_around_tool_results(
-        self, messages: Sequence[AllMessageValues], index: int
+        self, messages: Sequence[AllMessageValues], index: int, moved_system_runs: Mapping[int, int]
     ) -> tuple[AllMessageValues, ...]:
         """Move a system run wedged between an assistant tool-call turn and its
         tool-result turn(s) to after the tool results.
@@ -2139,27 +2124,11 @@ class AmazonConverseConfig(BaseConfig):
                 (j + 1 for j in range(index, -1, -1) if not self._opens_with_tool_result(messages[j])),
                 0,
             )
-            run: Final = self._system_run_before(messages, tool_run_start)
-            prev_idx: Final = tool_run_start - len(run) - 1
-            if run and prev_idx >= 0 and self._assistant_has_tool_calls(messages[prev_idx]):
-                return (message, *run)
+            previous_run_start: Final = moved_system_runs.get(tool_run_start - 1)
+            if previous_run_start is not None:
+                return (message, *messages[previous_run_start:tool_run_start])
             return (message,)
-        if not is_system_message(message):
-            return (message,)
-        run_start: Final = next(
-            (j + 1 for j in range(index - 1, -1, -1) if not is_system_message(messages[j])),
-            0,
-        )
-        run_end: Final = self._system_run_end(messages, index)
-        follower: Final = messages[run_end] if run_end < len(messages) else None
-        if (
-            follower is not None
-            and self._opens_with_tool_result(follower)
-            and run_start > 0
-            and self._assistant_has_tool_calls(messages[run_start - 1])
-        ):
-            return ()
-        return (message,)
+        return () if index in moved_system_runs else (message,)
 
     def _system_role_message_as_user(self, message: ChatCompletionSystemMessage) -> ChatCompletionUserMessage | None:
         """Convert a mid-conversation system entry to a user turn, in place.
@@ -2349,9 +2318,28 @@ class AmazonConverseConfig(BaseConfig):
         return tuple(message for message in converted if message is not None)
 
     def _in_converse_order(self, messages: Sequence[AllMessageValues]) -> Iterable[AllMessageValues]:
+        moved_system_runs: Final = types.MappingProxyType(dict(self._moved_system_run_indices(messages)))
         return chain.from_iterable(
-            self._reordered_around_tool_results(messages, index) for index in range(len(messages))
+            self._reordered_around_tool_results(messages, index, moved_system_runs) for index in range(len(messages))
         )
+
+    def _moved_system_run_indices(self, messages: Sequence[AllMessageValues]) -> Iterator[tuple[int, int]]:
+        for is_system, group in groupby(range(len(messages)), key=lambda index: is_system_message(messages[index])):
+            if is_system:
+                yield from self._moved_system_run(messages, tuple(group))
+
+    def _moved_system_run(
+        self, messages: Sequence[AllMessageValues], run: tuple[int, ...]
+    ) -> Iterator[tuple[int, int]]:
+        start: Final = run[0]
+        end: Final = run[-1] + 1
+        if (
+            start > 0
+            and end < len(messages)
+            and self._assistant_has_tool_calls(messages[start - 1])
+            and self._opens_with_tool_result(messages[end])
+        ):
+            yield from ((index, start) for index in run)
 
     def cache_message_order(self, messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
         leading_count: Final = _leading_system_count(messages)

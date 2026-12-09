@@ -1226,8 +1226,8 @@ async def test_converse_tool_result_inherits_ttl_from_the_reminder_moved_after_i
     await litellm.aresponses(
         model="bedrock/converse/us.anthropic.claude-sonnet-4-6",
         aws_region_name="us-east-1",
-        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
-        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        aws_access_key_id="<API_KEY>",
+        aws_secret_access_key="<API_SECRET>",
         cache_control_injection_points=[_SYSTEM_POINT, {"location": "message", "role": "tool"}, _USER_POINT],
         input=[
             {"role": "user", "content": "Check the weather."},
