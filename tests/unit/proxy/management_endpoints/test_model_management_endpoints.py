@@ -9496,6 +9496,36 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_router_transfer_reuses_destination_team_before_persistence(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        source: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        destination: Final = source.model_copy(update={"team_id": "destination-team"})
+        row: Final = self._row()
+        database: Final = self._database(source, row)
+        teams: Final = {source.team_id: source, destination.team_id: destination}
+        find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
+        database.db.litellm_teamtable.find_unique = find_team
+        database.transaction.litellm_teamtable.find_unique = find_team
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=destination)
+        actor: Final = UserAPIKeyAuth(
+            user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER, team_id=source.team_id, models=["all-team-models"],
+        )
+        request: Final = PatchModelRequest(model_info=ModelInfo(team_id=destination.team_id))
+
+        def write_model(**_: object) -> LiteLLM_ProxyModelTable:
+            assert [lookup.kwargs["where"] for lookup in find_team.await_args_list] == [
+                {"team_id": source.team_id}, {"team_id": destination.team_id},
+            ]
+            return row
+
+        database.db.litellm_proxymodeltable.update.side_effect = write_model
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+        database.db.litellm_proxymodeltable.update.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     @pytest.mark.parametrize("legacy", [False, True])
     @pytest.mark.parametrize("field", ["api_key", "api_base"])

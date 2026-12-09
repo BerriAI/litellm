@@ -2152,6 +2152,7 @@ async def patch_model(
             write_row=write_row,
             llm_router=llm_router,
             caller_aliases=await request_caller_aliases(user_api_key_dict),
+            authorized_destination=write_authorization if isinstance(write_authorization, LiteLLM_TeamTable) else None,
         )
 
         if updated_model is None:
@@ -2509,6 +2510,8 @@ async def _update_team_model_in_db(
     write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    *,
+    authorized_destination: LiteLLM_TeamTable | None = None,
 ) -> _RowT:
     """
     Handle team model updates with proper alias management.
@@ -2524,12 +2527,14 @@ async def _update_team_model_in_db(
     # Validate team_id if present in patch_data
     from litellm.proxy.proxy_server import premium_user
 
-    await ModelManagementAuthChecks.allow_team_model_action(
-        model_params=patch_data,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
-        premium_user=premium_user,
-    )
+    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+    if authorized_destination is None or authorized_destination.team_id != patch_team_id:
+        await ModelManagementAuthChecks.allow_team_model_action(
+            model_params=patch_data,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            premium_user=premium_user,
+        )
 
     # Validated before the row write, beside the premium check the create path already runs here.
     #
@@ -2548,8 +2553,6 @@ async def _update_team_model_in_db(
             patch_data.litellm_params.model_dump(exclude_none=True) if patch_data.litellm_params else _EMPTY_MODEL_INFO
         ),
     )
-
-    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -2930,23 +2933,23 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
-    async def _router_destination_team(
-        destination_team_id: str | None,
-        source: LiteLLM_TeamTable,
+    async def _authorize_team_model_action(
+        team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
         prisma_client: PrismaClient,
         premium_user: bool,
     ) -> LiteLLM_TeamTable:
-        if destination_team_id is None or destination_team_id == source.team_id:
-            return source
-        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": destination_team_id})
-        if row is None:
+        if premium_user is not True:
             raise HTTPException(
-                status_code=400, detail={"error": f"Team id={destination_team_id} does not exist in db"}
+                status_code=403,
+                detail={"error": CommonProxyErrors.not_premium_user.value},
             )
+        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
+        if row is None:
+            raise HTTPException(status_code=400, detail={"error": f"Team id={team_id} does not exist in db"})
         team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
         ModelManagementAuthChecks.can_user_make_team_model_call(
-            team_id=destination_team_id,
+            team_id=team_id,
             user_api_key_dict=user_api_key_dict,
             team_obj=team,
             premium_user=premium_user,
@@ -3036,27 +3039,10 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         if model_params.model_info is None or model_params.model_info.team_id is None:
             return True
-        if model_params.model_info.team_id is not None and premium_user is not True:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": CommonProxyErrors.not_premium_user.value},
-            )
-
-        _existing_team_row: Final = await _repo_team_table(prisma_client).find_unique(
-            where={"team_id": model_params.model_info.team_id}
-        )
-
-        if _existing_team_row is None:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": f"Team id={model_params.model_info.team_id} does not exist in db"},
-            )
-        existing_team_row: Final = LiteLLM_TeamTable.model_validate(_existing_team_row.model_dump())
-
-        ModelManagementAuthChecks.can_user_make_team_model_call(
+        await ModelManagementAuthChecks._authorize_team_model_action(
             team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
-            team_obj=existing_team_row,
+            prisma_client=prisma_client,
             premium_user=premium_user,
         )
         return True
@@ -3159,7 +3145,7 @@ class ModelManagementAuthChecks:
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
         destination_team_id: str | None = None,
-    ) -> Literal[True] | MemberAutoRouterWrite:
+    ) -> Literal[True] | MemberAutoRouterWrite | LiteLLM_TeamTable:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
@@ -3256,8 +3242,12 @@ class ModelManagementAuthChecks:
 
                     if catalog is None:
                         raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
-                    destination: Final = await ModelManagementAuthChecks._router_destination_team(
-                        destination_team_id, team_obj, user_api_key_dict, prisma_client, premium_user
+                    destination: Final = (
+                        await ModelManagementAuthChecks._authorize_team_model_action(
+                            destination_team_id, user_api_key_dict, prisma_client, premium_user
+                        )
+                        if destination_team_id is not None and destination_team_id != team_obj.team_id
+                        else None
                     )
                     await authorize_auto_router_dependencies(
                         litellm_params=_effective_strategy_router_params(
@@ -3266,10 +3256,12 @@ class ModelManagementAuthChecks:
                             _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
                         ),
                         user_api_key_dict=user_api_key_dict,
-                        team=destination,
+                        team=destination if destination is not None else team_obj,
                         prisma_client=prisma_client,
                         llm_router=catalog,
                     )
+                    if destination is not None:
+                        return destination
             return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
