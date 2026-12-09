@@ -573,13 +573,14 @@ async def test_svg_author_over_an_organization_project_or_tag_model_budget_is_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_model", ["gpt-image-2.6", "openai/gpt-image-2.6-flare"], ids=["routed", "unrouted"])
 @pytest.mark.parametrize(
     ("author_group", "sent"),
     [("gpt-6.2-sol", "gpt-6.2-sol"), ("azure-only-nano", "azure-only-nano")],
     ids=["azure-listed-first", "azure-only"],
 )
 async def test_svg_author_group_sends_the_model_of_a_deployment_on_the_image_models_provider(
-    author_group: str, sent: str
+    author_group: str, sent: str, image_model: str
 ) -> None:
     azure_params: Final = {
         "model": "azure/sol-prod-eastus",
@@ -602,7 +603,8 @@ async def test_svg_author_group_sends_the_model_of_a_deployment_on_the_image_mod
             {"model_name": "azure-only-nano", "litellm_params": azure_params, "model_info": {"id": "nano-azure"}},
         ]
     )
-    authorized: Final = await _authorize(_request(_svg_top_level, author_group), UserAPIKeyAuth(), mixed)
+    body: Final = {**_request(_svg_top_level, author_group), "model": image_model}
+    authorized: Final = await _authorize(body, UserAPIKeyAuth(), mixed)
     assert _author_sent(authorized) == sent
 
 

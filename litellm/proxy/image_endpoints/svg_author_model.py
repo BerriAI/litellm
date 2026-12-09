@@ -261,19 +261,17 @@ def _runnable_by_the_image_provider(
     authors: tuple[_Deployment, ...], body: Mapping[str, object], team_id: str | None, llm_router: "Router | None"
 ) -> tuple[_Deployment, ...]:
     """The author deployments on the one provider every image deployment uses, since whichever image deployment
-    serves the call writes the SVG. An image group spread over several providers gets none, so the author name goes
-    out as the client sent it."""
+    serves the call writes the SVG. An image group spread over several providers, or whose provider is unknown, gets
+    none, so the author name goes out as the client sent it."""
     image_group: Final = body.get("model")
-    image_providers: Final = (
-        frozenset(
-            _provider_and_model(deployment.litellm_params)[0]
-            for deployment in _deployments(image_group, team_id, llm_router)
-        )
-        if isinstance(image_group, str)
-        else frozenset()
-    )
-    if not image_providers:
+    if not isinstance(image_group, str):
         return authors
+    image_deployments: Final = _deployments(image_group, team_id, llm_router)
+    image_providers: Final = (
+        frozenset(_provider_and_model(deployment.litellm_params)[0] for deployment in image_deployments)
+        if image_deployments
+        else frozenset({_provider_and_model(_DeploymentParams(model=image_group))[0]})
+    )
     return tuple(
         author for author in authors if frozenset({_provider_and_model(author.litellm_params)[0]}) == image_providers
     )
