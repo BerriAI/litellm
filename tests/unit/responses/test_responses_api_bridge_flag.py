@@ -895,6 +895,23 @@ def test_max_effort_without_tools_bridges_only_where_the_row_says_responses_serv
     assert (info.get("mode"), routed_model) == (expected, model)
 
 
+@pytest.mark.parametrize(
+    ("base_model", "expected"),
+    (("gpt-6-luna", "responses"), ("azure_ai/gpt-6-luna", "responses"), ("gpt-6-astra", None), (None, None)),
+)
+def test_max_effort_on_a_custom_named_foundry_deployment_follows_its_base_model_row(
+    base_model: str | None, expected: str | None
+) -> None:
+    info, routed_model = responses_api_bridge_check(
+        model="my-deployment",
+        custom_llm_provider="azure_ai",
+        reasoning_effort="max",
+        api_base="https://example.services.ai.azure.com",
+        base_model=base_model,
+    )
+    assert (info.get("mode"), routed_model) == (expected, "my-deployment")
+
+
 def test_max_effort_stays_on_chat_when_the_row_lists_no_responses_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "gpt-6-test-chat-only"
     monkeypatch.setitem(
