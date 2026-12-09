@@ -29,6 +29,7 @@ from openai.types.responses.response_reasoning_item import (
 import litellm
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
+    OpenAiResponsesToChatCompletionStreamIterator,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
@@ -8752,3 +8753,93 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+@pytest.mark.parametrize("mode", ["typed", "raw", "stream"])
+def test_responses_bridge_preserves_url_and_file_citations(mode: str) -> None:
+    url: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 4,
+        "url": "https://example.com/source",
+        "title": "Source",
+    }
+    file: Final = {"type": "file_citation", "file_id": "file-a", "filename": "facts.txt", "index": 2}
+    other_file: Final = {"type": "file_citation", "file_id": "file-b", "filename": "notes.txt", "index": 1}
+    parts: Final = [
+        {"type": "output_text", "text": "Text", "annotations": [url, file], "logprobs": []},
+        {"type": "output_text", "text": "More", "annotations": [other_file], "logprobs": []},
+    ]
+    item: Final = {
+        "type": "message",
+        "id": "msg_citations",
+        "role": "assistant",
+        "status": "completed",
+        "content": parts,
+    }
+    if mode == "stream":
+        iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True)
+        events: Final = (
+            {"type": "response.output_text.delta", "delta": "TextMore"},
+            {"type": "response.completed", "response": {"output": [item]}},
+        )
+        chunks: Final = [iterator.chunk_parser(event) for event in events]
+        result: Final = litellm.stream_chunk_builder(
+            chunks, messages=[{"role": "user", "content": "Cite your sources"}]
+        )
+        assert isinstance(result, ModelResponse)
+        message: Final = result.choices[0].message
+    else:
+        handler: Final = LiteLLMResponsesTransformationHandler()
+        output_item: Final = ResponseOutputMessage.model_validate(item) if mode == "typed" else item
+        message: Final = handler._convert_response_output_to_choices(
+            (output_item,),
+            handle_raw_dict_callback=handler._handle_raw_dict_response_item,
+        )[0].message
+
+    assert message.annotations == [url]
+    expected_files: Final = [file] if mode == "raw" else [file, other_file]
+    assert message.provider_specific_fields == {"annotations": expected_files}
+
+
+@pytest.mark.parametrize("mixed_tools", [False, True])
+def test_responses_bridge_streams_completed_apply_patch_operation(mixed_tools: bool) -> None:
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True)
+    operation: Final = {"type": "create_file", "path": "hello.txt", "diff": "+hello world\n"}
+    patch_call: Final = {
+        "type": "apply_patch_call",
+        "id": "apc_patch",
+        "call_id": "call_patch",
+        "status": "completed",
+        "operation": operation,
+    }
+    function_call: Final = {
+        "type": "function_call",
+        "id": "fc_other",
+        "call_id": "call_other",
+        "name": "record_ticket",
+        "arguments": '{"ticket": 462}',
+    }
+    added: Final = {**patch_call, "status": "in_progress", "operation": {**operation, "diff": ""}}
+    function_added: Final = (
+        ({"type": "response.output_item.added", "item": function_call, "output_index": 3},) if mixed_tools else ()
+    )
+    events: Final = (
+        {"type": "response.output_item.added", "item": added, "output_index": 2},
+        *function_added,
+        {"type": "response.apply_patch_call_operation_diff.delta", "delta": operation["diff"], "output_index": 2},
+        {"type": "response.output_item.done", "item": patch_call, "output_index": 2},
+        {
+            "type": "response.completed",
+            "response": {"output": [patch_call, function_call] if mixed_tools else [patch_call]},
+        },
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in events]
+    result: Final = litellm.stream_chunk_builder(chunks, messages=[{"role": "user", "content": "Create hello.txt"}])
+    assert isinstance(result, ModelResponse)
+    choice: Final = result.choices[0]
+    expected_calls: Final = [("call_patch", "apply_patch", operation)]
+    assert [
+        (call.id, call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls or ()
+    ] == [*expected_calls, *((("call_other", "record_ticket", {"ticket": 462}),) if mixed_tools else ())]
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["tool_calls"]

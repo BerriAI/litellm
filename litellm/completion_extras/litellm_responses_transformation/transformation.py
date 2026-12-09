@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -679,7 +680,7 @@ def _stream_output_index(chunk: _StreamEvent) -> int | None:
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
 
 
-_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
+_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call", "apply_patch_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
@@ -689,6 +690,11 @@ _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
 _STREAM_ITEM: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
+def _apply_patch_arguments(item: Mapping[str, object]) -> str | None:
+    operation: Final = item.get("operation")
+    return json.dumps(operation) if isinstance(operation, dict) else None
+
+
 def _tool_item_arguments(raw_item: object) -> str | None:
     try:
         item: Final = _STREAM_ITEM.validate_python(raw_item)
@@ -696,6 +702,8 @@ def _tool_item_arguments(raw_item: object) -> str | None:
         return None
     if item.get("type") not in _TOOL_CALL_ITEM_TYPES:
         return None
+    if item.get("type") == "apply_patch_call":
+        return _apply_patch_arguments(item)
     arguments: Final = item.get("input") if item.get("type") == "custom_tool_call" else item.get("arguments")
     return arguments if isinstance(arguments, str) and arguments else None
 
@@ -705,6 +713,8 @@ def _starts_streaming_tool_arguments(chunk: _StreamEvent) -> bool:
     if event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
         return bool(chunk.get("delta"))
     if event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value:
+        if _json_field(chunk.get("item"), "type") == "apply_patch_call":
+            return False
         return bool(_tool_item_arguments(chunk.get("item")) or chunk.get("arguments"))
     return False
 
@@ -802,6 +812,33 @@ def _message_annotations(message: "Message") -> Sequence[ChatCompletionAnnotatio
     return annotations or ()
 
 
+def _message_provider_annotations(message: "Message") -> Sequence[object]:
+    return _json_list(_json_field(message.provider_specific_fields, "annotations")) or ()
+
+
+def _provider_annotation_fields(annotations: Sequence[object]) -> Mapping[str, object]:
+    return MappingProxyType({"annotations": list(annotations)} if annotations else {})
+
+
+def _terminal_chat_annotations(
+    output: object, *, structured_output: bool
+) -> tuple[tuple[ChatCompletionAnnotation, ...], tuple[object, ...]]:
+    messages: Final = (item for item in _json_list(output) or () if _json_field(item, "type") == "message")
+    parts: Final = chain.from_iterable(_json_list(_json_field(item, "content")) or () for item in messages)
+    text_parts: Final = tuple(part for part in parts if _json_field(part, "type") == "output_text")
+    visible_parts: Final = text_parts[:1] if structured_output else text_parts
+    texts: Final = tuple(_json_field(part, "text") for part in visible_parts)
+    offsets: Final = accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0)
+    citations: Final = tuple(
+        LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
+            _json_list(_json_field(part, "annotations"))
+        )
+        for part in visible_parts
+    )
+    shifted: Final = _shifted_annotations((chat for chat, _ in citations), offsets)
+    return tuple(shifted), tuple(chain.from_iterable(other for _, other in citations))
+
+
 def _message_reasoning_content(message: "Message") -> str | None:
     reasoning_content: str | None = getattr(message, "reasoning_content", None)
     return reasoning_content
@@ -812,9 +849,11 @@ def _message_reasoning_items(message: "Message") -> Sequence[ChatCompletionReaso
     return reasoning_items or ()
 
 
-def _shifted_annotations(messages: Sequence["Message"], offsets: Sequence[int]) -> Iterator[ChatCompletionAnnotation]:
-    for message, offset in zip(messages, offsets):
-        for annotation in _message_annotations(message):
+def _shifted_annotations(
+    groups: Iterable[Sequence[ChatCompletionAnnotation]], offsets: Iterable[int]
+) -> Iterator[ChatCompletionAnnotation]:
+    for annotations, offset in zip(groups, offsets):
+        for annotation in annotations:
             yield _shift_annotation(annotation, offset)
 
 
@@ -837,7 +876,8 @@ def _fold_choices_into_one(
     content_messages: Final = messages[:1] if structured_output else messages
     texts: Final = tuple(str(message.content or "") for message in content_messages)
     offsets: Final = (0, *accumulate(len(text) for text in texts))
-    annotations: Final = tuple(_shifted_annotations(content_messages, offsets))
+    annotations: Final = tuple(_shifted_annotations(map(_message_annotations, content_messages), offsets))
+    provider_annotations: Final = tuple(chain.from_iterable(map(_message_provider_annotations, content_messages)))
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
     reasoning_items: Final = (
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),
@@ -851,7 +891,10 @@ def _fold_choices_into_one(
             tool_calls=list(tool_calls) or None,
             reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
-            provider_specific_fields=_tool_search_provider_fields(tool_search_items),
+            provider_specific_fields={
+                **(_tool_search_provider_fields(tool_search_items) or {}),
+                **_provider_annotation_fields(provider_annotations),
+            },
         ),
         finish_reason="tool_calls" if tool_calls else "stop",
         index=0,
@@ -882,7 +925,7 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    calls: Final = tuple(item for item in items if item.get("type") in _TOOL_CALL_ITEM_TYPES)
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
@@ -1082,22 +1125,22 @@ def bounded_call_id_fields(request: Mapping[str, object]) -> Mapping[str, object
 
 
 def tool_call_dict_from_output_item(
-    item: Mapping[str, Any], index: int, *, include_namespace: bool = False
+    item: Mapping[str, Any], index: int, *, include_namespace: bool = False, include_patch_arguments: bool = True
 ) -> _ChatToolCallDict:
-    """Convert a ``function_call`` or ``custom_tool_call`` output item dict to a chat
-    completions tool_call dict. Custom (grammar/freeform) tool calls carry their raw
-    string payload in ``input`` rather than ``arguments``; both map to
-    ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them like
-    any other tool call. The single conversion rule shared by the non-streaming
-    accumulator and the streaming ``output_item.added`` branch."""
+    """Convert a Responses output tool call to a Chat Completions tool call."""
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
     )
 
     item_type: Final[object] = item.get("type")
     is_custom: Final = item_type == "custom_tool_call"
-    arguments: Final = (item.get("input") if is_custom else item.get("arguments")) or ""
-    name: Final = item.get("name") or ("custom_tool" if is_custom else "")
+    is_patch: Final = item_type == "apply_patch_call"
+    arguments: Final = (
+        (_apply_patch_arguments(item) if include_patch_arguments else None)
+        if is_patch
+        else (item.get("input") if is_custom else item.get("arguments"))
+    ) or ""
+    name: Final = "apply_patch" if is_patch else item.get("name") or ("custom_tool" if is_custom else "")
     function_chunk: Final = ChatCompletionToolCallFunctionChunk(name=name, arguments=arguments)
     tool_call_dict: Final = _ChatToolCallDict(
         id=LiteLLMCompletionResponsesConfig.tool_call_id_from_responses_item(item.get("id"), item.get("call_id")),
@@ -1271,14 +1314,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     if content_type == "output_text":
                         response_text = content_item.get("text", "")
                         # Extract annotations from content if present
-                        annotations = LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
+                        annotations, provider_annotations = self._convert_annotations_to_chat_format(
                             content_item.get("annotations", None)
                         )
                         choice = Choices(
                             message={
                                 "role": item.get("role", "assistant"),
                                 "content": response_text if response_text else "",
-                                "annotations": annotations,
+                                "annotations": list(annotations) or None,
+                                "provider_specific_fields": dict(_provider_annotation_fields(provider_annotations)),
                             },
                             finish_reason="stop",
                             index=index,
@@ -1771,14 +1815,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     response_text = getattr(content, "text", "")
                     # Extract annotations from content if present
                     raw_annotations = getattr(content, "annotations", None)
-                    annotations = LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
-                        raw_annotations
+                    annotations, provider_annotations = (
+                        LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(raw_annotations)
                     )
                     msg = Message(
                         role=item.role,
                         content=response_text if response_text else "",
                         reasoning_content=reasoning_content,
-                        annotations=annotations,
+                        annotations=list(annotations) or None,
+                        provider_specific_fields=dict(_provider_annotation_fields(provider_annotations)),
                         reasoning_items=cast(
                             list[ChatCompletionReasoningItem] | None,
                             (list(pending_reasoning_items) or None),
@@ -1830,7 +1875,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 # openai SDK class above: typed ResponseCustomToolCall and litellm's own
                 # GenericResponseOutputItem from the completion bridge both land here
                 raw_item = item if isinstance(item, dict) else item.model_dump()
-                if raw_item.get("type") in ("function_call", "custom_tool_call"):
+                if raw_item.get("type") in _TOOL_CALL_ITEM_TYPES:
                     # Tool calls accumulate into the single trailing tool_calls choice
                     # like the typed branches above; a choice per call would hide every
                     # call after choices[0] from chat clients
@@ -2432,38 +2477,26 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     @staticmethod
     def _convert_annotations_to_chat_format(
         annotations: Iterable[object] | None,
-    ) -> list[ChatCompletionAnnotation] | None:
-        """
-        Convert annotations from Responses API to Chat Completions format.
-
-        Annotations are already in compatible format between both APIs,
-        so we just need to convert Pydantic models to dicts.
-        """
-        if not annotations:
+    ) -> tuple[Sequence[ChatCompletionAnnotation], tuple[object, ...]]:
+        def as_dict(annotation: object) -> object:
+            try:
+                if has_attributes(annotation, _ModelDumpable, "model_dump"):
+                    return annotation.model_dump()
+                if has_attributes(annotation, _LegacyDictable, "dict"):
+                    return annotation.dict()
+                if isinstance(annotation, dict):
+                    return annotation
+                verbose_logger.debug("Skipping unsupported annotation type: %s", type(annotation))
+            except Exception as e:
+                verbose_logger.debug("Skipping malformed annotation: %s, error: %s", annotation, e)
             return None
 
-        result: Final[list[ChatCompletionAnnotation]] = []
-        for annotation in annotations:
-            try:
-                # Convert Pydantic models to dicts (handles both v1 and v2)
-                if has_attributes(annotation, _ModelDumpable, "model_dump"):
-                    annotation_dict = annotation.model_dump()
-                elif has_attributes(annotation, _LegacyDictable, "dict"):
-                    annotation_dict = annotation.dict()
-                elif isinstance(annotation, dict):
-                    annotation_dict = annotation
-                else:
-                    # Skip unsupported annotation types
-                    verbose_logger.debug("Skipping unsupported annotation type: %s", type(annotation))
-                    continue
-
-                result.append(annotation_dict)
-            except Exception as e:
-                # Skip malformed annotations
-                verbose_logger.debug("Skipping malformed annotation: %s, error: %s", annotation, e)
-                continue
-
-        return result if result else None
+        normalized: Final = [value for value in map(as_dict, annotations or ()) if value is not None]
+        chat_annotations, provider_annotations = partition_annotations(normalized)
+        return (
+            cast(Sequence[ChatCompletionAnnotation], chat_annotations or ()),  # cast-ok: keep URL fields verbatim
+            provider_annotations,
+        )
 
     def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
         """Map responses API status to chat completion finish_reason"""
@@ -2609,9 +2642,12 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == "response.output_item.added":
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in _TOOL_CALL_ITEM_TYPES:
                 converted: Final = tool_call_dict_from_output_item(
-                    output_item, parsed_chunk.get("output_index", 0), include_namespace=True
+                    output_item,
+                    parsed_chunk.get("output_index", 0),
+                    include_namespace=True,
+                    include_patch_arguments=False,
                 )
                 provider_specific_fields: Final = converted.get("provider_specific_fields")
 
@@ -2674,12 +2710,13 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
-                if tool_call_index_map is None:
-                    # Stateless callers (the responses guardrail handler extracting
-                    # tool calls from a buffered output_item.done) get the complete
-                    # tool call; per-stream callers already received it via
-                    # output_item.added and the argument delta events
+            if output_item.get("type") in _TOOL_CALL_ITEM_TYPES:
+                output_index: Final = parsed_chunk.get("output_index", 0)
+                if tool_call_index_map is None or (
+                    output_item.get("type") == "apply_patch_call" and output_index not in tool_call_index_map
+                ):
+                    # Stateless callers, such as the Responses guardrail handler,
+                    # need the complete tool call in one chunk.
                     return ModelResponseStream(
                         choices=[
                             StreamingChoices(
@@ -2687,7 +2724,11 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                                 delta=Delta(
                                     tool_calls=(
                                         tool_call_dict_from_output_item(
-                                            output_item, parsed_chunk.get("output_index", 0), include_namespace=True
+                                            output_item,
+                                            OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
+                                                tool_call_index_map, output_index
+                                            ),
+                                            include_namespace=True,
                                         ),
                                     )
                                 ),
@@ -2770,9 +2811,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             output_items: Final = response_data.get("output", []) if response_data else []
 
             has_function_calls: Final = any(
-                item.get("type") in ("function_call", "custom_tool_call")
-                for item in output_items
-                if isinstance(item, dict)
+                item.get("type") in _TOOL_CALL_ITEM_TYPES for item in output_items if isinstance(item, dict)
             )
 
             finish_reason: Final = (
@@ -2788,6 +2827,23 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             tool_search_fields: Final = _tool_search_provider_fields(
                 _tool_search_items_from_output_items(output_payload)
             )
+            annotations, provider_annotations = _terminal_chat_annotations(
+                output_payload, structured_output=structured_output
+            )
+            history_fields: Final = (
+                completed_stream_history(
+                    output_payload,
+                    tool_search_fields,
+                    completed=event_type == "response.completed",
+                    structured_output=structured_output,
+                )
+                if replays_openai_history
+                else tool_search_fields
+            )
+            provider_fields: Final = {
+                **(history_fields or {}),
+                **_provider_annotation_fields(provider_annotations),
+            }
 
             usage = None
             if response_data.get("usage"):
@@ -2803,16 +2859,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         delta=Delta(
                             content=None if replays_openai_history else "",
                             reasoning_items=terminal_reasoning_items_typed,
-                            provider_specific_fields=(
-                                completed_stream_history(
-                                    output_payload,
-                                    tool_search_fields,
-                                    completed=event_type == "response.completed",
-                                    structured_output=structured_output,
-                                )
-                                if replays_openai_history
-                                else tool_search_fields
-                            ),
+                            annotations=list(annotations) or None,
+                            provider_specific_fields=provider_fields or None,
                         ),
                         finish_reason=finish_reason,
                     )
