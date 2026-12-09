@@ -66,7 +66,6 @@ from litellm.constants import (
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
-    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -1251,6 +1250,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.recorded_batch_cost: RecordedBatchCost | None = None
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -4741,25 +4741,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model = batch_models[0]
         self.model_call_details["model"] = batch_models[0]
 
-    def _recorded_batch_cost(self) -> RecordedBatchCost | None:
-        litellm_params: Final = _LITELLM_PARAMS.validate_python(
-            self.litellm_params or {}  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
-        )
-        recorded: Final = _METADATA_MAPPING.validate_python(litellm_params.get("litellm_metadata") or {}).get(
-            UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
-        )
-        if recorded is None:
-            return None
-        try:
-            return RecordedBatchCost.model_validate(recorded)
-        except ValidationError:
-            return None
-
     def _batch_apart_from_the_response_sent_to_the_client(self, result: object) -> object:
         if (
             self.call_type != CallTypes.aretrieve_batch.value
             or not isinstance(result, LiteLLMBatch)
-            or self._recorded_batch_cost() is None
+            or self.recorded_batch_cost is None
         ):
             return result
         return result.model_copy(deep=True)
@@ -4771,7 +4757,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return (
             batch_cost_is_final(batch)
             and not self._is_batch_poll_without_logging(batch)
-            and self._recorded_batch_cost() is None
+            and self.recorded_batch_cost is None
         )
 
     def _success_handler_body(
@@ -5379,7 +5365,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if self._is_batch_poll_without_logging(result):
                 return
 
-            recorded_cost: Final = self._recorded_batch_cost()
+            recorded_cost: Final = self.recorded_batch_cost
             batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
             batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
             batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
