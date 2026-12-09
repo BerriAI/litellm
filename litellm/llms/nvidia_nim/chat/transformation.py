@@ -12,6 +12,7 @@ from typing import Final, cast  # noqa: TID251  # litellm.model_cost is an untyp
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, without
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import reasoning_content_from_thinking_blocks
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
 from litellm.types.llms.openai import AllMessageValues
@@ -34,6 +35,17 @@ def _malformed_logprobs_params(non_default_params: Mapping[str, object]) -> froz
     )
 
 
+def _replayable_message(message: AllMessageValues) -> AllMessageValues:
+    if message["role"] != "assistant" or "thinking_blocks" not in message:
+        return message
+    fields: Final = without(message, "thinking_blocks")
+    if "reasoning_content" not in message or message["reasoning_content"] is None:
+        reasoning: Final = reasoning_content_from_thinking_blocks(message["thinking_blocks"] or ())
+        if reasoning:
+            fields["reasoning_content"] = reasoning
+    return cast(AllMessageValues, fields)  # cast-ok: preserves the assistant shape with the replayable reasoning field
+
+
 class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
     """
     Reference: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-instruct-infer
@@ -49,12 +61,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
         litellm_params: dict[str, object],  # mutable-ok: inherited request contract
         headers: dict[str, object],  # mutable-ok: inherited request contract
     ) -> dict[str, object]:  # mutable-ok: inherited request contract
-        replayable_messages: Final = [
-            cast(AllMessageValues, without(message, "thinking_blocks"))  # cast-ok: drops an optional assistant field
-            if message["role"] == "assistant" and "thinking_blocks" in message
-            else message
-            for message in messages
-        ]
+        replayable_messages: Final = [_replayable_message(message) for message in messages]
         return super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the base request transform uses bare dicts
             model, replayable_messages, optional_params, litellm_params, headers
         )

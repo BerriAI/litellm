@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAI
 from openai.types import CreateEmbeddingResponse, Embedding
 from openai.types.create_embedding_response import Usage as EmbeddingUsage
 
@@ -13,6 +13,40 @@ import litellm
 from litellm import ModelResponse, completion
 from litellm.messages.dispatch import anthropic_messages
 from tests.capturing_transport import CapturingTransport
+
+
+@pytest.mark.parametrize("explicit_reasoning", [None, "Existing reasoning."])
+def test_nim_chat_replay_preserves_reasoning_from_thinking_blocks(explicit_reasoning: str | None) -> None:
+    transport: Final = _nim_chat_transport()
+    client: Final = OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=transport))
+    tool_calls: Final = [
+        {"id": "weather_1", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    ]
+    assistant: Final = {
+        "role": "assistant",
+        "tool_calls": tool_calls,
+        "thinking_blocks": [
+            {"type": "thinking", "thinking": "Check the weather.", "signature": ""},
+            {"type": "redacted_thinking", "data": "opaque reasoning"},
+            {"type": "thinking", "thinking": "Then answer.", "signature": ""},
+        ],
+        **({"reasoning_content": explicit_reasoning} if explicit_reasoning is not None else {}),
+    }
+    completion(
+        model="nvidia_nim/thinkingmachines/inkling-2-small",
+        messages=[
+            {"role": "user", "content": "Check the weather."},
+            assistant,
+            {"role": "tool", "tool_call_id": "weather_1", "content": "Cloudy."},
+        ],
+        api_key="<API_KEY>",
+        client=client,
+    )
+    assert transport.request_bodies[0]["messages"][1] == {
+        "role": "assistant",
+        "reasoning_content": explicit_reasoning or "Check the weather.\nThen answer.",
+        "tool_calls": tool_calls,
+    }
 
 
 async def test_nim_messages_replay_sends_reasoning_text_without_thinking_blocks(
