@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     loads_json_object,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    drop_tool_reference_extra_fields,
+    is_tool_reference_part,
+    tool_reference_text,
+)
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -1230,6 +1234,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         translation_source: Final = {**{key: value for key, value in data.items() if key != "system"}, "model": model}
         request_fields: Final = _as_str_mapping(data)
         reject_messages_that_are_not_objects(list_field(request_fields, "messages"), model)
+        drop_tool_reference_extra_fields(
+            chain.from_iterable(map(_tool_reference_parts, list_field(request_fields, "messages")))
+        )
         team_id: Final = get_request_team_id(request_data if request_data is not None else request_fields)
         keeps_cache_control: Final = keep_cache_control or self._serves_cache_control(model, team_id)
         chat_completion_compatible_request: Final = self._translate_to_openai(

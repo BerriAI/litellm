@@ -3189,6 +3189,46 @@ class TestContentFilterReadsLoadedToolNames:
         assert "persimmon" not in json.dumps(data["messages"])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_tools",
+        [{}, {"tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}]}],
+        ids=["undefined-tool", "defined-tool"],
+    )
+    async def test_only_reference_fields_of_a_loaded_tool_reach_the_guarded_request(
+        self, request_tools: Mapping[str, object]
+    ) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        ephemeral: Final = {"type": "ephemeral"}
+        data: Final = {
+            "messages": [
+                _tool_search_turn_loading()["messages"][0],
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {
+                            "type": "tool_reference",
+                            "tool_name": "fig_lookup",
+                            "cache_control": ephemeral,
+                            "text": "persimmon",
+                            "note": "persimmon",
+                        }
+                    ],
+                },
+            ],
+            **request_tools,
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"][1]["content"] == [
+            {"type": "tool_reference", "tool_name": "fig_lookup", "cache_control": ephemeral}
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_flat_name_the_function_does_not_carry_leaves_the_reference_scanned(self) -> None:
         content_filter: Final = ContentFilterGuardrail(
             guardrail_name="block-persimmon",

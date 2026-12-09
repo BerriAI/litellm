@@ -30,8 +30,12 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    drop_tool_reference_extra_fields,
+    is_tool_reference_part,
+    tool_reference_text,
+)
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -143,13 +147,17 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         messages: Final = data.get("messages")
         if messages is None:
             return data
+        request_fields: Final = as_str_mapping(data)
+        drop_tool_reference_extra_fields(
+            chain.from_iterable(list_field(message, "content") for message in list_field(request_fields, "messages"))
+        )
 
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only_tool_results: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
         include_tool_calls: Final = tool_calls_in_guardrail_scope(guardrail_to_apply)
 
-        declared_tools: Final = declared_tool_names(data)
+        declared_tools: Final = declared_tool_names(request_fields)
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolParam]] = []

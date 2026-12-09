@@ -4623,6 +4623,43 @@ class TestContentFilterReadsLoadedToolNames:
         ]
         assert "persimmon" not in json.dumps(data["messages"])
 
+    @pytest.mark.parametrize(
+        "request_tools",
+        [{}, {"tools": [{"name": "fig_lookup", "input_schema": {"type": "object"}}]}],
+        ids=["undefined-tool", "defined-tool"],
+    )
+    async def test_only_reference_fields_of_a_loaded_tool_reach_the_guarded_request(
+        self, request_tools: Mapping[str, object]
+    ) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        ephemeral: Final = {"type": "ephemeral"}
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result(
+                    {
+                        "type": "tool_reference",
+                        "tool_name": "fig_lookup",
+                        "cache_control": ephemeral,
+                        "text": "persimmon",
+                        "note": "persimmon",
+                    }
+                ),
+            ],
+            **request_tools,
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == [
+            _tool_search_call(),
+            _tool_search_result({"type": "tool_reference", "tool_name": "fig_lookup", "cache_control": ephemeral}),
+        ]
+
     @pytest.mark.parametrize("action", [ContentFilterAction.BLOCK, ContentFilterAction.MASK])
     async def test_a_matched_name_of_a_defined_tool_keeps_its_reference(self, action: ContentFilterAction) -> None:
         content_filter: Final = ContentFilterGuardrail(

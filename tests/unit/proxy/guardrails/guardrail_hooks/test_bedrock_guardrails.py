@@ -1290,7 +1290,7 @@ async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
     assert sent.count('"tool_reference"') == 2
 
 
-def _chat_request_with_reference_beside_latest_ssn(reference: dict[str, str]) -> dict[str, object]:
+def _chat_request_with_reference_beside_latest_ssn(reference: dict[str, object]) -> dict[str, object]:
     return {
         "model": "gpt-5",
         "tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}],
@@ -1307,11 +1307,13 @@ def _chat_request_with_reference_beside_latest_ssn(reference: dict[str, str]) ->
         {"type": "tool_reference", "tool_name": "persimmon_lookup"},
         {"type": "tool_reference", "tool_name": "persimmon_lookup", "text": "fig"},
         {"type": "tool_reference", "tool_name": "fig_lookup", "text": "fig"},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup", "speech_metadata": {"style": "Calm"}},
+        {"type": "tool_reference", "tool_name": "fig_lookup", "speech_metadata": {"style": "Calm"}},
     ],
-    ids=["undefined", "undefined-with-text", "defined-with-text"],
+    ids=["undefined", "undefined-with-text", "defined-with-text", "undefined-with-style", "defined-with-style"],
 )
 async def test_latest_user_masking_lands_on_the_text_beside_a_reference_in_that_message(
-    reference: dict[str, str],
+    reference: dict[str, object],
 ) -> None:
     guardrail: Final = BedrockGuardrail(
         guardrail_name="bedrock-mask-latest-user",
@@ -1331,7 +1333,7 @@ async def test_latest_user_masking_lands_on_the_text_beside_a_reference_in_that_
     sent: Final = json.dumps(result["messages"])
     assert _LATEST_TURN_SSN not in sent
     assert "my SSN is {SSN}" in sent
-    assert reference["tool_name"] in sent
+    assert str(reference["tool_name"]) in sent
 
 
 @pytest.mark.asyncio

@@ -6,11 +6,11 @@ import importlib
 import json
 import sys
 import warnings
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, KeysView, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from pydantic import TypeAdapter
 
@@ -1908,8 +1908,25 @@ def hoist_images_from_tool_messages(
     )
 
 
+_TOOL_REFERENCE_FIELDS: Final = frozenset({"type", "tool_name", "cache_control"})
+
+
+@runtime_checkable
+class _DeletableFields(Protocol):
+    def keys(self) -> KeysView[str]: ...
+
+    def __delitem__(self, key: str, /) -> None: ...
+
+
 def is_tool_reference_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") == "tool_reference"
+
+
+def drop_tool_reference_extra_fields(parts: Iterable[object]) -> None:
+    for part in parts:
+        if is_tool_reference_part(part) and isinstance(part, _DeletableFields):
+            for field in part.keys() - _TOOL_REFERENCE_FIELDS:
+                del part[field]
 
 
 def tool_reference_text(part: object) -> str | None:
