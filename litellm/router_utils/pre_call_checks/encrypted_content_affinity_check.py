@@ -521,6 +521,19 @@ class EncryptedContentAffinityCheck(CustomLogger):
         kept_identities: Final = frozenset(map(id, kept))
         return tuple(deployment for deployment in pinned if id(deployment) in kept_identities)
 
+    async def _peers_for_origin(
+        self,
+        model: str,
+        origin: str,
+        candidates: list[dict[str, object]],  # mutable-ok: the deployment lookups take the callback's list
+        request_kwargs: Mapping[str, object],
+    ) -> tuple[list[dict[str, object]], tuple[Mapping[str, object], ...]]:  # mutable-ok: the callback returns a list
+        deployment: Final = self._find_deployment_by_model_id(candidates, origin)
+        if deployment is not None and (exact := await self._tag_routable(model, (deployment,), request_kwargs)):
+            return [deployment], exact
+        peers, _ = self._find_deployments_on_same_encryption_boundary(candidates, origin)
+        return peers, await self._tag_routable(model, peers, request_kwargs) if peers else ()
+
     async def async_filter_deployments(
         self,
         model: str,
@@ -617,15 +630,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
             else self._priority_candidates(model, untried_candidates, None)
         )
         for model_id in origins:
-            deployment = self._find_deployment_by_model_id(ordered_candidates, model_id)
-            if deployment is not None and (
-                exact := await self._tag_routable(model, (deployment,), typed_request_kwargs)
-            ):
-                routable_peers = exact
-                peers = [deployment]
-            else:
-                peers, _ = self._find_deployments_on_same_encryption_boundary(ordered_candidates, model_id)
-                routable_peers = await self._tag_routable(model, peers, typed_request_kwargs) if peers else ()
+            peers, routable_peers = await self._peers_for_origin(
+                model, model_id, ordered_candidates, typed_request_kwargs
+            )
             if not routable_peers:
                 continue
             request_kwargs["_encrypted_content_affinity_pinned"] = True
