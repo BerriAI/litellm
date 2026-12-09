@@ -133,7 +133,9 @@ def _loadable_keys(keys: Sequence[Mapping[str, object]]) -> "Iterator[jwt.PyJWK]
             yield jwt.PyJWK(dict(key))
         except Exception as exc:  # noqa: BLE001  # a key PyJWT cannot load verifies no token, so it is not a match
             verbose_logger.warning(
-                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)", key.get("kid"), type(exc).__name__
+                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)",
+                key.get("kid") if isinstance(key, Mapping) else None,  # pyright: ignore[reportUnnecessaryIsInstance]  # a fetched JWKS entry is unvalidated JSON
+                type(exc).__name__,
             )
 
 

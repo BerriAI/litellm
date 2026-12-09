@@ -1050,20 +1050,33 @@ _WRONG_TYPE_FOR_THE_TOKEN: Final = pytest.mark.parametrize(
 async def test_unloadable_key_and_a_key_of_another_type_sharing_the_kid_refuse_the_token():
     unusable: Final = {"kty": "RSA", "kid": KID, "e": "AQAB"}
 
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], "jwks_url"
+    )
+
     outcome: Final = await _sign_in_outcome(
         _token_signed_by(_EC_KEY), [unusable, _public_jwk(_PRIVATE_KEY)], "jwks_url"
     )
 
     assert outcome.startswith(_REFUSED)
+    assert outcome == single_wrong_key
 
 
 @pytest.mark.asyncio
 @_KEY_SOURCES
 @_WRONG_TYPE_FOR_THE_TOKEN
 async def test_single_key_of_another_type_than_the_token_algorithm_refuses_the_token(source, key_owner, signer):
+    another_key_of_its_type: Final = (
+        _UNPINNED_RSA_KEY if isinstance(key_owner, rsa.RSAPrivateKey) else ec.generate_private_key(ec.SECP256R1())
+    )
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(another_key_of_its_type), [_public_jwk(key_owner)], source
+    )
+
     outcome: Final = await _sign_in_outcome(_token_signed_by(signer), [_public_jwk(key_owner)], source)
 
     assert outcome.startswith(_REFUSED)
+    assert outcome == single_wrong_key
 
 
 @pytest.mark.asyncio
@@ -1114,3 +1127,82 @@ async def test_single_fetched_symmetric_key_refuses_the_token():
     outcome: Final = await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), [shared_secret], "jwks_url")
 
     assert outcome.startswith(_REFUSED)
+
+
+def _pyjwt_refusal(token: str, private_key: rsa.RSAPrivateKey) -> str:
+    with pytest.raises(jwt.InvalidTokenError) as refused:
+        jwt.decode(token, private_key.public_key(), algorithms=["RS256"], issuer=ISSUER, audience=AUDIENCE)
+    return str(refused.value)
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+@pytest.mark.parametrize("pinned", [1, 2], ids=["one-key", "two-keys-sharing-the-kid"])
+async def test_no_key_verifying_the_signature_is_reported_like_any_other_id_token_validation_failure(source, pinned):
+    keys: Final = [_public_jwk(_PRIVATE_KEY), _public_jwk(_SECOND_RSA_KEY)][:pinned]
+    another_audience: Final = _token_signed_by(_PRIVATE_KEY, aud="another-client")
+    wrong_signature: Final = _token_signed_by(_UNPINNED_RSA_KEY)
+    audience_refusal: Final = await _sign_in_outcome(another_audience, keys, source)
+
+    signature_refusal: Final = await _sign_in_outcome(wrong_signature, keys, source)
+
+    assert _pyjwt_refusal(another_audience, _PRIVATE_KEY) in audience_refusal
+    assert signature_refusal == audience_refusal.replace(
+        _pyjwt_refusal(another_audience, _PRIVATE_KEY), _pyjwt_refusal(wrong_signature, _PRIVATE_KEY)
+    )
+
+
+async def _kidless_outcome(keys: list[object], mode: str) -> str | None:
+    """``accepted``, the refusal, or what audit mode returned, for a token with no ``kid`` against a fetched set."""
+
+    async def fetched(_binding: MCPOAuthIdentityBinding) -> list[object]:
+        return keys
+
+    try:
+        result: Final = await enforce_oauth_identity_binding(
+            server=_server(mode=mode, principal_claim="sub", caller_field="user_id"),
+            token_response={"access_token": "at", "id_token": _token_signed_by(_PRIVATE_KEY, kid=None)},
+            litellm_user_id="user-a",
+            grant_type="authorization_code",
+            expected_nonce="test-nonce",
+            refresh_ownership=None,
+            jwks_fetcher=fetched,
+        )
+    except HTTPException as refused:
+        return f"{refused.status_code} {refused.detail['error']}: {refused.detail['error_description']}"
+    return "accepted" if result else result
+
+
+_NOT_A_JWK: Final = pytest.mark.parametrize("entry", ["notadict", None], ids=["string", "null"])
+
+
+@pytest.mark.asyncio
+@_NOT_A_JWK
+@pytest.mark.parametrize("followed_by_a_good_key", [False, True])
+async def test_fetched_entry_that_is_not_a_jwk_object_refuses_the_token_as_an_invalid_signing_key(
+    entry, followed_by_a_good_key
+):
+    unreadable_token: Final = await _sign_in_outcome("not-a-jwt", [_public_jwk(_PRIVATE_KEY)], "jwks_url")
+    keys: Final = [entry, _public_jwk(_PRIVATE_KEY)] if followed_by_a_good_key else [entry]
+
+    assert await _kidless_outcome(keys, "enforce") == unreadable_token
+
+
+@pytest.mark.asyncio
+@_NOT_A_JWK
+async def test_fetched_entry_that_is_not_a_jwk_object_after_the_first_key_does_not_affect_a_token_without_a_kid(entry):
+    assert await _kidless_outcome([_public_jwk(_PRIVATE_KEY), entry], "enforce") == "accepted"
+
+
+@pytest.mark.asyncio
+@_NOT_A_JWK
+@pytest.mark.parametrize("followed_by_a_good_key", [False, True])
+async def test_audit_mode_does_not_raise_on_a_fetched_entry_that_is_not_a_jwk_object(
+    caplog, entry, followed_by_a_good_key
+):
+    keys: Final = [entry, _public_jwk(_PRIVATE_KEY)] if followed_by_a_good_key else [entry]
+
+    with caplog.at_level("WARNING"):
+        assert await _kidless_outcome(keys, "audit") is None
+
+    assert "oauth_identity_binding audit" in caplog.text
