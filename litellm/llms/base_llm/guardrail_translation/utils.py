@@ -41,25 +41,55 @@ class GuardrailPayloadResult(NamedTuple):
 
 
 def _reuse_unchanged_payload(original: object, rewritten: object, depth: int = DEFAULT_MAX_RECURSE_DEPTH) -> object:
+    if original is rewritten:
+        return original
     if depth <= 0:
         return rewritten
-    if original == rewritten:
-        return original
-    original_fields: Final = _dict_or_none(original)
-    rewritten_fields: Final = _dict_or_none(rewritten)
-    if original_fields is not None and rewritten_fields is not None:
-        return {
-            key: _reuse_unchanged_payload(original_fields[key], value, depth - 1) if key in original_fields else value
+    if isinstance(original, BaseModel) and isinstance(rewritten, BaseModel):
+        original_model_fields: Final = vars(original)
+        original_extra: Final = original.model_extra
+        return (
+            original
+            if type(original) is type(rewritten)
+            and _reuse_unchanged_payload(original_model_fields, vars(rewritten), depth - 1) is original_model_fields
+            and _reuse_unchanged_payload(original_extra, rewritten.model_extra, depth - 1) is original_extra
+            else rewritten
+        )
+    if (original_fields := _mapping_or_none(original)) is not None and (
+        rewritten_fields := _mapping_or_none(rewritten)
+    ) is not None:
+        original_keys: Final = {(type(key), key): key for key in original_fields}
+        fields: Final = {
+            key: _reuse_unchanged_payload(original_fields[original_keys[type(key), key]], value, depth - 1)
+            if (type(key), key) in original_keys
+            else value
             for key, value in rewritten_fields.items()
         }
-    original_items: Final = _list_or_none(original)
-    rewritten_items: Final = _list_or_none(rewritten)
-    if original_items is not None and rewritten_items is not None and len(original_items) == len(rewritten_items):
-        return [
+        if len(original_fields) == len(fields) and all(
+            (type(key), key) in original_keys and value is original_fields[original_keys[type(key), key]]
+            for key, value in fields.items()
+        ):
+            return original
+        return fields
+    original_items: Final = _list_or_tuple_or_none(original)
+    rewritten_items: Final = _list_or_tuple_or_none(rewritten)
+    if type(original) is not type(rewritten):
+        return rewritten
+    if original_items is not None and rewritten_items is not None:
+        if len(original_items) != len(rewritten_items):
+            return rewritten
+        items: Final = tuple(
             _reuse_unchanged_payload(before, after, depth - 1)
             for before, after in zip(original_items, rewritten_items, strict=True)
-        ]
-    return rewritten
+        )
+        if all(before is after for before, after in zip(original_items, items, strict=True)):
+            return original
+        return items if isinstance(rewritten, tuple) else list(items)
+    return original if original == rewritten else rewritten
+
+
+def guardrail_payloads_equal(original: object, rewritten: object) -> bool:
+    return _reuse_unchanged_payload(original, rewritten) is original
 
 
 async def apply_guardrail_payload_patch(
@@ -79,9 +109,10 @@ async def apply_guardrail_payload_patch(
     changes: Final = cast(  # cast-ok: a subset of an optional-key TypedDict keeps its field types
         GenericGuardrailAPIInputs,
         {
-            key: _reuse_unchanged_payload(inputs.get(key), value)
+            key: patched
             for key, value in result.items()
-            if key not in inputs or value != inputs.get(key)
+            if (patched := _reuse_unchanged_payload(before := inputs.get(key), value)) is not before
+            or key not in inputs
         },
     )
     return GuardrailPayloadResult(result, changes)
@@ -93,6 +124,12 @@ def _dict_or_none(value: object) -> Mapping[object, object] | None:
 
 def _list_or_none(value: object) -> Sequence[object] | None:
     return value if isinstance(value, list) else None
+
+
+def _list_or_tuple_or_none(value: object) -> Sequence[object] | None:
+    if isinstance(value, tuple):
+        return cast("tuple[object, ...]", value)  # cast-ok: opaque tuple items
+    return _list_or_none(value)
 
 
 def _mapping_or_none(value: object) -> Mapping[object, object] | None:
