@@ -903,11 +903,11 @@ def _cut_near(text: str, boundary: int, lookback: int) -> int:
     if last_whitespace < 0:
         return boundary
     run_start: Final = window_start + len(window[: last_whitespace + 1].rstrip())
-    return _LINE_BREAKS.match(text, run_start, boundary + lookback).end()
+    whitespace_run: Final = text[run_start : boundary + lookback]
+    return run_start + len(whitespace_run) - len(whitespace_run.lstrip("\r\n"))
 
 
 _WORD_BEFORE_A_SPACE: Final = re.compile(r"\S(?= \S)")
-_LINE_BREAKS: Final = re.compile(r"[\r\n]*")
 
 
 class _MessageCountParams:
