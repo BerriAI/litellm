@@ -961,13 +961,14 @@ class InMemoryGuardrailHandler:
         if guardrail_type is None:
             raise ValueError("guardrail_type is required")
 
+        resolved_llm_router: Final = llm_router if llm_router is not None else self._get_proxy_llm_router()
         created_callbacks: Final = self._create_callbacks(
             source=source,
             guardrail=guardrail,
             guardrail_type=guardrail_type,
             litellm_params=litellm_params,
             config_file_path=config_file_path,
-            llm_router=llm_router,
+            llm_router=resolved_llm_router,
         )
         try:
             for custom_guardrail_callback in created_callbacks:
@@ -983,6 +984,12 @@ class InMemoryGuardrailHandler:
             raise
 
         return self._store_guardrail(guardrail_id, guardrail, litellm_params, created_callbacks, source)
+
+    @staticmethod
+    def _get_proxy_llm_router() -> Optional["Router"]:
+        from litellm.proxy import proxy_server
+
+        return proxy_server.llm_router
 
     @staticmethod
     def _runtime_params(guardrail: Guardrail, reject_invalid_logging_only_scope: bool) -> LitellmParams:
@@ -1219,6 +1226,7 @@ class InMemoryGuardrailHandler:
         guardrail: Guardrail,
         source: Literal["db", "config"] = "db",
         *,
+        llm_router: Optional["Router"] = None,
         reject_invalid_logging_only_scope: bool = False,
     ) -> None:
         """
@@ -1230,6 +1238,7 @@ class InMemoryGuardrailHandler:
         if self._has_guardrail_params_changed(guardrail_id, updated_guardrail):
             self.reinitialize_guardrail(
                 guardrail=updated_guardrail,
+                llm_router=llm_router,
                 source=source,
                 reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
             )
@@ -1395,6 +1404,7 @@ class InMemoryGuardrailHandler:
         config_file_path: str | None = None,
         source: Literal["db", "config"] = "config",
         *,
+        llm_router: Optional["Router"] = None,
         reject_invalid_logging_only_scope: bool = False,
     ) -> Guardrail | None:
         """
@@ -1428,6 +1438,7 @@ class InMemoryGuardrailHandler:
             return self.initialize_guardrail(
                 guardrail=guardrail,
                 config_file_path=config_file_path,
+                llm_router=llm_router,
                 source=source,
                 reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
             )
@@ -1439,7 +1450,10 @@ class InMemoryGuardrailHandler:
                 )
                 try:
                     self.initialize_guardrail(
-                        guardrail=previous_guardrail, config_file_path=config_file_path, source=previous_source
+                        guardrail=previous_guardrail,
+                        config_file_path=config_file_path,
+                        llm_router=llm_router,
+                        source=previous_source,
                     )
                 except Exception:  # noqa: BLE001  # the original failure must propagate even if the restore breaks
                     verbose_proxy_logger.exception("Restoring previous guardrail %s also failed", guardrail_id)
@@ -1482,6 +1496,7 @@ class InMemoryGuardrailHandler:
         guardrail: Guardrail,
         config_file_path: str | None = None,
         *,
+        llm_router: Optional["Router"] = None,
         reject_invalid_logging_only_scope: bool = False,
     ) -> Guardrail | None:
         """
@@ -1509,6 +1524,7 @@ class InMemoryGuardrailHandler:
             return self.reinitialize_guardrail(
                 guardrail=synced,
                 config_file_path=config_file_path,
+                llm_router=llm_router,
                 source="db",
                 reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
             )

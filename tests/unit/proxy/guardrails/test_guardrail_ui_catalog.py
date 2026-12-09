@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.proxy.guardrails.guardrail_endpoints import (
@@ -17,23 +19,21 @@ from litellm.types.guardrails import SupportedGuardrailIntegrations
 
 @pytest.mark.asyncio
 async def test_every_registered_backend_guardrail_has_a_ui_path():
-    settings = await get_guardrail_ui_settings()
-    provider_params = await get_provider_specific_params()
+    settings: Final = await get_guardrail_ui_settings()
+    provider_params: Final = await get_provider_specific_params()
 
-    catalog_by_id = {entry.provider_id: entry for entry in settings.ui_catalog}
-    registered_ids = (
+    catalog_by_id: Final = {entry.provider_id: entry for entry in settings.ui_catalog}
+    registered_ids: Final = (
         {member.value for member in SupportedGuardrailIntegrations}
         | set(guardrail_class_registry.keys())
         | set(guardrail_initializer_registry.keys())
     )
 
-    missing_from_catalog = sorted(registered_ids - set(catalog_by_id.keys()))
-    assert not missing_from_catalog, (
-        f"Registered backend guardrails missing from ui_catalog: {missing_from_catalog}"
-    )
+    missing_from_catalog: Final = sorted(registered_ids - set(catalog_by_id.keys()))
+    assert not missing_from_catalog, f"Registered backend guardrails missing from ui_catalog: {missing_from_catalog}"
 
     for provider_id in sorted(registered_ids):
-        entry = catalog_by_id[provider_id]
+        entry: Final = catalog_by_id[provider_id]
         assert entry.display_name.strip(), f"{provider_id} has empty display_name"
         assert entry.description.strip(), f"{provider_id} has empty description"
 
@@ -50,8 +50,8 @@ async def test_every_registered_backend_guardrail_has_a_ui_path():
         assert entry.show_in_dropdown is True, f"{provider_id} must appear in Add Guardrail dropdown"
         assert entry.exclusion_reason is None, f"{provider_id} should not carry exclusion_reason"
 
-        has_provider_params = provider_id in provider_params
-        has_custom_ui_form = provider_id in CUSTOM_UI_FORM_PROVIDERS
+        has_provider_params: Final = provider_id in provider_params
+        has_custom_ui_form: Final = provider_id in CUSTOM_UI_FORM_PROVIDERS
         assert has_provider_params or has_custom_ui_form, (
             f"Registered backend guardrail '{provider_id}' has no UI configuration path: "
             "add a GuardrailConfigModel via get_config_model(), add it to CUSTOM_UI_FORM_PROVIDERS, "
@@ -59,10 +59,10 @@ async def test_every_registered_backend_guardrail_has_a_ui_path():
         )
 
         if entry.supported_modes:
-            default_modes = (
+            default_modes: Final = (
                 [entry.default_mode] if isinstance(entry.default_mode, str) else list(entry.default_mode)
             )
-            invalid_modes = [mode for mode in default_modes if mode not in entry.supported_modes]
+            invalid_modes: Final = [mode for mode in default_modes if mode not in entry.supported_modes]
             assert not invalid_modes, (
                 f"{provider_id} default_mode {default_modes} not in supported_modes {entry.supported_modes}"
             )
@@ -70,7 +70,7 @@ async def test_every_registered_backend_guardrail_has_a_ui_path():
 
 @pytest.mark.asyncio
 async def test_provider_specific_params_has_no_blank_ui_friendly_names():
-    provider_params = await get_provider_specific_params()
+    provider_params: Final = await get_provider_specific_params()
 
     assert "custom_code" not in provider_params
     for provider_id, fields in provider_params.items():
@@ -82,10 +82,10 @@ async def test_provider_specific_params_has_no_blank_ui_friendly_names():
 
 @pytest.mark.asyncio
 async def test_newly_aligned_providers_are_in_ui_catalog():
-    settings = await get_guardrail_ui_settings()
-    catalog_by_id = {entry.provider_id: entry for entry in settings.ui_catalog}
+    settings: Final = await get_guardrail_ui_settings()
+    catalog_by_id: Final = {entry.provider_id: entry for entry in settings.ui_catalog}
 
-    expected_visible_providers = [
+    expected_visible_providers: Final = (
         "azure/prompt_shield",
         "azure/text_moderations",
         "compresr",
@@ -114,7 +114,7 @@ async def test_newly_aligned_providers_are_in_ui_catalog():
         "tool_policy",
         "typesafe",
         "vigil_guard",
-    ]
+    )
 
     for provider_id in expected_visible_providers:
         assert provider_id in catalog_by_id, f"{provider_id} missing from ui_catalog"
