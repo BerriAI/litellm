@@ -371,7 +371,6 @@ class OpenTelemetryV2Config(BaseSettings):
         "baggage_promoted_keys",
         "baggage_metadata_keys",
         "baggage_team_metadata_keys",
-        "metric_metadata_keys",
         "mapper_names",
         mode="before",
     )
@@ -389,9 +388,9 @@ class OpenTelemetryV2Config(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
-    @field_validator("metric_metadata_keys", mode="after")
+    @field_validator("metric_metadata_keys", mode="before")
     @classmethod
-    def _read_metric_metadata_keys(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+    def _read_metric_metadata_keys(cls, value: object) -> tuple[str, ...]:
         return usable_metric_metadata_keys(value)
 
     @field_validator("excluded_services", mode="before")

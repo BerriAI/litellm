@@ -14,7 +14,7 @@ never promoted whole.
 """
 
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -112,15 +112,17 @@ def parse_destination_metadata_keys(value: object) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(_listed_keys(value)))
 
 
-def usable_metric_metadata_keys(keys: Iterable[str]) -> tuple[str, ...]:
+def usable_metric_metadata_keys(value: object) -> tuple[str, ...]:
     """The ``metric_metadata_keys`` entries a metric may carry, in order and without repeats.
 
-    Each one names a key of the caller's request metadata (``requester_metadata.<key>``), is
-    not named like a proxy identity attribute, and is among the first
-    ``MAX_METRIC_METADATA_KEYS``. Every other entry is logged and dropped.
+    ``value`` is the setting as configured: a comma-separated string (the env var), a list
+    (config.yaml), or unset. Each entry names a key of the caller's request metadata
+    (``requester_metadata.<key>``), is not named like a proxy identity attribute or a request
+    header, and is among the first ``MAX_METRIC_METADATA_KEYS``. Every other entry, and a value
+    of any other shape, is logged and dropped.
     """
     usable: Final = tuple(
-        key for key in dict.fromkeys(entry.strip() for entry in keys) if _is_usable_metric_metadata_key(key)
+        key for key in dict.fromkeys(_metric_metadata_entries(value)) if _is_usable_metric_metadata_key(key)
     )
     if len(usable) > MAX_METRIC_METADATA_KEYS:
         verbose_logger.error(
@@ -129,6 +131,23 @@ def usable_metric_metadata_keys(keys: Iterable[str]) -> tuple[str, ...]:
             ", ".join(usable[MAX_METRIC_METADATA_KEYS:]),
         )
     return usable[:MAX_METRIC_METADATA_KEYS]
+
+
+def _metric_metadata_entries(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(entry.strip() for entry in value.split(",") if entry.strip())
+    if not isinstance(value, (list, tuple)):
+        verbose_logger.error(
+            "metric_metadata_keys %r ignored: use a list of %s<key> entries", value, REQUESTER_METADATA_PATH
+        )
+        return ()
+    entries: Final[tuple[object, ...]] = tuple(value)
+    ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
+    if ignored:
+        verbose_logger.error("metric_metadata_keys entries %r ignored: each entry must be a string", ignored)
+    return tuple(entry.strip() for entry in entries if isinstance(entry, str))
 
 
 def _is_usable_metric_metadata_key(key: str) -> bool:
@@ -140,6 +159,9 @@ def _is_usable_metric_metadata_key(key: str) -> bool:
         verbose_logger.error(
             "metric_metadata_keys entry %r ignored: it would look like a proxy identity attribute", key
         )
+        return False
+    if _is_request_header(name):
+        verbose_logger.error("metric_metadata_keys entry %r ignored: it would put request headers on metrics", key)
         return False
     return True
 
