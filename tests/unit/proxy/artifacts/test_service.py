@@ -180,6 +180,23 @@ async def test_a_page_made_private_between_the_access_check_and_its_read_is_not_
 
 
 @pytest.mark.asyncio
+async def test_a_page_moved_to_the_bucket_between_the_access_check_and_its_read_still_opens(monkeypatch):
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    published = await _publish(prisma)
+    with fake_s3(monkeypatch) as objects:
+        objects["pages/artifacts/moved.html"] = b"<p>moved</p>"
+
+        def a_republish_moves_it() -> None:
+            row = table.rows[published.artifact_id]
+            row.pages, row.storage_url = [], "s3://pages/artifacts/moved.html"
+
+        table.before_page_read = a_republish_moves_it
+
+        assert await _page(prisma, OWNER, published.artifact_id, s3_settings()) == "<p>moved</p>"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("artifact_id", ["a\x00b", "x\nforged log line", "", "A" * 5000, "../../etc/passwd"])
 async def test_an_id_the_gateway_could_not_have_issued_is_not_found_and_never_reaches_the_database(artifact_id):
     prisma = fake_prisma()
@@ -656,3 +673,14 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
 def test_artifacts_are_on_only_with_settings_that_validate(general_settings, loaded):
     assert load_artifact_settings(general_settings) == loaded
     assert ArtifactSettings().max_artifacts_per_user == 200
+
+
+def test_settings_that_do_not_validate_are_logged_without_the_values_an_operator_typed(caplog):
+    pasted = "a-credential-pasted-into-" + "the-wrong-setting"
+
+    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
+        loaded = load_artifact_settings({"artifact_settings": {"s3_secret": pasted, "max_artifacts_per_user": pasted}})
+
+    assert loaded is None
+    assert "s3_secret" in caplog.text and "max_artifacts_per_user" in caplog.text
+    assert pasted not in caplog.text

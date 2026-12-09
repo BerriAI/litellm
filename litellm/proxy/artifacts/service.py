@@ -177,7 +177,9 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
     try:
         return ArtifactSettings.model_validate(raw)
     except ValidationError as error:
-        verbose_proxy_logger.error("Ignoring invalid %s, artifacts stay disabled: %s", ARTIFACT_SETTINGS_KEY, error)
+        # Without the rejected values: a credential pasted into the wrong setting must not reach the log.
+        problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
+        verbose_proxy_logger.error("Ignoring invalid %s, artifacts stay disabled: %s", ARTIFACT_SETTINGS_KEY, problems)
         return None
 
 
@@ -594,14 +596,16 @@ async def opened(
     row: Final = await _found(prisma_client, artifact_id)
     if row is None or not can_view(row, viewer, sharing):
         return None
-    if row.storage_url is not None:
-        stored: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
-        return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": stored.decode()})
-    # Read again with the page and checked again, so the page returned is never newer than the access it was given on.
+    # Read again with the page and checked again, so the page returned is never newer than the access it was
+    # given on, and comes from wherever a republish in between has moved it.
     current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
     if current is None or not can_view(current, viewer, sharing):
         return None
-    html: Final = "".join(page.html for page in current.pages or ())
+    html: Final = (
+        "".join(page.html for page in current.pages or ())
+        if current.storage_url is None
+        else (await _storage_holding(current.storage_url, settings).download_file(current.storage_url)).decode()
+    )
     return OpenedArtifact.model_validate({**_as_artifact(current, viewer).model_dump(), "html": html})
 
 

@@ -130,7 +130,9 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     opened = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
     refused = gateway.get("/public/artifact", params={"artifact_id": private.artifact_id})
     monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
+    lookups_before = gateway.prisma.db.litellm_artifacttable.lookups
     once_links_are_off = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
+    lookups_while_links_are_off = gateway.prisma.db.litellm_artifacttable.lookups - lookups_before
 
     malformed = gateway.get("/public/artifact", params={"artifact_id": "a\x00b\nforged log line"})
 
@@ -142,6 +144,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     )
     assert opened.json()["team_id"] is None
     assert (refused.status_code, once_links_are_off.status_code, malformed.status_code) == (404, 404, 404)
+    assert lookups_while_links_are_off == 0
 
 
 @pytest.mark.asyncio

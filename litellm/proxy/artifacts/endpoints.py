@@ -95,6 +95,8 @@ async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""
     prisma_client, settings = _enabled()
+    if not settings.allow_public_links:
+        raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
     return await _opened(prisma_client, settings, None, artifact_id)
 
 
