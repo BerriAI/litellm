@@ -6300,12 +6300,18 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
                 )
             finally:
-                unbilled_on_disconnect: Final = client_disconnected and not withheld_provider_output(response)
-                provider_sent_nothing: Final = _recorded_no_provider_chunk(response)
                 provider_answered_messages_stream: Final = (
                     provider_stream.read_provider_chunk
                     and timing_sink is not None
                     and timing_sink.call_type in _ANTHROPIC_MESSAGES_CALL_TYPES
+                )
+                left_before_provider_output: Final = (
+                    client_disconnected
+                    and (
+                        not (delivered_chunk or provider_answered_messages_stream)
+                        or _recorded_no_provider_chunk(response)
+                    )
+                    and not withheld_provider_output(response)
                 )
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,
@@ -6315,10 +6321,8 @@ class ProxyBaseLLMRequestProcessing:
                     client_disconnected=client_disconnected,
                     user_api_key_dict=user_api_key_dict,
                     proxy_logging_obj=proxy_logging_obj,
-                    release_reservation_if_unbilled=unbilled_on_disconnect
-                    and (not delivered_chunk or provider_sent_nothing),
-                    left_before_provider_output=unbilled_on_disconnect
-                    and (not (delivered_chunk or provider_answered_messages_stream) or provider_sent_nothing),
+                    release_reservation_if_unbilled=left_before_provider_output,
+                    left_before_provider_output=left_before_provider_output,
                 )
 
     @staticmethod

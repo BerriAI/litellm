@@ -16534,10 +16534,18 @@ class TestDetachedStreamFailureHook:
         ids=["messages stream bills itself", "agent stream keeps its failure row"],
     )
     async def test_client_leaving_while_a_guardrail_holds_provider_output_reports_a_499_only_off_messages(
-        self, call_type, failures_reported
+        self, call_type: str, failures_reported: int, monkeypatch: pytest.MonkeyPatch
     ):
         recorder: Final = _FailureHookRecorder()
         guardrail_holds_provider_output: Final = asyncio.Event()
+        budgets_settled_at_prompt_cost: Final[list[object]] = []
+
+        async def record_release(budget_reservation: object) -> None:
+            budgets_settled_at_prompt_cost.append(budget_reservation)
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_release
+        )
 
         async def self_billing_provider_stream():
             yield b"event: message_start\n\n"
@@ -16564,6 +16572,9 @@ class TestDetachedStreamFailureHook:
 
         await asyncio.sleep(0)
         assert len(recorder.calls) == failures_reported, "only a messages stream bills its own held output"
+        assert len(budgets_settled_at_prompt_cost) == failures_reported, (
+            "a messages stream settles its budget from the provider's usage, never a second time at the prompt cost"
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
