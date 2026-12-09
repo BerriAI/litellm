@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Final, cast
 
 import pytest
+from fastapi import HTTPException
 from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -41,6 +42,7 @@ class _UserRow(BaseModel):
 
     user_id: str
     user_email: str | None = None
+    user_role: str | None = None
     teams: list[str] = []
 
 
@@ -193,6 +195,20 @@ class _Tx:
         return len(detached)
 
 
+class _ChatDb:
+    def __init__(self, chats: Sequence[Mapping[str, str]]) -> None:
+        self.chats = [dict(c) for c in chats]  # mutable-ok: the DELETE below rewrites the table
+
+    async def execute_raw(
+        self, sql: str, owners: Sequence[str], key_hashes: Sequence[str], user_ids: Sequence[str]
+    ) -> int:
+        assert sql.startswith('DELETE FROM "LiteLLM_ChatUIConversation"')
+        kept: Final = [c for c in self.chats if c["key"] not in key_hashes and c["user"] not in user_ids]
+        deleted: Final = len(self.chats) - len(kept)
+        self.chats = kept
+        return deleted
+
+
 class _FakePrisma:
     def __init__(
         self,
@@ -207,8 +223,10 @@ class _FakePrisma:
         fail_commit: bool = False,
         on_user_lock: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
+        chats: Sequence[Mapping[str, str]] = (),
     ) -> None:
         self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
         self._fail_locks = fail_locks
@@ -242,8 +260,8 @@ def _team(team_id: str, *members: str, org: str | None = None, alias: str | None
     )
 
 
-def _user(user_id: str, *teams: str) -> _UserRow:
-    return _UserRow(user_id=user_id, user_email=f"{user_id}@example.com", teams=list(teams))
+def _user(user_id: str, *teams: str, role: str | None = None) -> _UserRow:
+    return _UserRow(user_id=user_id, user_email=f"{user_id}@example.com", user_role=role, teams=list(teams))
 
 
 def _roster(prisma: _FakePrisma, team_id: str) -> list[str | None]:
@@ -724,7 +742,9 @@ async def test_user_deletes_drop_the_committed_spend_of_the_users_they_deleted(
     spend: Final = FakeSpendCounters(
         redis=None, memory={"spend:committed:user:u1": 7.0, "spend:committed:user:keep": 3.0}
     )
-    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())  # test-quality-ok: substitute the spend counter dependency
+    mocker.patch(
+        "litellm.proxy.proxy_server.spend_counter_store", spend.store()
+    )  # test-quality-ok: substitute the spend counter dependency
     prisma: Final = _FakePrisma(users=[_user("u1"), _user("keep")])
 
     _ = await delete(prisma, ["u1"])
@@ -1136,3 +1156,210 @@ async def test_bulk_delete_skips_the_key_audit_log_when_the_tx_rolls_back(mocker
     assert [(r.user_id, r.success) for r in results] == [("u1", False), ("u2", False)]
     assert [t["token"] for t in prisma.db.litellm_verificationtoken.rows] == ["k1"]
     mock_audit_write.assert_not_called()
+
+
+def _org_member(user_id: str, org: str = "o1") -> Mapping[str, object]:
+    return {"user_id": user_id, "organization_id": org, "user_role": "internal_user"}
+
+
+_ORG_ADMIN_OF_O1: Final = {
+    "user_id": "org-admin",
+    "organization_id": "o1",
+    "user_role": LitellmUserRoles.ORG_ADMIN.value,
+}
+
+
+_GLOBAL_ADMIN_ROW_ERROR: Final = (
+    "User global-admin is a global admin. "
+    "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
+)
+_OUT_OF_SCOPE_ROW_ERROR: Final = (
+    "User global-admin is not within your admin scope. "
+    "Only PROXY_ADMIN may delete users outside your administered organizations."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("roles", "target_org", "caller", "expected", "kept"),
+    [
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN.value, "member": "internal_user"},
+            "o1",
+            ORG_ADMIN,
+            [("global-admin", False, _GLOBAL_ADMIN_ROW_ERROR), ("member", True, None)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value},
+            "o1",
+            ORG_ADMIN,
+            [("global-admin", False, _GLOBAL_ADMIN_ROW_ERROR)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN.value},
+            "o2",
+            ORG_ADMIN,
+            [("global-admin", False, _OUT_OF_SCOPE_ROW_ERROR)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value},
+            "o1",
+            ADMIN,
+            [("global-admin", True, None)],
+            set(),
+        ),
+        ({"member": None}, "o1", ORG_ADMIN, [("member", True, None)], set()),
+        ({"member": "org_admin"}, "o1", ORG_ADMIN, [("member", True, None)], set()),
+    ],
+)
+async def test_bulk_delete_applies_the_target_global_role_for_org_admins(
+    roles: Mapping[str, str | None],
+    target_org: str,
+    caller: UserAPIKeyAuth,
+    expected: list[tuple[str, bool, str | None]],
+    kept: set[str],
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user(uid, role=role) for uid, role in roles.items()],
+        org_memberships=[_ORG_ADMIN_OF_O1, *(_org_member(uid, org=target_org) for uid in roles)],
+    )
+
+    results: Final = await _delete(prisma, list(roles), caller=caller)
+
+    assert [(r.user_id, r.success, r.error) for r in results] == expected
+    assert set(prisma.db.litellm_usertable.rows) == kept
+
+
+def _granted_before_the_row_lock(user_id: str, role: str) -> Callable[[_Db], None]:
+    def grant(db: _Db) -> None:
+        db.litellm_usertable.rows[user_id] = db.litellm_usertable.rows[user_id].model_copy(update={"user_role": role})
+
+    return grant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "granted_role", [LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value]
+)
+async def test_bulk_delete_refuses_an_org_admin_when_the_target_was_granted_a_global_admin_role_after_the_precheck(
+    granted_role: str,
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("global-admin", role="internal_user"), _user("member", role="internal_user")],
+        tokens=[{"token": "k1", "user_id": "global-admin"}, {"token": "k2", "user_id": "member"}],
+        org_memberships=[_ORG_ADMIN_OF_O1, _org_member("global-admin"), _org_member("member")],
+        on_user_lock=_granted_before_the_row_lock("global-admin", granted_role),
+    )
+
+    results: Final = await _delete(prisma, ["global-admin", "member"], caller=ORG_ADMIN)
+
+    refusal: Final = f"Failed to delete user: {_GLOBAL_ADMIN_ROW_ERROR}"
+    assert [(r.user_id, r.success, r.error) for r in results] == [
+        ("global-admin", False, refusal),
+        ("member", False, refusal),
+    ]
+    assert sorted(prisma.db.litellm_usertable.rows) == ["global-admin", "member"]
+    assert [t["token"] for t in prisma.db.litellm_verificationtoken.rows] == ["k1", "k2"]
+    assert prisma.db.litellm_deletedverificationtoken.rows == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_delete_lets_a_proxy_admin_delete_a_target_granted_a_global_admin_role_after_the_precheck() -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("global-admin", role="internal_user")],
+        tokens=[{"token": "k1", "user_id": "global-admin"}],
+        on_user_lock=_granted_before_the_row_lock("global-admin", LitellmUserRoles.PROXY_ADMIN.value),
+    )
+
+    results: Final = await _delete(prisma, ["global-admin"])
+
+    assert [(r.user_id, r.success) for r in results] == [("global-admin", True)]
+    assert prisma.db.litellm_usertable.rows == {}
+    assert prisma.db.litellm_verificationtoken.rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "granted_role", "deleted"),
+    [
+        (ORG_ADMIN, LitellmUserRoles.PROXY_ADMIN.value, False),
+        (ORG_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value, False),
+        (ORG_ADMIN, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, True),
+        (ADMIN, LitellmUserRoles.PROXY_ADMIN.value, True),
+    ],
+)
+async def test_user_delete_deletes_keys_only_after_the_locked_row_passes_the_global_admin_check(
+    caller: UserAPIKeyAuth, granted_role: str, deleted: bool
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("target", role="internal_user")],
+        tokens=[{"token": "k1", "user_id": "target"}],
+        on_user_lock=_granted_before_the_row_lock("target", granted_role),
+    )
+    call: Final = delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("target",),
+        user_api_key_dict=caller,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    if deleted:
+        assert await call == 1
+        assert (prisma.db.litellm_usertable.rows, prisma.db.litellm_verificationtoken.rows) == ({}, [])
+        assert [r["token"] for r in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
+        return
+    with pytest.raises(HTTPException) as refused:
+        await call
+    assert (refused.value.status_code, refused.value.detail) == (
+        403,
+        {
+            "error": "User target is a global admin. "
+            "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
+        },
+    )
+    assert sorted(prisma.db.litellm_usertable.rows) == ["target"]
+    assert prisma.db.litellm_verificationtoken.rows == [{"token": "k1", "user_id": "target"}]
+    assert prisma.db.litellm_deletedverificationtoken.rows == []
+
+
+def _reassigned_before_the_row_lock(token: str, user_id: str) -> Callable[[_Db], None]:
+    def reassign(db: _Db) -> None:
+        for row in db.litellm_verificationtoken.rows:
+            if row["token"] == token:
+                row["user_id"] = user_id
+
+    return reassign
+
+
+@pytest.mark.asyncio
+async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_before_the_row_lock() -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("target")],
+        tokens=[{"token": "k1", "user_id": "target"}, {"token": "k2", "user_id": "target"}],
+        on_user_lock=_reassigned_before_the_row_lock("k2", "new-owner"),
+        chats=[
+            {"key": "k1", "user": "target"},
+            {"key": "k2", "user": "new-owner"},
+            {"key": "k3", "user": "new-owner"},
+        ],
+    )
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("target",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "new-owner"}]
+    assert prisma.writer_db.chats == [{"key": "k2", "user": "new-owner"}, {"key": "k3", "user": "new-owner"}]
