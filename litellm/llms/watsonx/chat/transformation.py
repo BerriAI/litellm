@@ -30,6 +30,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
         return [
             "temperature",  # equivalent to temperature
             "max_tokens",  # equivalent to max_new_tokens
+            "max_completion_tokens",  # replaces the deprecated max_tokens
             "top_p",  # equivalent to top_p
             "frequency_penalty",  # equivalent to repetition_penalty
             "stop",  # equivalent to stop_sequences
@@ -41,6 +42,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "top_logprobs",
             "n",
             "presence_penalty",
+            "logit_bias",
             "response_format",
             "reasoning_effort",
         ]

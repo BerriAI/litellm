@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import completion, embedding
@@ -618,3 +619,35 @@ async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(mon
 
     assert read_timeouts == [8]
     assert "".join(streamed.choices[0].delta.content or "" for streamed in chunks) == "hi"
+
+
+# IBM's text chat API (https://cloud.ibm.com/apidocs/watsonx-ai#text-chat, checked 2026-12-08) documents
+# max_completion_tokens, with max_tokens "deprecated in favor of max_completion_tokens", and logit_bias.
+@pytest.mark.parametrize(
+    "params", [{"max_completion_tokens": 50}, {"logit_bias": {"1": 5}}], ids=["max_completion_tokens", "logit_bias"]
+)
+@pytest.mark.respx()
+def test_watsonx_chat_sends_documented_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, params: dict[str, object]
+) -> None:
+    monkeypatch.setenv("WATSONX_URL", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "test-project-id")
+    monkeypatch.setenv("WATSONX_TOKEN", "test-bearer")
+    chat: Final = respx_mock.post(url__startswith="https://us-south.ml.cloud.ibm.com/ml/v1/text/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chat-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model_id": "ibm/granite-3-8b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+
+    _ = completion(model="watsonx/ibm/granite-3-8b-instruct", messages=[{"role": "user", "content": "hi"}], **params)
+
+    sent: Final = json.loads(chat.calls.last.request.content)
+    assert {key: sent.get(key) for key in params} == params
