@@ -315,6 +315,9 @@ _COUNTED_LITELLM_PARAMS: Final = (
     "truncation",
     "instructions",
     "stop_sequences",
+    "reasoning_effort",
+    "reasoning_summary",
+    "reasoningSummary",
 )
 
 

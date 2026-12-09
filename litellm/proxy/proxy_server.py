@@ -15738,6 +15738,9 @@ def _deployment_with_request_drop_settings(
             "truncation",
             "instructions",
             "stop_sequences",
+            "reasoning_effort",
+            "reasoning_summary",
+            "reasoningSummary",
         )
         if name in sent_params
     }

@@ -9913,9 +9913,18 @@ async def _azure_generation(
         ("azure/gpt-6.1-sol", {"tools": [_AZURE_WEATHER_TOOL]}, True),
         ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL], "thinking": {"type": "enabled", "budget_tokens": 2048}}, True),
         ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL]}, False),
+        ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL], "reasoning_effort": "low"}, True),
+        ("azure/gpt-5.5", {"reasoning_effort": "low", "reasoning_summary": "auto"}, True),
         ("azure/gpt-6.1-sol", {}, False),
     ],
-    ids=["function_tool", "function_tool_while_thinking", "function_tool_without_effort", "no_tool"],
+    ids=[
+        "function_tool",
+        "function_tool_while_thinking",
+        "function_tool_without_effort",
+        "function_tool_with_top_level_effort",
+        "top_level_reasoning_summary",
+        "no_tool",
+    ],
 )
 async def test_azure_chat_count_estimates_the_deployment_instructions_a_tool_request_takes_to_responses(
     monkeypatch: pytest.MonkeyPatch, model: str, requested: Mapping[str, JsonValue], reaches_responses: bool
