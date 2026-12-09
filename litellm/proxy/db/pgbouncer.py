@@ -629,8 +629,10 @@ class PgBouncerProcess:
             not_ready: Final = self._wait_ready(process)
         except BaseException as check_error:
             _end(process)
+            if not isinstance(check_error, Exception):
+                raise
             self._retry_restart(f"the pgbouncer readiness check raised {check_error!r}")
-            raise
+            return
         if not_ready is None:
             self._watch(process)
             return

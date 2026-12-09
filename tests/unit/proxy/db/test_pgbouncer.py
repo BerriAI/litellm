@@ -484,7 +484,6 @@ class TestPgBouncerProcess:
         pooler.stop()
         assert _wait_until(lambda: not _listening(port))
 
-    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
     def test_a_replacement_whose_readiness_check_raises_is_ended_and_replaced_again(
         self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ):
@@ -516,6 +515,33 @@ class TestPgBouncerProcess:
             os.kill(unverified_pid, 0)
         pooler.stop()
         assert _wait_until(lambda: not _listening(port))
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_replacement_whose_readiness_check_is_told_to_exit_is_ended_and_not_replaced(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),),
+            port=port,
+            socket_path=unix_socket_path(socket_dir, port),
+            restart_delay_seconds=0.1,
+        )
+        assert pooler.start() is None
+        first_pid: Final = pooler.pid
+        assert first_pid is not None
+        probed_pids: Final = queue.SimpleQueue[int | None]()
+        _unix_probe_raising_once(monkeypatch, SystemExit(), lambda: probed_pids.put(pooler.pid))
+        os.kill(first_pid, signal.SIGKILL)
+        unverified_pid: Final = probed_pids.get(timeout=5)
+        assert unverified_pid not in (None, first_pid)
+        assert _wait_until(
+            lambda: not any(thread.name == "litellm-pgbouncer-supervisor" for thread in threading.enumerate())
+        )
+        with pytest.raises(ProcessLookupError):
+            os.kill(unverified_pid, 0)
+        assert not _listening(port)
+        pooler.stop()
 
     def test_start_interrupted_while_waiting_for_readiness_leaves_no_pooler_behind(
         self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
