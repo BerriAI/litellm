@@ -81,10 +81,12 @@ function Thread({
   const busy = status === "submitted" || status === "streaming";
   const boundAgent = catalog.agents.find((agent) => agent.id === conversation.a2a_agent_id);
   const readOnly = !!conversation.a2a_agent_id && !boundAgent;
+  const hasBackend = !!conversation.a2a_agent_id || !!model;
+  const canSend = !readOnly && hasBackend && !!draft.trim();
 
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || readOnly || !draft.trim()) return;
+    if (busy || !canSend) return;
     void sendMessage({ text: draft }, conversation.a2a_agent_id ? undefined : { body: { model } });
     setDraft("");
   }
@@ -164,7 +166,7 @@ function Thread({
                 {t("conversationChat.stop")}
               </Button>
             ) : (
-              <Button type="submit" disabled={readOnly || !draft.trim()}>
+              <Button type="submit" disabled={!canSend}>
                 <SendHorizontal />
                 {t("conversationChat.send")}
               </Button>

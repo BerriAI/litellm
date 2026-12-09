@@ -1,16 +1,19 @@
+import asyncio
 import hashlib
 import json
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 import litellm
+from litellm.chat import Chat
 from litellm.chat.stores import InMemoryChatStore
 from litellm.proxy import chat_endpoints, proxy_server
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
-from litellm.types.agents import AgentResponse
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 
 
 def test_chat_owner_fingerprints_opaque_credentials() -> None:
@@ -95,14 +98,17 @@ def test_a2a_turn_requires_native_stream_route_permission_even_with_agent_access
         auth.allowed_routes = [f"{prefix}/vercel-ai/chat"]
         response = client.post(
             f"{prefix}/vercel-ai/chat",
-            json={"id": chat_id, "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]}},
+            json={
+                "id": chat_id,
+                "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]},
+            },
         )
 
     assert response.status_code == 403, response.text
     invoke.assert_not_awaited()
 
 
-def test_agent_model_grant_is_checked_for_saved_default(monkeypatch) -> None:
+def test_gateway_rejects_missing_model_before_dispatch_even_if_default_is_saved(monkeypatch) -> None:
     auth = UserAPIKeyAuth(api_key="agent")
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(
@@ -121,7 +127,6 @@ def test_agent_model_grant_is_checked_for_saved_default(monkeypatch) -> None:
     with TestClient(app) as client:
         created = client.post("/conversations", json={"default_model": "saved"})
         assert created.is_success, created.text
-        auth.managed_agent_policy = AgentResponse(agent_id="agent", agent_name="Agent", agent_card_params={})
         response = client.post(
             "/vercel-ai/chat",
             json={
@@ -130,6 +135,57 @@ def test_agent_model_grant_is_checked_for_saved_default(monkeypatch) -> None:
             },
         )
 
-    assert response.status_code == 403, response.text
-    assert response.json() == {"detail": "This agent has no model grants"}
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "Model-backed turns require a model"}
     completion.assert_not_awaited()
+
+
+def test_gateway_dispatch_uses_the_admitted_model_and_billing_identity(monkeypatch) -> None:
+    origin = UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard")
+    billed = origin.model_copy(update={"team_id": "sales", "team_rpm_limit": 17})
+    billed.bind_dashboard_session(origin, model="admitted")
+    store = InMemoryChatStore()
+    saved = asyncio.run(Chat(store=store, default_model="saved").create_conversation(owner="user:member"))
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "openai/gpt-4o"}} for name in ("saved", "admitted")
+            ]
+        ),
+    )
+    dispatched = []
+
+    async def completion(request, _response, *, user_api_key_dict):
+        dispatched.append((await read_request_body(request), user_api_key_dict))
+        return StreamingResponse(iter(("data: [DONE]\n\n",)))
+
+    async def authorize(request: Request) -> UserAPIKeyAuth:
+        body = await request.json()
+        if body.get("model") == "alias":
+            safe_set_request_parsed_body(request, {"model": "admitted"})
+            return billed
+        return origin
+
+    monkeypatch.setattr(proxy_server, "chat_completion", completion)
+    app = FastAPI()
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = authorize
+    prefix = chat_endpoints.CHAT_PREFIX
+    app.include_router(chat_endpoints.router, prefix=prefix)
+    with TestClient(app) as client:
+        sent = client.post(
+            f"{prefix}/vercel-ai/chat",
+            json={
+                "id": saved.id,
+                "model": "alias",
+                "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]},
+            },
+        )
+
+    assert sent.status_code == 200, sent.text
+    [(payload, auth)] = dispatched
+    assert payload["model"] == "admitted"
+    assert auth is billed

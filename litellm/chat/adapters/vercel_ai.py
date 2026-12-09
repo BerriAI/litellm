@@ -5,7 +5,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-from pydantic import ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator
 
 from ..backend import ChatBackend
 from ..core import Chat
@@ -149,7 +149,7 @@ class _IncomingMessage(Record):
 
 class _Send(Record):
     id: Identifier
-    model: Identifier | None = None
+    model: Identifier | None = Field(default=None, description="Required for model-backed turns. Omit for A2A turns.")
     message: _IncomingMessage | None = None
     messages: tuple[Mapping[str, object], ...] = ()
     trigger: Literal["submit-message", "regenerate-message"] = "submit-message"
@@ -245,7 +245,6 @@ class ChatRouterBackend:
     default_model: str | None = None
     a2a_chat: ChatBackend | None = None
     authorize_a2a: Callable[[str], Awaitable[None]] | None = None
-    authorize_model_turn: Callable[[str], Awaitable[None]] | None = None
 
     async def create(self, body: _NewChat, owner: str) -> ChatRecord:
         from fastapi import HTTPException
@@ -271,13 +270,10 @@ class ChatRouterBackend:
                 raise HTTPException(403, "A2A agent unavailable")
             await self.authorize_a2a(record.a2a_agent_id)
             return self.a2a_chat, None
-        selector: Final = model or record.default_model
-        if selector is None:
-            raise HTTPException(422, "Choose a model")
-        await _check_model(owner, selector, self.authorize_model)
-        if self.authorize_model_turn is not None:
-            await self.authorize_model_turn(selector)
-        return self.chat, selector
+        if model is None:
+            raise HTTPException(422, "Model-backed turns require a model")
+        await _check_model(owner, model, self.authorize_model)
+        return self.chat, model
 
 
 def _legacy_backend(
@@ -312,6 +308,8 @@ def create_chat_router(
 
     In `authorize_model`, allow exact selectors, not prefixes: routing uses the full model string.
     Return None to allow an exact selector and raise to deny it. Any other return value is denied.
+
+    Send `model` on every model-backed turn, even when using the saved default. Omit it for A2A turns.
 
     Set a request byte limit at ASGI or ingress to reject oversized bodies before FastAPI buffers them.
     """

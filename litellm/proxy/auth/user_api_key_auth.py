@@ -1933,6 +1933,7 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
 
 
 _PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
+_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 
 
 async def _read_request_body_deferring_parse_failure(
@@ -1951,9 +1952,7 @@ async def _read_request_body_deferring_parse_failure(
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
     try:
-        parsed_body: Final = cast(
-            dict[str, object], await read_request_body(request=request)
-        )  # cast-ok: the HTTP parser produces a JSON object with string keys
+        parsed_body: Final = _AUTH_REQUEST_BODY.validate_python(await read_request_body(request=request))
     except ProxyException as parse_exception:
         return {}, parse_exception
     if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:

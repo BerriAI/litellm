@@ -57373,7 +57373,10 @@ export interface components {
             messages: {
                 [key: string]: unknown;
             }[];
-            /** Model */
+            /**
+             * Model
+             * @description Required for model-backed turns. Omit for A2A turns.
+             */
             model?: string | null;
             /**
              * Trigger

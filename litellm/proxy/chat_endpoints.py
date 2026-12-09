@@ -14,18 +14,12 @@ from litellm.chat.tools import ChatCompletionToolParam
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler, accessible_agents
-from litellm.proxy.auth.auth_checks import (
-    can_agent_call_model,
-    can_key_call_resolved_model,
-    dashboard_model_billing_auth,
-)
+from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.user_api_key_auth import (
-    _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # Shared model budget checks.
-    user_api_key_auth,
-)
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
-from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body, safe_set_request_parsed_body
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.utils import ModelResponseStream
 
@@ -102,12 +96,23 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
     if proxy.prisma_client is None:
         raise HTTPException(503, "Chat requires a Gateway database")
     store: Final = PrismaChatStore(proxy.prisma_client)
+    is_turn: Final = get_request_route(request) == f"{CHAT_PREFIX}/vercel-ai/chat"
+
+    def admitted_model(model: str) -> str:
+        parsed: Final = safe_get_request_parsed_body(request) if is_turn else None
+        selected: Final = parsed.get("model") if parsed is not None else model
+        if not isinstance(selected, str):
+            raise HTTPException(403, "Select a model deployed in this Gateway")
+        return selected
 
     async def authorize_model(_owner: str, model: str) -> None:
         llm_router: Final = proxy.llm_router
-        if llm_router is None or not llm_router.registry().deployments(model_name=model, team_id=auth.team_id):
+        if llm_router is None or not llm_router.registry().deployments(
+            model_name=admitted_model(model), team_id=auth.team_id
+        ):
             raise HTTPException(403, "Select a model deployed in this Gateway")
-        await can_key_call_resolved_model(model, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
+        if not is_turn:
+            await can_key_call_resolved_model(model, proxy.llm_model_list, auth, llm_router)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # Existing proxy deployment list.
 
     async def authorize_a2a(agent_id: str) -> None:
         RouteChecks.should_call_route(f"/a2a/{agent_id}/message/stream", auth, request)
@@ -116,14 +121,6 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         if not any(agent.agent_id == agent_id for agent in await accessible_agents(auth)):
             raise HTTPException(403, "A2A agent unavailable")
 
-    async def authorize_model_turn(model: str) -> None:
-        await can_agent_call_model(
-            model, auth, proxy.llm_router, proxy.prisma_client, proxy.user_api_key_cache, proxy.proxy_logging_obj
-        )
-        billing_auth: Final = await dashboard_model_billing_auth(auth, model, proxy.llm_router)
-        if not await _is_within_every_model_budget(billing_auth, proxy.model_max_budget_limiter, model):
-            raise HTTPException(429, "Model budget exceeded")
-
     async def complete(
         conversation_id: str,
         model: str,
@@ -131,7 +128,7 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         tools: Sequence[ChatCompletionToolParam],
     ) -> AsyncGenerator[ModelResponseStream, None]:
         payload: Final[Mapping[str, object]] = {
-            "model": model,
+            "model": admitted_model(model),
             "messages": messages,
             "stream": True,
             "fallbacks": [],
@@ -181,7 +178,6 @@ def _backend(request: Request, auth: _Auth) -> ChatRouterBackend:
         authorize_model,
         a2a_chat=A2AChat(store=store, stream=stream_a2a),
         authorize_a2a=authorize_a2a,
-        authorize_model_turn=authorize_model_turn,
     )
 
 
