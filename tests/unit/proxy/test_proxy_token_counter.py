@@ -9876,6 +9876,7 @@ def _tool_drop_router() -> Router:
                 ("r1-converse", "bedrock/us.deepseek.r1-v1:0"),
                 ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0"),
                 ("ollama-llama", "ollama/llama3.2"),
+                ("lemonade-model", "lemonade/some-model"),
             )
         ]
     )
@@ -9986,6 +9987,7 @@ _ROUTE_COUNTS: Final = MappingProxyType({"utils": _utils_count, "anthropic": _an
             pytest.param(route, "ollama-llama", {}, True, id=f"{route}_ollama_puts_tools_in_the_prompt")
             for route in ("utils", "anthropic", "responses")
         ),
+        pytest.param("utils", "lemonade-model", {}, True, id="utils_provider_without_a_params_list_keeps_tools"),
     ),
 )
 async def test_count_routes_keep_tools_exactly_when_inference_sends_them_under_drop_params(
