@@ -3,13 +3,12 @@ Translate between Cohere's `/rerank` format and Deepinfra's `/rerank` format.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from math import isnan
 from typing import Final, Protocol
 
 import httpx
 from pydantic import PositiveInt, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -61,23 +60,16 @@ def _deepinfra_rerank_body(response: _DeepinfraRerankResponseSource) -> _Deepinf
     return response.json()
 
 
-@dataclass(frozen=True, slots=True)
-class _InvalidTopN:
-    pass
-
-
 _POSITIVE_INT: Final[TypeAdapter[int]] = TypeAdapter(PositiveInt)
 
 
-def _parse_top_n(top_n: object) -> int | None | _InvalidTopN:
-    if top_n is None:
+def _usable_top_n(top_n: object) -> int | None:
+    if top_n is None or isinstance(top_n, bool):
         return None
-    if isinstance(top_n, bool):
-        return _InvalidTopN()
     try:
         return _POSITIVE_INT.validate_python(top_n)
     except ValidationError:
-        return _InvalidTopN()
+        return None
 
 
 class DeepinfraRerankConfig(BaseRerankConfig):
@@ -178,7 +170,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
                     optional_rerank_params["instruction"] = v
                 elif k == "webhook" and v is not None:
                     optional_rerank_params["webhook"] = v
-        if top_n is not None and not (drop_params and isinstance(_parse_top_n(top_n), _InvalidTopN)):
+        if top_n is not None:
             optional_rerank_params["top_n"] = top_n
         return OptionalRerankParams(**optional_rerank_params)
 
@@ -191,14 +183,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
     ) -> dict[str, object]:
         if optional_rerank_params is None:
             return {}
-        top_n: Final = _parse_top_n(optional_rerank_params.get("top_n"))
-        match top_n:
-            case _InvalidTopN():
-                raise BaseLLMException(status_code=400, message="top_n must be a positive integer")
-            case int() | None:
-                self._client_side_top_n = top_n
-            case _:
-                assert_never(top_n)
+        self._client_side_top_n = _usable_top_n(optional_rerank_params.get("top_n"))
         return {k: v for k, v in optional_rerank_params.items() if k != "top_n"}
 
     def transform_rerank_response(
