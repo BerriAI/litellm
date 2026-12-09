@@ -2276,7 +2276,7 @@ async def _list_tools_before_first_call(
             enforce_rate_limits=False,
             use_tool_list_cache=False,
         )
-    except ProfileUnavailable:
+    except (ProfileUnavailable, MCPUpstreamAuthError):
         raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)

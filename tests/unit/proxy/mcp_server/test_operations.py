@@ -1355,6 +1355,43 @@ async def test_tools_call_warmup_does_not_consume_mcp_server_rpm() -> None:
     assert [tool.name for tool in listing.tools] == ["echo"]
 
 
+@pytest.mark.asyncio
+async def test_list_tools_before_first_call_propagates_upstream_auth_error() -> None:
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+
+    server: Final = MCPServer(
+        server_id="orders-id",
+        name="orders",
+        server_name="orders",
+        transport=MCPTransport.http,
+    )
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("sk-orders-unauth"))
+    auth_error: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer error="invalid_token"',
+        "orders",
+        server_id="orders-id",
+    )
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(operations.global_mcp_server_manager, "server_exposes_tool", return_value=False),
+        patch.object(operations, "_get_tools_from_mcp_servers", AsyncMock(side_effect=auth_error)),
+        pytest.raises(MCPUpstreamAuthError) as exc_info,
+    ):
+        await operations._list_tools_before_first_call(
+            server=server,
+            tool_name="get_order",
+            allowed_mcp_servers=[server],
+            user_api_key_auth=caller,
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers=None,
+        )
+
+    assert exc_info.value is auth_error
+
+
 def _scoped_rig(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[MCPServer, MCPServer, AsyncMock, AsyncMock]:
