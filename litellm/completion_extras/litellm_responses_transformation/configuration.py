@@ -142,6 +142,11 @@ def updates_configuration_inline(model: str, provider: str | None, litellm_param
     return any(OpenAIGPT5Config.is_model_gpt_6_plus_model(name) for name in names)
 
 
+def updates_text_format_inline(provider: str | None) -> bool:
+    # Azure answers 400 "Updates to 'text.format' are not enabled for this organization"
+    return provider != "azure"
+
+
 def _digest(tool: Mapping[str, object]) -> str:
     encoded: Final = json.dumps(tool, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
@@ -251,7 +256,7 @@ def _text_format(text: Mapping[str, object] | None) -> Mapping[str, object] | No
 
 
 def _text_change(
-    previous: Mapping[str, object] | None, following: Mapping[str, object] | None
+    previous: Mapping[str, object] | None, following: Mapping[str, object] | None, *, inline: bool
 ) -> TextUpdate | _Same | _Unexpressible:
     if _without(previous, "format") != _without(following, "format"):
         return _UNEXPRESSIBLE
@@ -261,7 +266,7 @@ def _text_change(
         return _UNEXPRESSIBLE
     if previous_format == following_format:
         return _SAME
-    if _JSON_OBJECT in (previous_format.get("type"), following_format.get("type")):
+    if not inline or _JSON_OBJECT in (previous_format.get("type"), following_format.get("type")):
         return _UNEXPRESSIBLE
     return TextUpdate(format=following_format)
 
@@ -287,10 +292,10 @@ def _added_tools(
     return tuple(ref.identity for ref in added)
 
 
-def _transition(previous: Settings, following: Settings) -> _Transition | None:
+def _transition(previous: Settings, following: Settings, *, updates_text_format: bool) -> _Transition | None:
     match (
         _reasoning_change(previous.reasoning, following.reasoning),
-        _text_change(previous.text, following.text),
+        _text_change(previous.text, following.text, inline=updates_text_format),
         _added_tools(previous.tools, following.tools),
     ):
         case (_Unexpressible(), _, _) | (_, _Unexpressible(), _) | (_, _, _Unexpressible()):
@@ -303,8 +308,11 @@ def _transition(previous: Settings, following: Settings) -> _Transition | None:
             )
 
 
-def _transitions(effectives: Sequence[Settings]) -> tuple[_Transition, ...] | None:
-    transitions: Final = tuple(map(_transition, effectives, effectives[1:]))
+def _transitions(effectives: Sequence[Settings], *, updates_text_format: bool) -> tuple[_Transition, ...] | None:
+    transitions: Final = tuple(
+        _transition(previous, following, updates_text_format=updates_text_format)
+        for previous, following in zip(effectives, effectives[1:])
+    )
     expressible: Final = tuple(transition for transition in transitions if transition is not None)
     return expressible if len(expressible) == len(transitions) else None
 
@@ -356,6 +364,7 @@ def _inline(
     definitions: Mapping[str, Mapping[str, object]],
     *,
     samples: bool,
+    updates_text_format: bool,
 ) -> ConfigurationPlan | None:
     segment: Final = _segment(messages)
     if segment is None:
@@ -364,7 +373,9 @@ def _inline(
         return None
     if not all(_trusted(stamped.note.in_effect(), requested) for stamped in segment):
         return None
-    transitions: Final = _transitions((*(stamped.note.in_effect() for stamped in segment), requested))
+    transitions: Final = _transitions(
+        (*(stamped.note.in_effect() for stamped in segment), requested), updates_text_format=updates_text_format
+    )
     if transitions is None:
         return None
     placed: Final = (
@@ -380,7 +391,7 @@ def _inline(
 
 
 def plan_configuration(
-    messages: Sequence[object], request: Mapping[str, object], *, rewrites_history: bool
+    messages: Sequence[object], request: Mapping[str, object], *, rewrites_history: bool, updates_text_format: bool
 ) -> ConfigurationPlan | None:
     try:
         parsed: Final = _Requested.model_validate(request)
@@ -393,4 +404,11 @@ def plan_configuration(
     if rewrites_history:
         return rewrite
     definitions: Final = MappingProxyType({tool_identity(tool): tool for tool in parsed.tools or ()})
-    return _inline(tuple(map(_message, messages)), requested, definitions, samples=parsed.samples()) or rewrite
+    planned: Final = _inline(
+        tuple(map(_message, messages)),
+        requested,
+        definitions,
+        samples=parsed.samples(),
+        updates_text_format=updates_text_format,
+    )
+    return planned or rewrite

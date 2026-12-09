@@ -452,6 +452,22 @@ def test_guard_gpt6_switching_to_a_different_response_format_rewrites_the_top_le
 
 
 @_STREAM
+def test_regression_azure_gpt6_response_format_change_rewrites_the_top_level_text_and_later_effort_stays_inline(
+    gateway: Gateway, stream: bool
+) -> None:
+    plain: Final = {"reasoning_effort": "low"}
+    structured: Final = {**plain, "response_format": _COUNTRY_FORMAT}
+    structured_high: Final = {**structured, "reasoning_effort": "high"}
+    bodies: Final = _run(gateway, [plain, plain, structured, structured_high], stream=stream, route="azure-pinned")
+    country_text: Final = _first_turn_body(gateway, structured, "azure-pinned")["text"]
+
+    assert [body.get("text") for body in bodies[2:]] == [country_text, country_text], bodies
+    assert [_count(body, _CONFIGURATION_UPDATE) for body in bodies] == [0, 0, 0, 1], bodies
+    assert _before_question(bodies[3], 4) == {"type": _CONFIGURATION_UPDATE, "reasoning": {"effort": "high"}}
+    assert _effort(bodies[3]) == "low", bodies[3]
+
+
+@_STREAM
 @pytest.mark.parametrize("route", ["openai-pinned", "azure-pinned"])
 def test_regression_gpt6_added_tool_becomes_additional_tools_before_the_new_question(
     gateway: Gateway, route: str, stream: bool

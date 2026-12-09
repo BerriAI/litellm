@@ -30,6 +30,7 @@ from litellm.completion_extras.litellm_responses_transformation.configuration im
     ConfigurationPlan,
     plan_configuration,
     updates_configuration_inline,
+    updates_text_format_inline,
 )
 from litellm.completion_extras.litellm_responses_transformation.history import (
     PHASE_FIELD,
@@ -1652,6 +1653,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 messages,
                 responses_api_request,
                 rewrites_history=preserve_system_instructions or _manages_context(responses_api_request),
+                updates_text_format=updates_text_format_inline(provider),
             )
             if replays_responses_history(provider) and updates_configuration_inline(model, provider, litellm_params)
             else None
