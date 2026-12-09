@@ -311,12 +311,9 @@ def _max_input_tokens(model_info: Mapping[str, object]) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class _ModelInfoRead:
-    info: Mapping[str, object]
+    window: int | None
     catalog_window: int | None
-
-    @property
-    def window(self) -> int | None:
-        return _max_input_tokens(self.info)
+    is_embedding: bool
 
     def caps_below_catalog(self) -> bool:
         return self.window is not None and self.catalog_window is not None and self.window < self.catalog_window
@@ -329,9 +326,12 @@ def _read_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[
     catalog: Final = _router_model_info(
         registry, model, deployment if cap is None else {**deployment, "model_info": uncapped}
     )
+    catalog_window: Final = _max_input_tokens(catalog)
+    own_window: Final = cap if isinstance(cap, int) else None
     return _ModelInfoRead(
-        catalog if cap is None or not catalog else {**catalog, "max_input_tokens": cap},
-        _max_input_tokens(catalog),
+        window=own_window if cap is not None and catalog else catalog_window,
+        catalog_window=catalog_window,
+        is_embedding=catalog.get("mode") == "embedding",
     )
 
 
@@ -487,9 +487,7 @@ class PreCallFacts:
 
     def _window_is_exact(self, id: str) -> bool:  # a deployment id
         read: Final = self._model_infos[id]
-        return (
-            read.info.get("mode") == "embedding" or _truncates_silently(self._record(id)) or read.caps_below_catalog()
-        )
+        return read.caps_below_catalog() or read.is_embedding or _truncates_silently(self._record(id))
 
     def _estimated(self, models: Mapping[str, str | None]) -> frozenset[str]:
         stand_ins: Final = (id for id, model in models.items() if model is None)
