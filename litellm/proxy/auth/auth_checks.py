@@ -15,8 +15,10 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from fnmatch import fnmatchcase
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
@@ -30,6 +32,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache, LimitedSizeOrderedDict
 from litellm.constants import (
+    ADVISOR_NATIVE_PROVIDERS,
     CLI_JWT_EXPIRATION_HOURS,
     CLI_SESSION_KEY_PREFIX,
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
@@ -204,6 +207,7 @@ from .auth_utils import (
     get_request_route,
     get_request_route_template,
     mark_authentication_failure,
+    request_advisor_model_names,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
 )
@@ -1255,6 +1259,157 @@ def request_skips_budget_checks(
     return is_model_cost_zero(model=model, llm_router=llm_router)
 
 
+_IGNORE_GLOBAL_AND_ROUTER_ALIASES: Final[ContextVar[bool]] = ContextVar(
+    "_ignore_global_and_router_aliases", default=False
+)
+
+
+def _bare_model_inferred_provider(model: str) -> str | None:
+    try:
+        _, inferred_provider, _, _ = get_llm_provider(model=model)
+    except Exception:  # noqa: BLE001  # unknown bare model names have no inferred provider
+        return None
+    return inferred_provider
+
+
+def _bare_model_matches_provider(model: str, provider: str) -> bool:
+    inferred_provider: Final = _bare_model_inferred_provider(model)
+    return inferred_provider is None or inferred_provider == provider
+
+
+def _deployment_provider_and_name(params: Mapping[str, object]) -> tuple[str, str] | None:
+    deployed_model: Final = params.get("model")
+    if not isinstance(deployed_model, str):
+        return None
+    custom_provider: Final = params.get("custom_llm_provider")
+    if isinstance(custom_provider, str) and custom_provider:
+        prefix: Final = f"{custom_provider}/"
+        stripped_name: Final = (
+            deployed_model.removeprefix(prefix) if deployed_model.startswith(prefix) else deployed_model
+        )
+        return custom_provider, stripped_name
+    if "/" in deployed_model:
+        provider, _, deployed_name = deployed_model.partition("/")
+        return provider, deployed_name
+    if "*" in deployed_model:
+        return "", deployed_model
+    inferred_provider: Final = _bare_model_inferred_provider(deployed_model)
+    return (inferred_provider or ""), deployed_model
+
+
+def _deployment_serves_model(params: Mapping[str, object], model: str) -> bool:
+    resolved: Final = _deployment_provider_and_name(params)
+    if resolved is None:
+        return False
+    provider, deployed_name = resolved
+    if "/" not in model:
+        if not provider:
+            return "*" not in deployed_name and deployed_name == model
+        if "*" in provider:
+            return False
+        if provider in ADVISOR_NATIVE_PROVIDERS:
+            if "*" not in deployed_name:
+                return deployed_name == model
+            return _bare_model_matches_provider(model, provider) and fnmatchcase(model, deployed_name)
+        if _bare_model_inferred_provider(model) != provider:
+            return False
+        return fnmatchcase(model, deployed_name) if "*" in deployed_name else deployed_name == model
+    model_provider, _, model_name = model.partition("/")
+    if not provider or "*" in provider or provider != model_provider:
+        return False
+    return fnmatchcase(model_name, deployed_name) if "*" in deployed_name else deployed_name == model_name
+
+
+def _router_groups_serving(model: str, llm_router: Router | None) -> tuple[str, ...]:
+    if llm_router is None:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            deployment["model_name"]
+            for deployment in llm_router.registry().deployments() or ()
+            if _deployment_serves_model(deployment["litellm_params"], model)
+        )
+    )
+
+
+async def _token_can_call_a_group_serving(
+    model: str,
+    llm_router: Router | None,
+    group_allowed: Callable[[str], Awaitable[None]],
+) -> bool:
+    for group in _router_groups_serving(model, llm_router):
+        try:
+            await group_allowed(group)
+        except ProxyException:
+            continue
+        return True
+    return False
+
+
+async def _check_advisor_models_access(
+    request_body: Mapping[str, object],
+    team_object: LiteLLM_TeamTable | None,
+    user_object: LiteLLM_UserTable | None,
+    end_user_object: LiteLLM_EndUserTable | None,
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    if valid_token is None:
+        return
+    token: Final = (
+        valid_token.model_copy(update={"aliases": {}, "team_model_aliases": {}})
+        if valid_token.aliases or valid_token.team_model_aliases
+        else valid_token
+    )
+
+    async def advisor_name_allowed(name: str) -> None:
+        await can_key_call_resolved_model(model=name, llm_model_list=None, valid_token=token, llm_router=llm_router)
+        await can_agent_call_model(
+            model=name,
+            valid_token=token,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if (
+            team_object is None
+            and user_object is not None
+            and not (_is_dashboard_session(token) and personal_key_team_model_access_applies(token))
+        ):
+            await can_user_call_model(
+                model=name,
+                llm_router=llm_router,
+                user_object=user_object,
+                key_model_aliases=None,
+            )
+        if end_user_object is not None and end_user_object.models:
+            can_customer_access_model(
+                model=name, end_user_object=end_user_object, llm_router=llm_router, valid_token=token
+            )
+
+    advisor_models: Final = request_advisor_model_names(request_body)
+    if not advisor_models:
+        return
+    registry: Final = llm_router.registry() if llm_router is not None else None
+    group_names: Final = registry.names(kind="group_set") if registry is not None else frozenset[str]()
+    alias_guard: Final = _IGNORE_GLOBAL_AND_ROUTER_ALIASES.set(True)
+    try:
+        for advisor_model in advisor_models:
+            try:
+                await advisor_name_allowed(advisor_model)
+            except ProxyException:
+                if advisor_model in group_names or not await _token_can_call_a_group_serving(
+                    advisor_model, llm_router, advisor_name_allowed
+                ):
+                    raise
+    finally:
+        _IGNORE_GLOBAL_AND_ROUTER_ALIASES.reset(alias_guard)
+
+
 _OPAQUE_CONTROL_ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -1622,6 +1777,19 @@ async def common_checks(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+    if typed_general_settings(general_settings).get("check_advisor_tool_model") is not False:
+        await _check_advisor_models_access(
+            _typed_request_body(request_body),
+            team_object=team_object,
+            user_object=user_object,
+            end_user_object=end_user_object,
+            valid_token=valid_token,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
 
     ## 2.1 If user can call model (if personal key)
     if (
@@ -5207,20 +5375,29 @@ def _can_object_call_model(
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
     compaction_parent: Final = native_compaction_parent(model)
+    ignore_global_and_router_aliases: Final = _IGNORE_GLOBAL_AND_ROUTER_ALIASES.get()
     global_or_router_alias_target: Final = (
-        litellm.model_alias_map[model]
-        if model in litellm.model_alias_map
+        None
+        if ignore_global_and_router_aliases
         else (
-            llm_router.registry().resolve(model, kind="alias")
-            if llm_router is not None and model in llm_router.registry().aliases()
-            else None
+            litellm.model_alias_map[model]
+            if model in litellm.model_alias_map
+            else (
+                llm_router.registry().resolve(model, kind="alias")
+                if llm_router is not None and model in llm_router.registry().aliases()
+                else None
+            )
         )
     )
     after_team_alias: Final = team_model_aliases.get(model, model) if team_model_aliases else model
     after_key_alias: Final = (
         key_model_aliases.get(after_team_alias, after_team_alias) if key_model_aliases else after_team_alias
     )
-    after_global_alias: Final = litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    after_global_alias: Final = (
+        after_key_alias
+        if ignore_global_and_router_aliases
+        else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    )
     dispatched_model: Final = (
         key_model_aliases.get(after_global_alias, after_global_alias) if key_model_aliases else after_global_alias
     )

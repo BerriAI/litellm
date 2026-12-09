@@ -52,6 +52,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -997,6 +998,20 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
             if (name := fallback_target_model_name(target)) is not None
         )
     )
+
+
+def _advisor_tool_model(tool: object) -> str | None:
+    match tool:
+        case {"type": str() as tool_type, "model": str() as model} if tool_type == ANTHROPIC_ADVISOR_TOOL_TYPE:
+            return model
+        case _:
+            return None
+
+
+def request_advisor_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    tools: Final = request_body.get("tools")
+    entries: Final = _LIST_ENTRIES.validate_python(tools) if isinstance(tools, list) else ()
+    return tuple(dict.fromkeys(model for tool in entries if (model := _advisor_tool_model(tool)) is not None))
 
 
 def _reject_url_valued_fallback_target(value: str) -> None:
