@@ -404,7 +404,7 @@ class TestOllamaToolCalling:
             for name in ("get_server_time", "get_weather")
         ]
 
-    def test_tool_choice_none_sends_no_tools(self):
+    def test_tool_choice_none_sends_no_tools(self) -> None:
         """Ollama has no tool_choice field, so "none" must stop the tools being sent at all.
 
         Before, tool_choice was dropped and every tool still went to Ollama, so the model
@@ -420,7 +420,7 @@ class TestOllamaToolCalling:
         assert "tools" not in optional_params
         assert "tool_choice" not in optional_params
 
-    def test_tool_choice_naming_a_function_sends_only_that_tool(self):
+    def test_tool_choice_naming_a_function_sends_only_that_tool(self) -> None:
         optional_params = get_optional_params(
             model="ollama_chat/qwen3:4b-instruct",
             tools=self._two_tools(),
@@ -428,7 +428,7 @@ class TestOllamaToolCalling:
             custom_llm_provider="ollama_chat",
         )
 
-        assert [tool["function"]["name"] for tool in optional_params["tools"]] == ["get_weather"]
+        assert optional_params["tools"] == [self._two_tools()[1]]
         assert "tool_choice" not in optional_params
 
     @pytest.mark.parametrize(
@@ -439,7 +439,7 @@ class TestOllamaToolCalling:
             pytest.param({"type": "function", "function": {"name": "not_a_tool"}}, id="unknown-name"),
         ],
     )
-    def test_tool_choice_that_cannot_narrow_keeps_every_tool(self, tool_choice):
+    def test_tool_choice_that_cannot_narrow_keeps_every_tool(self, tool_choice: object) -> None:
         tools = self._two_tools()
         optional_params = get_optional_params(
             model="ollama_chat/qwen3:4b-instruct",

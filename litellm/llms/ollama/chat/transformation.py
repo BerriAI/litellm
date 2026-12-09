@@ -333,7 +333,12 @@ class OllamaChatConfig(BaseConfig):
             # and let Ollama handle model capability detection
             # Fixes: https://github.com/BerriAI/litellm/issues/18922
             if param == "tools":
-                optional_params.update(_tools_for_tool_choice(value, request_params.get("tool_choice")))
+                optional_params.update(
+                    _tools_for_tool_choice(
+                        OPAQUE_VALUE.validate_python(value),
+                        OPAQUE_VALUE.validate_python(request_params.get("tool_choice")),
+                    )
+                )
 
             if param == "functions":
                 optional_params["tools"] = value
