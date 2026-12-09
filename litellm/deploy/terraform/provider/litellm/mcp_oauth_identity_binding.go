@@ -30,8 +30,9 @@ func mcpOAuthIdentityBindingSchema(computed bool) *schema.Schema {
 			fields[name] = &schema.Schema{Type: field.Type, Elem: field.Elem, Computed: true}
 		}
 	}
-	result := &schema.Schema{Type: schema.TypeList, Optional: !computed, Computed: computed, Elem: &schema.Resource{Schema: fields}}
+	result := &schema.Schema{Type: schema.TypeList, Optional: !computed, Computed: true, Elem: &schema.Resource{Schema: fields}}
 	if !computed {
+		result.ConfigMode = schema.SchemaConfigModeAttr
 		result.MaxItems = 1
 	}
 	return result

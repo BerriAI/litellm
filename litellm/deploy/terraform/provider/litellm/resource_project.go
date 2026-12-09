@@ -332,7 +332,7 @@ func resourceLiteLLMProjectUpdate(d *schema.ResourceData, m interface{}) error {
 	projectData := buildProjectData(d)
 	projectData["project_id"] = d.Id()
 	_, sendsMetadata := projectData["metadata"]
-	if _, configured := d.GetOk(batchTokenAllocations); d.HasChange(batchTokenAllocations) || (configured && sendsMetadata) {
+	if sendsMetadata || d.HasChange(batchTokenAllocations) {
 		project, err := getProjectInfo(client, d.Id())
 		if err != nil {
 			return err

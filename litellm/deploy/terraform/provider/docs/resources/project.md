@@ -51,7 +51,7 @@ The following arguments are supported:
 * `model_tpm_limit` - (Optional) Map of per-model TPM limits
 * `blocked` - (Optional) Whether the project is blocked from making requests
 
-* `model_batch_enqueued_token_limit` - (Optional) Map of model names to positive integer batch enqueued-token allocations.
+* `model_batch_enqueued_token_limit` - (Optional) Map of model names to positive integer batch enqueued-token allocations. Omit to preserve the current allocations, or set `{}` to clear them.
 
 ## Attribute Reference
 

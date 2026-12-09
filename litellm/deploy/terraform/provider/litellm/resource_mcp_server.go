@@ -163,7 +163,7 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 			"forward_client_meta": {
 				Type:        schema.TypeBool,
 				Optional:    true,
-				Default:     false,
+				Computed:    true,
 				Description: "Copy the client's custom params._meta keys onto upstream tools/call requests. Keys the MCP protocol or the gateway own are never forwarded",
 			},
 			"mcp_info": {

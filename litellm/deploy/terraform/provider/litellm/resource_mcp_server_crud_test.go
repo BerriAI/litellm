@@ -746,3 +746,42 @@ func TestMCPServerOAuthIdentityBindingRoundTrip(t *testing.T) {
 		t.Fatalf("identity binding mode in state = %v", got)
 	}
 }
+
+func TestMCPServerPlanPreservesUnconfiguredIdentityAndForwarding(t *testing.T) {
+	res := resourceLiteLLMMCPServer()
+	config := map[string]interface{}{"server_name": "example", "url": "https://mcp.example.com", "transport": "http"}
+	d := schema.TestResourceDataRaw(t, res.Schema, config)
+	d.SetId("example")
+	forward := true
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{
+		ServerID: "example", ServerName: "example", URL: "https://mcp.example.com", Transport: "http",
+		ForwardClientMeta: &forward,
+		OAuthIdentityBinding: &mcpOAuthIdentityBinding{
+			Mode: "enforce", Issuer: "https://id.example.com", Audiences: []string{"example"},
+			PrincipalClaim: "email", CallerField: "user_email", RequireEmailVerified: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantChange bool) {
+		t.Helper()
+		state := d.State()
+		diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planned, err := schema.InternalMap(res.Schema).Data(state, diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"oauth_identity_binding", "forward_client_meta"} {
+			if got := planned.HasChange(field); got != wantChange {
+				t.Errorf("%s planned change = %v, want %v", field, got, wantChange)
+			}
+		}
+	}
+	check(false)
+	config["oauth_identity_binding"] = []interface{}{}
+	config["forward_client_meta"] = false
+	check(true)
+}

@@ -214,13 +214,18 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 		}
 	}
 
-	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
-		metadata := buildTeamMetadata(d)
+	_, hasAllocations := d.GetOk(batchTokenAllocations)
+	hasCallbacks := len(d.Get(loggingCallbackAttr).([]interface{})) != 0
+	if hasAllocations || hasCallbacks {
+		metadata, _ := teamData["metadata"].(map[string]interface{})
 		if metadata == nil {
 			metadata = map[string]interface{}{}
 		}
-		if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
-			return err
+		updateBatchTokenAllocations(d, metadata, false)
+		if hasCallbacks {
+			if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+				return err
+			}
 		}
 		teamData["metadata"] = metadata
 	}
@@ -610,7 +615,7 @@ func mergeTeamMetadata(server, oldDeclared, newDeclared map[string]interface{}) 
 	owned := ResourceLiteLLMTeam().Schema
 	result := make(map[string]interface{}, len(server)+len(newDeclared))
 	for k, v := range server {
-		if _, ok := owned[k]; !ok {
+		if _, ok := owned[k]; !ok || k == batchTokenAllocations {
 			result[k] = v
 		}
 	}
@@ -629,7 +634,6 @@ func buildTeamMetadata(d *schema.ResourceData) map[string]interface{} {
 	for k, v := range d.Get("metadata").(map[string]interface{}) {
 		metadata[k] = v
 	}
-	updateBatchTokenAllocations(d, metadata, false)
 	if v, ok := d.GetOk("soft_budget_alerting_emails"); ok {
 		metadata["soft_budget_alerting_emails"] = v
 	}

@@ -321,7 +321,9 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 	if err := json.Unmarshal(encoded, &body); err != nil {
 		return err
 	}
-	if !d.HasChange("forward_client_meta") {
+	if d.HasChange("forward_client_meta") {
+		body["forward_client_meta"] = req.ForwardClientMeta
+	} else {
 		delete(body, "forward_client_meta")
 	}
 	if d.HasChange("oauth_identity_binding") {

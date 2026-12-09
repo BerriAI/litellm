@@ -234,7 +234,7 @@ type MCPServerRequest struct {
 	SubjectTokenType      string `json:"subject_token_type,omitempty"`
 	TokenExchangeProfile  string `json:"token_exchange_profile,omitempty"`
 
-	ForwardClientMeta    bool                     `json:"forward_client_meta"`
+	ForwardClientMeta    bool                     `json:"forward_client_meta,omitempty"`
 	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding,omitempty"`
 }
 
