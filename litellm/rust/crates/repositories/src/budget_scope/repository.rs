@@ -5,7 +5,10 @@ use litellm_budget_scopes::{GroupBy, ScopeMatch, ScopePolicy};
 use litellm_db::Call;
 
 use super::queries::{self, ScopeSpend, SpendFilter};
-use crate::{Database, Side, database::Connections};
+use crate::{
+    Database, Side,
+    database::{Connections, DefaultSchema},
+};
 
 const fn call(call_type: &'static str, table: &'static str, operation: &'static str) -> Call {
     Call {
@@ -53,9 +56,11 @@ impl BudgetScopeRepository {
 
     pub async fn find(&self, scope_id: &str) -> Result<Option<ScopePolicy>, litellm_db::Error> {
         self.database
-            .run(FIND_SCOPE, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::find_scope(session.executor(), scope_id).await
+            .run(FIND_SCOPE, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::find_scope(db, scope_id).await
+                    })
             })
             .await
     }
@@ -67,18 +72,22 @@ impl BudgetScopeRepository {
         org_id: Option<&str>,
     ) -> Result<Vec<ScopePolicy>, litellm_db::Error> {
         self.database
-            .run(FIND_SCOPES, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::scopes_of_team(session.executor(), team_id, org_id).await
+            .run(FIND_SCOPES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::scopes_of_team(db, team_id, org_id).await
+                    })
             })
             .await
     }
 
     pub async fn of_budget(&self, budget_id: &str) -> Result<Vec<ScopePolicy>, litellm_db::Error> {
         self.database
-            .run(FIND_SCOPES, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::scopes_of_budget(session.executor(), budget_id).await
+            .run(FIND_SCOPES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::scopes_of_budget(db, budget_id).await
+                    })
             })
             .await
     }
@@ -90,9 +99,11 @@ impl BudgetScopeRepository {
         org_id: Option<&str>,
     ) -> Result<Vec<ScopePolicy>, litellm_db::Error> {
         self.database
-            .run(FIND_SCOPES, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::list_scopes(session.executor(), team_id, org_id).await
+            .run(FIND_SCOPES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::list_scopes(db, team_id, org_id).await
+                    })
             })
             .await
     }
@@ -103,9 +114,11 @@ impl BudgetScopeRepository {
         team_id: &str,
     ) -> Result<Option<Option<String>>, litellm_db::Error> {
         self.database
-            .run(TEAM_ORGANIZATION, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::team_organization(session.executor(), team_id).await
+            .run(TEAM_ORGANIZATION, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::team_organization(db, team_id).await
+                    })
             })
             .await
     }
@@ -176,9 +189,11 @@ impl BudgetScopeRepository {
     /// Deletes the scopes `scope_ids` and answers what each one matched.
     pub async fn delete(&self, scope_ids: &[String]) -> Result<Vec<ScopeMatch>, litellm_db::Error> {
         self.database
-            .run(DELETE_SCOPES, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::delete_scopes(session.executor(), scope_ids).await
+            .run(DELETE_SCOPES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::delete_scopes(db, scope_ids).await
+                    })
             })
             .await
     }
@@ -186,9 +201,11 @@ impl BudgetScopeRepository {
     /// The spend `filter` selects, one row per AI tool and member.
     pub async fn spend(&self, filter: &SpendFilter) -> Result<Vec<ScopeSpend>, litellm_db::Error> {
         self.database
-            .run(SCOPE_SPEND, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::scope_spend(session.executor(), filter).await
+            .run(SCOPE_SPEND, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::scope_spend(db, filter).await
+                    })
             })
             .await
     }

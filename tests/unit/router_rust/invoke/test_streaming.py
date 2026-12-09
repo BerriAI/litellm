@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator, Iterator
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
 import anyio
@@ -12,7 +12,17 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, _until_first_output, wrap_anthropic_stream
+from litellm.router_rust.invoke.streaming import (
+    StreamAttempt,
+    _chat_cache_read_tokens,
+    _chat_total_tokens,
+    _logged_cache_read_tokens,
+    _responses_usage,
+    _until_first_output,
+    _usage_cache_read_tokens,
+    _usage_total_tokens,
+    wrap_anthropic_stream,
+)
 
 
 class _ManualClock:
@@ -144,3 +154,163 @@ async def test_a_deeply_nested_line_with_a_usage_key_does_not_end_the_messages_s
     relayed: Final = b"".join([chunk async for chunk in wrap_anthropic_stream(stream_attempt, upstream())])
 
     assert relayed == b"".join(frames)
+
+
+@pytest.mark.parametrize("separator", [b"", b" "], ids=["no_space_after_colon", "space_after_colon"])
+@pytest.mark.asyncio
+async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retry_can_take_over(separator: bytes):
+    def frame(event: bytes, data: bytes) -> bytes:
+        return b"event:" + separator + event + b"\ndata: " + data + b"\n\n"
+
+    deltas: Final = tuple(
+        frame(
+            b"content_block_delta",
+            b'{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"t%d"}}' % index,
+        )
+        for index in range(3)
+    )
+    frames: Final = (
+        frame(b"message_start", b'{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":7}}}'),
+        frame(b"ping", b'{"type":"ping"}'),
+        *deltas,
+        frame(b"message_stop", b'{"type":"message_stop"}'),
+    )
+    sent_upstream: Final[list[bytes]] = []  # mutable-ok: records what the provider had sent when each chunk was relayed
+
+    async def upstream() -> AsyncIterator[bytes]:
+        for item in frames:
+            sent_upstream.append(item)
+            yield item
+
+    core: Final = RustCore.build(
+        build_router_config(
+            MappingProxyType(
+                {
+                    "model_list": [{"model_name": "claude", "litellm_params": {"model": "anthropic/claude"}}],
+                    "num_retries": 1,
+                }
+            )
+        ),
+        python_host,
+    )
+    attempt: Final = StreamAttempt(
+        core=core,
+        op="anthropic_messages",
+        request=MappingProxyType({"model": "claude"}),
+        kwargs=MappingProxyType({"stream": True}),
+        group="claude",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id=None,
+        attempted_retries=0,
+    )
+    try:
+        assert attempt.policy().get("can_retry") is True, attempt.policy()
+        relayed: Final = [(chunk, len(sent_upstream)) async for chunk in wrap_anthropic_stream(attempt, upstream())]
+    finally:
+        core.retire()
+
+    assert b"".join(chunk for chunk, _ in relayed) == b"".join(frames)
+    assert relayed[0] == (frames[0], 1), relayed
+    sent_when_delta_relayed: Final = {
+        delta: next(sent for chunk, sent in relayed if delta in chunk) for delta in deltas
+    }
+    assert sent_when_delta_relayed == {delta: frames.index(delta) + 1 for delta in deltas}, relayed
+
+
+_CACHED_USAGE: Final = MappingProxyType(
+    {"input_tokens": 45, "input_tokens_details": {"cached_tokens": 30}, "output_tokens": 5, "total_tokens": 50}
+)
+
+
+def _responses_terminal_event(usage: object) -> SimpleNamespace:
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=usage))
+
+
+@pytest.mark.parametrize(
+    ("last", "source"),
+    [
+        pytest.param(_responses_terminal_event(dict(_CACHED_USAGE)), None, id="on-the-terminal-event"),
+        pytest.param(
+            SimpleNamespace(type="response.output_text.delta"),
+            SimpleNamespace(completed_response=_responses_terminal_event(dict(_CACHED_USAGE))),
+            id="on-the-completed-response-the-source-kept",
+        ),
+    ],
+)
+def test_a_finished_responses_stream_reports_the_cache_reads_of_the_usage_its_total_comes_from(
+    last: object, source: object
+) -> None:
+    usage: Final = _responses_usage(last, source)
+
+    assert (_usage_total_tokens(usage), _usage_cache_read_tokens(usage)) == (50, 30)
+
+
+def test_a_finished_chat_stream_reports_the_cache_reads_of_the_usage_its_hidden_params_carry() -> None:
+    hidden_usage: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    last: Final = SimpleNamespace(usage=None, _hidden_params={"usage": hidden_usage})
+
+    assert (_chat_total_tokens(last), _chat_cache_read_tokens(last)) == (50, 30)
+
+
+def test_a_drained_stream_reports_the_cache_reads_of_the_logged_payload_its_total_comes_from() -> None:
+    logged: Final = {
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 30},
+            }
+        },
+    }
+
+    assert (_usage_total_tokens(logged), _logged_cache_read_tokens(logged)) == (50, 30)
+
+
+def test_a_provider_usage_record_cannot_pass_a_nested_usage_object_off_as_its_cache_reads() -> None:
+    impersonating: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 45},
+            }
+        },
+    }
+
+    assert _usage_cache_read_tokens(impersonating) == 0
+
+
+def test_a_usage_record_the_normalizer_cannot_read_takes_no_cache_reads_off() -> None:
+    malformed: Final = {
+        "input_tokens": 15,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 30,
+        "cache_creation_input_tokens": "many",
+    }
+
+    assert _usage_cache_read_tokens(malformed) == 0
+
+
+def test_a_usage_record_whose_cache_read_reports_disagree_takes_the_smallest_off() -> None:
+    disagreeing: Final = {
+        "input_tokens": 45,
+        "input_tokens_details": {"cached_tokens": 0},
+        "prompt_tokens_details": {"cached_tokens": 30},
+        "output_tokens": 5,
+        "total_tokens": 50,
+    }
+
+    assert _usage_cache_read_tokens(disagreeing) == 0

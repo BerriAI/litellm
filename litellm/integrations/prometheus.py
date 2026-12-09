@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
@@ -49,7 +49,14 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
+from litellm.litellm_core_utils.batch_utils import (
+    ChargeOnceJob,
+    charged_poll_cost,
+    job_charged_once_marker_key,
+    job_to_charge_once,
+)
 from litellm.litellm_core_utils.core_helpers import (
+    finite_cost,
     float_of,
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
@@ -475,6 +482,35 @@ async def _committed_spend_now(counter_keys: EntitySpendCounterKeys, timeout: fl
         return CommittedBudgetSpend()
 
 
+_JOB_SPEND_COUNTED_ONCE_KEY: Final = "prometheus_spend"
+_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS: Final = 7 * 24 * 60 * 60
+
+
+async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
+    """Whether no earlier retrieve of this job, on any worker sharing the proxy's cache, counted its cost."""
+    try:
+        from litellm.proxy.proxy_server import proxy_logging_obj
+    except ImportError:
+        return True
+    polls: Final = await proxy_logging_obj.internal_usage_cache.dual_cache.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache.async_increment_cache takes untyped kwargs
+        key=job_charged_once_marker_key(spend_key=_JOB_SPEND_COUNTED_ONCE_KEY, job=job),
+        value=1,
+        ttl=_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS,
+        refresh_ttl=True,
+    )
+    return polls == 1
+
+
+async def _cost_counted_once_per_batch(
+    kwargs: Mapping[str, object], response_obj: object, response_cost: float
+) -> float:
+    """A finished batch reports its whole cost on every retrieve, so the spend metrics count it on one retrieve."""
+    job: Final = job_to_charge_once(kwargs, response_obj, finite_cost(charged_poll_cost(kwargs)) or 0.0)
+    if job is None or job.kind != "batch" or await _is_first_poll_counted(job):
+        return response_cost
+    return job.repeat_poll_cost
+
+
 OwnCharge: TypeAlias = Literal["unknown", "pending", "counted"]
 
 
@@ -684,6 +720,28 @@ def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj
         and response_obj.usage is None
         and missing_usage_is_expected(response_obj)
     )
+
+
+def _latency_per_output_token(
+    *,
+    is_stream: bool,
+    start_time: datetime,
+    end_time: datetime,
+    completion_start_time: datetime | None,
+    output_tokens: float | None,
+) -> float | None:
+    """Average seconds per output token, or None when the request has no measurable one.
+
+    A stream is measured from its first chunk to its end over the tokens that followed the first. A first
+    chunk stamped at the end is skipped, because success logging also stamps it there when none was recorded.
+    """
+    if output_tokens is None or output_tokens <= 0:
+        return None
+    if not is_stream:
+        return (end_time - start_time).total_seconds() / output_tokens
+    if output_tokens <= 1 or completion_start_time is None or not start_time <= completion_start_time < end_time:
+        return None
+    return (end_time - completion_start_time).total_seconds() / (output_tokens - 1)
 
 
 class PrometheusLogger(CustomLogger):
@@ -1933,7 +1991,9 @@ class PrometheusLogger(CustomLogger):
         user_api_key_org_alias: Final = standard_logging_payload["metadata"].get("user_api_key_org_alias")
         output_tokens: Final = standard_logging_payload["completion_tokens"]
         tokens_used: Final = standard_logging_payload["total_tokens"]
-        response_cost: Final = standard_logging_payload["response_cost"]
+        response_cost: Final = await _cost_counted_once_per_batch(
+            kwargs, response_obj, standard_logging_payload["response_cost"]
+        )
         combined_metadata: Final = _get_combined_custom_metadata_from_standard_logging_payload(
             standard_logging_payload=standard_logging_payload
         )
@@ -4031,24 +4091,14 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-            # Track deployment Latency
-            response_ms: Final[timedelta] = end_time - start_time
-            time_to_first_token_response_time: timedelta | None = None
-
-            if request_kwargs.get("stream", None) is not None and request_kwargs["stream"] is True:
-                # only log ttft for streaming request
-                time_to_first_token_response_time = request_kwargs.get("completion_start_time", end_time) - start_time
-
-            # use the metric that is not None
-            # if streaming - use time_to_first_token_response
-            # if not streaming - use response_ms
-            _latency: Final[timedelta] = time_to_first_token_response_time or response_ms
-            _latency_seconds: Final = _latency.total_seconds()
-
-            # latency per output token
-            latency_per_token = None
-            if output_tokens is not None and output_tokens > 0:
-                latency_per_token = _latency_seconds / output_tokens
+            latency_per_token: Final = _latency_per_output_token(
+                is_stream=request_kwargs.get("stream") is True,
+                start_time=start_time,
+                end_time=end_time,
+                completion_start_time=request_kwargs.get("completion_start_time"),
+                output_tokens=output_tokens,
+            )
+            if latency_per_token is not None:
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(
                         metric_name="litellm_deployment_latency_per_output_token"
