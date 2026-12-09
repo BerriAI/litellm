@@ -15,9 +15,9 @@ class MCPJWTSignerGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore
         description="JWT audience (aud) claim for signed outbound MCP tokens.",
     )
     ttl_seconds: int | None = Field(
-        default=300,
+        default=None,
         ge=1,
-        description="Lifetime in seconds for signed outbound MCP JWTs.",
+        description="Lifetime in seconds for signed outbound MCP JWTs (defaults to MCP_JWT_TTL_SECONDS or 300).",
     )
     access_token_discovery_uri: str | None = Field(
         default=None,
