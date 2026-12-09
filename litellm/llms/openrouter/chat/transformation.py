@@ -67,13 +67,12 @@ class CacheControlSupportedModels(str, Enum):
     ZAI = "z-ai"
 
 
-def _replay_reasoning_details(message: AllMessageValues) -> AllMessageValues:
-    fields: Final[Mapping[str, object]] = message
+def _replay_reasoning_details(fields: Mapping[str, object]) -> AllMessageValues:
     if fields.get("role") != "assistant":
-        return message
+        return cast(AllMessageValues, fields)  # cast-ok: caller passes a chat message
     provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
     if provider_fields is None or "reasoning_details" not in provider_fields:
-        return message
+        return cast(AllMessageValues, fields)  # cast-ok: caller passes a chat message
     remaining_fields: Final = without(provider_fields, "reasoning_details")
     return cast(  # cast-ok: preserves the assistant message and moves one provider extension
         AllMessageValues,

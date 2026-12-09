@@ -51,11 +51,13 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
     ) -> dict[str, object]:  # mutable-ok: inherited request contract
         replayable_messages: Final = [
             cast(AllMessageValues, without(message, "thinking_blocks"))  # cast-ok: drops an optional assistant field
-            if message.get("role") == "assistant" and "thinking_blocks" in message
+            if message["role"] == "assistant" and "thinking_blocks" in message
             else message
             for message in messages
         ]
-        return super().transform_request(model, replayable_messages, optional_params, litellm_params, headers)
+        return super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the base request transform uses bare dicts
+            model, replayable_messages, optional_params, litellm_params, headers
+        )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
