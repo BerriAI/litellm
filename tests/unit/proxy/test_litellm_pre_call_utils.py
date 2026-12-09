@@ -3245,6 +3245,65 @@ def test_invalid_team_callback_vars_fall_back_to_the_config_team_callbacks(
     assert (result.success_callback, result.callback_vars) == (["langsmith"], callback_vars)
 
 
+_INVALID_CONFIG_TEAM_VARS_WARNING: Final = (
+    "Ignoring the callbacks and callback_vars of config.yaml team team-config except turn_off_message_logging, "
+    "invalid fields: "
+)
+
+
+@pytest.mark.parametrize(
+    "team_settings, success_callback, callback_vars, warnings",
+    [
+        pytest.param(
+            {
+                "success_callback": ["langfuse"],
+                "langfuse_hosst": "x",
+                "langfuse_secret_key": "config-marker-value",
+                "turn_off_message_logging": "true",
+            },
+            [],
+            {"turn_off_message_logging": "true"},
+            (f"{_INVALID_CONFIG_TEAM_VARS_WARNING}callback_vars.langfuse_hosst",),
+            id="unknown-var-keeps-only-the-redaction-flag",
+        ),
+        pytest.param(
+            {"success_callback": "langfuse", "langfuse_secret_key": "config-marker-value"},
+            ["langfuse"],
+            {"langfuse_secret_key": "config-marker-value"},
+            (),
+            id="lone-callback-name",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse", 7], "langfuse_secret_key": "config-marker-value"},
+            ["langfuse"],
+            {"langfuse_secret_key": "config-marker-value"},
+            ("Ignoring invalid callback names of config.yaml team team-config, fields: success_callback",),
+            id="non-string-callback-name",
+        ),
+    ],
+)
+def test_config_team_callback_settings_skip_what_the_proxy_cannot_use(
+    team_settings: dict[str, object],
+    success_callback: list[str],
+    callback_vars: dict[str, str],
+    warnings: tuple[str, ...],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [{"team_id": "team-config", **team_settings}]}}
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = get_dynamic_logging_metadata(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", team_id="team-config"), proxy_config=proxy_config
+        )
+
+    assert result is not None
+    assert (result.success_callback, result.callback_vars) == (success_callback, callback_vars)
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == list(warnings)
+
+
 @pytest.mark.asyncio
 async def test_team_callback_settings_with_a_lone_callback_name_keep_that_callback(
     caplog: pytest.LogCaptureFixture,
@@ -3274,17 +3333,20 @@ async def test_team_callback_settings_with_a_lone_callback_name_keep_that_callba
 _INVALID_TEAM_VARS_WARNING: Final = (
     "Ignoring the callbacks and callback_vars of team team-legacy except turn_off_message_logging, invalid fields: "
 )
-_INVALID_TEAM_NAMES_WARNING: Final = "Ignoring invalid callback names in team team-legacy callback_settings fields: "
+_INVALID_TEAM_NAMES_WARNING: Final = "Ignoring invalid callback names of team team-legacy, fields: "
+_GUESSED_TEAM_REDACTION_WARNING: Final = (
+    "Treating callback_vars.turn_off_message_logging of team team-legacy as on, expected a boolean"
+)
 
 
 @pytest.mark.parametrize(
-    "callback_settings, success_callback, callback_vars, warning",
+    "callback_settings, success_callback, callback_vars, warnings",
     [
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"}},
             [],
             {},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.bogus_var",
+            (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.bogus_var",),
             id="unknown-callback-var-drops-the-team-langfuse-key",
         ),
         pytest.param(
@@ -3294,56 +3356,56 @@ _INVALID_TEAM_NAMES_WARNING: Final = "Ignoring invalid callback names in team te
             },
             [],
             {"turn_off_message_logging": "true"},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_hosst",
+            (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_hosst",),
             id="unknown-callback-var-keeps-only-the-redaction-flag",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"}},
             [],
             {},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_secret_key",
+            (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_secret_key",),
             id="env-reference-var-drops-the-team-langfuse-keys",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"turn_off_message_logging": "os.environ/REDACT"}},
             [],
             {"turn_off_message_logging": "True"},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.turn_off_message_logging",
+            (_GUESSED_TEAM_REDACTION_WARNING, f"{_INVALID_TEAM_VARS_WARNING}callback_vars.turn_off_message_logging"),
             id="env-reference-redaction-flag-turns-redaction-on",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
             [],
             {},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars",
+            (f"{_INVALID_TEAM_VARS_WARNING}callback_vars",),
             id="callback-vars-not-an-object",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"langfuse_host": {"nested": "stored-marker-value"}}},
             [],
             {},
-            f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_host",
+            (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_host",),
             id="callback-var-not-a-scalar",
         ),
         pytest.param(
             {"success_callback": 7, "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             [],
             {"langfuse_secret_key": "stored-marker-value"},
-            f"{_INVALID_TEAM_NAMES_WARNING}success_callback",
+            (f"{_INVALID_TEAM_NAMES_WARNING}success_callback",),
             id="callback-list-is-a-number",
         ),
         pytest.param(
             {"success_callback": ["langfuse", 7], "callback_vars": {"langfuse_secret_key": "stored-marker-value"}},
             ["langfuse"],
             {"langfuse_secret_key": "stored-marker-value"},
-            f"{_INVALID_TEAM_NAMES_WARNING}success_callback",
+            (f"{_INVALID_TEAM_NAMES_WARNING}success_callback",),
             id="callback-list-with-a-non-string",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": {"turn_off_message_logging": ["true"]}},
             ["langfuse"],
             {"turn_off_message_logging": "True"},
-            None,
+            (_GUESSED_TEAM_REDACTION_WARNING,),
             id="redaction-flag-not-a-scalar-turns-redaction-on",
         ),
     ],
@@ -3352,7 +3414,7 @@ def test_team_callback_settings_drop_invalid_callback_names_and_keep_only_the_re
     callback_settings: dict[str, object],
     success_callback: list[str],
     callback_vars: dict[str, str],
-    warning: str | None,
+    warnings: tuple[str, ...],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     auth: Final = UserAPIKeyAuth(
@@ -3364,9 +3426,7 @@ def test_team_callback_settings_drop_invalid_callback_names_and_keep_only_the_re
 
     assert result is not None
     assert (result.success_callback, result.callback_vars) == (success_callback, callback_vars)
-    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == (
-        [] if warning is None else [warning]
-    )
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == list(warnings)
 
 
 @pytest.mark.parametrize(
@@ -3406,6 +3466,44 @@ async def test_team_callback_settings_turn_off_message_logging_redacts_despite_m
 
     dynamic_params: Final = initialize_standard_callback_dynamic_params(updated)
     assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
+
+
+@pytest.mark.parametrize("owner", ("key", "team"))
+@pytest.mark.asyncio
+async def test_invalid_logging_entry_still_redacts_when_it_turns_off_message_logging(
+    owner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    logging_metadata: Final = {
+        "logging": [
+            {
+                "callback_name": "langfuse",
+                "callback_type": "success",
+                "callback_vars": {"turn_off_message_logging": "true", "not_a_real_callback_var": "x"},
+            }
+        ]
+    }
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_chat_request_mock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key",
+            **({"metadata": logging_metadata} if owner == "key" else {"team_metadata": logging_metadata}),
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    dynamic_params: Final = initialize_standard_callback_dynamic_params(updated)
+    assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
+    assert "langfuse" not in (updated.get("success_callback") or [])
 
 
 @pytest.mark.parametrize(
