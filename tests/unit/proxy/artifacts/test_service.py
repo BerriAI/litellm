@@ -143,8 +143,9 @@ async def test_republishing_replaces_the_page_under_the_same_id_and_leaves_the_s
 
 
 @pytest.mark.asyncio
-async def test_only_opening_an_artifact_reads_its_page():
-    """A page can be 3 MB and a listing holds 100 artifacts, so nothing but opening one may load the page."""
+async def test_only_an_allowed_open_reads_the_page():
+    """A page can be 3 MB and a listing holds 100 artifacts, so nothing but opening one may load the page, and a
+    request that is refused, signed in or not, must not load it either."""
     prisma = fake_prisma()
     table = prisma.db.litellm_artifacttable
     published = await _publish(prisma, visibility="team")
@@ -153,11 +154,12 @@ async def test_only_opening_an_artifact_reads_its_page():
     await service.list_own(prisma, OWNER)
     await service.update_sharing(prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate())
     await _publish(prisma, artifact_id=published.artifact_id, html="<p>v2</p>")
+    refused = (await _page(prisma, OUTSIDER, published.artifact_id), await _page(prisma, None, published.artifact_id))
     before_opening = table.page_reads
     opened = await _page(prisma, TEAMMATE, published.artifact_id)
     await service.delete(prisma, db_settings(), OWNER, published.artifact_id)
 
-    assert (before_opening, opened, table.page_reads) == (0, "<p>v2</p>", 1)
+    assert (refused, before_opening, opened, table.page_reads) == ((None, None), 0, "<p>v2</p>", 1)
 
 
 @pytest.mark.asyncio

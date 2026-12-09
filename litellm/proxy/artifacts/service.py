@@ -48,7 +48,6 @@ MAX_SHARE_RECIPIENTS: Final = 100
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
 _WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
-_WITH_PAGE: Final = {**_WITH_SHARES, "pages": True}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -331,10 +330,13 @@ async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
         verbose_proxy_logger.warning("Could not delete artifact object %s: %s", storage_url, error)
 
 
-async def _page(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> str:
-    if row.storage_url is None:
-        return "".join(page.html for page in row.pages or ())
-    return (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
+async def _page(
+    prisma_client: "PrismaClient", row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings
+) -> str:
+    if row.storage_url is not None:
+        return (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
+    with_page: Final = await _found(prisma_client, row.artifact_id, {"pages": True})
+    return "".join(page.html for page in (with_page.pages if with_page is not None else None) or ())
 
 
 def _visibility_refused(visibility: ArtifactVisibility, team_id: str | None, sharing: Sharing) -> Refused | None:
@@ -592,11 +594,13 @@ async def opened(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer | None, artifact_id: str
 ) -> OpenedArtifact | None:
     """The artifact with its page, or None when it does not exist or the viewer may not open it. ``viewer`` is
-    None for a visitor who is not signed in, who can open only a public page."""
-    row: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
+    None for a visitor who is not signed in, who can open only a public page. The page is read only once the
+    viewer is allowed, so a refused request never loads it."""
+    row: Final = await _found(prisma_client, artifact_id)
     if row is None or not can_view(row, viewer, await sharing_for(prisma_client, settings)):
         return None
-    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": await _page(row, settings)})
+    html: Final = await _page(prisma_client, row, settings)
+    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": html})
 
 
 async def update_sharing(
