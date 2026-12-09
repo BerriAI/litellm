@@ -18,6 +18,8 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
+from pydantic import TypeAdapter
+
 from litellm._logging import verbose_logger
 from litellm.integrations.otel.model.metadata import (
     REQUESTER_METADATA_PATH,
@@ -81,6 +83,7 @@ MAX_DESTINATION_METADATA_KEYS: Final = 20
 MAX_METRIC_METADATA_KEYS: Final = 20
 _RESERVED_METADATA_PREFIX: Final = "user_api_key_"
 _REQUEST_HEADERS_KEY: Final = "headers"
+_METRIC_METADATA_ENTRIES: Final = TypeAdapter(list[object])
 
 
 def destination_metadata_keys_error(value: str) -> str | None:
@@ -143,7 +146,7 @@ def _metric_metadata_entries(value: object) -> tuple[str, ...]:
             "metric_metadata_keys %r ignored: use a list of %s<key> entries", value, REQUESTER_METADATA_PATH
         )
         return ()
-    entries: Final[tuple[object, ...]] = tuple(value)
+    entries: Final = _METRIC_METADATA_ENTRIES.validate_python(value)
     ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
     if ignored:
         verbose_logger.error("metric_metadata_keys entries %r ignored: each entry must be a string", ignored)
