@@ -682,7 +682,8 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
 _REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
 _KEY_PARAMETER_VALUE: Final = re.compile(
     rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
-    + r"""(?:(?P<quote>\\?["'])(?:(?!(?P=quote))[^\n]){1,512}(?P=quote)|(?P<open>\\?["'])?[^&\s"'\\<>]+)"""
+    + r"""(?:(?P<quote>\\?["'])(?![\s,:}\]])(?:(?!(?P=quote))[\s\S]){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?![\s,:}\]]))?[^&\s"'\\<>]+)"""
 )
 
 

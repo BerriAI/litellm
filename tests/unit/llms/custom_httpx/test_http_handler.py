@@ -2946,6 +2946,21 @@ async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_re
 
 
 @pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_long_multiline_quoted_key_parameter_whole():
+    long_key: Final = "\n".join(["other tenant key line"] * 60)
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": f'denied key="{long_key}" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
+    message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
+    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (message, message)
+
+
+@pytest.mark.asyncio
 async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
     message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
     assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
