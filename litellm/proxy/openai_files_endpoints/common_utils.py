@@ -129,6 +129,12 @@ class TeamProviderDeployment:
     credentials: Mapping[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderCredentialSelection:
+    model_name: str
+    credentials: Mapping[str, object]
+
+
 @runtime_checkable
 class ManagedFileIdResolver(Protocol):
     async def get_unified_file_ids_for_provider_file_ids(
@@ -682,15 +688,27 @@ async def model_less_provider_credentials(
     deployment for the provider, any deployment the caller is granted for it
     answers. None means the caller falls back to environment credentials.
     """
+    selection: Final = await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    return None if selection is None else selection.credentials
+
+
+async def model_less_provider_selection(
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> ProviderCredentialSelection | None:
+    """The model whose credentials ``model_less_provider_credentials`` returns, alongside those credentials."""
     if llm_router is None:
         return None
     team_deployments: Final = _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
     if not team_deployments:
-        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        return _accessible_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
     team_deployment: Final = await _model_less_pick(
         team_deployments, custom_llm_provider, llm_router, user_api_key_dict
     )
-    return None if team_deployment is None else team_deployment.credentials
+    if team_deployment is None:
+        return None
+    return ProviderCredentialSelection(team_deployment.public_model_name, team_deployment.credentials)
 
 
 async def team_deployment_as_the_caller_reaches_it(
@@ -1078,11 +1096,11 @@ def _team_provider_deployments(
     )
 
 
-def _accessible_provider_credentials(
+def _accessible_provider_selection(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
-) -> Mapping[str, object] | None:
+) -> ProviderCredentialSelection | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
     from litellm.proxy.auth.model_checks import get_complete_model_list
@@ -1124,7 +1142,7 @@ def _accessible_provider_credentials(
     )
     return next(
         (
-            credentials
+            ProviderCredentialSelection(model_id, credentials)
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
         ),
@@ -1189,12 +1207,24 @@ async def apply_team_provider_credentials(
     ``forward_llm_provider_auth_headers``) replaces the deployment's, and the
     request's ``api_base`` replaces the deployment's only alongside that key.
     """
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-    if credentials is None:
+    apply_provider_credential_selection(
+        data=data,
+        selection=await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider),
+        keep_request_buckets=keep_request_buckets,
+    )
+
+
+def apply_provider_credential_selection(
+    data: dict,  # mutable-ok: same in-place merge contract as apply_team_provider_credentials
+    selection: ProviderCredentialSelection | None,
+    *,
+    keep_request_buckets: bool = False,
+) -> None:
+    if selection is None:
         return
     prepare_data_with_credentials(
         data=data,
-        credentials={**credentials, **explicit_request_credentials(data)},
+        credentials={**selection.credentials, **explicit_request_credentials(data)},
         keep_request_buckets=keep_request_buckets,
     )
 

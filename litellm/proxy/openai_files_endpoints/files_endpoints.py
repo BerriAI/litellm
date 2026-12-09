@@ -105,7 +105,9 @@ from litellm.proxy.openai_files_endpoints.batch_guardrails import (
     scan_batch_input_file,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    ProviderCredentialSelection,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    apply_provider_credential_selection,
     apply_team_provider_credentials,
     authorize_model_for_key,
     batch_row_model_for_deployment,
@@ -115,6 +117,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_authorized_credentials_for_model,
     handle_model_based_routing,
     is_base64_encoded_unified_file_id,
+    model_less_provider_selection,
     prepare_data_with_credentials,
     provider_upload_model_id,
     router_default_drop_params,
@@ -403,6 +406,26 @@ def _enforce_target_model_limit(targets: Sequence[str]) -> None:
             param="target_model_names",
             code=400,
         )
+
+
+async def _authorize_upload_selectors(
+    model: str | None,
+    target_model_names: Sequence[str],
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    selectors: Final = tuple(dict.fromkeys((*((model,) if model is not None else ()), *target_model_names)))
+    await asyncio.gather(
+        *(
+            authorize_model_for_key(model_id=selector, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
+            for selector in selectors
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedProviderDestination:
+    selection: ProviderCredentialSelection | None
 
 
 def _resolve_credential_upload_model_name(
@@ -947,6 +970,7 @@ async def route_create_file(
     *,
     approved_model: str | None = None,
     approved_targets: tuple[str, ...] | None = None,
+    admitted_provider_destination: AdmittedProviderDestination | None = None,
 ) -> OpenAIFileObject:
     """
     Route file creation request to the appropriate provider.
@@ -957,11 +981,16 @@ async def route_create_file(
     3. If target_model_names_list -> managed files (requires DB, supports loadbalancing)
     4. If enable_loadbalancing_on_batch_endpoints -> deprecated loadbalancing
     5. Else -> use custom_llm_provider with files_settings
+
+    Callers that already authorized the selectors and showed the destination to pre-call hooks pass
+    `approved_targets`, plus `admitted_provider_destination` for a provider-only upload.
     """
 
     explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
     if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
         _raise_reserved_litellm_db_storage_error()
+    if approved_targets is None:
+        await _authorize_upload_selectors(model, target_model_names_list, llm_router, user_api_key_dict)
     executed_model: Final = await _litellm_executed_batch_input_model(
         llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
     )
@@ -1115,11 +1144,14 @@ async def route_create_file(
         return await _with_recorded_owner(
             loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
         )
-    await apply_team_provider_credentials(
+    provider_selection: Final = (
+        admitted_provider_destination.selection
+        if admitted_provider_destination is not None
+        else await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    )
+    apply_provider_credential_selection(
         data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
-        llm_router=llm_router,
-        user_api_key_dict=user_api_key_dict,
-        custom_llm_provider=custom_llm_provider,
+        selection=provider_selection,
         keep_request_buckets=True,
     )
     llm_provider_config: Final = get_files_provider_config(custom_llm_provider=custom_llm_provider)
@@ -1201,9 +1233,11 @@ async def create_file(
 
     Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, explicit
     `target_storage` overrides, destination-resolved `model` and `target_model_names`, and the
-    raw caller selectors in `requested_model` and `requested_target_model_names`. Selectors and
-    `target_storage` are read-only in upload hooks: hooks may inspect them and return an error or
-    raise an exception to reject the upload, while mutating them is rejected with HTTP 400.
+    raw caller selectors in `requested_model` and `requested_target_model_names`. A provider-only
+    upload that forwards with a configured deployment's credentials exposes that deployment's
+    model name in `model`. Selectors and `target_storage` are read-only in upload hooks: hooks may
+    inspect them and return an error or raise an exception to reject the upload, while mutating
+    them is rejected with HTTP 400.
 
     Example Curl
     ```
@@ -1275,6 +1309,7 @@ async def create_file(
 
         _enforce_target_model_limit(target_model_names_list)
         validate_managed_files_requirement(target_model_names=target_model_names_list, model=model_param)
+        await _authorize_upload_selectors(model_param, target_model_names_list, llm_router, user_api_key_dict)
 
         # Prepare the data for forwarding
 
@@ -1448,6 +1483,14 @@ async def create_file(
         hook_requested_model: Final = (
             model_param if model_param is not None else (router_model if is_router_model else None)
         )
+        uses_provider_route: Final = (
+            explicit_storage is None and model_param is None and not expected_hook_targets and not is_router_model
+        )
+        provider_selection: Final = (
+            await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+            if uses_provider_route
+            else None
+        )
         uses_executed_batch_storage: Final = purpose == "batch" and explicit_storage is None
         expected_resolved_targets: Final = (
             tuple(
@@ -1487,7 +1530,7 @@ async def create_file(
                 else (
                     _resolve_router_upload_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
                     if hook_requested_model is not None
-                    else None
+                    else (provider_selection.model_name if provider_selection is not None else None)
                 )
             )
         )
@@ -1635,6 +1678,7 @@ async def create_file(
             target_storage=target_storage,
             approved_model=expected_resolved_model,
             approved_targets=expected_resolved_targets,
+            admitted_provider_destination=AdmittedProviderDestination(provider_selection),
         )
 
         if response is None:
