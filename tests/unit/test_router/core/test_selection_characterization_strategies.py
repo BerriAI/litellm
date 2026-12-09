@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.routing_common_utils import as_retry_skipped_dep
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.types.router import CustomRoutingStrategyBase, RetryPolicy, RouterRateLimitError, RoutingStrategy
-from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment
+from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment, rate_limit
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, picked_ids
 
 SPREAD_PICKS: Final = 60
@@ -467,6 +467,37 @@ def test_a_sync_custom_strategy_is_told_which_deployment_refused_before_the_retr
     core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("completion") == ["refuses", "serves"]
     assert _users_sent(host, "completion") == ["picked-after-0-refusals", "picked-after-1-refusals"]
+
+
+class AvoidsTheRateLimited(FirstNotSkipped):
+    def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
+        kwargs: Final = request_kwargs or {}
+        moved_on: Final = (
+            "limited" in (kwargs.get("_excluded_deployment_ids") or ()) or kwargs.get("_target_order") == 2
+        )
+        return _fixed("serves" if moved_on else "limited")
+
+
+@pytest.mark.parametrize(
+    ("orders", "settings"),
+    [
+        pytest.param((1, 2), {}, id="order fallback"),
+        pytest.param((None, None), {"enable_weighted_failover": True}, id="weighted failover"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_custom_strategy_is_told_how_the_router_moved_on_from_a_rate_limited_deployment(
+    make_core: MakeCore, host: ScriptedHost, orders: tuple[int | None, int | None], settings: dict[str, object]
+) -> None:
+    host.answer("openai/limited", rate_limit())
+    model_list: Final = [
+        deployment("g", name, **({} if order is None else {"order": order}))
+        for name, order in zip(("limited", "serves"), orders, strict=True)
+    ]
+    core: Final = make_core(model_list=model_list, num_retries=2, **settings)
+    core.register_plugin(AvoidsTheRateLimited())
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("acompletion")[-1] == "serves"
 
 
 @pytest.mark.asyncio
