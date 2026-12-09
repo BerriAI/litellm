@@ -634,7 +634,7 @@ async def test_model_group_info_for_a_name_that_reaches_a_router_alias_agrees_wi
     monkeypatch.setattr(litellm, "callbacks", [] if gate is None else [gate(frozenset({"gpt-4.1"}))])
     ProxyLogging._callback_capabilities_cache.clear()
     caller: Final = UserAPIKeyAuth(
-        api_key="sk-test",
+        api_key="<API_KEY>",
         user_id="u",
         user_role=LitellmUserRoles.INTERNAL_USER,
         models=["gpt-4.1-mini", "gpt-4.1", "legacy"],
@@ -651,7 +651,7 @@ async def test_model_group_info_for_a_name_that_reaches_a_router_alias_agrees_wi
 
 @pytest.fixture
 def shared_name_router(monkeypatch: pytest.MonkeyPatch) -> Router:
-    shared_name_router = Router(
+    shared_name_router: Final = Router(
         model_list=[
             _deployment(
                 "model_name_team1_abc",
@@ -660,6 +660,7 @@ def shared_name_router(monkeypatch: pytest.MonkeyPatch) -> Router:
                 team_public_model_name="shared",
             ),
             _deployment("shared"),
+            _deployment("visible", model="gemini/gemini-2.5-flash"),
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", shared_name_router)
@@ -677,12 +678,49 @@ async def test_model_group_info_describes_a_name_shared_by_a_global_and_a_team_m
     shared_name_router: Router, models: list[str], team_id: str | None, provider: str
 ) -> None:
     caller: Final = UserAPIKeyAuth(
-        api_key="sk-test",
+        api_key="<API_KEY>",
         user_id="u",
         user_role=LitellmUserRoles.INTERNAL_USER,
         team_id=team_id,
         team_models=models if team_id else [],
         models=models,
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["shared"]["providers"] == [provider]
+    assert await _model_group_rows(caller, model_group="shared") == {"shared": rows["shared"]}
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_lists_a_key_alias_to_a_team_model_whose_public_name_a_global_also_uses(
+    shared_name_router: Router,
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["model_name_team1_abc", "shared"],
+        aliases={"x": "model_name_team1_abc"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["x"]["providers"] == ["anthropic"]
+    assert await _model_group_rows(caller, model_group="x") == {"x": rows["x"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("target", "provider"), [("visible", "gemini"), ("model_name_team1_abc", "anthropic")])
+async def test_model_group_info_describes_a_key_alias_on_a_shared_public_name_by_the_alias_target(
+    shared_name_router: Router, target: str, provider: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["model_name_team1_abc", "shared", "visible"],
+        aliases={"shared": target},
     )
 
     rows: Final = await _model_group_rows(caller)

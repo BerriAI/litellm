@@ -488,13 +488,7 @@ class TeamModelNameTranslator:
     def public_name_entries(
         model_names: Sequence[str], internal_to_public: Mapping[str, str]
     ) -> tuple[tuple[str, str], ...]:
-        listed: Final = frozenset(model_names)
-        return tuple(
-            (public_name, public_name if public_name in listed else lookup_id)
-            for public_name, lookup_id in TeamModelNameTranslator._response_to_lookup_map(
-                model_names, internal_to_public
-            ).items()
-        )
+        return tuple(TeamModelNameTranslator._response_to_lookup_map(model_names, internal_to_public).items())
 
     @staticmethod
     def translate_listing(

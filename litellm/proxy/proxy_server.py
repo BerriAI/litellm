@@ -20101,7 +20101,7 @@ async def model_group_info(
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
     requested_entries: Final = tuple(
-        entry
+        _described_by_its_own_group(entry, caller_aliases)
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
             TeamModelNameTranslator.public_name_entries(
@@ -20145,6 +20145,11 @@ def _names_a_model_group_row_reads(model_group: str, aliases: CallerAliases, rou
     names: Final = frozenset((model_group, dispatched_model(model_group, aliases)))
     router_targets: Final = (resolve_model_group_alias(router_aliases, name) for name in names)
     return names | frozenset(target for target in router_targets if target is not None)
+
+
+def _described_by_its_own_group(entry: tuple[str, str], aliases: CallerAliases) -> tuple[str, str]:
+    name, _ = entry
+    return (name, name) if dispatched_model(name, aliases) == name else entry
 
 
 def _listing_with_aliases_to_unpaused_models(
