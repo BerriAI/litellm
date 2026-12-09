@@ -182,6 +182,7 @@ async def test_hyper3d_create_sends_unified_fields_as_text_commands(
         ({"prompt": "A chair", "output_format": "usd"}, "output_format"),
         ({"prompt": "A chair", "image": "http://example.com/chair.png"}, "https URL"),
         ({"prompt": "A chair", "fileformat": "obj"}, "unified 3D fields"),
+        ({"prompt": "A chair", "mesh_mode": "Raw --fileformat obj"}, "cannot contain -- commands"),
         ({"prompt": "A chair", "sl": "high"}, "unified 3D fields"),
         ({"prompt": "A chair", "content": []}, "unified 3D fields"),
     ],

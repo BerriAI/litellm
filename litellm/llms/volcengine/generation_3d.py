@@ -139,6 +139,8 @@ def _hyper3d_payload(
         raise ValueError("Hyper3D supports output_format glb, obj, stl, fbx, or usdz")
     if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
         raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+    if any(isinstance(value, str) and "--" in value for name, value in options.items() if name in _HYPER3D_COMMANDS):
+        raise ValueError("Hyper3D provider options cannot contain -- commands")
     commands: Final = {
         "fileformat": output_format,
         "subdivisionlevel": detail,
