@@ -1451,6 +1451,7 @@ mod tests {
     }
 
     const STARTED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":2}}}\n\n";
+    const STARTED_CACHED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":7000,\"output_tokens\":2}}}\n\n";
     const TEXT_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
     const HELLO: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
     const WORLD: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n";
@@ -1530,6 +1531,21 @@ mod tests {
         frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
         usize::MAX,
         Some((1_100e-6, Some(50)))
+    )]
+    #[case::final_usage_omitting_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
+    )]
+    #[case::final_usage_nulling_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, NULLED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
+    )]
+    #[case::final_usage_zeroing_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
     )]
     #[case::final_usage_reporting_no_output_replaces_the_placeholder(
         frames(&[STARTED, NO_OUTPUT_FINAL_USAGE, STOPPED]),
