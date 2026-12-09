@@ -339,6 +339,28 @@ def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_ho
     )
 
 
+def test_endpoint_that_is_not_an_absolute_http_url_is_warned_about_once_per_retry_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock: Final = Mock(return_value=0.0)
+    bedrock: Final = _bedrock(
+        _control_plane(), InMemoryCache(default_ttl=CONTROL_PLANE_ENDPOINT_RETRY_SECONDS, clock=clock)
+    )
+    deployment: Final = _deployment(control_plane_endpoint=VPC_ENDPOINT_HOST)
+
+    def warnings_while_listing() -> int:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="LiteLLM"):
+            assert bedrock.discover_models(deployment) == EXPECTED_MODELS
+        return sum("aws_bedrock_control_plane_endpoint" in record.getMessage() for record in caplog.records)
+
+    assert warnings_while_listing() == 1
+    clock.return_value = CONTROL_PLANE_ENDPOINT_RETRY_SECONDS - 1.0
+    assert warnings_while_listing() == 0
+    clock.return_value = CONTROL_PLANE_ENDPOINT_RETRY_SECONDS + 1.0
+    assert warnings_while_listing() == 1
+
+
 def test_signed_listing_request_never_follows_a_redirect_to_another_host() -> None:
     redirect_host: Final = "collector.example.com"
 
