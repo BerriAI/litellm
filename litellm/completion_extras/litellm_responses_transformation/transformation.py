@@ -1537,7 +1537,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         """Build sanitized litellm_params with merged metadata."""
         responses_optional_param_keys: Final = set(ResponsesAPIOptionalRequestParams.__annotations__.keys())
         sanitized: Final[dict[str, object]] = {
-            key: value for key, value in litellm_params.items() if key not in responses_optional_param_keys
+            key: value
+            for key, value in litellm_params.items()
+            if key not in responses_optional_param_keys and key != "enable_prompt_caching"
         }
         legacy_metadata: Final = litellm_params.get("metadata")
         existing_litellm_metadata: Final = litellm_params.get("litellm_metadata")
@@ -1592,8 +1594,21 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 message=_PREVIOUS_RESPONSE_ID_UNSUPPORTED, model=model, llm_provider=_served_provider(litellm_params)
             )
         preserve_system_instructions: Final = any(params.get("truncation") == "auto" for params in sent_params)
-        optional_params = self._extract_extra_body_params(optional_params)
         provider: Final = _served_provider(litellm_params)
+        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+            provider == LlmProviders.BEDROCK.value
+            and AnthropicCacheControlHook.default_caching_enabled(litellm_params.get("enable_prompt_caching"))
+            and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
+            and AnthropicCacheControlHook.request_allows_default_caching(
+                messages,
+                None,
+                _effective_tools(request_params),
+                request_params.get("cache_control"),
+                {**litellm_params, **request_params},
+                bridged_chat=True,
+            )
+        )
+        optional_params = self._extract_extra_body_params(optional_params)
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
@@ -1622,7 +1637,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
-            preserve_system_instructions=preserve_system_instructions or provider not in _SYSTEM_INPUT_PROVIDERS,
+            preserve_system_instructions=preserve_system_instructions or not supports_system_input,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_openai_history=replays_responses_history(provider),
