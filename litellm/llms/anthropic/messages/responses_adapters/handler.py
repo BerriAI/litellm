@@ -489,6 +489,14 @@ def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[s
     )
 
 
+def _warn_lifting_deployment_effort(model: str) -> None:
+    verbose_logger.warning(
+        "Sending reasoning.effort=low instead of the deployment's minimal for %s, OpenAI refuses minimal "
+        "with web search, because drop_params is set",
+        model,
+    )
+
+
 def _sends_web_search_filters(responses_kwargs: Mapping[str, object]) -> bool:
     return any(_filtered_web_search(tool) is not None for tool in as_object_list(responses_kwargs.get("tools")) or ())
 
@@ -723,8 +731,17 @@ def _build_responses_kwargs(
     withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
         anthropic_request, deployment_effort
     )
+    takes_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.takes_deployment_effort(
+        anthropic_request, deployment_effort
+    )
     if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+        searchable_reasoning: Final = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+        lifts_deployment_reasoning: Final = takes_deployment_effort and searchable_reasoning != target_reasoning
+        if lifts_deployment_reasoning and drop_params:
+            _warn_lifting_deployment_effort(model)
+        responses_kwargs["reasoning"] = (
+            target_reasoning if lifts_deployment_reasoning and not drop_params else searchable_reasoning
+        )
     lifts_deployment_effort: Final = (
         drop_params
         and target_reasoning is None
@@ -732,11 +749,7 @@ def _build_responses_kwargs(
         and _sends_web_search(responses_kwargs)
     )
     if lifts_deployment_effort:
-        verbose_logger.warning(
-            "Sending reasoning.effort=low instead of the deployment's minimal for %s, OpenAI refuses minimal "
-            "with web search, because drop_params is set",
-            model,
-        )
+        _warn_lifting_deployment_effort(model)
         responses_kwargs["reasoning"] = {
             **(as_str_mapping(forwarded_kwargs.get("reasoning_effort")) or {}),
             "effort": _WEB_SEARCH_EFFORT_FLOOR,

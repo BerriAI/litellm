@@ -696,6 +696,44 @@ def test_build_responses_kwargs_drops_a_client_none_a_reasoning_deployment_never
     assert responses_kwargs.get("reasoning") == (None if drop_params else {"effort": "none"})
 
 
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize(
+    "thinking, messages",
+    [({"type": "adaptive"}, MESSAGES), ({"type": "between_tools"}, TOOL_RESULT_TURN)],
+    ids=["adaptive", "between_tools-after-a-tool-result"],
+)
+@pytest.mark.parametrize(
+    "deployment_effort",
+    [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
+)
+def test_build_responses_kwargs_lifts_a_pinned_minimal_that_thinking_takes_to_low_when_searching_only_under_drop_params(
+    drop_params: bool,
+    thinking: dict[str, object],
+    messages: list[dict[str, object]],
+    deployment_effort: str | dict[str, str],
+) -> None:
+    def sent_reasoning(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> object:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=messages,
+            model="openai/gpt-5-mini",
+            thinking=thinking,
+            tools=tools,
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "reasoning_effort": deployment_effort,
+                "drop_params": drop_params,
+            },
+        ).get("reasoning")
+
+    without_search: Final = cast(Mapping[str, object], sent_reasoning(None))
+
+    assert without_search["effort"] == "minimal"
+    assert sent_reasoning([{"type": "web_search_20250305", "name": "web_search"}]) == (
+        {**without_search, "effort": "low"} if drop_params else without_search
+    )
+
+
 MEDIUM_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET}
 
 

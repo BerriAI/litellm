@@ -1099,16 +1099,19 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         )
 
     @classmethod
-    def withholds_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
+    def takes_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
         output_params: Final = as_str_mapping(anthropic_request.get("output_config"))
+        return default_effort is not None and cls._takes_deployment_effort(
+            as_str_mapping(anthropic_request.get("thinking")) or {},
+            output_params.get("effort") if output_params is not None else None,
+            between_tool_calls=is_between_tool_calls(anthropic_request),
+        )
+
+    @classmethod
+    def withholds_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
         return (
-            default_effort is not None
+            cls.takes_deployment_effort(anthropic_request, default_effort)
             and requested_reasoning_effort_or(None, default_effort) is None
-            and cls._takes_deployment_effort(
-                as_str_mapping(anthropic_request.get("thinking")) or {},
-                output_params.get("effort") if output_params is not None else None,
-                between_tool_calls=is_between_tool_calls(anthropic_request),
-            )
         )
 
     @staticmethod
