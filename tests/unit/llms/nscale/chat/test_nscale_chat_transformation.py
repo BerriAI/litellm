@@ -200,3 +200,65 @@ def test_nscale_forwards_a_forced_function_that_is_not_among_the_tools_without_d
 
     assert optional_params["tools"] == [_FUNCTION_TOOL]
     assert optional_params["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize("tool_choice", ["", "get_weather"])
+def test_nscale_drop_params_sends_no_tools_when_the_choice_is_not_one_nscale_accepts(tool_choice: str) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[_FUNCTION_TOOL],
+        tool_choice=tool_choice,
+        max_tokens=100,
+    )
+
+    assert optional_params["max_tokens"] == 100
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
+
+
+def test_nscale_drop_params_drops_a_function_tool_with_no_name() -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tools=[{"type": "function", "function": {"parameters": {"type": "object", "properties": {}}}}, _FUNCTION_TOOL],
+    )
+
+    assert optional_params["tools"] == [_FUNCTION_TOOL]
+
+
+def test_nscale_drop_params_drops_tool_settings_sent_without_tools() -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B",
+        custom_llm_provider="nscale",
+        drop_params=True,
+        tool_choice="auto",
+        parallel_tool_calls=False,
+        max_tokens=100,
+    )
+
+    assert optional_params["max_tokens"] == 100
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & optional_params.keys()
+
+
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [("seed", 7.5), ("seed", "7"), ("seed", True), ("max_completion_tokens", 0), ("max_completion_tokens", "5")],
+)
+def test_nscale_drop_params_drops_a_value_nscale_rejects(param: str, value: object) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", drop_params=True, temperature=0.5, **{param: value}
+    )
+
+    assert param not in optional_params
+    assert optional_params["temperature"] == 0.5
+
+
+@pytest.mark.parametrize(("param", "value"), [("seed", 7.5), ("max_completion_tokens", 0)])
+def test_nscale_forwards_a_value_nscale_rejects_without_drop_params(param: str, value: object) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", **{param: value}
+    )
+
+    assert optional_params[param] == value
