@@ -12271,17 +12271,22 @@ async def _cache_user_mcp_permission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("team_id", "key_servers", "expected_servers"),
+    ("team_id", "created_by", "key_servers", "expected_servers"),
     [
-        (None, None, {"personal-server"}),
-        ("team-1", None, {"personal-server", "shared-server"}),
-        ("team-1", ["team-server"], set()),
-        ("team-1", ["shared-server"], {"shared-server"}),
+        (None, None, None, {"personal-server"}),
+        (None, "team-admin", None, {"personal-server"}),
+        (None, None, [], set()),
+        ("team-1", None, None, {"personal-server", "shared-server"}),
+        ("team-1", "user-1", None, {"personal-server", "shared-server"}),
+        ("team-1", "team-admin", None, {"shared-server"}),
+        ("team-1", None, ["team-server"], set()),
+        ("team-1", None, ["shared-server"], {"shared-server"}),
     ],
 )
 async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_scope(
     monkeypatch: pytest.MonkeyPatch,
     team_id: str | None,
+    created_by: str | None,
     key_servers: list[str] | None,
     expected_servers: set[str],
 ) -> None:
@@ -12305,8 +12310,9 @@ async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_sco
     )
     auth: Final = UserAPIKeyAuth(
         api_key="virtual-key-fixture",
-        user_id="dev-alice",
+        user_id="user-1",
         team_id=team_id,
+        created_by=created_by,
         object_permission_id=key_permission.object_permission_id if key_permission else None,
         object_permission=key_permission,
     )
@@ -12315,7 +12321,7 @@ async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_sco
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     await _cache_user_mcp_permission(
         monkeypatch,
-        "dev-alice",
+        "user-1",
         LiteLLM_ObjectPermissionTable(object_permission_id="user-permission", mcp_servers=user_servers),
     )
     team_permission: Final = LiteLLM_ObjectPermissionTable(

@@ -4404,6 +4404,8 @@ class MCPRequestHandler:
 
         if auth is None or not auth.api_key or not auth.user_id:
             return frozenset()
+        if auth.team_id is not None and auth.created_by is not None and auth.created_by != auth.user_id:
+            return frozenset()
         if auth.mcp_toolset_id is not None or auth.mcp_explicit_grants_only:
             return frozenset()
         key_permission: Final = await MCPRequestHandler._key_object_permission_hydrated(auth)
@@ -4411,7 +4413,7 @@ class MCPRequestHandler:
             return frozenset()
         if key_permission is not None and any(
             (
-                key_permission.mcp_servers,
+                key_permission.mcp_servers is not None,
                 key_permission.mcp_access_groups,
                 key_permission.mcp_tool_permissions,
                 key_permission.mcp_toolsets,
