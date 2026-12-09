@@ -767,6 +767,34 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 
+def test_proxy_extras_migrates_with_the_urls_in_prisma_spelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """litellm-proxy-extras ships on its own schedule and hands Prisma the URLs exactly as it finds them in
+    the environment, and Prisma skips the certificate check on libpq's spelling."""
+    from litellm_proxy_extras.utils import (
+        ProxyExtrasDBManager,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+    )
+
+    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+
+    written: Final = "postgresql://app@db.internal:5432/litellm?sslmode=verify-full&sslrootcert=/missing/ca.pem"
+    prisma_spelled: Final = translate_libpq_ssl_params(written)
+    monkeypatch.setenv("DATABASE_URL", written)
+    monkeypatch.setenv("DIRECT_URL", written)
+
+    def proxy_extras_setup(use_migrate: bool, use_v2_resolver: bool) -> bool:
+        return (os.environ["DATABASE_URL"], os.environ["DIRECT_URL"]) == (prisma_spelled, prisma_spelled)
+
+    monkeypatch.setattr(
+        ProxyExtrasDBManager,  # pyright: ignore[reportUnknownArgumentType]  # litellm-proxy-extras is an optional install
+        "setup_database",
+        staticmethod(proxy_extras_setup),
+    )
+
+    assert prisma_spelled != written
+    assert PrismaManager.setup_database(use_migrate=True) is True
+    assert os.environ["DATABASE_URL"] == written
+
+
 def test_db_push_without_the_prisma_runner_fails_the_migration_instead_of_crashing_boot(
     fake_prisma_cli, unset_database_url, monkeypatch
 ):

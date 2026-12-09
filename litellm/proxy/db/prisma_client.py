@@ -23,6 +23,7 @@ from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_url_settings import add_missing_query_params, token_refresh_params_from_url
 from litellm.proxy.db.log_db_metrics import db_io_claimed, record_db_io
 from litellm.proxy.db.prisma_query_span import parse_prisma_query
+from litellm.proxy.db.prisma_url import prisma_spelled_environment
 from litellm.proxy.db.token_auth import (
     DEFAULT_POSTGRES_PORT,
     DatabaseTokenAuth,
@@ -1284,6 +1285,7 @@ class PrismaManager:
             raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
 
     @staticmethod
+    @prisma_spelled_environment()
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
         Set up the database using either prisma migrate or prisma db push
