@@ -7547,12 +7547,6 @@ def get_utc_datetime() -> datetime.datetime:
 _OLLAMA_ROUTES: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
 
 
-def _ollama_server_max_tokens(model: str) -> int | None:
-    if model not in litellm.model_cost or model.partition("/")[0] not in _OLLAMA_ROUTES:
-        return None
-    return get_model_info(model)["max_output_tokens"]
-
-
 def get_max_tokens(model: str) -> int | None:
     """
     Get the maximum number of output tokens allowed for a given model.
@@ -7593,9 +7587,8 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
-        server_max_tokens: Final = _ollama_server_max_tokens(model)
-        if server_max_tokens is not None:
-            return server_max_tokens
+        if model in litellm.model_cost and model.partition("/")[0] in _OLLAMA_ROUTES:
+            return get_model_info(model)["max_output_tokens"]
         get_llm_provider: Final = litellm_utils.get_llm_provider
         model, custom_llm_provider, _, _ = get_llm_provider(model=model)
         if custom_llm_provider == "huggingface":
