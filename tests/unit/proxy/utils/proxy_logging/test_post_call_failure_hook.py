@@ -752,14 +752,19 @@ async def test_post_call_failure_hook_omits_provider_for_mixed_router_deployment
 @pytest.mark.asyncio
 @pytest.mark.parametrize("requested_model", ["internal-model", "internal-alias"])
 async def test_pre_routing_reject_logs_the_model_group_of_a_multi_deployment_group(
-    proxy_logging, make_user_api_key_auth, monkeypatch, requested_model: str
-):
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+) -> None:
     from litellm.proxy import proxy_server
 
-    recorded: list[dict] = []
+    recorded: Final[list[dict[str, dict[str, object]]]] = []
 
     class _RecordingLogger(CustomLogger):
-        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, dict[str, object]], response_obj: object, start_time: object, end_time: object
+        ) -> None:
             recorded.append(kwargs)
 
     monkeypatch.setattr(
