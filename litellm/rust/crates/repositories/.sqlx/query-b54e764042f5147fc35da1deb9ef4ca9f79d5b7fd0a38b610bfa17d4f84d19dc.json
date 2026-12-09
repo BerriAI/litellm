@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO \"LiteLLM_TeamMembership\" AS tm (user_id, team_id, budget_id)\nVALUES ($1, $2, $3)\nON CONFLICT (user_id, team_id) DO UPDATE SET user_id = EXCLUDED.user_id\nRETURNING tm.user_id,\n          tm.team_id,\n          tm.budget_id,\n          tm.spend,\n          tm.rollover_credit,\n          tm.total_spend,\n          (SELECT to_jsonb(b) FROM \"LiteLLM_BudgetTable\" AS b WHERE b.budget_id = tm.budget_id)\n              AS \"litellm_budget_table?: Json<Budget>\"\n",
+  "query": "SELECT tm.user_id,\n       tm.team_id,\n       tm.budget_id,\n       tm.spend,\n       tm.rollover_credit,\n       tm.total_spend,\n       tm.allowed_ai_tools AS \"allowed_ai_tools!\",\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_TeamMembership\" AS tm\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = tm.budget_id\nWHERE tm.user_id = $1 AND tm.team_id = $2\n",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "allowed_ai_tools!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_TeamMembership\"",
+            "name": "allowed_ai_tools"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "litellm_budget_table?: Json<Budget>",
         "type_info": "Jsonb",
         "origin": "Expression"
@@ -78,7 +89,6 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
         "Text",
         "Text"
       ]
@@ -90,8 +100,9 @@
       false,
       true,
       false,
+      false,
       null
     ]
   },
-  "hash": "5300c89eab0928ab8a3f8f0b8cd1f5cf93c3cdee4f5e648a98de44eeee57431d"
+  "hash": "b54e764042f5147fc35da1deb9ef4ca9f79d5b7fd0a38b610bfa17d4f84d19dc"
 }

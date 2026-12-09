@@ -275,6 +275,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         user_role,
         user_rpm_limit,
         user_tpm_limit,
+        allowed_ai_tools,
         unread,
         api_key: _,
         created_by_user: _,
@@ -299,6 +300,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
             .or_else(|| ui_team.then_some("team_id"))
             .or_else(|| {
                 carried![
+                    allowed_ai_tools,
                     config,
                     router_settings,
                     agent_id,

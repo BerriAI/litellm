@@ -24,7 +24,7 @@ export const AI_TOOLS = [
     id: "copilot",
     label: "GitHub Copilot",
     logo: copilot.src,
-    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i,
+    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b|^litellm-vscode\//i,
   },
   { id: "codex", label: "Codex", logo: codex.src, match: /^codex(?:[ _/-]|$)/i },
   { id: "opencode", label: "OpenCode", logo: opencode.src, match: /^opencode\b/i },

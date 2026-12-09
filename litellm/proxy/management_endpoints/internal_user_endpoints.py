@@ -35,11 +35,9 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    delete_cache_key_objects,
     escape_ilike,
     evict_budget_windows_absent_marker,
     forget_missing_user,
-    get_jwt_key_mapping_cache_keys_for_tokens,
     get_team_object,
     get_user_object,
 )
@@ -60,7 +58,6 @@ from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, kee
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
-from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -73,6 +70,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_allowed_ai_tools_write,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -203,10 +201,6 @@ def _verification_token_table(
         prisma_client
     ).table
     return token_table
-
-
-class _UserIdInFilter(TypedDict):
-    user_id: ReadOnly[Mapping[str, Sequence[str]]]
 
 
 def _organization_membership_table(
@@ -598,6 +592,7 @@ async def new_user(
     - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus unused allowance carried forward. Requires a reset period and must exceed the base budget.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models). Set to ['no-default-models'] to block all model access. Restricting user to only team-based model access.
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this user. Empty means no user-level restriction.
     - tpm_limit: Optional[int] - Specify tpm limit for a given user (Tokens per minute)
     - rpm_limit: Optional[int] - Specify rpm limit for a given user (Requests per minute)
     - auto_create_key: bool - Default=True. Flag used for returning a key as part of the /user/new response
@@ -701,6 +696,7 @@ async def new_user(
             user_api_key_dict=user_api_key_dict,
         )
 
+        check_allowed_ai_tools_write(data, user_api_key_dict)
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
@@ -1365,6 +1361,7 @@ async def user_info_v2(
                 "user_id": row_user_id,
                 "user_email": user_data.get("user_email"),
                 "user_alias": user_data.get("user_alias"),
+                "allowed_ai_tools": user_data.get("allowed_ai_tools"),
                 "user_role": user_data.get("user_role"),
                 "spend": user_data.get("spend", 0.0),
                 "max_budget": user_data.get("max_budget"),
@@ -1550,6 +1547,9 @@ def _update_internal_user_params(
         if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget"):
             if k in fields_set:
                 non_default_values[k] = v
+        elif k == "allowed_ai_tools":
+            if k in data.model_fields_set:
+                non_default_values[k] = [] if v is None else v
         elif k == "model_max_budget":
             if k in fields_set:
                 try:
@@ -1792,6 +1792,7 @@ async def _update_single_user_helper(
         user_api_key_dict=user_api_key_dict,
     )
 
+    check_allowed_ai_tools_write(user_request, user_api_key_dict)
     data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
     requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
@@ -2062,6 +2063,7 @@ async def user_update(
         - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus carried allowance. Requires a reset period and must exceed the base budget. Set to null to disable rollover.
         - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
         - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
+        - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this user. Empty clears the user-level restriction.
         - tpm_limit: Optional[int] - Specify tpm limit for a given user (Tokens per minute)
         - rpm_limit: Optional[int] - Specify rpm limit for a given user (Requests per minute)
         - auto_create_key: bool - Default=True. Flag used for returning a key as part of the /user/new response
@@ -2942,7 +2944,7 @@ async def delete_user(
                 continue
             target_org_ids_by_user.setdefault(m.user_id, set()).add(m.organization_id)
 
-    # check that all teams passed exist
+    audit_before: Final[dict[str, str]] = {}  # mutable-ok: collect pre-delete snapshots for post-commit audit
     for user_id in data.user_ids:
         user_row = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
 
@@ -2969,57 +2971,8 @@ async def delete_user(
                     },
                 )
 
-        # we do this after the first for loop, since first for loop is for validation. we only want this inserted after validation passes
         if is_audit_logging_enabled():
-            # make an audit log for each team deleted
-            _user_row = user_row.model_dump_json(exclude_none=True)
-
-            asyncio.create_task(
-                create_audit_log_for_update(
-                    request_data=with_audit_actor(
-                        LiteLLM_AuditLogs(
-                            id=str(uuid.uuid4()),
-                            updated_at=datetime.now(timezone.utc),
-                            changed_by=get_audit_log_changed_by(
-                                litellm_changed_by=litellm_changed_by,
-                                user_api_key_dict=user_api_key_dict,
-                                litellm_proxy_admin_name=litellm_proxy_admin_name,
-                            ),
-                            changed_by_api_key=user_api_key_dict.api_key,
-                            table_name=LitellmTableNames.USER_TABLE_NAME,
-                            object_id=user_id,
-                            action="deleted",
-                            updated_values="{}",
-                            before_value=_user_row,
-                        ),
-                        user_api_key_dict,
-                    )
-                )
-            )
-
-    # End of Audit logging
-
-    ## DELETE ASSOCIATED KEYS
-    key_filter: Final[_UserIdInFilter] = {"user_id": {"in": data.user_ids}}
-    keys_to_delete: Final = await _verification_token_table(prisma_client).find_many(where=key_filter)
-    hashed_tokens_to_delete: Final = tuple(key.token for key in keys_to_delete)
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=hashed_tokens_to_delete,
-        prisma_client=prisma_client,
-    )
-    await _verification_token_table(prisma_client).delete_many(where=key_filter)
-    if keys_to_delete:
-        KeyManagementEventHooks.create_key_deleted_audit_logs(
-            keys_being_deleted=keys_to_delete,
-            user_api_key_dict=user_api_key_dict,
-            litellm_changed_by=litellm_changed_by,
-        )
-    await delete_cache_key_objects(
-        hashed_tokens=hashed_tokens_to_delete,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-    await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
+            audit_before[user_id] = user_row.model_dump_json(exclude_none=True)
 
     deleted_users: Final = await delete_users_from_current_teams(
         prisma_client=prisma_client,
@@ -3028,9 +2981,35 @@ async def delete_user(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         litellm_changed_by=litellm_changed_by,
+        user_keys="delete_without_archive",
     )
     if isinstance(deleted_users, str):
         raise HTTPException(status_code=500, detail={"error": deleted_users})
+
+    for deleted_user_id, before_value in audit_before.items() if deleted_users else ():
+        _ = asyncio.create_task(
+            create_audit_log_for_update(
+                request_data=with_audit_actor(
+                    LiteLLM_AuditLogs(
+                        id=str(uuid.uuid4()),
+                        updated_at=datetime.now(timezone.utc),
+                        changed_by=get_audit_log_changed_by(
+                            litellm_changed_by=litellm_changed_by,
+                            user_api_key_dict=user_api_key_dict,
+                            litellm_proxy_admin_name=litellm_proxy_admin_name,
+                        ),
+                        changed_by_api_key=user_api_key_dict.api_key,
+                        table_name=LitellmTableNames.USER_TABLE_NAME,
+                        object_id=deleted_user_id,
+                        action="deleted",
+                        updated_values="{}",
+                        before_value=before_value,
+                    ),
+                    user_api_key_dict,
+                )
+            )
+        )
+
     return deleted_users
 
 

@@ -4302,6 +4302,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_id": "shape-test-user",
         "user_email": "shape@example.com",
         "user_alias": "Shape Test",
+        "allowed_ai_tools": ["claude-code"],
         "user_role": "internal_user",
         "spend": 5.0,
         "max_budget": 50.0,
@@ -4341,6 +4342,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_id",
         "user_email",
         "user_alias",
+        "allowed_ai_tools",
         "user_role",
         "spend",
         "max_budget",
@@ -4361,6 +4363,7 @@ async def test_user_info_v2_response_shape(mocker):
         "budget_limits_usage",
     }
     assert set(response_dict.keys()) == expected_fields
+    assert response.allowed_ai_tools == ["claude-code"]
 
     # The dashboard's user edit form hydrates its per-model budget rows from
     # these two, so dropping them makes a save replace the user's budgets.
@@ -6230,6 +6233,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
 
     user_key = LiteLLM_VerificationToken(token="hashed-user-key", user_id="doomed-user")
     mock_prisma_client.db.litellm_verificationtoken.find_many = mocker.AsyncMock(return_value=[user_key])
+    mock_prisma_client.db.litellm_deletedverificationtoken.create_many = mocker.AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.delete_many = mocker.AsyncMock(return_value=1)
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
@@ -6250,7 +6254,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
     )
 
     caller = UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
-    await delete_user(data=DeleteUserRequest(user_ids=["doomed-user"]), user_api_key_dict=caller)
+    await delete_user(data=DeleteUserRequest(user_ids=["doomed-user"]), user_api_key_dict=caller, litellm_changed_by=None)
     for _ in range(100):
         if captured:
             break
@@ -6258,6 +6262,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
 
     key_rows: Final = [r for r in captured if r.table_name == LitellmTableNames.KEY_TABLE_NAME]
     assert len(key_rows) == 1
+    mock_prisma_client.db.litellm_deletedverificationtoken.create_many.assert_not_awaited()
     audit_row: Final = key_rows[0]
     assert audit_row.action == "deleted"
     assert audit_row.object_id == user_key.token

@@ -21,6 +21,7 @@ from litellm.proxy._types import (
     UI_TEAM_ID,
     LiteLLM_ObjectPermissionTable,
     LiteLLM_TeamTable,
+    LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     LitellmUserRoles,
     ProxyException,
@@ -3255,6 +3256,10 @@ class TestMCPDelegateAuthToUpstream:
                 },
             ),
             patch("httpx.AsyncClient.send", side_effect=introspect) as network,
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_user_object",
+                AsyncMock(return_value=LiteLLM_UserTable(user_id="idp-user")),
+            ),
             patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
         ):
             mock_mgr.get_mcp_server_by_name.return_value = TestMCPDelegateAuthToUpstream._make_server(
@@ -6894,23 +6899,22 @@ class TestMCPDcrBridgeDelegateAdmission:
         get_org_object = AsyncMock(side_effect=OrganizationNotFoundError("Organization doesn't exist in db."))
         patchers = [
             patch("litellm.proxy.auth.auth_checks.get_key_object", get_key_object),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_team_object",
+                AsyncMock(return_value=LiteLLM_TeamTableCachedObj(team_id="team-restricted", blocked=team_blocked, budget_scopes=())),
+            ),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_user_object",
+                AsyncMock(return_value=owner or LiteLLM_UserTable(user_id="envelope-user-42")),
+            ),
             patch(  # test-quality-ok: central auth now resolves org limits; this fixture models a missing org row
                 "litellm.proxy.auth.auth_checks.get_org_object", get_org_object
             ),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
-            patch(
-                "litellm.proxy.auth.user_api_key_auth.get_team_membership",
-                AsyncMock(return_value=None),
-            ),
+            patch("litellm.proxy.auth.user_api_key_auth.get_team_membership", AsyncMock(return_value=None)),
+            patch("litellm.proxy.auth.auth_checks.get_team_membership", AsyncMock(return_value=None)),
         ]
-        if team_blocked:
-            patchers.append(
-                patch(
-                    "litellm.proxy.auth.user_api_key_auth.get_team_object",
-                    AsyncMock(return_value=MagicMock(blocked=True)),
-                )
-            )
         if owner is not None:
             patchers.append(patch("litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(return_value=owner)))
         if project_object is not None:
@@ -6937,6 +6941,7 @@ class TestMCPDcrBridgeDelegateAdmission:
         get_user_object = AsyncMock(return_value=return_value, side_effect=side_effect)
         with (
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
+            patch("litellm.proxy.auth.user_api_key_auth.get_user_object", AsyncMock(return_value=return_value)),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
             patch(
@@ -8856,6 +8861,10 @@ class TestGatewaySessionAdmission:
         prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_user_object",
+                AsyncMock(return_value=LiteLLM_UserTable(user_id=user_id)),
+            ),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
             patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
@@ -11202,6 +11211,10 @@ class TestScopedSessionAdmission:
         with (
             patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_user_object",
+                AsyncMock(return_value=LiteLLM_UserTable(user_id="scoped-user")),
+            ),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
             patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),

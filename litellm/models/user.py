@@ -26,6 +26,7 @@ def _is_none(value: object) -> bool:
 class LiteLLM_UserTable(LiteLLMPydanticObjectBase):
     user_id: str
     user_alias: str | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     team_id: str | None = None
     sso_user_id: str | None = None
     organization_id: str | None = None

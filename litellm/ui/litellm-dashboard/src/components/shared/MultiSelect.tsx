@@ -29,6 +29,7 @@ interface MultiSelectProps {
   id?: string;
   "aria-describedby"?: string;
   options: MultiSelectOption[];
+  unknownValueIcon?: ReactNode;
   value?: string[];
   onValueChange: (value: string[]) => void;
   placeholder?: string;
@@ -58,6 +59,7 @@ export function MultiSelect({
   id,
   "aria-describedby": describedBy,
   options,
+  unknownValueIcon,
   value = [],
   onValueChange,
   placeholder = i18n.t("shared.multiSelect.placeholder"),
@@ -82,6 +84,7 @@ export function MultiSelect({
         safeOptions.find((option) => option.value === selectedValue) ?? {
           label: selectedValue,
           value: selectedValue,
+          icon: unknownValueIcon,
         },
     );
   const customOption = query.trim();

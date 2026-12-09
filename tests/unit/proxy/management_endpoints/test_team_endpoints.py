@@ -1859,6 +1859,7 @@ async def test_process_team_members_single_member():
     request_data = TeamMemberAddRequest(
         team_id="test-team-123",
         member=single_member,
+        allowed_ai_tools=["claude-code"],
     )
 
     with patch(
@@ -1892,6 +1893,7 @@ async def test_process_team_members_single_member():
             allowed_models=None,
             budget_duration=None,
             tx=None,
+            allowed_ai_tools=["claude-code"],
         )
 
 
@@ -5688,6 +5690,35 @@ async def test_list_team_v2_keys_count_skipped_for_deleted_status():
 
         assert result.total == 1
         mock_db.litellm_verificationtoken.group_by.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_member_delete_requires_proxy_admin_for_restricted_membership(mock_db_client):
+    from litellm.proxy._types import TeamMemberDeleteRequest
+    from litellm.proxy.management_endpoints.team_endpoints import team_member_delete
+
+    team = LiteLLM_TeamTable(
+        team_id="t1",
+        members_with_roles=[Member(user_id="team-admin", role="admin"), Member(user_id="restricted", role="user")],
+    )
+    mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=team)
+    mock_db_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
+    mock_db_client.db.litellm_teammembership.find_many = AsyncMock(
+        return_value=[LiteLLM_TeamMembership(team_id="t1", user_id="restricted", allowed_ai_tools=["claude-code"])]
+    )
+    _wire_member_delete_tx(mock_db_client)
+
+    with pytest.raises(HTTPException) as exc:
+        await team_member_delete(
+            data=TeamMemberDeleteRequest(team_id="t1", user_id="restricted"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+    assert (exc.value.status_code, exc.value.detail) == (
+        403,
+        "Only proxy admins can remove members with allowed AI tools.",
+    )
+    mock_db_client.db.litellm_teamtable.update.assert_not_called()
+    mock_db_client.db.litellm_teammembership.delete_many.assert_not_called()
 
 
 @pytest.mark.asyncio

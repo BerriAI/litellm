@@ -1163,6 +1163,7 @@ export const userListCall = async (
  * Response type for /v2/user/info — lightweight endpoint that returns only the user object.
  */
 export interface UserInfoV2Response {
+  allowed_ai_tools?: string[] | null;
   user_id: string;
   user_email: string | null;
   user_alias: string | null;
@@ -2639,6 +2640,7 @@ export const modelPatchUpdateCall = async (
 ) => apiClient.patch(`/model/${encodeURIComponent(modelId)}/update`, { accessToken, body: formValues });
 
 export interface Member {
+  allowed_ai_tools?: string[] | null;
   role: string;
   user_id: string | null;
   user_email?: string | null;
@@ -2784,6 +2786,9 @@ export const teamMemberUpdateCall = async (
     }
     if (formValues.allowed_models !== undefined) {
       requestBody.allowed_models = formValues.allowed_models;
+    }
+    if (formValues.allowed_ai_tools !== undefined) {
+      requestBody.allowed_ai_tools = formValues.allowed_ai_tools;
     }
     if ("temp_budget_increase" in formValues) {
       requestBody.temp_budget_increase = orNull(formValues.temp_budget_increase);

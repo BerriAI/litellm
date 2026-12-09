@@ -2202,6 +2202,15 @@ async def test_jwt_path_spares_only_video_retrieval_from_an_exhausted_user_model
     assert exc_info.value.type == ProxyErrorTypes.budget_exceeded
 
 
+@pytest.fixture
+def readable_user_policy(monkeypatch):
+    async def get_user(user_id, **_):
+        return LiteLLM_UserTable(user_id=user_id)
+
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", get_user)
+
+
+@pytest.mark.usefixtures("readable_user_policy")
 class TestJWTOAuth2Coexistence:
     """
     Test that JWT and OAuth2 auth can coexist on the same instance.
@@ -2257,6 +2266,12 @@ class TestJWTOAuth2Coexistence:
             patch("litellm.proxy.proxy_server.premium_user", True),
             patch("litellm.proxy.proxy_server.master_key", "sk-master"),
             patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_team_object",
+                new_callable=AsyncMock,
+                return_value=LiteLLM_TeamTableCachedObj(team_id="m2m-team"),
+            ),
+            patch("litellm.proxy.auth.auth_checks.get_team_membership", new_callable=AsyncMock, return_value=None),
             patch(
                 "litellm.proxy.auth.user_api_key_auth.Oauth2Handler.check_oauth2_token",
                 new_callable=AsyncMock,
@@ -3679,7 +3694,7 @@ async def test_deferred_body_check_admits_query_credentials_only_on_a_user_defin
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_standard_auth():
+async def test_centralized_common_checks_runs_for_standard_auth(readable_user_policy):
     """Regardless of which user_api_key_auth_builder path returned, the
     wrapper must run common_checks. This is the structural fix: no
     early-return path can skip authorization."""
@@ -3844,7 +3859,7 @@ async def test_centralized_common_checks_admin_name_identity_ignores_its_row_bud
         "/v1/messages",
     ],
 )
-async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route):
+async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route, readable_user_policy):
     """GH#30629: on LITELLM_METADATA_ROUTES the tag-budget read resolves to
     litellm_metadata, so the litellm_metadata pre-seed must run before
     apply_client_tag_policy_pre_auth merges x-litellm-tags. Otherwise header tags
@@ -5484,7 +5499,7 @@ async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget(ru
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_custom_auth_with_flag():
+async def test_centralized_common_checks_runs_for_custom_auth_with_flag(readable_user_policy):
     """Custom-auth deployments that opt in via custom_auth_run_common_checks
     get the centralized gate."""
     import litellm.proxy.proxy_server as _proxy_server_mod
@@ -5517,7 +5532,7 @@ async def test_centralized_common_checks_runs_for_custom_auth_with_flag():
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_oauth2_fallback_token():
+async def test_centralized_common_checks_runs_for_oauth2_fallback_token(readable_user_policy):
     """VERIA-18 regression: an OAuth2 token that would previously early-
     return without common_checks is now subject to it. If common_checks
     raises, the gate propagates the failure."""
@@ -5558,7 +5573,7 @@ async def test_centralized_common_checks_runs_for_oauth2_fallback_token():
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_tolerates_db_errors_when_fetching_context():
+async def test_centralized_common_checks_tolerates_db_errors_for_management():
     """DB-outage scenario: the fallback UserAPIKeyAuth is issued when the
     DB is down, then the gate tries to fetch team/user/etc. Those fetches
     fail — the gate must swallow and still call common_checks with None
@@ -5577,7 +5592,7 @@ async def test_centralized_common_checks_tolerates_db_errors_when_fetching_conte
         team_id="team-x",
     )
     request = Request(scope={"type": "http"})
-    request._url = URL(url="/chat/completions")
+    request._url = URL(url="/key/info")
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
@@ -5599,7 +5614,7 @@ async def test_centralized_common_checks_tolerates_db_errors_when_fetching_conte
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
             mock_checks.assert_awaited_once()
             # team_object kwarg should have ended up as None after the
@@ -5612,16 +5627,16 @@ async def test_centralized_common_checks_tolerates_db_errors_when_fetching_conte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deny_by_default", "team_lookup_error", "denied"),
+    ("deny_by_default", "team_lookup_error"),
     [
-        (False, RuntimeError("team cache unavailable"), False),
-        (True, RuntimeError("team cache unavailable"), True),
-        (True, HTTPException(status_code=404, detail="team read failed"), True),
+        (False, RuntimeError("team cache unavailable")),
+        (True, RuntimeError("team cache unavailable")),
+        (True, HTTPException(status_code=404, detail="team read failed")),
     ],
     ids=["flag-off-lookup-swallowed", "flag-on-lookup-swallowed", "flag-on-team-rebuilt-from-token"],
 )
 async def test_team_key_vector_store_access_when_team_cannot_be_resolved(
-    monkeypatch: pytest.MonkeyPatch, deny_by_default: bool, team_lookup_error: Exception, denied: bool
+    monkeypatch: pytest.MonkeyPatch, deny_by_default: bool, team_lookup_error: Exception
 ):
     from fastapi import Request
     from starlette.datastructures import URL
@@ -5659,16 +5674,10 @@ async def test_team_key_vector_store_access_when_team_cannot_be_resolved(
         },
         route="/v1/rag/query",
     )
-    if not denied:
+    with pytest.raises(HTTPException) as exc_info:
         await checks
-        return
-    with pytest.raises(ProxyException) as exc_info:
-        await checks
-    assert (exc_info.value.type, exc_info.value.param, exc_info.value.code) == (
-        ProxyErrorTypes.team_vector_store_access_denied,
-        "vector_store",
-        "401",
-    )
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Unable to verify the team's AI tool allowlist."
 
 
 @pytest.mark.asyncio
@@ -5749,6 +5758,12 @@ async def test_keyless_team_member_vector_store_access_uses_only_the_resolved_te
         },
         route="/v1/rag/query",
     )
+    if isinstance(team_lookup, Exception):
+        with pytest.raises(HTTPException) as unreadable_team:
+            await checks
+        assert unreadable_team.value.status_code == 503
+        assert unreadable_team.value.detail == "Unable to verify the team's AI tool allowlist."
+        return
     if not denied:
         await checks
         return
@@ -5879,7 +5894,7 @@ async def test_centralized_common_checks_propagates_end_user_budget_error():
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_reserves_request_end_user_budget():
+async def test_centralized_common_checks_reserves_request_end_user_budget(readable_user_policy):
     """Regression: reservation runs before user_api_key_auth() copies the
     request end-user onto the token, so centralized checks must pass the
     locally extracted end_user_id/end_user_object into reservation."""
@@ -6227,7 +6242,7 @@ async def test_centralized_common_checks_http_exception_without_team_id():
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
             mock_checks.assert_awaited_once()
             assert mock_checks.call_args.kwargs["team_object"] is None
@@ -6263,7 +6278,7 @@ async def test_centralized_common_checks_team_404_does_not_zero_other_contexts()
         end_user_id="alice",
     )
     request = Request(scope={"type": "http"})
-    request._url = URL(url="/chat/completions")
+    request._url = URL(url="/key/info")
     request._body = json.dumps({"user": "alice", "model": "gpt-4o"}).encode()
 
     fetched_user = LiteLLM_UserTable(
@@ -6316,7 +6331,7 @@ async def test_centralized_common_checks_team_404_does_not_zero_other_contexts()
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"user": "alice", "model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
 
         mock_checks.assert_awaited_once()
@@ -6437,7 +6452,7 @@ async def test_centralized_common_checks_absent_team_refused_despite_db_unavaila
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_unreadable_team_keeps_db_unavailable_optout():
+async def test_centralized_common_checks_unreadable_team_keeps_db_unavailable_optout_for_management():
     """The counterpart: an unreadable team leaves the grant unknown rather than
     answered, so an operator who has accepted degraded authorization during a
     database fault still gets the fallback. Without this the fix would trade the
@@ -6451,7 +6466,7 @@ async def test_centralized_common_checks_unreadable_team_keeps_db_unavailable_op
 
     token = UserAPIKeyAuth(api_key="sk-test", team_id="unreadable-team", models=[], team_models=[])
     request = Request(scope={"type": "http"})
-    request._url = URL(url="/chat/completions")
+    request._url = URL(url="/key/info")
     request._body = json.dumps({"model": "gpt-4.1"}).encode()
 
     received_team_objects: list[LiteLLM_TeamTableCachedObj | None] = []
@@ -6481,7 +6496,7 @@ async def test_centralized_common_checks_unreadable_team_keeps_db_unavailable_op
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"model": "gpt-4.1"},
-                route="/chat/completions",
+                route="/key/info",
             )
         assert len(received_team_objects) == 1
         received_team_object = received_team_objects[0]
@@ -6494,18 +6509,13 @@ async def test_centralized_common_checks_unreadable_team_keeps_db_unavailable_op
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "requested_model, is_granted",
-    [("gpt-4o-mini", True), ("gpt-4.1", False)],
+    "lookup_error",
+    [RuntimeError("team unavailable"), HTTPException(status_code=404, detail="team unreadable")],
 )
-async def test_centralized_common_checks_unresolvable_team_with_grant_enforces_it(requested_model, is_granted):
-    """Mirror of the refusal above: a token that does carry a team model grant keeps
-    the fallback, and the reconstructed team must still enforce that grant rather
-    than wave the request through."""
+async def test_centralized_common_checks_unreadable_team_cannot_skip_ai_tool_allowlist(lookup_error):
     import litellm.proxy.proxy_server as _proxy_server_mod
     from fastapi import HTTPException, Request
     from starlette.datastructures import URL
-
-    from litellm.proxy._types import ProxyErrorTypes, ProxyException
 
     token = UserAPIKeyAuth(
         api_key="sk-test",
@@ -6513,11 +6523,12 @@ async def test_centralized_common_checks_unresolvable_team_with_grant_enforces_i
         models=[],
         team_models=["gpt-4o-mini"],
     )
-    request = Request(scope={"type": "http"})
+    request = Request(scope={"type": "http", "headers": [(b"user-agent", b"GitHubCopilotChat/0.33.0")]})
     request._url = URL(url="/chat/completions")
-    request._body = json.dumps({"model": requested_model}).encode()
+    request._body = json.dumps({"model": "gpt-4o-mini"}).encode()
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    attrs["general_settings"] = {"allow_requests_on_db_unavailable": True}
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
         for k, v in attrs.items():
@@ -6525,27 +6536,80 @@ async def test_centralized_common_checks_unresolvable_team_with_grant_enforces_i
         with patch(
             "litellm.proxy.auth.user_api_key_auth.get_team_object",
             new_callable=AsyncMock,
-            side_effect=HTTPException(status_code=404, detail={"error": "team unreadable"}),
+            side_effect=lookup_error,
         ):
-            if is_granted:
+            with pytest.raises(HTTPException) as exc_info:
                 await run_centralized_common_checks(
                     user_api_key_auth_obj=token,
                     request=request,
-                    request_data={"model": requested_model},
+                    request_data={"model": "gpt-4o-mini"},
                     route="/chat/completions",
                 )
-            else:
-                with pytest.raises(ProxyException) as exc_info:
-                    await run_centralized_common_checks(
-                        user_api_key_auth_obj=token,
-                        request=request,
-                        request_data={"model": requested_model},
-                        route="/chat/completions",
-                    )
-                assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.detail == "Unable to verify the team's AI tool allowlist."
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_inference_distinguishes_unreadable_from_missing_user_policy(monkeypatch, missing):
+    from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+
+    for name, value in _proxy_attrs_for_centralized_checks().items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    awaitable = AsyncMock(
+        side_effect=UserNotFoundError(user_id="alice") if missing else RuntimeError("user store unavailable")
+    )
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", awaitable)
+    call = run_centralized_common_checks(
+        user_api_key_auth_obj=UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.PROXY_ADMIN),
+        request=Request(scope={"type": "http", "headers": []}),
+        request_data={},
+        route="/chat/completions",
+    )
+    if missing:
+        await call
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await call
+        assert (exc.value.status_code, exc.value.detail) == (
+            503,
+            "Unable to verify the user's AI tool allowlist.",
+        )
+
+
+@pytest.mark.asyncio
+async def test_registered_completion_adapter_enforces_key_ai_tool_policy(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_route
+
+    for name, value in _proxy_attrs_for_centralized_checks().items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    monkeypatch.setattr(litellm, "adapters", [])
+    route = "/example-completion-adapter"
+    endpoint = create_pass_through_route(endpoint=route, target=CustomLogger(), custom_headers={})
+    request = Request(
+        scope={
+            "type": "http",
+            "path": route,
+            "endpoint": endpoint,
+            "headers": [(b"user-agent", b"GitHubCopilotChat/0.33.0")],
+        }
+    )
+    with pytest.raises(HTTPException) as exc:
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.PROXY_ADMIN, allowed_ai_tools=["claude-code"]
+            ),
+            request=request,
+            request_data={"model": "adapter-model"},
+            route=route,
+        )
+    assert (exc.value.status_code, exc.value.detail) == (
+        403,
+        "AI tool 'copilot' is not allowed by the key allowlist.",
+    )
 
 
 @pytest.mark.asyncio
@@ -6819,7 +6883,7 @@ async def test_centralized_common_checks_user_http_exception_isolates_to_user_on
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"user": "alice", "model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
 
         mock_checks.assert_awaited_once()
@@ -6843,7 +6907,9 @@ async def test_centralized_common_checks_user_http_exception_isolates_to_user_on
         (None, None, None),
     ],
 )
-async def test_centralized_common_checks_backfills_org_id_from_team(key_org_id, team_org_id, expected_org_id):
+async def test_centralized_common_checks_backfills_org_id_from_team(
+    key_org_id, team_org_id, expected_org_id, readable_user_policy
+):
     """LIT-4688 regression: a key minted without an organization_id but attached
     to an org-linked team must leave auth with org_id set from the team, so the
     spend writer (which reads user_api_key_dict.org_id, no team fallback)
@@ -7079,7 +7145,7 @@ async def test_centralized_common_checks_inherits_org_identity(
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_org_backfilled_from_team(monkeypatch):
+async def test_cli_session_token_org_backfilled_from_team(monkeypatch, readable_user_policy):
     """LIT-4688 root cause: CLI session tokens (from /sso/cli/poll) are minted
     with a real team_id but no org_id, and their auth path decrypts the blob
     without the combined_view team join, so their spend never reached the org.
@@ -7147,7 +7213,7 @@ async def test_centralized_common_checks_org_backfill_survives_team_fetch_failur
 
     token = UserAPIKeyAuth(api_key="sk-test", user_id="u", team_id="t1")
     request = Request(scope={"type": "http"})
-    request._url = URL(url="/chat/completions")
+    request._url = URL(url="/key/info")
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
@@ -7169,7 +7235,7 @@ async def test_centralized_common_checks_org_backfill_survives_team_fetch_failur
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
 
         mock_checks.assert_awaited_once()
@@ -7832,7 +7898,7 @@ def _mint_cli_session_token(monkeypatch, *, user_id="cli-admin"):
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_authenticates_without_experimental_flag(monkeypatch):
+async def test_cli_session_token_authenticates_without_experimental_flag(monkeypatch, readable_user_policy):
     """A lite login token (encrypted non-sk blob) must authenticate on the LLM
     hot path even when EXPERIMENTAL_UI_LOGIN is unset. Before the fix the decrypt
     branch was gated behind that flag, so this would 401 on default deployments."""
@@ -7848,6 +7914,12 @@ async def test_cli_session_token_authenticates_without_experimental_flag(monkeyp
     with (
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch(
+            "litellm.proxy.auth.user_api_key_auth.get_team_object",
+            new_callable=AsyncMock,
+            return_value=LiteLLM_TeamTableCachedObj(team_id="cli-team"),
+        ),
+        patch("litellm.proxy.auth.auth_checks.get_team_membership", new_callable=AsyncMock, return_value=None),
     ):
         result = await user_api_key_auth(
             request=mock_request,
@@ -8175,7 +8247,9 @@ async def test_session_token_keeps_minted_grants_when_the_team_row_cannot_be_rea
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_license(monkeypatch, jwt_proxy):
+async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_license(
+    monkeypatch, jwt_proxy, readable_user_policy
+):
     """A lite login token is an encrypted (non-JWT) session blob. With
     enable_jwt_auth on and no enterprise license (premium_user False), the JWT
     premium gate used to fire for every request before the token was decoded, so
@@ -8196,6 +8270,12 @@ async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_lic
         patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch(
+            "litellm.proxy.auth.user_api_key_auth.get_team_object",
+            new_callable=AsyncMock,
+            return_value=LiteLLM_TeamTableCachedObj(team_id="cli-team"),
+        ),
+        patch("litellm.proxy.auth.auth_checks.get_team_membership", new_callable=AsyncMock, return_value=None),
     ):
         jwt_proxy(LiteLLM_JWTAuth())
         result = await user_api_key_auth(
@@ -8415,7 +8495,9 @@ class TestJWTAuthUserEmail:
     @pytest.mark.asyncio
     async def test_jwt_auth_populates_user_email_on_proxy_admin(self, jwt_proxy):
         result = await self._run_jwt_auth(
-            jwt_proxy, {"sub": "jwt-admin-user", "email": "admin@example.com", "scope": "litellm_proxy_admin"}
+            jwt_proxy,
+            {"sub": "jwt-admin-user", "email": "admin@example.com", "scope": "litellm_proxy_admin"},
+            LiteLLM_UserTable(user_id="jwt-admin-user"),
         )
 
         assert result.user_role == LitellmUserRoles.PROXY_ADMIN

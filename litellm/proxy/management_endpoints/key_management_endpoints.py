@@ -144,6 +144,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _set_object_metadata_field,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _team_member_has_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_allowed_ai_tools_write,
     check_allowed_passthrough_routes_caller_permission,
     check_denied_passthrough_routes_caller_permission,
     check_disable_global_guardrails_caller_permission,
@@ -532,6 +533,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
+_AI_TOOL_IDS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -2771,6 +2773,7 @@ async def generate_key_fn(
     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Takes precedence over `litellm_settings.max_end_user_budget_id`.
     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty means no key-level restriction.
     - aliases: Optional[dict] - Any alias mappings, on top of anything in the config.yaml model list. - https://docs.litellm.ai/docs/proxy/virtual_keys#managing-auth---upgradedowngrade-models
     - config: Optional[dict] - any key-specific configs, overrides config in config.yaml
     - spend: Optional[int] - Amount spent by key. Default is 0. Will be updated by proxy whenever key is used. https://docs.litellm.ai/docs/proxy/virtual_keys#managing-auth---tracking-spend
@@ -2881,6 +2884,7 @@ async def generate_key_fn(
             user_api_key_dict=user_api_key_dict,
             allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
         )
+        check_allowed_ai_tools_write(data, user_api_key_dict)
         check_passthrough_routes_caller_permission(
             data=data,
             user_api_key_dict=user_api_key_dict,
@@ -2983,6 +2987,7 @@ async def generate_service_account_key_fn(
     - key: Optional[str] - User defined key value. Must start with 'sk-' and be at least 16 characters long. If not set, a 16-digit unique sk-key is created for you.
     - team_id: Optional[str] - The team id of the key
     - user_id: Optional[str] - [NON-FUNCTIONAL] THIS WILL BE IGNORED. The user id of the key
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty means no key-level restriction.
     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Omit to keep the current value, pass an empty string to clear it.
     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
@@ -3056,6 +3061,7 @@ async def generate_service_account_key_fn(
         user_api_key_dict=user_api_key_dict,
         allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
     )
+    check_allowed_ai_tools_write(data, user_api_key_dict)
     check_passthrough_routes_caller_permission(
         data=data,
         user_api_key_dict=user_api_key_dict,
@@ -3600,7 +3606,7 @@ async def prepare_key_update_data(
     for k, v in data_json.items():
         if k in LiteLLM_ManagementEndpoint_MetadataFields or k in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
             continue
-        non_default_values[k] = v
+        non_default_values[k] = [] if k == "allowed_ai_tools" and v is None else v
 
     if "duration" in non_default_values:
         duration: Final = non_default_values.pop("duration")
@@ -4228,6 +4234,7 @@ async def _validate_update_key_data(
         existing_key_row=existing_key_row,
         user_api_key_dict=user_api_key_dict,
     )
+    check_allowed_ai_tools_write(data, user_api_key_dict)
     check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
     check_permissions_caller_permission(
         data=data,
@@ -4539,6 +4546,7 @@ async def update_key_fn(
     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Omit to keep the current value, pass an empty string to clear it.
     - models: Optional[list] - Model_name's a user is allowed to call
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty clears the key-level restriction.
     - tags: Optional[List[str]] - Tags for organizing keys (Enterprise only)
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
@@ -5387,6 +5395,7 @@ async def bulk_update_team_keys(
 
     # Block metadata.allowed_passthrough_routes for non-admins — the runtime
     # route checker reads it from key/team metadata to grant passthrough.
+    check_allowed_ai_tools_write(data.update_fields, user_api_key_dict)
     check_allowed_passthrough_routes_caller_permission(data.update_fields, user_api_key_dict)
 
     if not requested_tokens:
@@ -6042,6 +6051,7 @@ async def generate_key_helper_fn(
     created_by: str | None = None,
     updated_by: str | None = None,
     allowed_routes: list | None = None,
+    allowed_ai_tools: object = None,
     key_type: str | None = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
@@ -6150,6 +6160,8 @@ async def generate_key_helper_fn(
         }
         if teams is not None:
             user_data["teams"] = teams
+        if request_type == "user" and allowed_ai_tools is not None:
+            user_data["allowed_ai_tools"] = list(_AI_TOOL_IDS.validate_python(allowed_ai_tools))
         if request_type == "user" and rollover_max_budget is not None:
             user_data["rollover_max_budget"] = _ROLLOVER_CAP_VALUE.validate_python(rollover_max_budget)
         if request_type == "user" and budget_limits_json is not None:
@@ -6189,6 +6201,11 @@ async def generate_key_helper_fn(
             "created_by": created_by,
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
+            **(
+                {"allowed_ai_tools": list(_AI_TOOL_IDS.validate_python(allowed_ai_tools))}
+                if request_type == "key" and allowed_ai_tools is not None
+                else {}
+            ),
             "key_type": key_type,
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
@@ -6614,6 +6631,7 @@ def _transform_verification_tokens_to_deleted_records(
             "object_permission",
             "id",
             "budget_limits",
+            "allowed_ai_tools",
         ):
             record.pop(rel_key, None)
 
@@ -7382,6 +7400,7 @@ async def regenerate_key_fn(
                 user_api_key_dict=user_api_key_dict,
                 allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
             )
+            check_allowed_ai_tools_write(data, user_api_key_dict)
             check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
             check_permissions_caller_permission(
                 data=data,

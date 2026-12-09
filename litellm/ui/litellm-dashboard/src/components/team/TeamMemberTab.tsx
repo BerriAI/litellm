@@ -100,7 +100,7 @@ export default function TeamMemberTab({
   const openMemberEditor = (member: Member) => {
     setSelectedEditMember(
       seedMemberBudgetFields(
-        member,
+        { ...member, allowed_ai_tools: findMembership(member.user_id)?.allowed_ai_tools ?? [] },
         findMembership(member.user_id)?.litellm_budget_table,
         teamData.team_info.team_member_budget_table?.model_max_budget,
       ),

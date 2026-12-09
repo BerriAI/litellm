@@ -27,7 +27,7 @@ const CREATED_ROW: &str = concat!(
     r#""updated_at":"2026-11-01T00:00:00+00:00","organization_memberships":[]}"#,
 );
 const CREATED_ENTRY: &str = concat!(
-    r#"{"user_id": "created", "user_alias": null, "team_id": null, "sso_user_id": null,"#,
+    r#"{"user_id": "created", "user_alias": null, "allowed_ai_tools": [], "team_id": null, "sso_user_id": null,"#,
     r#" "organization_id": null, "object_permission_id": null, "password_reset_required": null,"#,
     r#" "last_breach_check_at": null, "teams": [], "user_role": null, "max_budget": null,"#,
     r#" "budget_limits": null, "spend": 0.0, "user_email": null, "models": [], "metadata": {},"#,
@@ -48,7 +48,7 @@ const NULLS_ROW: &str = concat!(
     r#""updated_at":"2026-11-01T00:00:00+00:00","organization_memberships":[]}"#,
 );
 const NULLS_ENTRY: &str = concat!(
-    r#"{"user_id": "nulls", "user_alias": null, "team_id": null, "sso_user_id": null,"#,
+    r#"{"user_id": "nulls", "user_alias": null, "allowed_ai_tools": [], "team_id": null, "sso_user_id": null,"#,
     r#" "organization_id": null, "object_permission_id": null, "password_reset_required": null,"#,
     r#" "last_breach_check_at": null, "teams": [], "user_role": null, "max_budget": null,"#,
     r#" "budget_limits": null, "spend": 0.0, "user_email": null, "models": [],"#,
@@ -79,7 +79,7 @@ const FULL_ROW: &str = concat!(
     r#""created_at":"2026-11-03T00:00:00+00:00","updated_at":"2026-11-04T00:00:00.500+00:00"}]}"#,
 );
 const FULL_ENTRY: &str = concat!(
-    r#"{"user_id": "full", "user_alias": "Full", "team_id": "team", "sso_user_id": "sso","#,
+    r#"{"user_id": "full", "user_alias": "Full", "allowed_ai_tools": [], "team_id": "team", "sso_user_id": "sso","#,
     r#" "organization_id": "org-a", "object_permission_id": "permission","#,
     r#" "password_reset_required": true, "last_breach_check_at": "2026-11-20T12:30:00.250000Z","#,
     r#" "teams": ["team", "other-team"], "user_role": "internal_user", "max_budget": 10.5,"#,

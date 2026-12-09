@@ -25,7 +25,7 @@ CREATED_ROW: Final = (
     r'"litellm_budget_table":null}'
 )
 CREATED_ENTRY: Final = (
-    r'{"user_id": "member", "team_id": "created", "budget_id": null, "spend": 0.0, "total_spend": 0.0,'
+    r'{"allowed_ai_tools": null, "user_id": "member", "team_id": "created", "budget_id": null, "spend": 0.0, "total_spend": 0.0,'
     r' "litellm_budget_table": null}'
 )
 BARE_BUDGET_ROW: Final = (
@@ -38,7 +38,7 @@ BARE_BUDGET_ROW: Final = (
     r'"updated_at":"2026-11-01T00:00:00+00:00","updated_by":"test"}}'
 )
 BARE_BUDGET_ENTRY: Final = (
-    r'{"user_id": "member", "team_id": "bare_budget", "budget_id": "bare", "spend": 0.0, "total_spend": 0.0,'
+    r'{"allowed_ai_tools": null, "user_id": "member", "team_id": "bare_budget", "budget_id": "bare", "spend": 0.0, "total_spend": 0.0,'
     r' "litellm_budget_table": {"budget_id": "bare", "soft_budget": null, "max_budget": null,'
     r' "max_parallel_requests": null, "tpm_limit": null, "rpm_limit": null, "tpd_limit": null,'
     r' "model_max_budget": null, "model_tpm_limit": null, "model_rpm_limit": null, "budget_duration": null,'
@@ -57,7 +57,7 @@ FULL_ROW: Final = (
     r'"updated_by":"test"}}'
 )
 FULL_ENTRY: Final = (
-    r'{"user_id": "member", "team_id": "full", "budget_id": "budget", "spend": 1.5, "total_spend": 3.0,'
+    r'{"allowed_ai_tools": null, "user_id": "member", "team_id": "full", "budget_id": "budget", "spend": 1.5, "total_spend": 3.0,'
     r' "rollover_credit": 2.5, "litellm_budget_table": {"budget_id": "budget", "soft_budget": 8.0,'
     r' "max_budget": 10.5, "rollover_max_budget": 20.0, "max_parallel_requests": 3, "tpm_limit": 1000,'
     r' "rpm_limit": 10, "tpd_limit": 100000, "model_max_budget": {"claude": {"max_budget": 1}},'

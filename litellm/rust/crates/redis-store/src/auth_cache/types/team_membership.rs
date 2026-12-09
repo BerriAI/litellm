@@ -15,6 +15,7 @@ record! {
     /// [`AuthObject::TeamMembershipReservation`](crate::auth_cache::AuthObject::TeamMembershipReservation),
     /// which holds Python's `"__no_team_membership__"` string instead for a user who is not a member.
     pub struct TeamMembershipEntry {
+        allowed_ai_tools: Option<Vec<String>>,
         user_id: String = required!("user_id"),
         team_id: String = required!("team_id"),
         budget_id: Option<String>,

@@ -75,7 +75,7 @@ _AUDIT_LOG_CONCURRENCY: Final = 10
 _BATCH_TX_TIMEOUT: Final = timedelta(seconds=60)
 _USER_DELETE_ATTEMPTS: Final = 3
 
-_UserKeys = Literal["delete", "keep"]
+_UserKeys = Literal["delete", "delete_without_archive", "keep"]
 
 
 class _OrgAdminFilter(TypedDict):
@@ -242,6 +242,8 @@ async def _remove_members_from_team(
     members: Sequence[MemberDeleteRequest],
     user_api_key_dict: UserAPIKeyAuth,
     locked_user_ids: frozenset[str],
+    *,
+    archive_keys: bool = True,
 ) -> _TeamRemoval:
     await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
     roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id)
@@ -266,6 +268,10 @@ async def _remove_members_from_team(
     )
     stale_rows: Final = tuple(u for u in (*requested_rows, *removed_rows) if team_id in u.teams)
     cleanup_ids: Final = removed_ids | frozenset(u.user_id for u in stale_rows)
+    if cleanup_ids and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        memberships: Final = await _membership_tx_db(tx).find_many(where=_team_users_filter(team_id, cleanup_ids))
+        if any(membership.allowed_ai_tools for membership in memberships):
+            raise forbidden("Only proxy admins can remove members with allowed AI tools.")
     matched: Final = frozenset(
         i
         for i, r in enumerate(requests)
@@ -288,7 +294,7 @@ async def _remove_members_from_team(
     if stale_ids:
         _ = await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, sorted(stale_ids))
     await _membership_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
-    if keys:
+    if keys and archive_keys:
         await persist_deleted_verification_tokens(
             keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
@@ -296,6 +302,7 @@ async def _remove_members_from_team(
             litellm_changed_by=None,
             tx=tx,
         )
+    if keys:
         await _token_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
 
     return _TeamRemoval(
@@ -416,13 +423,15 @@ async def _delete_user_keys(
     user_ids: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None,
+    *,
+    archive_keys: bool,
 ) -> _DeletedKeys:
     keys: Final = await _token_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
     jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
         hashed_tokens=tuple(k.token for k in keys),
         prisma_client=prisma_client,
     )
-    if keys:
+    if keys and archive_keys:
         await persist_deleted_verification_tokens(
             keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
@@ -430,6 +439,7 @@ async def _delete_user_keys(
             litellm_changed_by=litellm_changed_by,
             tx=tx,
         )
+    if keys:
         await _token_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     return _DeletedKeys(keys=tuple(keys), jwt_mapping_cache_keys=jwt_mapping_cache_keys)
 
@@ -443,8 +453,10 @@ async def _delete_user_rows(
     litellm_changed_by: str | None,
 ) -> _DeletedUserRows:
     deleted_keys: Final = (
-        await _delete_user_keys(prisma_client, tx, user_ids, user_api_key_dict, litellm_changed_by)
-        if user_keys == "delete"
+        await _delete_user_keys(
+            prisma_client, tx, user_ids, user_api_key_dict, litellm_changed_by, archive_keys=user_keys == "delete"
+        )
+        if user_keys != "keep"
         else _NO_DELETED_KEYS
     )
     await _invitation_tx_db(tx).delete_many(
@@ -503,8 +515,13 @@ async def _delete_users_tx(
         team_rows: Final = await _team_tx_db(tx).find_many(where=_in_filter("team_id", existing_team_ids))
         team_ids: Final = tuple(sorted(t.team_id for t in team_rows))
         alias_of: Final = MappingProxyType({t.team_id: t.team_alias for t in team_rows})
+        current_users: Final = await _user_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN and any(
+            user.allowed_ai_tools for user in current_users
+        ):
+            raise forbidden("Only proxy admins can delete users with allowed AI tools.")
         current_teams_of: Final = _teams_of(
-            await _user_tx_db(tx).find_many(where=_in_filter("user_id", user_ids)),
+            current_users,
             await _membership_tx_db(tx).find_many(where=_in_filter("user_id", user_ids)),
         )
         if not _all_teams(current_teams_of) <= _all_teams(teams_of):
@@ -523,6 +540,7 @@ async def _delete_users_tx(
                     ),
                     user_api_key_dict,
                     user_ids,
+                    archive_keys=user_keys != "delete_without_archive",
                 )
                 for tid in team_ids
             }
@@ -601,10 +619,12 @@ async def delete_users_from_current_teams(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
     litellm_changed_by: str | None,
+    *,
+    user_keys: _UserKeys = "keep",
 ) -> int | str:
     """Deletes the users and the rows referencing them after taking them off every team they are on once
     their rows are locked, so a group push that added them while the caller cleaned up cannot leave them
-    listed. Their keys are left for the caller. Returns how many users were deleted, or why none were."""
+    listed. User keys can be deleted in the same transaction. Returns how many users were deleted, or why none were."""
     unique_ids: Final = frozenset(user_ids)
     users: Final = await UserRepository(prisma_client).table.find_many(where=_in_filter("user_id", unique_ids))
     if not users:
@@ -613,7 +633,7 @@ async def delete_users_from_current_teams(
         where=_in_filter("user_id", unique_ids)
     )
     deletion: Final = await _delete_users_on_current_teams(
-        prisma_client, users, _teams_of(users, memberships), "keep", user_api_key_dict, litellm_changed_by
+        prisma_client, users, _teams_of(users, memberships), user_keys, user_api_key_dict, litellm_changed_by
     )
     if isinstance(deletion, str):
         return deletion

@@ -7,5 +7,6 @@ RETURNING tm.user_id,
           tm.spend,
           tm.rollover_credit,
           tm.total_spend,
+          tm.allowed_ai_tools AS "allowed_ai_tools!",
           (SELECT to_jsonb(b) FROM "LiteLLM_BudgetTable" AS b WHERE b.budget_id = tm.budget_id)
               AS "litellm_budget_table?: Json<Budget>"

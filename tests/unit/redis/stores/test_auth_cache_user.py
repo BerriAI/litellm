@@ -30,7 +30,7 @@ CREATED_ROW: Final = (
     r'"organization_memberships":[]}'
 )
 CREATED_ENTRY: Final = (
-    r'{"user_id": "created", "user_alias": null, "team_id": null, "sso_user_id": null, "organization_id": null,'
+    r'{"user_id": "created", "user_alias": null, "allowed_ai_tools": null, "team_id": null, "sso_user_id": null, "organization_id": null,'
     r' "object_permission_id": null, "password_reset_required": null, "last_breach_check_at": null, "teams": [],'
     r' "user_role": null, "max_budget": null, "budget_limits": null, "spend": 0.0, "user_email": null, "models": [],'
     r' "metadata": {}, "max_parallel_requests": null, "tpm_limit": null, "rpm_limit": null, "budget_duration": null,'
@@ -48,7 +48,7 @@ NULLS_ROW: Final = (
     r'"organization_memberships":[]}'
 )
 NULLS_ENTRY: Final = (
-    r'{"user_id": "nulls", "user_alias": null, "team_id": null, "sso_user_id": null, "organization_id": null,'
+    r'{"user_id": "nulls", "user_alias": null, "allowed_ai_tools": null, "team_id": null, "sso_user_id": null, "organization_id": null,'
     r' "object_permission_id": null, "password_reset_required": null, "last_breach_check_at": null, "teams": [],'
     r' "user_role": null, "max_budget": null, "budget_limits": null, "spend": 0.0, "user_email": null, "models": [],'
     r' "metadata": null, "max_parallel_requests": null, "tpm_limit": null, "rpm_limit": null,'
@@ -75,7 +75,7 @@ FULL_ROW: Final = (
     r'"updated_at":"2026-11-04T00:00:00.500+00:00"}]}'
 )
 FULL_ENTRY: Final = (
-    r'{"user_id": "full", "user_alias": "Full", "team_id": "team", "sso_user_id": "sso", "organization_id": "org-a",'
+    r'{"user_id": "full", "user_alias": "Full", "allowed_ai_tools": null, "team_id": "team", "sso_user_id": "sso", "organization_id": "org-a",'
     r' "object_permission_id": "permission", "password_reset_required": true,'
     r' "last_breach_check_at": "2026-11-20T12:30:00.250000Z", "teams": ["team", "other-team"],'
     r' "user_role": "internal_user", "max_budget": 10.5, "rollover_max_budget": 20.0, "rollover_credit": 2.5,'

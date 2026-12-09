@@ -83,6 +83,8 @@ interface TeamOption {
 const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
   user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
 
+const toolsAfterEdit = (value: string[] | undefined, user: UserInfoV2Response) => value ?? user.allowed_ai_tools;
+
 export default function UserInfoView({
   userId,
   onClose,
@@ -350,6 +352,7 @@ export default function UserInfoView({
           user_alias: formValues.user_alias ?? userData.user_alias,
           user_role: formValues.user_role ?? userData.user_role,
           models: formValues.models ?? userData.models,
+          allowed_ai_tools: toolsAfterEdit(formValues.allowed_ai_tools, userData),
           max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
           tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
           rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
@@ -416,6 +419,7 @@ export default function UserInfoView({
       user_alias: userData.user_alias,
       user_role: userData.user_role,
       models: userData.models,
+      allowed_ai_tools: userData.allowed_ai_tools,
       max_budget: userData.max_budget,
       rollover_max_budget: userData.rollover_max_budget,
       tpm_limit: userData.tpm_limit,

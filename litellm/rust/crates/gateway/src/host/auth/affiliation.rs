@@ -65,6 +65,7 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
         created_at: _,
         last_refreshed_at: _,
         budget_scopes,
+        allowed_ai_tools,
         unread,
     } = team;
     let unread = &newer(unread);
@@ -74,6 +75,7 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
             return Some("budget_scopes");
         }
         carried![
+            allowed_ai_tools,
             budget_limits,
             router_settings,
             budget_reset_at,
@@ -206,6 +208,7 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
         rollover_max_budget,
         rollover_credit,
         budget_limits,
+        allowed_ai_tools,
         spend,
         user_email,
         models,
@@ -228,6 +231,7 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
     let unread = &newer(unread);
     let deactivated = scim_deactivated(metadata.as_ref()).ok_or("metadata")?;
     let held = carried![
+        allowed_ai_tools,
         object_permission_id,
         budget_limits,
         budget_reset_at,
@@ -339,6 +343,7 @@ pub(super) fn membership(
         user_id,
         team_id,
         budget_id,
+        allowed_ai_tools,
         spend,
         total_spend: _,
         rollover_credit,
@@ -355,7 +360,7 @@ pub(super) fn membership(
     {
         return Err(field);
     }
-    if let Some(field) = carried![unread] {
+    if let Some(field) = carried![allowed_ai_tools, unread] {
         return Err(field);
     }
     let spend = spend.unwrap_or_default();
