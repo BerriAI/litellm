@@ -820,6 +820,27 @@ def _provider_annotation_fields(annotations: Sequence[object]) -> Mapping[str, o
     return MappingProxyType({"annotations": list(annotations)} if annotations else {})
 
 
+def _shifted_provider_annotations(groups: Iterable[Sequence[object]], offsets: Iterable[int]) -> Iterator[object]:
+    for annotations, offset in zip(groups, offsets):
+        for annotation in annotations:
+            fields: Final = as_str_mapping(annotation)
+            if offset == 0 or fields is None:
+                yield annotation
+                continue
+            annotation_type: Final = fields.get("type")
+            position_keys: Final = (
+                ("index",)
+                if annotation_type in ("file_citation", "file_path")
+                else ("start_index", "end_index")
+                if annotation_type == "container_file_citation"
+                else ()
+            )
+            yield {
+                key: value + offset if key in position_keys and isinstance(value, int) else value
+                for key, value in fields.items()
+            }
+
+
 def _terminal_chat_annotations(
     output: object, *, structured_output: bool
 ) -> tuple[tuple[ChatCompletionAnnotation, ...], tuple[object, ...]]:
@@ -828,7 +849,7 @@ def _terminal_chat_annotations(
     text_parts: Final = tuple(part for part in parts if _json_field(part, "type") == "output_text")
     visible_parts: Final = text_parts[:1] if structured_output else text_parts
     texts: Final = tuple(_json_field(part, "text") for part in visible_parts)
-    offsets: Final = accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0)
+    offsets: Final = tuple(accumulate((len(text) if isinstance(text, str) else 0 for text in texts), initial=0))
     citations: Final = tuple(
         LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
             _json_list(_json_field(part, "annotations"))
@@ -836,7 +857,8 @@ def _terminal_chat_annotations(
         for part in visible_parts
     )
     shifted: Final = _shifted_annotations((chat for chat, _ in citations), offsets)
-    return tuple(shifted), tuple(chain.from_iterable(other for _, other in citations))
+    shifted_provider: Final = _shifted_provider_annotations((other for _, other in citations), offsets)
+    return tuple(shifted), tuple(shifted_provider)
 
 
 def _message_reasoning_content(message: "Message") -> str | None:
@@ -877,7 +899,9 @@ def _fold_choices_into_one(
     texts: Final = tuple(str(message.content or "") for message in content_messages)
     offsets: Final = (0, *accumulate(len(text) for text in texts))
     annotations: Final = tuple(_shifted_annotations(map(_message_annotations, content_messages), offsets))
-    provider_annotations: Final = tuple(chain.from_iterable(map(_message_provider_annotations, content_messages)))
+    provider_annotations: Final = tuple(
+        _shifted_provider_annotations(map(_message_provider_annotations, content_messages), offsets)
+    )
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
     reasoning_items: Final = (
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),

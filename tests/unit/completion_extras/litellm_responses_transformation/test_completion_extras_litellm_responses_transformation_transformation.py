@@ -8798,8 +8798,41 @@ def test_responses_bridge_preserves_url_and_file_citations(mode: str) -> None:
         )[0].message
 
     assert message.annotations == [url]
-    expected_files: Final = [file] if mode == "raw" else [file, other_file]
+    expected_files: Final = [file] if mode == "raw" else [file, {**other_file, "index": 5}]
     assert message.provider_specific_fields == {"annotations": expected_files}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_bridge_offsets_file_citations_in_joined_text(stream: bool) -> None:
+    file: Final = {"type": "file_citation", "file_id": "file-a", "filename": "facts.txt", "index": 4}
+    container: Final = {
+        "type": "container_file_citation",
+        "container_id": "container-a",
+        "file_id": "file-b",
+        "filename": "report.txt",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    item: Final = {
+        "type": "message",
+        "id": "msg_citations",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": "output_text", "text": "Text", "annotations": [], "logprobs": []},
+            {"type": "output_text", "text": "More", "annotations": [file, container], "logprobs": []},
+        ],
+    }
+    if stream:
+        iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(iter(()), sync_stream=True)
+        annotations: Final = iterator.chunk_parser(
+            {"type": "response.completed", "response": {"output": [item]}}
+        ).choices[0].delta.provider_specific_fields
+    else:
+        annotations: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+            (ResponseOutputMessage.model_validate(item),)
+        )[0].message.provider_specific_fields
+    assert annotations == {"annotations": [{**file, "index": 8}, {**container, "start_index": 4, "end_index": 8}]}
 
 
 @pytest.mark.parametrize("mixed_tools", [False, True])
