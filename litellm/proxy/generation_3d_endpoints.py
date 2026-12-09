@@ -125,7 +125,12 @@ def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
     from litellm.proxy.proxy_server import master_key
 
     encryption_secret: Final = get_salt_key()
-    if not isinstance(master_key, str) or not master_key or not isinstance(encryption_secret, str):
+    if (
+        not isinstance(master_key, str)
+        or not master_key
+        or not isinstance(encryption_secret, str)
+        or not encryption_secret.strip()
+    ):
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
     job_id_key: Final = (
         derive_key_from_salt_key(_JOB_ID_KEY_LABEL, b"")
@@ -166,9 +171,13 @@ async def _healthy_deployment_ids(llm_router: "Router", job: _JobToken, data: Ma
     )
 
 
-async def _serves_existing_jobs(llm_router: "Router", job: _JobToken, data: Mapping[str, object]) -> bool:
+async def _serves_existing_jobs(
+    llm_router: "Router", job: _JobToken, active: Deployment, data: Mapping[str, object]
+) -> bool:
     if job.deployment in await _healthy_deployment_ids(llm_router, job, data):
         return True
+    if llm_router.health().is_blocked(active):
+        return False
     # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
     return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
 
@@ -288,7 +297,7 @@ async def _run_3d(
     upstream: Final = Generation3DId.decode(job.id)
     if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
-    if not await _serves_existing_jobs(llm_router, job, data):
+    if not await _serves_existing_jobs(llm_router, job, active, data):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
