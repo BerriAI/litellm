@@ -87,7 +87,10 @@ mod _rust {
         AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
     #[pymodule_export]
-    use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure, libpq_url, quaint_url};
+    use crate::db::{
+        DatabaseEndpoint, RustDatabase, RustDatabaseFailure, libpq_url, pgbouncer_tls_ini,
+        quaint_url,
+    };
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
@@ -294,6 +297,7 @@ mod tests {
                 "RustDatabase",
                 "RustDatabaseFailure",
                 "libpq_url",
+                "pgbouncer_tls_ini",
                 "quaint_url",
                 "RustKeyRepository",
                 "RustKeyOwnersRepository",
