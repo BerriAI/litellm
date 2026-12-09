@@ -101,7 +101,12 @@ async def receive_logs(request: Request, auth: Annotated[UserAPIKeyAuth, _AUTH])
     for day, values in groupby(rows, key=_usage_day):
         if oldest <= day <= today:
             await write_daily_usage(
-                prisma_client, "claude_code", day, tuple(row for _, row in values), provisional=True
+                prisma_client,
+                "claude_code",
+                day,
+                tuple(row for _, row in values),
+                user_mapping=settings.user_mapping,
+                provisional=True,
             )
     return Response(content=b"" if protobuf else b"{}", media_type=content_type)
 

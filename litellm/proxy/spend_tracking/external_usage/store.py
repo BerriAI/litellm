@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Final
@@ -13,17 +14,11 @@ _OTEL: Final = "external_usage_otel"
 
 _WRITE_DAILY_USAGE: Final = """
 WITH incoming AS (
-    SELECT usage.*, COALESCE(u.user_id, lower(trim(usage.email))) AS user_id
+    SELECT usage.*, COALESCE($6::jsonb ->> lower(trim(usage.email)), lower(trim(usage.email))) AS user_id
     FROM jsonb_to_recordset($1::jsonb) AS usage(
         email text, model text, spend double precision, input_tokens bigint, output_tokens bigint,
         cache_read_tokens bigint, cache_write_tokens bigint, requests bigint
     )
-    LEFT JOIN LATERAL (
-        SELECT min(user_id) AS user_id
-        FROM "LiteLLM_UserTable"
-        WHERE lower(user_email) = lower(trim(usage.email))
-        HAVING count(*) = 1
-    ) AS u ON true
     WHERE trim(usage.email) <> ''
 ), totals AS (
     SELECT user_id, model, sum(spend) AS spend,
@@ -68,7 +63,13 @@ DO UPDATE SET
 
 
 async def write_daily_usage(
-    prisma: "PrismaClient", provider: Provider, day: date, usage: tuple[Usage, ...], *, provisional: bool = False
+    prisma: "PrismaClient",
+    provider: Provider,
+    day: date,
+    usage: tuple[Usage, ...],
+    *,
+    user_mapping: Mapping[str, str],
+    provisional: bool = False,
 ) -> int:
     if not usage:
         return 0
@@ -83,6 +84,7 @@ async def write_daily_usage(
             provider,
             _OTEL if provisional else _ADMIN,
             provisional,
+            json.dumps({email.strip().lower(): user_id for email, user_id in user_mapping.items()}),
         )
 
 

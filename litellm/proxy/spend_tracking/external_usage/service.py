@@ -30,6 +30,7 @@ class ExternalUsageSettings(BaseModel):
     cursor: AdminSourceSettings | None = None
     claude_code_otel: bool = False
     lookback_days: int = Field(default=3, ge=1, le=31)
+    user_mapping: Mapping[str, str] = Field(default_factory=dict)
 
     @property
     def admin_sources(self) -> tuple[tuple[type[UsageSource], AdminSourceSettings], ...]:
@@ -56,7 +57,7 @@ async def _pull_source(
     http: httpx.AsyncClient,
     adapter: type[UsageSource],
     config: AdminSourceSettings,
-    lookback_days: int,
+    settings: ExternalUsageSettings,
 ) -> PullResult:
     rows_written = 0  # rebind-ok: counts persisted rows even when a later day fails
     try:
@@ -65,9 +66,11 @@ async def _pull_source(
         if not key:
             raise ValueError("External usage API key is unavailable")
         source: Final = adapter(http, key, config.base_url)
-        for day in pull_days(datetime.now(timezone.utc).date(), lookback_days):
+        for day in pull_days(datetime.now(timezone.utc).date(), settings.lookback_days):
             usage = tuple([row async for row in source.fetch_day(day)])
-            rows_written += await write_daily_usage(prisma, source.provider, day, usage)
+            rows_written += await write_daily_usage(
+                prisma, source.provider, day, usage, user_mapping=settings.user_mapping
+            )
     except (httpx.HTTPError, ValidationError, ValueError) as exc:
         verbose_proxy_logger.warning("External usage pull failed for %s (%s)", adapter.provider, type(exc).__name__)
         return PullResult(provider=adapter.provider, rows_written=rows_written, failed=True)
@@ -79,8 +82,5 @@ async def pull_external_usage(prisma: "PrismaClient", settings: ExternalUsageSet
         llm_provider="external_usage", params={"timeout": 30, "follow_redirects": False}
     ).client
     return tuple(
-        [
-            await _pull_source(prisma, http, adapter, config, settings.lookback_days)
-            for adapter, config in settings.admin_sources
-        ]
+        [await _pull_source(prisma, http, adapter, config, settings) for adapter, config in settings.admin_sources]
     )
