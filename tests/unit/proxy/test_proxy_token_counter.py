@@ -9841,3 +9841,234 @@ async def test_responses_input_tokens_rejects_a_pdf_only_turn_the_model_cannot_r
 
     assert (rejected.value.code, rejected.value.param) == ("400", "input")
     assert "no user message is left once the PDF is dropped" in rejected.value.message
+
+
+class _CountsLocally(BaseTokenCounter):
+    def should_use_token_counting_api(self, custom_llm_provider: str | None = None) -> bool:
+        return True
+
+    async def count_tokens(
+        self,
+        model_to_use: str,
+        messages: object,
+        contents: object,
+        deployment: object = None,
+        request_model: str = "",
+        tools: object = None,
+        system: object = None,
+        messages_format: TokenCountMessagesFormat = "openai",
+        output_format: JsonValue = None,
+        context_management: object = None,
+        chat_params: object = None,
+        count_options: object = None,
+    ) -> TokenCountResponse | None:
+        return None
+
+
+def _deepseek_r1_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True},
+            }
+            for model_name, model in (
+                ("r1-converse", "bedrock/us.deepseek.r1-v1:0"),
+                ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0"),
+            )
+        ]
+    )
+
+
+_WEATHER_PARAMETERS: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+_WEATHER_QUESTION: Final = "What is the weather in Paris?"
+
+
+async def _utils_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {"name": "get_weather", "description": "Look up the weather", "parameters": _WEATHER_PARAMETERS},
+    }
+    counted: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": _WEATHER_QUESTION}],
+                **({"tools": [tool]} if with_tools else {}),
+                **fields,
+            }
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+async def _anthropic_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    tool: Final[dict[str, JsonValue]] = {
+        "name": "get_weather",
+        "description": "Look up the weather",
+        "input_schema": _WEATHER_PARAMETERS,
+    }
+    body: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": _WEATHER_QUESTION}],
+        **({"tools": [tool]} if with_tools else {}),
+        **fields,
+    }
+    counted: Final = await anthropic_count_tokens(_json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth())
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+async def _responses_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Look up the weather",
+        "parameters": _WEATHER_PARAMETERS,
+    }
+    body: Final = {"model": model, "input": _WEATHER_QUESTION, **({"tools": [tool]} if with_tools else {}), **fields}
+    counted: Final = await responses_input_tokens(
+        request=_json_request(body, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+_ROUTE_COUNTS: Final = MappingProxyType({"utils": _utils_count, "anthropic": _anthropic_count, "responses": _responses_count})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "model", "fields", "tools_counted"),
+    (
+        pytest.param("utils", "r1-converse", {}, False, id="utils_converse_cannot_call_tools"),
+        *(
+            pytest.param(route, "r1-converse", {"allowed_openai_params": ["tools"]}, True, id=f"{route}_allowed_tools")
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param("utils", "r1-chat-completions", {"reasoning_effort": "none"}, True, id="utils_reasoning_off"),
+        pytest.param("utils", "r1-chat-completions", {"reasoning_effort": "high"}, False, id="utils_reasoning_on"),
+        pytest.param(
+            "anthropic", "r1-chat-completions", {"thinking": {"type": "disabled"}}, True, id="anthropic_thinking_off"
+        ),
+        pytest.param(
+            "anthropic",
+            "r1-chat-completions",
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+            False,
+            id="anthropic_thinking_on",
+        ),
+        pytest.param(
+            "responses", "r1-chat-completions", {"reasoning": {"effort": "none"}}, True, id="responses_reasoning_off"
+        ),
+        pytest.param(
+            "responses", "r1-chat-completions", {"reasoning": {"effort": "high"}}, False, id="responses_reasoning_on"
+        ),
+        pytest.param("responses", "r1-chat-completions", {"reasoning": "none"}, True, id="responses_reasoning_str_off"),
+    ),
+)
+async def test_count_routes_keep_tools_exactly_when_inference_sends_them_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str, fields: Mapping[str, JsonValue], tools_counted: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _deepseek_r1_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "_get_provider_token_counter",
+        lambda deployment, model: (_CountsLocally(), model, "bedrock"),
+    )
+    count: Final = _ROUTE_COUNTS[route]
+
+    with_tools: Final = await count(model, fields, True)
+    question_alone: Final = await count(model, fields, False)
+
+    assert (with_tools > question_alone) is tools_counted
+    assert tools_counted or with_tools == question_alone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("drop_params", "pdf_counted"), ((None, True), (True, False)))
+async def test_responses_input_tokens_drops_an_unreadable_pdf_when_the_request_sets_drop_params(
+    monkeypatch: pytest.MonkeyPatch, drop_params: bool | None, pdf_counted: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                    },
+                }
+            ]
+        ),
+    )
+    fields: Final = {} if drop_params is None else {"drop_params": drop_params}
+
+    async def total_tokens(content: Sequence[Mapping[str, JsonValue]]) -> int:
+        return await _responses_count(
+            "pdf-blind", {"input": [{"role": "user", "content": list(content)}], **fields}, False
+        )
+
+    with_pdf: Final = await total_tokens((_RESPONSES_PDF, _RESPONSES_QUESTION))
+    question_alone: Final = await total_tokens((_RESPONSES_QUESTION,))
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_turn", "rejected"),
+    (
+        pytest.param([], True, id="only_a_tool_result"),
+        pytest.param([{"type": "text", "text": "Now summarize it."}], False, id="tool_result_and_text"),
+    ),
+)
+async def test_anthropic_count_tokens_rejects_a_pdf_only_first_turn_followed_by_a_tool_result_like_inference(
+    monkeypatch: pytest.MonkeyPatch, last_turn: list[dict[str, JsonValue]], rejected: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router({}))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    attachment: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+    body: Final = {
+        "model": "pdf-blind",
+        "messages": [
+            {"role": "user", "content": [attachment]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_total", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "42 dollars"}, *last_turn],
+            },
+        ],
+    }
+
+    counted: Final = await anthropic_count_tokens(_json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth())
+
+    assert isinstance(counted, JSONResponse) is rejected
+    assert not isinstance(counted, JSONResponse) or "no user message is left" in bytes(counted.body).decode()

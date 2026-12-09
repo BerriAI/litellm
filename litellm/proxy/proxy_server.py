@@ -198,10 +198,11 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  #
     realtime_request_body,
 )
 from litellm.proxy.common_utils.token_count_capability_drops import (
-    TOOL_PARAMS,
+    CHAT_ROUTE_PARAMS,
     DroppingCompletionTarget,
     PdfOnlyRequest,
     dropped_tool_params,
+    inference_chat_params,
     pdf_free_messages,
 )
 from litellm.proxy.common_utils.token_count_settings import (
@@ -15720,7 +15721,7 @@ async def _with_resolved_credentials(deployment: Mapping[str, object] | None) ->
 
 _DEPLOYMENT_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _COUNT_OPTION_DEFAULTS: Final = TypeAdapter(Mapping[str, JsonValue])
-_REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params")
+_REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params", "allowed_openai_params")
 
 
 def _count_options_with_defaults(
@@ -15730,6 +15731,14 @@ def _count_options_with_defaults(
         {name: defaults[name] for name in COUNT_TOKEN_OPTION_NAMES if defaults.get(name) is not None}
     )
     return MappingProxyType(without_dropped_paths({**default_options, **count_options}, additional_drop_params))
+
+
+def _responses_drop_settings(responses_request: Mapping[str, object] | None) -> Mapping[str, object]:
+    return {
+        name: responses_request[name]
+        for name in ("drop_params", "allowed_openai_params")
+        if responses_request is not None and name in responses_request
+    }
 
 
 def _deployment_with_request_drop_settings(
@@ -16709,6 +16718,7 @@ async def token_counter(
                             for name, value in (
                                 ("drop_params", counted_request.drop_params),
                                 ("additional_drop_params", counted_request.additional_drop_params),
+                                ("allowed_openai_params", counted_request.allowed_openai_params),
                             )
                             if value is not None
                         }
@@ -17026,7 +17036,11 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
-    sent_params: Final[Mapping[str, object]] = {**_router_default_litellm_params(llm_router), **request_litellm_params}
+    sent_params: Final[Mapping[str, object]] = {
+        **_router_default_litellm_params(llm_router),
+        **_responses_drop_settings(responses_request),
+        **request_litellm_params,
+    }
     count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
@@ -17063,7 +17077,14 @@ async def _count_request_tokens(
     )
     request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
     dropped_tools: Final = dropped_tool_params(
-        completion_target, request.model_dump(include=set(TOOL_PARAMS), exclude_none=True)
+        completion_target,
+        inference_chat_params(
+            request.model_dump(include=set(CHAT_ROUTE_PARAMS), exclude_none=True),
+            messages_format,
+            count_options,
+            responses_request,
+            completion_target,
+        ),
     )
     count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
     capability_request: Final = request.model_copy(

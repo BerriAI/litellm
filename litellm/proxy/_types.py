@@ -3851,6 +3851,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None

@@ -2,18 +2,26 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeVar
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    content_parts,
     messages_have_anthropic_pdf_document,
     messages_have_pdf_file_part,
     messages_without_anthropic_pdf_documents,
     messages_without_pdf_file_parts,
 )
+from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.main import pdf_input_unreadable, pdf_only_request_error
+from litellm.responses.litellm_completion_transformation.count_request import COUNTED_CHAT_PARAMS
+from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.utils import TokenCountMessagesFormat
 from litellm.utils import supported_chat_params
 
 TOOL_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
+CHAT_ROUTE_PARAMS: Final = TOOL_PARAMS | frozenset(COUNTED_CHAT_PARAMS)
 _Message = TypeVar("_Message", bound=Mapping[str, object])
+_THINKING: Final = TypeAdapter(AnthropicThinkingParam)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +54,26 @@ def _without_pdfs(messages: Sequence[_Message], messages_format: TokenCountMessa
             return messages_without_pdf_file_parts(messages)
 
 
+def _is_anthropic_tool_result(part: object) -> bool:
+    match part:
+        case {"type": "tool_result"}:
+            return True
+        case _:
+            return False
+
+
+def _keeps_user_turn(message: Mapping[str, object], messages_format: TokenCountMessagesFormat) -> bool:
+    if message.get("role") != "user":
+        return False
+    match messages_format:
+        case "anthropic":
+            return not isinstance(message.get("content"), list) or not all(
+                _is_anthropic_tool_result(part) for part in content_parts(message)
+            )
+        case "openai":
+            return True
+
+
 def pdf_free_messages(
     messages: Sequence[_Message], messages_format: TokenCountMessagesFormat, target: DroppingCompletionTarget | None
 ) -> tuple[_Message, ...] | PdfOnlyRequest | None:
@@ -58,9 +86,42 @@ def pdf_free_messages(
     ):
         return None
     kept: Final = _without_pdfs(messages, messages_format)
-    if not any(message.get("role") == "user" for message in kept):
+    if not any(_keeps_user_turn(message, messages_format) for message in kept):
         return PdfOnlyRequest(message=pdf_only_request_error(target.model, target.custom_llm_provider))
     return kept
+
+
+def _responses_reasoning_effort(responses_request: Mapping[str, object] | None) -> Mapping[str, object]:
+    match None if responses_request is None else responses_request.get("reasoning"):
+        case {"effort": str() as effort}:
+            return {"reasoning_effort": effort}
+        case str() as effort if effort:
+            return {"reasoning_effort": effort}
+        case _:
+            return {}
+
+
+def _anthropic_thinking_params(thinking: object, model: str) -> Mapping[str, object]:
+    try:
+        return LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(_THINKING.validate_python(thinking), model)
+    except ValidationError:
+        return {}
+
+
+def inference_chat_params(
+    request_params: Mapping[str, object],
+    messages_format: TokenCountMessagesFormat,
+    count_options: Mapping[str, object],
+    responses_request: Mapping[str, object] | None,
+    target: DroppingCompletionTarget | None,
+) -> Mapping[str, object]:
+    if target is None:
+        return request_params
+    match messages_format:
+        case "anthropic":
+            return {**request_params, **_anthropic_thinking_params(count_options.get("thinking"), target.model)}
+        case "openai":
+            return {**request_params, **_responses_reasoning_effort(responses_request)}
 
 
 def dropped_tool_params(target: DroppingCompletionTarget | None, sent_params: Mapping[str, object]) -> frozenset[str]:
