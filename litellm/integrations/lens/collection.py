@@ -152,7 +152,7 @@ class CollectionState:
         if not self.failing:
             verbose_proxy_logger.warning(
                 "Lens collection settings could not be read or gateway traces could not start, retrying. "
-                "This worker follows the last settings it read and sends no gateway traces until then: %r",
+                "This worker follows the last settings it read, and gateway traces it has not started stay off until then: %r",
                 error,
             )
         self.failing = True
