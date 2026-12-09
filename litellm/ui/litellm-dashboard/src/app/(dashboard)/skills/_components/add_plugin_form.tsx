@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import {
   availableSkillUrlModes,
+  importHostChoice,
   parseSkillImportSource,
   parseSkillSource,
   requiresBrowserRefConfirmation,
@@ -45,6 +46,7 @@ const EDIT_SKILL_SOURCES = ["metadata", "upload", "replace"] as const;
 const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
 const URL_SKILL_SOURCES = ["register", "import"] as const;
+const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
 
 const ADVANCED_FIELDS = [
   "authorName",
@@ -214,6 +216,40 @@ function SkillSourceFields({
         </FormField>
       )}
       <SkillSourceSelectors form={form} mode={mode} />
+      {mode === "import" && (
+        <FormField
+          control={form.control}
+          name="repositoryToken"
+          label={t("skills.addForm.neutralLabels.repositoryToken")}
+          description={t("skills.addForm.hints.repositoryToken")}
+        >
+          {(field) => <Input {...field} type="password" autoComplete="off" spellCheck={false} />}
+        </FormField>
+      )}
+      {mode === "import" && importHostChoice(sourceUrl) === "choose" && (
+        <FormField
+          control={form.control}
+          name="gitHost"
+          label={t("skills.addForm.neutralLabels.gitHost")}
+          description={t("skills.addForm.hints.gitHost")}
+        >
+          {({ value, onChange }) => (
+            <RadioGroup
+              value={value || "gitlab"}
+              onValueChange={onChange}
+              aria-label={t("skills.addForm.neutralLabels.gitHost")}
+              className="gap-3"
+            >
+              {GIT_HOST_OPTIONS.map((option) => (
+                <label key={option} className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem value={option} />
+                  {t(`skills.addForm.gitHosts.${option}`)}
+                </label>
+              ))}
+            </RadioGroup>
+          )}
+        </FormField>
+      )}
     </>
   );
 }

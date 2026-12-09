@@ -263,13 +263,31 @@ const parseArchiveSource = (url: URL): SkillSourcePreview => ({
   suggestedName: toKebabCase(lastSegment(url.pathname).replace(ZIP_ARCHIVE_REGEX, "")),
 });
 
+const KNOWN_IMPORT_HOSTS = new Set([GITHUB_HOST, "skills.sh", "gitlab.com"]);
+const GITLAB_BROWSER_PATH = /\/-\/(?:tree|blob)(?:\/|$)/;
+
+const isBareRepositoryUrl = (url: URL): boolean => !url.search && !url.hash && pathSegments(url).length >= 2;
+
+const isGitLabBrowserPath = (url: URL): boolean =>
+  url.hostname !== GITHUB_HOST && GITLAB_BROWSER_PATH.test(url.pathname);
+
 const parseSkillImportUrl = (rawUrl: string): URL | null => {
   const url = parseRepoUrl(rawUrl);
-  if (!url) return null;
-  const host = withoutWww(url.host);
-  return [GITHUB_HOST, "skills.sh"].includes(host)
-    ? toUrl(`${url.protocol}//${host}${url.pathname}${url.search}${url.hash}`)
-    : null;
+  if (!url || ZIP_ARCHIVE_REGEX.test(url.pathname)) return null;
+  const bare = withoutWww(url.hostname);
+  const hostname = KNOWN_IMPORT_HOSTS.has(bare) ? bare : url.hostname;
+  if (KNOWN_IMPORT_HOSTS.has(hostname) && url.port && url.port !== "443") return null;
+  const port = !url.port || url.port === "443" ? "" : `:${url.port}`;
+  return toUrl(`https://${hostname}${port}${url.pathname}${url.search}${url.hash}`);
+};
+
+export const importHostChoice = (rawUrl: string): "github" | "gitlab" | "choose" | null => {
+  const url = parseSkillImportUrl(rawUrl);
+  if (!url || !isBareRepositoryUrl(url)) return null;
+  const host = url.hostname;
+  if (host === "skills.sh" || host === GITHUB_HOST) return "github";
+  if (host === "gitlab.com") return "gitlab";
+  return "choose";
 };
 
 export const requiresBrowserRefConfirmation = (preview: SkillSourcePreview | null | undefined, ref: string): boolean =>
@@ -281,8 +299,9 @@ export const requiresBrowserRefConfirmation = (preview: SkillSourcePreview | nul
 
 export const availableSkillUrlModes = (rawUrl: string) => {
   const url = parseSkillImportUrl(rawUrl);
-  if (url?.host === "skills.sh") return ["import"] as const;
-  return url ? (["register", "import"] as const) : (["register"] as const);
+  if (url?.hostname === "skills.sh") return ["import"] as const;
+  if (!url || pathSegments(url).length < 2) return ["register"] as const;
+  return ["register", "import"] as const;
 };
 
 interface SkillImportSource {
@@ -314,6 +333,12 @@ const parseDirectorySkillSource = (url: URL, path?: string, ref?: string): Skill
   }
 };
 
+const importedRepositoryPreview = (url: URL, path?: string, ref?: string): SkillSourcePreview | null => {
+  if (url.hostname === GITHUB_HOST) return parseGitHubSource(url, path, ref, "portable");
+  if (isGitLabBrowserPath(url)) return parseGitLabBrowserSource(url, path, ref);
+  return withGitRef(parseRawGitSource(url, path), ref);
+};
+
 export const parseSkillImportSource = (
   rawUrl: string,
   path?: string,
@@ -322,14 +347,15 @@ export const parseSkillImportSource = (
 ): SkillImportSource | null => {
   const url = parseSkillImportUrl(rawUrl);
   if (!url || url.search || url.hash) return null;
-  if (url.host === "skills.sh") return parseDirectorySkillSource(url, path, ref);
-  const preview = parseGitHubSource(url, path, ref, "portable");
+  if (url.hostname === "skills.sh") return parseDirectorySkillSource(url, path, ref);
+  const preview = importedRepositoryPreview(url, path, ref);
   if (!preview || (preview.fileFromUrl && preview.fileFromUrl !== "SKILL.md")) return null;
   const source = preview.parsed;
   const revision = source.sha ?? source.ref;
+  const repoUrl = source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href;
   return {
     selection: {
-      url: source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href,
+      url: repoUrl.replace(/\.git$/i, ""),
       ...(skill?.trim() ? { skill: skill.trim() } : {}),
       ...(revision ? { ref: revision } : {}),
       ...(source.path || preview.fileFromUrl ? { path: source.path ?? "" } : {}),
@@ -358,7 +384,7 @@ export const parseSkillSource = (rawUrl: string, subPath?: string, ref?: string)
   if (host === GITHUB_HOST && ["tree", "blob"].includes(pathSegments(url)[2])) {
     return parseGitHubSource(url, subPath, ref);
   }
-  if (host === "gitlab.com" && /\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname)) {
+  if (host === "gitlab.com" && GITLAB_BROWSER_PATH.test(url.pathname)) {
     return parseGitLabBrowserSource(url, subPath, ref);
   }
   if (ZIP_ARCHIVE_REGEX.test(url.pathname)) {

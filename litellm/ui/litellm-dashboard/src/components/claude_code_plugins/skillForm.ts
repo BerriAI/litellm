@@ -6,6 +6,7 @@ import {
   isValidSemanticVersion,
   isValidSha256,
   parseKeywords,
+  importHostChoice,
   parseSkillImportSource,
   parseSkillSource,
   requiresBrowserRefConfirmation,
@@ -27,6 +28,8 @@ export interface SkillFormValues {
   mode: "upload" | "import" | "register" | "metadata" | "replace";
   archiveFile: File | null;
   url: string;
+  repositoryToken: string;
+  gitHost: "" | "github" | "gitlab";
   skill: string;
   ref: string;
   path: string;
@@ -47,6 +50,8 @@ const EMPTY_SKILL_FORM: SkillFormValues = {
   mode: "upload",
   archiveFile: null,
   url: "",
+  repositoryToken: "",
+  gitHost: "",
   skill: "",
   ref: "",
   path: "",
@@ -123,12 +128,24 @@ export const buildSkillUploadMetadata = (values: SkillFormValues): SkillUploadMe
   };
 };
 
+const REPOSITORY_TOKEN = /^[A-Za-z0-9._~+/=-]{8,4096}$/;
+
+export const repositoryToken = (value: string): string | null => {
+  const token = value.trim();
+  if (!token) return "";
+  return REPOSITORY_TOKEN.test(token) ? token : null;
+};
+
 export const buildSkillImport = (values: SkillFormValues): SkillImport | null => {
   const source = parseSkillImportSource(values.url, values.path, values.ref, values.skill);
-  if (!source) return null;
+  const token = repositoryToken(values.repositoryToken);
+  if (!source || token === null) return null;
   const metadata = buildSkillUploadMetadata(values);
+  const host = importHostChoice(values.url);
   return {
     ...source.selection,
+    ...(token ? { access_token: token } : {}),
+    ...(host === "choose" ? { git_host: values.gitHost === "github" ? "github" : "gitlab" } : {}),
     ...(values.version.trim() ? { version: values.version.trim() } : {}),
     ...(metadata ? { metadata } : {}),
   };
@@ -181,6 +198,8 @@ function validateSkillUrl(values: SkillFormValues, issue: SkillFormIssue) {
   const imported =
     values.mode === "import" ? parseSkillImportSource(values.url, values.path, values.ref, values.skill) : null;
   if (values.mode === "import" && !imported) return issue("url", "errors.importUrlInvalid");
+  if (values.mode === "import" && repositoryToken(values.repositoryToken) === null)
+    issue("repositoryToken", "errors.tokenInvalid");
   const preview = imported ? imported.preview : parseSkillSource(values.url, values.path, values.ref);
   if (!preview) {
     if (!imported) issue("url", "toasts.invalidUrl");
@@ -212,6 +231,8 @@ const skillFormShape = {
   mode: z.enum(["upload", "import", "register", "metadata", "replace"]),
   archiveFile: z.file().nullable(),
   url: z.string(),
+  repositoryToken: z.string(),
+  gitHost: z.enum(["", "github", "gitlab"]),
   skill: z.string(),
   ref: z.string(),
   path: z.string(),

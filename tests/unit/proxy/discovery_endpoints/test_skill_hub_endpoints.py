@@ -1475,3 +1475,57 @@ async def test_portable_creation_accepts_registry_overrides_and_rejects_conflict
     record: Final = _stored_upload(hub)
     assert json.loads(record.manifest_json)["agent_skill"]["name"] == NAME
     _assert_portable(await hub.client.get(imported.json()["download_url"]))
+
+
+TOKEN: Final = "github_pat_UnitSecretValue12"
+
+
+@pytest.mark.parametrize(("url", "header", "value"), (
+    ("https://github.com/synthetic-author/notes-library", "authorization", f"Bearer {TOKEN}"),
+    ("https://gitlab.com/synthetic/notes-library", "private-token", TOKEN),
+))
+async def test_private_import_does_not_store_or_return_the_token(
+    hub: HubClient, url: str, header: str, value: str,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers[header] == value
+        assert TOKEN not in str(request.url)
+        return httpx.Response(200, content=_zip(FILES, "repo-revision/"))
+
+    hub.upstream.side_effect = respond
+    response: Final = await hub.client.post(
+        f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": url, "access_token": TOKEN},
+    )
+    assert response.status_code == 200, response.text
+    assert TOKEN not in response.text
+    stored: Final = _stored_upload(hub)
+    manifest: Final = json.loads(stored.manifest_json)
+    assert manifest["agent_skill"]["origin"] == url
+    assert TOKEN not in stored.manifest_json
+    assert TOKEN not in repr(hub.plugins.create.await_args.kwargs)
+
+
+async def test_private_import_auth_failure_hides_the_token(hub: HubClient) -> None:
+    hub.upstream.side_effect = lambda request: httpx.Response(401, content=f"rejected {TOKEN}".encode())
+    response: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/synthetic-author/notes-library", "access_token": TOKEN},
+    )
+    assert response.status_code == 401, response.text
+    assert TOKEN not in response.text
+    hub.plugins.create.assert_not_awaited()
+    malformed: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/acme/skills", "access_token": f"bad {TOKEN}"},
+    )
+    assert malformed.status_code == 400, malformed.text
+    assert TOKEN not in malformed.text
+    listed: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/acme/skills", "access_token": [TOKEN]},
+    )
+    assert listed.status_code == 422, listed.text
+    assert TOKEN not in listed.text
