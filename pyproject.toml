@@ -338,6 +338,7 @@ healthcheck = [
 benchmarks = [
     "pytest==9.0.3",
     "pytest-codspeed==4.3.0",
+    "fastapi>=0.136.3,<1.0",
     "mcp>=2.3.0,<3",
     "a2a-sdk==1.1.0",
     "pypdf>=7.0.0,<8.0",

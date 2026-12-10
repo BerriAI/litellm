@@ -1263,6 +1263,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/artifact/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifacts
+         * @description A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows.
+         */
+        get: operations["list_artifacts_artifact_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open Artifact
+         * @description An artifact with its page. One that does not exist and one the caller may not open answer the same 404.
+         */
+        get: operations["open_artifact_artifact__artifact_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact
+         * @description Delete an artifact and its page. Only its owner or a proxy admin may.
+         */
+        delete: operations["delete_artifact_artifact__artifact_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Share Artifact
+         * @description Change who can open an artifact. Only its owner or a proxy admin may.
+         */
+        patch: operations["share_artifact_artifact__artifact_id__patch"];
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -15151,6 +15199,27 @@ export interface paths {
          *     lifetime of the server process.
          */
         get: operations["get_agent_fields_public_agents_fields_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/artifact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open Public Artifact
+         * @description An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
+         *     artifact, and for all of them unless the admin set ``allow_public_links``.
+         */
+        get: operations["open_public_artifact_public_artifact_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -29764,6 +29833,58 @@ export interface components {
              */
             type: "apply_patch";
         };
+        /**
+         * Artifact
+         * @description ``team_id`` and ``shared_with`` are filled only for someone who may change the sharing.
+         */
+        Artifact: {
+            /** Artifact Id */
+            artifact_id: string;
+            /** Can Edit */
+            can_edit: boolean;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Shared With */
+            shared_with: components["schemas"]["ArtifactRecipient"][];
+            /** Team Id */
+            team_id: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string | null;
+            visibility: components["schemas"]["ArtifactVisibility"];
+        };
+        /** ArtifactListResponse */
+        ArtifactListResponse: {
+            /** Allow Public Links */
+            allow_public_links: boolean;
+            /** Allow Sharing With Everyone */
+            allow_sharing_with_everyone: boolean;
+            /** Artifacts */
+            artifacts: components["schemas"]["Artifact"][];
+            /** Has More */
+            has_more: boolean;
+        };
+        /** ArtifactRecipient */
+        ArtifactRecipient: {
+            /** User Email */
+            user_email: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /** ArtifactSharingUpdate */
+        ArtifactSharingUpdate: {
+            /** Expected Updated At */
+            expected_updated_at?: string | null;
+            /** Share With */
+            share_with?: string[] | null;
+            visibility?: components["schemas"]["ArtifactVisibility"] | null;
+        };
+        /**
+         * ArtifactVisibility
+         * @enum {string}
+         */
+        ArtifactVisibility: "private" | "team" | "everyone" | "public";
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -45137,6 +45258,26 @@ export interface components {
              */
             timeout_ms: number;
         };
+        /** OpenedArtifact */
+        OpenedArtifact: {
+            /** Artifact Id */
+            artifact_id: string;
+            /** Can Edit */
+            can_edit: boolean;
+            /** Html */
+            html: string;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Shared With */
+            shared_with: components["schemas"]["ArtifactRecipient"][];
+            /** Team Id */
+            team_id: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string | null;
+            visibility: components["schemas"]["ArtifactVisibility"];
+        };
         /**
          * OperationCreateFile
          * @description Instruction describing how to create a file via the apply_patch tool.
@@ -60165,6 +60306,137 @@ export interface operations {
                     "application/json": components["schemas"]["ApplyGuardrailResponse"] | {
                         [key: string]: components["schemas"]["JsonValue"];
                     } | components["schemas"]["JsonValue"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifacts_artifact_list_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                search?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_artifact_artifact__artifact_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_artifact__artifact_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    share_artifact_artifact__artifact_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactSharingUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Artifact"];
                 };
             };
             /** @description Validation Error */
@@ -80759,6 +81031,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentCreateInfo"][];
+                };
+            };
+        };
+    };
+    open_public_artifact_public_artifact_get: {
+        parameters: {
+            query: {
+                artifact_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -16,6 +16,7 @@ load_dotenv()
 
 
 import pytest
+import time_machine
 
 import litellm
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
@@ -1306,6 +1307,76 @@ async def test_update_project_keeps_the_shared_budget_row_when_the_edit_changes_
     mock_prisma.db.litellm_budgettable.update.assert_not_awaited()
     mock_prisma.db.litellm_budgettable.create.assert_not_awaited()
     assert "budget_id" not in _written_project_data(mock_prisma)
+
+
+_STORED_RESET_AT: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_UPDATED_AT: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_duration", "stored_reset_at", "requested_duration", "starts_new_window"),
+    [
+        (None, None, "30d", True),
+        ("30d", None, "30d", True),
+        ("7d", _STORED_RESET_AT, "30d", True),
+        ("30d", _STORED_RESET_AT, "30d", False),
+        (None, None, "2mo", False),
+        (None, None, "abc", False),
+        (None, None, "0d", False),
+    ],
+    ids=[
+        "duration added",
+        "same duration, no reset date yet",
+        "duration changed",
+        "same duration keeps its reset date",
+        "2mo stored undated as before",
+        "abc stored undated as before",
+        "0d stored undated as before",
+    ],
+)
+async def test_update_project_sets_reset_time_when_the_budget_duration_starts_a_new_window(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_duration: str | None,
+    stored_reset_at: datetime | None,
+    requested_duration: str,
+    starts_new_window: bool,
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-own"
+    mock_prisma.db.litellm_budgettable.find_unique = mock.AsyncMock(
+        return_value={
+            "budget_id": "budget-own",
+            "max_budget": 5.0,
+            "budget_duration": stored_duration,
+            "budget_reset_at": stored_reset_at,
+        }
+    )
+    mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
+
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-duration-test", budget_duration=requested_duration)
+
+    written: Final = mock_prisma.db.litellm_budgettable.update.await_args.kwargs["data"]
+    assert written["budget_duration"] == requested_duration
+    if not starts_new_window:
+        assert "budget_reset_at" not in written
+        return
+    assert written["budget_reset_at"] == datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_update_project_sets_reset_time_on_its_copy_of_a_shared_budget_when_the_duration_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _shared_budget_mocks(monkeypatch, other_holders=True, named_outside_relations=False)
+
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-shared-budget", budget_duration="7d")
+
+    copied: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert copied["budget_duration"] == "7d"
+    assert copied["budget_reset_at"] == datetime(2026, 1, 19, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize("entry", ["all-proxy-models", "*", "azure/*"])
