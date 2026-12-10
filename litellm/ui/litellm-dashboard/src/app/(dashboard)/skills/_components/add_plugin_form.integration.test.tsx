@@ -2,11 +2,12 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderWithProviders } from "@/../tests/test-utils";
 import AddPluginForm from "./add_plugin_form";
-import { importSkillHubSkill, uploadSkillHubSkill } from "@/components/networking";
+import { importSkillHubSkill, scanDraftSkill, uploadSkillHubSkill } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
   importSkillHubSkill: vi.fn().mockResolvedValue({ id: "skill" }),
   uploadSkillHubSkill: vi.fn().mockResolvedValue({ id: "skill" }),
+  scanDraftSkill: vi.fn(),
 }));
 const importSkill = vi.mocked(importSkillHubSkill);
 const uploadSkill = vi.mocked(uploadSkillHubSkill);
@@ -27,6 +28,38 @@ const openImport = (url = "https://github.com/example/skills") => {
 
 describe("AddPluginForm", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("shows the draft scan without publishing and hides findings when the ZIP changes", async () => {
+    const report: Awaited<ReturnType<typeof scanDraftSkill>> = {
+      scanner_version: "example",
+      scan_mode: "static-only",
+      complete: true,
+      risk_score: 35,
+      findings: [{ rule_id: "example", severity: "MEDIUM", message: "Review this instruction", file: "SKILL.md" }],
+    };
+    vi.mocked(scanDraftSkill).mockResolvedValueOnce(report);
+    renderWithProviders(<AddPluginForm {...props} />);
+    chooseFile();
+    fireEvent.click(screen.getByRole("button", { name: "Scan for threats" }));
+    expect(await screen.findByText("Review this instruction")).toBeInTheDocument();
+    expect(scanDraftSkill).toHaveBeenCalledWith(props.accessToken, file);
+    expect(uploadSkill).not.toHaveBeenCalled();
+    chooseFile(new File(["changed content"], file.name));
+    expect(screen.queryByText("Review this instruction")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Register skill" })).toBeEnabled();
+  });
+
+  it("keeps a failed import scan separate from publishing the selected skill", async () => {
+    vi.mocked(scanDraftSkill).mockRejectedValueOnce(new Error("Scanner unavailable"));
+    openImport("https://skills.sh/example/skills/notes");
+    fireEvent.click(screen.getByRole("button", { name: "Scan for threats" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Scanner unavailable");
+    expect(importSkill).not.toHaveBeenCalled();
+    submit();
+    await waitFor(() =>
+      expect(importSkill).toHaveBeenCalledWith(props.accessToken, { url: "https://skills.sh/example/skills/notes" }),
+    );
+  });
 
   it("offers ZIP or URL, with managed copies available for supported URL hosts", () => {
     renderWithProviders(<AddPluginForm {...props} />);

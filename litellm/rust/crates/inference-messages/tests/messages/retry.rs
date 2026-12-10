@@ -1,6 +1,6 @@
 use futures_util::TryStreamExt;
 use litellm_host::{
-    interceptors::{RetriedRequest, RetryReason},
+    interceptors::{RecoveredProviderError, RetriedRequest, RetryReason},
     lifecycle::{CallEvent, ExecutionEvent},
 };
 use litellm_inference_messages::MessagesCallResponse;
@@ -139,6 +139,13 @@ async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
     let expected_retry = RetriedRequest {
         reasons: vec![RetryReason::ThinkingSignature],
         body: second.json(),
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "thinking_strip".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: message.to_owned(),
+        }),
     };
     assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
     assert_eq!(observed_retries(&host), vec![expected_retry]);
@@ -304,6 +311,13 @@ async fn a_rejected_strict_tool_is_sent_once_more_without_strict_under_drop_para
     let expected_retry = RetriedRequest {
         reasons: vec![RetryReason::StrictTools { dropped: 1 }],
         body: second.json(),
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "strict_tools_drop".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: STRICT_REJECTION.to_owned(),
+        }),
     };
     assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
     assert_eq!(observed_retries(&host), vec![expected_retry]);
@@ -449,8 +463,15 @@ async fn a_rejected_tool_use_id_is_sent_once_more_renamed(
     expected["messages"] = kimi_tool_round("functions_Bash_0", false);
     assert_eq!(second.json(), expected);
     let expected_retry = RetriedRequest {
-        reasons: Vec::new(),
+        reasons: vec![RetryReason::ToolUseIdRename],
         body: expected,
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "tool_use_id_rename".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: TOOL_USE_ID_PATTERN.to_owned(),
+        }),
     };
     assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
     assert_eq!(observed_retries(&host), vec![expected_retry]);

@@ -1226,6 +1226,10 @@ class _SyncChatStream(FallbackAwareStreamWrapper):
     def __next__(self) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]  # yields what the stream yields
         return next(self._sync_generator)
 
+    def close(self) -> None:
+        super().close()
+        self._source_stream.close()
+
 
 def _chat_has_output(model_response: CustomStreamWrapper) -> bool:
     return bool(getattr(model_response, "response_uptil_now", "")) or _stream_chunks_have_generated_content(

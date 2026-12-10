@@ -164,7 +164,6 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
-from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
 from litellm.repositories.model_access_group_budget_repository import (
@@ -175,6 +174,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )
@@ -485,7 +485,7 @@ def _typed_json_loads(fn: _JsonLoadsObj) -> _JsonLoadsObj:
 _safe_json_loads_obj: Final = _typed_json_loads(safe_json_loads)
 
 
-last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
+last_db_access_time: Final = LimitedSizeOrderedDict(max_size=1000)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
 email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
@@ -1881,6 +1881,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
         )
@@ -3020,7 +3021,7 @@ async def get_team_membership(
 
     _key: Final = AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id)
 
-    if check_db_only:
+    if check_db_only or strict_cache_refill():
         if prisma_client is None:
             _raise_no_db_connected()
         return await _fetch_team_membership_from_db(
@@ -3113,11 +3114,18 @@ def _user_db_access_key(user_id: str) -> str:
 
 
 def forget_missing_user(user_id: str) -> None:
-    last_db_access_time.pop(_user_db_access_key(user_id), None)
+    _forget_db_access(key=_user_db_access_key(user_id), last_db_access_time=last_db_access_time)
+
+
+def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
+    last_db_access_time.pop(key, None)
 
 
 def _update_last_db_access_time(key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict):
-    last_db_access_time[key] = (value, time.time())
+    if value is not None:
+        _forget_db_access(key=key, last_db_access_time=last_db_access_time)
+        return
+    last_db_access_time[key] = (None, time.time())
 
 
 ROLE_BASED_PERMISSIONS_ADAPTER: Final[TypeAdapter[list[RoleBasedPermissions]]] = TypeAdapter(list[RoleBasedPermissions])
@@ -3218,10 +3226,14 @@ async def get_user_object(
         raise Exception("No db connected")
     try:
         db_access_time_key: Final = _user_db_access_key(user_id)
-        should_check_db: Final = bool(check_db_only) or _should_check_db(
-            key=db_access_time_key,
-            last_db_access_time=last_db_access_time,
-            db_cache_expiry=db_cache_expiry,
+        should_check_db: Final = (
+            bool(check_db_only)
+            or strict_cache_refill()
+            or _should_check_db(
+                key=db_access_time_key,
+                last_db_access_time=last_db_access_time,
+                db_cache_expiry=db_cache_expiry,
+            )
         )
 
         if should_check_db:
@@ -3232,7 +3244,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only),
+                    use_writer=bool(check_db_only) or strict_cache_refill(),
                 ),
                 name="user",
             )
@@ -3363,10 +3375,6 @@ async def cache_team_object(
 ) -> None:
     ## CACHE REFRESH TIME!
     team_table.last_refreshed_at = time.time()
-    if team_table.budget_scopes is None:
-        team_table.budget_scopes = await BudgetScopeRepository().for_team_when_connected(
-            team_table.team_id, team_table.organization_id
-        )
 
     key: Final = AuthObject.team(team_id)
     usage_cache: Final = None if proxy_logging_obj is None else proxy_logging_obj.internal_usage_cache.dual_cache
@@ -3809,7 +3817,10 @@ async def _get_team_object_from_user_api_key_cache(
     )
     if should_check_db:
         response = await _get_team_db_check(
-            team_id=team_id, prisma_client=prisma_client, team_id_upsert=team_id_upsert, use_writer=use_writer
+            team_id=team_id,
+            prisma_client=prisma_client,
+            team_id_upsert=team_id_upsert,
+            use_writer=use_writer or strict_cache_refill(),
         )
         # The database answered and the row is not there. Distinct from every
         # other failure here, which leaves the team's grant unknown.
@@ -3821,8 +3832,7 @@ async def _get_team_object_from_user_api_key_cache(
     if response is None:
         raise Exception
 
-    scopes: Final = await BudgetScopeRepository().for_team(response.team_id, response.organization_id)
-    _response: Final = response.model_copy(update={"budget_scopes": scopes})
+    _response: Final = response
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
     if _response.object_permission_id and not _response.object_permission:
@@ -3836,7 +3846,7 @@ async def _get_team_object_from_user_api_key_cache(
                 check_db_only=use_writer,
             )
         except Exception as e:
-            if use_writer:
+            if use_writer or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug(
                 "Failed to load object_permission for team %s with object_permission_id=%s: %s",
@@ -4055,6 +4065,7 @@ async def get_access_object(
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
 
     key: Final = AuthObject.access_group(access_group_id)
+    fails_closed: Final = check_db_only or strict_cache_refill()
 
     cached_access_obj: Final = (
         None
@@ -4067,7 +4078,7 @@ async def get_access_object(
     # Not in cache - fetch from DB
     try:
         _response: Final = await bounded_db_lookup(
-            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=check_db_only),
+            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=fails_closed),
             name="access_group",
         )
 
@@ -4091,10 +4102,10 @@ async def get_access_object(
             access_group_id,
         )
         raise HTTPException(
-            status_code=503 if check_db_only else 404,
+            status_code=503 if fails_closed else 404,
             detail=(
                 "Access group policy is unavailable"
-                if check_db_only
+                if fails_closed
                 else {"error": f"Access group doesn't exist in db. Access group={access_group_id}. Error: {e}"}
             ),
         )
@@ -4462,7 +4473,7 @@ async def load_key_object(
     as it is.
     """
     found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only),
+        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
         name="key",
         deadline_seconds=deadline_seconds,
     )
@@ -4680,7 +4691,7 @@ async def get_object_permission(
         return deserialized_perm
 
     # else, check db
-    use_writer: Final = check_db_only or require_profile_grants
+    use_writer: Final = check_db_only or require_profile_grants or strict_cache_refill()
     try:
         lease: Final = await user_api_key_cache.lease(key) if require_profile_grants else None
         _perm_obj: Final = await bounded_db_lookup(
@@ -4936,7 +4947,7 @@ async def get_access_group_tables(
             verbose_proxy_logger.debug("One of the requested access groups does not exist, it grants nothing")
             return None
         except Exception:
-            if check_db_only or unreadable == "raise":
+            if check_db_only or unreadable == "raise" or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug("Could not fetch one of the requested access groups")
             return None
@@ -6062,7 +6073,7 @@ async def get_authorized_resources_from_key_access_groups(
                 raise
             continue
         except Exception:
-            if check_db_only or strict_errors:
+            if check_db_only or strict_errors or strict_cache_refill():
                 raise
             continue
         if _group_grants_key(ag, valid_token, team_object):
@@ -8933,6 +8944,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
     llm_router: Router | None = None,
 ):
@@ -8984,8 +8996,30 @@ async def vector_store_access_check(
         )
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
-        if _restricts_vector_stores(
-            await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+        project_grant_on_unreadable: Final = (
+            await _cached_object_permission(
+                project_object.object_permission_id,
+                project_object.object_permission,
+                prisma_client,
+                user_api_key_cache,
+            )
+            if project_object is not None
+            else None
+        )
+        project_restricts_on_unreadable: Final = (
+            project_object is None and valid_token is not None and valid_token.project_id is not None
+        ) or (
+            project_object is not None
+            and (
+                (project_grant_on_unreadable is not None and bool(project_grant_on_unreadable.vector_stores))
+                or (project_object.object_permission_id is not None and project_grant_on_unreadable is None)
+            )
+        )
+        if (
+            _restricts_vector_stores(
+                await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+            )
+            or project_restricts_on_unreadable
         ):
             raise _malformed_vector_store_ids()
         return True
@@ -9016,6 +9050,36 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
@@ -9065,11 +9129,22 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         if prisma_client is not None and "user" in _strict_grant_layers(deny_by_default, caller, team)
         else None
     )
+    project: Final = (
+        await get_project_object(
+            project_id=caller.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if prisma_client is not None and caller.project_id is not None
+        else None
+    )
     await vector_store_access_check(
         request_body={"vector_store_ids": list(store_ids)},
         team_object=team,
         valid_token=caller,
         user_object=user,
+        project_object=project,
         deny_by_default=deny_by_default,
         llm_router=llm_router,
     )
@@ -9082,12 +9157,12 @@ def _provider_vector_store_id(vector_store_id: str) -> str:
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True
