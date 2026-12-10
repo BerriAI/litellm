@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
-    deployment_openai_model,
+    deployment_openai_models,
     inline_pdf_token_deltas,
     input_audio_durations,
     input_audio_rate_delta,
@@ -97,6 +97,11 @@ def _token_count_key(openai_model: str | None) -> _TokenCountKey:
         _STAND_IN_ENCODING if openai_model is None else openai_tokenizer_encoding_name(openai_model),
         message_count_framing(openai_model or ""),
     )
+
+
+def _token_count_keys(models: Mapping[str, str | None]) -> Mapping[str, _TokenCountKey]:
+    keys: Final = {model: _token_count_key(model) for model in frozenset(models.values())}
+    return {id: keys[model] for id, model in models.items()}
 
 
 def _counter(host: "PythonHost", tokenizer: _Tokenizer) -> Callable[..., int]:
@@ -304,18 +309,30 @@ def _max_input_tokens(model_info: Mapping[str, object]) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _caps_below_catalog(
-    registry: PreCallRegistry, model: str, deployment: Mapping[str, object], window: int | None
-) -> bool:
+@dataclass(frozen=True, slots=True)
+class _ModelInfoRead:
+    window: int | None
+    catalog_window: int | None
+    is_embedding: bool
+
+    def caps_below_catalog(self) -> bool:
+        return self.window is not None and self.catalog_window is not None and self.window < self.catalog_window
+
+
+def _read_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[str, object]) -> _ModelInfoRead:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    if window is None or "max_input_tokens" not in model_info:
-        return False
-    uncapped: Final = {
-        **deployment,
-        "model_info": {key: value for key, value in model_info.items() if key != "max_input_tokens"},
-    }
-    catalog_window: Final = _max_input_tokens(_router_model_info(registry, model, uncapped))
-    return catalog_window is not None and window < catalog_window
+    cap: Final = model_info.get("max_input_tokens")
+    uncapped: Final = {key: value for key, value in model_info.items() if key != "max_input_tokens"}
+    catalog: Final = _router_model_info(
+        registry, model, deployment if cap is None else {**deployment, "model_info": uncapped}
+    )
+    catalog_window: Final = _max_input_tokens(catalog)
+    own_window: Final = cap if isinstance(cap, int) else None
+    return _ModelInfoRead(
+        window=own_window if cap is not None and catalog else catalog_window,
+        catalog_window=catalog_window,
+        is_embedding=catalog.get("mode") == "embedding",
+    )
 
 
 _SILENTLY_TRUNCATING_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
@@ -444,10 +461,8 @@ class PreCallFacts:
         self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
-        self._model_infos: Final = {
-            id: _router_model_info(registry, self._model, records(id)) for id in self._candidates
-        }
-        self._windows: Final = {id: _max_input_tokens(info) for id, info in self._model_infos.items()}
+        self._model_infos: Final = {id: _read_model_info(registry, self._model, records(id)) for id in self._candidates}
+        self._windows: Final = {id: read.window for id, read in self._model_infos.items()}
 
     def _record(self, id: str) -> Mapping[str, object]:  # a deployment id
         return self._records(id)
@@ -462,19 +477,17 @@ class PreCallFacts:
 
     def _openai_models(self) -> Mapping[str, str | None]:
         # A wildcard deployment serves the requested model (`PatternMatchRouter.route`).
-        return {
-            id: deployment_openai_model(for_requested_model(self._record(id), self._name))
-            for id, limit in self._windows.items()
-            if limit is not None
-        }
+        return deployment_openai_models(
+            {
+                id: for_requested_model(self._record(id), self._name)
+                for id, limit in self._windows.items()
+                if limit is not None
+            }
+        )
 
     def _window_is_exact(self, id: str) -> bool:  # a deployment id
-        record: Final = self._record(id)
-        return (
-            self._model_infos[id].get("mode") == "embedding"
-            or _truncates_silently(record)
-            or _caps_below_catalog(self._registry, self._model, record, self._windows[id])
-        )
+        read: Final = self._model_infos[id]
+        return read.caps_below_catalog() or read.is_embedding or _truncates_silently(self._record(id))
 
     def _estimated(self, models: Mapping[str, str | None]) -> frozenset[str]:
         stand_ins: Final = (id for id, model in models.items() if model is None)
@@ -633,7 +646,7 @@ class PreCallFacts:
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
+        keys: Final = _token_count_keys(models)
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
@@ -643,7 +656,7 @@ class PreCallFacts:
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
+        keys: Final = _token_count_keys(models)
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)

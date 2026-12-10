@@ -245,6 +245,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
+        cache_control_injection_points: _,
         api_key,
         api_base,
         timeout,
@@ -535,8 +536,8 @@ mod tests {
     #[rstest]
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
-        "      cache_control_injection_points: [{location: message, role: system}]\n",
-        "model_list.litellm_params.cache_control_injection_points"
+        "      mock_response: hello\n",
+        "model_list.litellm_params.mock_response"
     )]
     #[case::an_api_base_without_a_scheme(
         "      api_base: api.anthropic.com\n",

@@ -2,6 +2,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use axum::extract::FromRef;
 use futures_util::StreamExt;
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -70,6 +71,9 @@ pub struct AppState {
     /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
     /// series.
     pub metrics: Arc<Metrics>,
+    /// Where `prometheus_system` records the calls to services, when the config read at boot
+    /// names it. A reload keeps it, as it keeps the clients and pools that report to it.
+    pub services: Option<Arc<Services>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -92,10 +96,14 @@ impl AppState {
         resources: &Resources,
     ) -> Result<Self, Error> {
         let variables = Environment::read(&*resources.environment)?;
-        let redis = crate::redis::connect(config, resources).await?;
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
+        let services = crate::services::is_prometheus_system(config)
+            .then(|| metrics.services().map(Arc::new))
+            .transpose()?;
+        let redis = crate::redis::connect(config, resources, services.clone()).await?;
         let routing = crate::redis::routing(&redis, environment);
         let counters = parallel_request_limiter::counters(redis.coordination.clone());
-        let connected = db::connect(config, &resources.secrets).await?;
+        let connected = db::connect(config, &resources.secrets, services.clone()).await?;
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
@@ -110,7 +118,6 @@ impl AppState {
             ))
         });
         let flushes = FlushSupervisor::default();
-        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -135,6 +142,7 @@ impl AppState {
             spend_logs.as_deref(),
             &flushes,
             Some(&metrics),
+            services.clone(),
         )
         .await?;
         let (database, connected) = connected
@@ -178,6 +186,7 @@ impl AppState {
             flushes,
             mcp_servers,
             metrics,
+            services,
         })
     }
 
@@ -207,6 +216,7 @@ impl AppState {
             self.spend_logs.as_deref(),
             &self.flushes,
             Some(&self.metrics),
+            self.services.clone(),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
@@ -514,6 +524,49 @@ mod tests {
         );
         next.close().await;
     }
+    #[rstest]
+    #[case::prometheus_system("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
+    #[case::unset("", false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gateway_records_its_redis_and_database_calls_under_prometheus_system(
+        #[case] settings: &str,
+        #[case] recorded: bool,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "{settings}general_settings:\n  database_url: {}\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        state
+            .redis
+            .coordination
+            .as_ref()
+            .unwrap()
+            .ping()
+            .await
+            .unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        assert!(store.find_team("never-created").await.unwrap().is_none());
+
+        let text = state.metrics.scrape(Vec::new());
+        assert_eq!(
+            (
+                text.contains("litellm_redis_total_requests_total{redis=\"redis\"}"),
+                text.contains("litellm_redis_latency_count{redis=\"redis\"}"),
+                text.contains("litellm_postgres_total_requests_total{postgres=\"postgres\"}"),
+                text.contains("litellm_postgres_latency_count{postgres=\"postgres\"}"),
+            ),
+            (recorded, recorded, recorded, recorded)
+        );
+        state.close().await;
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_spend_reset_another_pod_announces_reaches_the_counters_the_spend_log_charges() {

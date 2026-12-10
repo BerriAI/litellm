@@ -1068,6 +1068,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
             service_logging_span.end(end_time=_end_time_ns)
 
+    def _capture_proxy_failure_exception_text(self) -> bool:
+        return True
+
     async def async_post_call_failure_hook(
         self,
         request_data: dict[str, object],
@@ -1127,11 +1130,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 name=_span_name,
                 context=trace.set_span_in_context(parent_otel_span),
             )
-            self.safe_set_attribute(
-                span=exception_logging_span,
-                key="exception",
-                value=str(original_exception),
-            )
+            if self._capture_proxy_failure_exception_text():
+                self.safe_set_attribute(
+                    span=exception_logging_span,
+                    key="exception",
+                    value=str(original_exception),
+                )
             self._set_team_attributes_on_span(
                 span=exception_logging_span,
                 team_id=user_api_key_dict.team_id,
@@ -1789,7 +1793,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     ) -> None:
         """Stamp the tier the caller asked for and the tier the provider reports it
         served, so tier usage is segmentable in traces. Both are optional: a caller
-        may not name a tier, and streaming responses carry no served tier.
+        may not name a tier, and a provider may not report the tier it served.
         """
         requested_tier: Final = get_requested_service_tier(standard_logging_payload)
         if requested_tier is not None:
