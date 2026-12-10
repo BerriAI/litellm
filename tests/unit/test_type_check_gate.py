@@ -1,7 +1,10 @@
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Final
+from unittest.mock import Mock
 
 import pytest
 
@@ -91,6 +94,52 @@ def _stub_env(tmp_path, script_body):
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    ("cpus", "memory_gib", "expected"),
+    [
+        pytest.param(4, 15.6, 2, id="github-ubuntu-latest-where-four-workers-exhaust-ram-and-swap"),
+        (8, 31.0, 4),
+        (4, 7.5, 1),
+        (16, 2.0, 1),
+        (2, 64.0, 2),
+        (None, 64.0, 1),
+    ],
+)
+def test_basedpyright_threads_fit_cpus_and_physical_memory(cpus: int | None, memory_gib: float, expected: int) -> None:
+    assert gate.basedpyright_threads(cpus, int(memory_gib * 1024**3)) == expected
+
+
+def test_basedpyright_threads_fall_back_to_cpus_when_memory_is_unknown() -> None:
+    assert gate.basedpyright_threads(8, None) == 4
+
+
+def test_physical_memory_is_page_count_times_page_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes: Final = {"SC_PHYS_PAGES": 4_000_000, "SC_PAGE_SIZE": 4096}
+    monkeypatch.setattr(os, "sysconf", sizes.__getitem__)
+    assert gate.physical_memory_bytes() == 4_000_000 * 4096
+
+
+def test_physical_memory_is_unknown_when_the_platform_cannot_report_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unsupported(name: str) -> int:
+        raise ValueError(name)
+
+    monkeypatch.setattr(os, "sysconf", unsupported)
+    assert gate.physical_memory_bytes() is None
+
+
+def test_worker_count_is_sized_from_this_machines_cpus_and_memory() -> None:
+    assert gate.BASEDPYRIGHT_THREADS == gate.basedpyright_threads(os.cpu_count(), gate.physical_memory_bytes())
+
+
+def test_run_basedpyright_passes_the_sized_worker_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run: Final = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(gate, "BASEDPYRIGHT_THREADS", 3)
+    gate.run_basedpyright(cwd=tmp_path, env_dir=tmp_path)
+    argv: Final[list[str]] = run.call_args.args[0]
+    assert argv[argv.index("--threads") + 1] == "3"
+
+
 def test_run_basedpyright_exports_the_raised_heap_to_the_child(tmp_path, monkeypatch):
     captured = tmp_path / "node_options.txt"
     env_dir = _stub_env(
@@ -117,6 +166,7 @@ def test_run_basedpyright_pins_import_resolution_to_the_owned_env(tmp_path):
     gate.run_basedpyright(cwd=tmp_path, env_dir=env_dir)
     argv = captured.read_text().split()
     assert argv[argv.index("--pythonpath") + 1] == str(env_dir / "bin" / "python")
+    assert argv[argv.index("--project") + 1] == str(tmp_path / "pyproject.toml")
 
 
 def test_run_basedpyright_fails_loudly_on_a_crash_exit_code(tmp_path):
@@ -173,12 +223,24 @@ def test_env_commands_sync_the_canonical_groups_then_generate_prisma():
 
 
 def test_env_interpreter_pin_tracks_pyrightconfigs_python_version():
-    configured = json.loads((ROOT / "pyrightconfig.json").read_text())[
-        "pythonVersion"
-    ]
+    configured = gate.tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pyright"]["pythonVersion"]
     assert gate.typecheck_python_version() == configured
     sync = gate.typecheck_env_commands()[0]
     assert sync[sync.index("--python") + 1] == configured
+
+
+def test_env_interpreter_pin_reads_project_toml(tmp_path):
+    config: Final = tmp_path / "pyproject.toml"
+    config.write_text('[tool.pyright]\npythonVersion = "3.12"\n')
+    assert gate.typecheck_python_version(config) == "3.12"
+
+
+def test_env_interpreter_pin_handles_missing_empty_or_invalid_config(tmp_path):
+    config: Final = tmp_path / "pyproject.toml"
+    assert gate.typecheck_python_version(config) is None
+    for content in ("", "[tool.pyright", "[tool.pyright]\npythonVersion = 312\n"):
+        config.write_text(content)
+        assert gate.typecheck_python_version(config) is None
 
 
 def test_ensure_env_targets_the_owned_dir_and_runs_sync_then_generate(tmp_path):

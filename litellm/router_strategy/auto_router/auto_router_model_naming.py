@@ -26,7 +26,7 @@ from litellm.router_strategy.complexity_router.config import (
 
 AUTO_ROUTER_MODEL_PREFIX: Final = "auto_router/"
 
-StrategyRouterKind = Literal["semantic", "complexity", "adaptive", "quality"]
+StrategyRouterKind: TypeAlias = Literal["semantic", "complexity", "adaptive", "quality", "switchyard"]
 
 StrategyRouterDependencyRole: TypeAlias = Literal[
     "tier", "default", "classifier", "embedding", "evaluation", "compactor"
@@ -43,6 +43,7 @@ class StrategyRouterDependency:
 
 STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
     {
+        "switchyard_router_config",
         "auto_router_config",
         "auto_router_config_path",
         "auto_router_default_model",
@@ -57,6 +58,7 @@ STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 _REQUIRED_FIELD_GROUPS: Final[Mapping[StrategyRouterKind, tuple[tuple[str, ...], ...]]] = {
+    "switchyard": (("switchyard_router_config",),),
     "semantic": (
         ("auto_router_config", "auto_router_config_path"),
         ("auto_router_default_model",),
@@ -78,6 +80,8 @@ def classify_strategy_router_model(model: str) -> StrategyRouterKind | None:
     if not model.startswith(AUTO_ROUTER_MODEL_PREFIX):
         return None
     remainder: Final = model[len(AUTO_ROUTER_MODEL_PREFIX) :]
+    if remainder.startswith("switchyard"):
+        return "switchyard"
     if remainder.startswith("complexity_router"):
         return "complexity"
     if remainder.startswith("adaptive_router"):
@@ -137,6 +141,13 @@ def strategy_router_dependencies(
     kind: Final = classify_strategy_router_model(str(litellm_params.get("model", "")))
     if kind is None:
         return ()
+    if kind == "switchyard":
+        models: Final = _mapping(_mapping(litellm_params.get("switchyard_router_config")).get("models"))
+        return (
+            _named(models.get("capable"), "tier")
+            + _named(models.get("efficient"), "tier")
+            + _named(models.get("judge"), "classifier")
+        )
     if kind == "semantic":
         return _named(litellm_params.get("auto_router_default_model"), "default") + _named(
             litellm_params.get("auto_router_embedding_model"), "embedding"
@@ -375,12 +386,16 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
     """
     from pydantic import ValidationError
 
-    from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
+    from litellm.router_strategy.complexity_router.config import (
+        ComplexityRouterConfig,
+        OpenSourceClassifierConnectionError,
+        resolve_open_source_classifier_connection,
+    )
 
     if complexity_router_config is None:
         return None
     try:
-        _ = ComplexityRouterConfig.model_validate(complexity_router_config)
+        parsed: Final = ComplexityRouterConfig.model_validate(complexity_router_config)
     except ValidationError as exc:
         first: Final = exc.errors()[0]
         location: Final = ".".join(str(part) for part in first.get("loc", ())) or "complexity_router_config"
@@ -388,6 +403,62 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
             f"complexity_router_config is invalid at {location}: {first.get('msg', 'invalid value')}. "
             "The router would drop this deployment at load time, so the write is rejected instead."
         )
+    classifier: Final = parsed.opensource_classifier_config
+    if classifier is None or classifier.deployment_name is not None:
+        return None
+    connection: Final = resolve_open_source_classifier_connection(classifier)
+    if not isinstance(connection, OpenSourceClassifierConnectionError):
+        return None
+    return (
+        f"complexity_router_config is invalid: {connection.message}. "
+        "The router could not load this deployment, so the write is rejected instead."
+    )
+
+
+COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED: Final = (
+    "complexity_router_default_model is required for complexity-router deployments, "
+    "or configure tiers in complexity_router_config. Please set it in the litellm_params"
+)
+
+
+def resolve_complexity_router_default_model(
+    complexity_router_config: Mapping[str, object] | None, default_model: str | None
+) -> str | None:
+    """The model a complexity router falls back to, resolved the way the router registers it:
+    the deployment's own default, then the config's ``default_model``, then one derived from the tiers."""
+    from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
+
+    if not complexity_router_config:
+        return default_model
+    return ComplexityRouterConfig.model_validate(complexity_router_config).resolve_default_model(default_model)
+
+
+def complexity_router_default_model_violation(
+    complexity_router_config: Mapping[str, object] | None, default_model: str | None
+) -> str | None:
+    """Why a complexity router with this config and deployment default would fail to load: the
+    registry finds no default at all, or the router needs one for ``classifier_fallback`` and gets
+    an empty one. A stored config that no longer parses is left to the config check."""
+    from pydantic import ValidationError
+
+    from litellm.router_strategy.complexity_router.config import (
+        CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED,
+        ComplexityRouterConfig,
+    )
+
+    try:
+        parsed: Final = (
+            ComplexityRouterConfig.model_validate(complexity_router_config)
+            if complexity_router_config
+            else ComplexityRouterConfig()
+        )
+    except ValidationError:
+        return None
+    resolved: Final = resolve_complexity_router_default_model(complexity_router_config, default_model)
+    if resolved is None:
+        return COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED
+    if parsed.classifier_fallback == "default_model" and not (resolved or parsed.default_model):
+        return CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED
     return None
 
 

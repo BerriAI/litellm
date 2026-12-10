@@ -4,10 +4,11 @@ import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, cast
+from typing import Final, cast
 
 import httpx
 from pydantic import JsonValue, TypeAdapter
+from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
@@ -126,10 +127,7 @@ def map_openai_size_to_gemini_image_config(size: str, model: str) -> dict[str, s
     width, height = dimensions
     image_config: Final = {"aspectRatio": _map_dimensions_to_gemini_aspect_ratio(width, height, model)}
     image_size: Final = _map_dimensions_to_gemini_image_size(width, height, model)
-    if is_gemini_image_model(model):
-        if supports_gemini_image_size(model):
-            image_config["imageSize"] = image_size
-    else:
+    if supports_gemini_image_size(model):
         image_config["imageSize"] = image_size
     return image_config
 
@@ -143,11 +141,6 @@ def supports_gemini_image_size(model: str) -> bool:
     except Exception:
         pass
     return _GEMINI_2_5_FLASH_MODEL_FAMILY not in model
-
-
-def is_gemini_image_model(model: str) -> bool:
-    base_model: Final = model.split("/", 1)[-1]
-    return "gemini" in base_model
 
 
 _JSON_VALUE: Final = TypeAdapter(object)
@@ -185,12 +178,7 @@ def map_openai_image_params_to_gemini(
             model,
         )
         if image_config is not None:
-            if is_gemini_image_model(model):
-                mapped_params["imageConfig"] = image_config
-            else:
-                mapped_params["aspectRatio"] = image_config["aspectRatio"]
-                if "imageSize" in image_config:
-                    mapped_params["imageSize"] = image_config["imageSize"]
+            mapped_params["imageConfig"] = image_config
 
     raw_image_config: Final = filtered_params.get("imageConfig")
     image_config_param: Final[object] = (
@@ -319,11 +307,7 @@ def get_gemini_image_generation_config(
         generation_config["imageConfig"] = image_config
 
     candidate_count: Final = next(
-        (
-            optional_params[key]
-            for key in ("candidateCount", "candidate_count", "sampleCount", "n")
-            if optional_params.get(key) is not None
-        ),
+        (optional_params[key] for key in ("candidateCount", "candidate_count") if optional_params.get(key) is not None),
         None,
     )
     if candidate_count is not None:
@@ -375,7 +359,7 @@ def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) ->
 
     effective_square_side: Final = math.sqrt(width * height)
     if effective_square_side < _GEMINI_IMAGE_SIZE_1K_THRESHOLD:
-        if is_gemini_image_model(model) and _GEMINI_512_IMAGE_SIZE_MODEL not in model:
+        if _GEMINI_512_IMAGE_SIZE_MODEL not in model:
             return "1K"
         else:
             return "512"
@@ -393,11 +377,11 @@ class GeminiError(BaseLLMException):
 class GeminiModelInfo(BaseLLMModelInfo):
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, str],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -421,7 +405,7 @@ class GeminiModelInfo(BaseLLMModelInfo):
         return model.replace("gemini/", "")
 
     def process_model_name(self, models: Iterable[Mapping[str, str]]) -> list[str]:
-        litellm_model_names: Final = []
+        litellm_model_names: Final[list[str]] = []
         for model in models:
             stripped_model_name = model["name"].replace("models/", "")
             litellm_model_name = "gemini/" + stripped_model_name
@@ -454,7 +438,9 @@ class GeminiModelInfo(BaseLLMModelInfo):
         litellm_model_names: Final = self.process_model_name(listing["models"])
         return litellm_model_names
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         return GeminiError(status_code=status_code, message=error_message, headers=headers)
 
     def get_token_counter(self) -> BaseTokenCounter | None:
@@ -510,6 +496,13 @@ def get_api_key_from_env() -> str | None:
     return get_secret_str("GOOGLE_API_KEY") or get_secret_str("GEMINI_API_KEY")
 
 
+_COUNT_TOKENS_REQUEST_FIELDS: Final = frozenset({"model", "contents", "system_instruction", "tools"})
+
+
+class _ForwardedLitellmParams(ExtraItemsTypedDict, total=False, extra_items=object):
+    pass
+
+
 class GoogleAIStudioTokenCounter(BaseTokenCounter):
     """Token counter implementation for Google AI Studio provider."""
 
@@ -526,7 +519,7 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
         model_to_use: str,
         messages: list[dict[str, object]] | None,
         contents: list[dict[str, object]] | None,
-        deployment: dict[str, Any] | None = None,
+        deployment: dict[str, object] | None = None,
         request_model: str = "",
         tools: list[dict[str, object]] | None = None,
         system: object | None = None,
@@ -534,9 +527,11 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
         output_format: JsonValue = None,
         context_management: CountContextManagement | None = None,
         chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+        count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
         import copy
 
+        from litellm.litellm_core_utils.core_helpers import decoded_json_object
         from litellm.llms.anthropic.messages.context_management.inference_view import (
             InferenceRequestViewError,
             count_context_edits,
@@ -547,17 +542,18 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
             VertexGeminiCountContextError,
             count_context_error_response,
             gemini_count_contents,
-            malformed_tool_result_text_count_error,
+            malformed_messages_error,
             provider_error_response,
             unconvertible_messages_error,
             vertex_gemini_count_context,
         )
 
+        litellm_params: Final = decoded_json_object((deployment or {}).get("litellm_params", {}))
         request_view: Final = await inference_request_view(
             messages or [],
             system,
             messages_format,
-            count_context_edits(context_management, tools, (deployment or {}).get("litellm_params", {}), model_to_use),
+            count_context_edits(context_management, tools, litellm_params, model_to_use),
         )
         if isinstance(request_view, InferenceRequestViewError):
             return count_context_error_response(request_view, request_model, model_to_use)
@@ -566,12 +562,11 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
             return count_context_error_response(count_context, request_model, model_to_use)
         blocks_error: Final = unconvertible_messages_error(
             request_view.messages, messages_format
-        ) or malformed_tool_result_text_count_error(messages, messages_format, deployment)
+        ) or malformed_messages_error(messages, messages_format, deployment)
         if blocks_error is not None:
             return count_context_error_response(blocks_error, request_model, model_to_use)
 
-        deployment = deployment or {}
-        count_tokens_params_request: Final = copy.deepcopy(deployment.get("litellm_params", {}))
+        count_tokens_params_request: Final = copy.deepcopy(litellm_params)
         resolved_contents: Final = (
             contents
             if contents is not None
@@ -581,27 +576,28 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
         )
         if isinstance(resolved_contents, VertexGeminiCountContextError):
             return count_context_error_response(resolved_contents, request_model, model_to_use)
-        count_tokens_params: Final = {
-            "model": model_to_use,
-            "contents": resolved_contents,
-            "system_instruction": count_context.system_instruction,
-            "tools": count_context.tools,
-        }
-        count_tokens_params_request.update(count_tokens_params)
         try:
             result: Final = await GoogleAIStudioTokenCounter().acount_tokens(
-                **count_tokens_params_request,
+                **_ForwardedLitellmParams(
+                    **{k: v for k, v in count_tokens_params_request.items() if k not in _COUNT_TOKENS_REQUEST_FIELDS}
+                ),
+                model=model_to_use,
+                contents=resolved_contents,
+                system_instruction=count_context.system_instruction,
+                tools=count_context.tools,
             )
         except litellm.APIError as error:
             return provider_error_response(error, request_model, model_to_use)
 
         if result is not None:
-            return TokenCountResponse(
-                total_tokens=result.get("totalTokens", 0),
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type=result.get("tokenizer_used", ""),
-                original_response=result,
+            return TokenCountResponse.model_validate(
+                {
+                    "total_tokens": result.get("totalTokens", 0),
+                    "request_model": request_model,
+                    "model_used": model_to_use,
+                    "tokenizer_type": result.get("tokenizer_used", ""),
+                    "original_response": result,
+                }
             )
 
         return None
