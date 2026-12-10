@@ -11992,7 +11992,8 @@ class ProxyStartupEvent:
 
         await cls._initialize_spend_tracking_background_jobs(scheduler=scheduler)
 
-        if proxy_logging_obj.email_logging_instance is not None and "email" in (proxy_logging_obj.alerting or ()):
+        alerting: Final = as_object_list(general_settings.get("alerting")) or ()
+        if "email" in alerting and proxy_logging_obj.email_logging_instance is not None:
             from litellm.proxy.spend_tracking.organization_budget_alerts import retry_organization_budget_alerts
 
             scheduler.add_job(

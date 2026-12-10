@@ -1,4 +1,6 @@
-CREATE TABLE "LiteLLM_OrganizationBudgetEmail" (
+SET LOCAL lock_timeout = '10s';
+
+CREATE TABLE IF NOT EXISTS "LiteLLM_OrganizationBudgetEmail" (
     "organization_id" TEXT NOT NULL REFERENCES "LiteLLM_OrganizationTable"("organization_id") ON DELETE CASCADE ON UPDATE CASCADE,
     "period" TEXT NOT NULL,
     "percentage" TEXT NOT NULL,
@@ -11,4 +13,4 @@ CREATE TABLE "LiteLLM_OrganizationBudgetEmail" (
     PRIMARY KEY ("organization_id", "period", "percentage")
 );
 
-CREATE INDEX "organization_budget_email_due_idx" ON "LiteLLM_OrganizationBudgetEmail" ("next_attempt_at", "budget_reset_at");
+CREATE INDEX IF NOT EXISTS "organization_budget_email_due_idx" ON "LiteLLM_OrganizationBudgetEmail" ("next_attempt_at", "budget_reset_at");

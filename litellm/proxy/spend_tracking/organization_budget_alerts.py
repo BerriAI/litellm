@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator, Mapping
 from itertools import chain
 from typing import TYPE_CHECKING, Final
@@ -18,6 +19,7 @@ from litellm.repositories.organization_budget_email_repository import (
     acknowledge_recipient,
     charged_organizations,
     record_crossings,
+    renew_recipient,
     reserve_crossings,
 )
 from litellm.repositories.organization_repository import OrganizationRepository
@@ -76,21 +78,45 @@ async def retry_organization_budget_alerts(database: "PrismaClient", logging: "P
     for event in events:
         for digest in event.pending:
             try:
-                if await _deliver_recipient(event, digest, orgs, emailer):
-                    async with database.tx() as ack:
-                        await acknowledge_recipient(ack, event, digest)
+                await _deliver_recipient(database, event, digest, orgs, emailer)
             except Exception:  # noqa: BLE001  # leave this recipient queued until the lease expires
                 verbose_proxy_logger.exception(
                     "Could not deliver budget email for organization %s", event.organization_id
                 )
 
 
+async def _keep_reserved(database: "PrismaClient", event: ReservedCrossing, digest: str) -> None:
+    while True:
+        await asyncio.sleep(20)
+        try:
+            async with database.tx() as tx:
+                if not await renew_recipient(tx, event, digest):
+                    return
+        except Exception:  # noqa: BLE001  # retry transient database failures before the 60-second lease expires
+            verbose_proxy_logger.exception("Could not renew budget email for organization %s", event.organization_id)
+
+
 async def _deliver_recipient(
-    event: ReservedCrossing, digest: str, orgs: OrganizationRepository, emailer: "BudgetAlertEmailer"
-) -> bool:
-    org: Final = await orgs.for_email_delivery(event.organization_id)
-    info: Final = _pending_email(event, digest, org)
-    return info is None or await emailer.budget_alerts(type="max_budget_alert", user_info=info) is not False
+    database: "PrismaClient",
+    event: ReservedCrossing,
+    digest: str,
+    orgs: OrganizationRepository,
+    emailer: "BudgetAlertEmailer",
+) -> None:
+    # A later event in the reserved batch may already belong to a different worker.
+    async with database.tx() as tx:
+        if not await renew_recipient(tx, event, digest):
+            return
+    renewal: Final = asyncio.create_task(_keep_reserved(database, event, digest))
+    try:
+        org: Final = await orgs.for_email_delivery(event.organization_id)
+        info: Final = _pending_email(event, digest, org)
+        if info is None or await emailer.budget_alerts(type="max_budget_alert", user_info=info) is not False:
+            async with database.tx() as ack:
+                await acknowledge_recipient(ack, event, digest)
+    finally:
+        renewal.cancel()
+        await asyncio.gather(renewal, return_exceptions=True)
 
 
 def _pending_email(event: ReservedCrossing, digest: str, org: "LiteLLM_OrganizationTable | None") -> CallInfo | None:

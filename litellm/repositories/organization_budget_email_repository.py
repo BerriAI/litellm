@@ -70,6 +70,11 @@ FROM due WHERE (mail.organization_id, mail.period, mail.percentage) =
                (due.organization_id, due.period, due.percentage)
 RETURNING mail.*
 """
+_RENEW: Final = """
+UPDATE "LiteLLM_OrganizationBudgetEmail"
+SET next_attempt_at = CURRENT_TIMESTAMP + INTERVAL '60 seconds'
+WHERE organization_id = $1 AND period = $2 AND percentage = $3 AND attempt = $4 AND $5 = ANY(pending)
+"""
 _ACK: Final = """
 UPDATE "LiteLLM_OrganizationBudgetEmail"
 SET pending = array_remove(pending, $5::text),
@@ -111,3 +116,12 @@ async def reserve_crossings(tx: BudgetEmailTransaction) -> tuple[ReservedCrossin
 
 async def acknowledge_recipient(tx: BudgetEmailTransaction, crossing: ReservedCrossing, digest: str) -> None:
     await tx.execute_raw(_ACK, crossing.organization_id, crossing.period, crossing.percentage, crossing.attempt, digest)
+
+
+async def renew_recipient(tx: BudgetEmailTransaction, crossing: ReservedCrossing, digest: str) -> bool:
+    return (
+        await tx.execute_raw(
+            _RENEW, crossing.organization_id, crossing.period, crossing.percentage, crossing.attempt, digest
+        )
+        == 1
+    )
