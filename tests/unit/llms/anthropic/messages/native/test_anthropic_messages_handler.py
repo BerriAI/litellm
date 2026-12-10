@@ -1606,6 +1606,57 @@ async def test_messages_passthrough_reads_always_on_thinking_from_the_called_pro
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("thinking_always_on", "keeps_edit"), [(True, True), (False, False)])
+async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_deployment_that_drops_params(
+    monkeypatch: pytest.MonkeyPatch, thinking_always_on: bool, keeps_edit: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
+    context_management: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "thinking-group",
+                "litellm_params": {
+                    "model": f"openai/{wire_model}",
+                    "api_base": "https://messages.example.invalid/v1",
+                    "api_key": "test-api-key",
+                    "drop_params": True,
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], "thinking_always_on": thinking_always_on},
+            },
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post("https://messages.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_prefixed_thinking",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model="thinking-group",
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking={"type": "disabled"},
+            context_management=context_management,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert (sent.get("thinking"), sent.get("context_management")) == (
+        None if thinking_always_on else {"type": "disabled"},
+        context_management if keeps_edit else None,
+    )
+
+
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
     """Regional and provider-prefixed Claude 4.8+/5 entries carry
     ``supports_mid_conversation_system``, but the bare first-party keys
