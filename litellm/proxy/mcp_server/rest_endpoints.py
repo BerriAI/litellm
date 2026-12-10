@@ -1433,7 +1433,6 @@ if MCP_AVAILABLE:
             }
 
         try:
-            reject_disallowed_mcp_client(request.headers, user_api_key_dict)
             result: Final = await _call_tool_rest(request, user_api_key_dict, processor)
         except HTTPException as e:
             failure_headers: Final = await callback_headers(None)
@@ -1451,6 +1450,14 @@ if MCP_AVAILABLE:
         response.headers.update(await callback_headers(result))
         return result
 
+    @catalog_operation(global_manager)
+    async def call_tool_without_response_headers(
+        request: Request, user_api_key_dict: UserAPIKeyAuth
+    ) -> "CallToolResult":
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+        return await _call_tool_rest(request, user_api_key_dict, ProxyBaseLLMRequestProcessing(data={}))
+
     async def _call_tool_rest(
         request: Request,
         user_api_key_dict: UserAPIKeyAuth,
@@ -1465,6 +1472,7 @@ if MCP_AVAILABLE:
             proxy_logging_obj,
         )
 
+        reject_disallowed_mcp_client(request.headers, user_api_key_dict)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
             body: Final = await request.json()
