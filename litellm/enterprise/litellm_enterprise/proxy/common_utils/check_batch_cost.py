@@ -76,7 +76,9 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
     "stale_expired",
 )
 
-UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
+CLIENT_STAMPED_TERMINAL_BATCH_STATUSES: Final[tuple[str, ...]] = ("failed", "expired", "cancelled")
+
+UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = (*CLIENT_STAMPED_TERMINAL_BATCH_STATUSES, "stale_expired")
 
 
 class _ReadableFileContent(Protocol):
@@ -177,6 +179,25 @@ class CheckBatchCost:
             return {}
         return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
 
+    @staticmethod
+    def _unbilled_status_filter() -> Mapping[str, object]:
+        """A client retrieve or cancel can store a managed batch's provider-terminal status before the poller has
+        billed it, so those rows stay polled until batch_processed is set. An unmanaged batch stored with one of
+        those statuses is billed by its retrieve path instead."""
+        return {
+            "AND": [
+                {
+                    "OR": [
+                        {"status": {"not_in": list(UNPOLLED_BATCH_STATUSES)}},
+                        {
+                            "status": {"in": list(CLIENT_STAMPED_TERMINAL_BATCH_STATUSES)},
+                            "unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX},
+                        },
+                    ]
+                }
+            ]
+        }
+
     async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
         """Query batch jobs without the batch_processed filter (for older schemas)."""
         return await self._find_jobs(
@@ -274,10 +295,13 @@ class CheckBatchCost:
     def _is_unfinished_past_give_up_age(self, job: ManagedObjectRow) -> bool:
         return job.status not in TERMINAL_MANAGED_OBJECT_STATUSES and self._is_past_give_up_age(job)
 
-    async def _expire_if_old_and_unfinished(self, job: ManagedObjectRow) -> None:
-        if not self._is_unfinished_past_give_up_age(job):
+    async def _give_up_if_old(self, job: ManagedObjectRow) -> None:
+        if not self._is_past_give_up_age(job):
             return
-        await self._expire_unfinished(job)
+        if job.status in CLIENT_STAMPED_TERMINAL_BATCH_STATUSES:
+            await self._retire_job(job, f"it could not be costed within {GIVE_UP_POLLING_AFTER.days} days")
+        elif job.status not in TERMINAL_MANAGED_OBJECT_STATUSES:
+            await self._expire_unfinished(job)
 
     @staticmethod
     def _is_completed_with_output_id_pending(response: "LiteLLMBatch") -> bool:
@@ -316,7 +340,7 @@ class CheckBatchCost:
         if self._has_batch_processed_column and self._is_tracked_unmanaged_batch_without_a_model(job):
             await self._retire_job(job, "it is an unmanaged batch whose input file names no model")
             return
-        await self._expire_if_old_and_unfinished(job)
+        await self._give_up_if_old(job)
 
     async def _retire_job(self, job: "ManagedObjectRow", reason: str) -> None:
         """
@@ -1228,7 +1252,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
+                        **self._unbilled_status_filter(),
                     },
                 )
                 self.batch_processed_support_confirmed = True
@@ -1272,7 +1296,7 @@ class CheckBatchCost:
                 if self._is_batch_gone_at_provider(e, batch_id) and self._batch_deployment_exists(model_id):
                     await self._retire_job(job, f"batch {batch_id} no longer exists at the provider")
                 else:
-                    await self._expire_if_old_and_unfinished(job)
+                    await self._give_up_if_old(job)
                 continue
             response.endpoint = created_batch_endpoint(response, self._stored_batch(job))
             if self._is_completed_with_output_id_pending(response):
@@ -1333,7 +1357,7 @@ class CheckBatchCost:
             elif response.status in PROVIDER_TERMINAL_BATCH_STATUSES:
                 await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
             else:
-                await self._expire_if_old_and_unfinished(job)
+                await self._give_up_if_old(job)
 
         # Record polling run metrics (always, even if nothing was processed)
         if prom_logger:

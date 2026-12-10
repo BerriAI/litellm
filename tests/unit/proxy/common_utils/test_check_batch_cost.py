@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 from queue import SimpleQueue
 from types import SimpleNamespace
@@ -210,8 +211,8 @@ class TestCheckBatchCost:
         assert check_batch_cost_instance._has_batch_processed_column is True
 
     @pytest.mark.asyncio
-    async def test_find_many_uses_pagination_and_excludes_stale(self, check_batch_cost_instance, mock_prisma_client):
-        """find_many is called with take, order, and all terminal statuses excluded."""
+    async def test_find_many_uses_pagination(self, check_batch_cost_instance, mock_prisma_client):
+        """find_many is called with take, order, and the batch_processed filter."""
         from litellm.constants import MAX_OBJECTS_PER_POLL_CYCLE
 
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
@@ -222,15 +223,6 @@ class TestCheckBatchCost:
         find_call = mock_prisma_client.db.litellm_managedobjecttable.find_many.call_args
         assert find_call[1]["take"] == MAX_OBJECTS_PER_POLL_CYCLE
         assert find_call[1]["order"] == [{"created_at": "asc"}, {"id": "asc"}]
-        not_in = find_call[1]["where"]["status"]["not_in"]
-        assert "stale_expired" in not_in
-        # "complete"/"completed" are intentionally NOT excluded from the
-        # primary query — the batch_processed=False filter is sufficient.
-        # This allows CheckBatchCost to pick up batches that were
-        # transitioned to "complete" by the retrieve_batch endpoint
-        # before CheckBatchCost had a chance to process them.
-        assert "complete" not in not_in
-        assert "completed" not in not_in
         assert find_call[1]["where"]["batch_processed"] is False
         assert check_batch_cost_instance.batch_processed_support_confirmed is True
 
@@ -2883,6 +2875,94 @@ class TestPollPageStarvation:
         )
 
     @pytest.mark.asyncio
+    async def test_a_managed_batch_a_client_poll_stored_as_terminal_is_still_polled_until_it_is_processed(
+        self,
+    ) -> None:
+        """#57579 regression: a client retrieve or cancel that stored failed, expired, or cancelled on a managed batch
+        before the poller reached it used to hide the row from the poll, so a partial output file was never billed."""
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
+            unified_batch_object_id,
+        )
+
+        managed_id: Final = partial(unified_batch_object_id, "model-123")
+        rows: Final = {
+            "managed-cancelled": (managed_id("batch_cancelled"), "cancelled", False),
+            "managed-failed": (managed_id("batch_failed"), "failed", False),
+            "managed-expired": (managed_id("batch_expired"), "expired", False),
+            "managed-complete": (managed_id("batch_complete"), "complete", False),
+            "managed-in-progress": (managed_id("batch_in_progress"), "in_progress", False),
+            "managed-cancelled-processed": (managed_id("batch_processed"), "cancelled", True),
+            "managed-stale-expired": (managed_id("batch_stale"), "stale_expired", False),
+            "unmanaged-cancelled": ("batch_unmanaged_cancelled", "cancelled", False),
+            "unmanaged-in-progress": ("batch_unmanaged_in_progress", "in_progress", False),
+        }
+        table: Final = _FakeManagedObjectPages(
+            tuple(
+                SimpleNamespace(
+                    id=job_id,
+                    unified_object_id=unified_object_id,
+                    created_by="user-1",
+                    created_at=_NOW - timedelta(hours=1),
+                    updated_at=_NOW,
+                    status=status,
+                    batch_processed=batch_processed,
+                    file_object={},
+                )
+                for job_id, (unified_object_id, status, batch_processed) in rows.items()
+            )
+        )
+        prisma: Final = self._prisma([])
+        prisma.db.litellm_managedobjecttable = table
+        llm_router: Final = MagicMock()
+        llm_router.aretrieve_batch = AsyncMock(return_value=MagicMock(status="in_progress"))
+        proxy_logging_obj: Final = MagicMock()
+        proxy_logging_obj.get_proxy_hook.return_value = None
+        poller: Final = CheckBatchCost(
+            proxy_logging_obj=proxy_logging_obj,
+            prisma_client=prisma,
+            llm_router=llm_router,
+            track_unmanaged_batch_cost=True,
+            clock=_fixed_clock,
+        )
+
+        await poller.check_batch_cost()
+
+        assert frozenset(table.loaded) == {
+            "managed-cancelled",
+            "managed-failed",
+            "managed-expired",
+            "managed-complete",
+            "managed-in-progress",
+            "unmanaged-in-progress",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("age", "retired"), ((timedelta(days=1), False), (GIVE_UP_POLLING_AFTER + timedelta(days=1), True))
+    )
+    async def test_a_terminal_managed_batch_the_provider_keeps_failing_on_leaves_the_poll_once_it_is_too_old(
+        self, age: timedelta, retired: bool
+    ) -> None:
+        job: Final = self._job(
+            "job-cancelled", self._encode("litellm_proxy;model_id:model-123;llm_batch_id:batch_cancelled")
+        )
+        job.status = "cancelled"
+        job.created_at = _NOW - age
+        prisma: Final = self._prisma([job])
+        prisma.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
+        llm_router: Final = MagicMock()
+        llm_router.aretrieve_batch = AsyncMock(side_effect=RuntimeError("provider is down"))
+
+        await self._instance(prisma, llm_router).check_batch_cost()
+
+        writes: Final = [call.kwargs for call in prisma.db.litellm_managedobjecttable.update_many.await_args_list]
+        assert writes == (
+            [{"where": {"id": "job-cancelled", "batch_processed": False}, "data": {"batch_processed": True}}]
+            if retired
+            else []
+        )
+
+    @pytest.mark.asyncio
     async def test_provider_404_retires_job(self):
         """The provider dropping its record of the batch is permanent: no later retrieve
         can succeed, so the row must stop occupying a slot."""
@@ -3199,6 +3279,9 @@ class _FakeManagedObjectPages:
         unified_object_id: Final = where.get("unified_object_id", {"startswith": ""})
         return (
             row.unified_object_id.startswith(unified_object_id["startswith"])
+            and getattr(row, "batch_processed", False) is where.get("batch_processed", False)
+            and _FakeManagedObjectPages._matches(row, {"status": where.get("status", {})})
+            and all(_FakeManagedObjectPages._matches(row, clause) for clause in where.get("AND", ()))
             and row.created_at <= window["lte"]
             and ("gt" not in window or row.created_at > window["gt"])
             and (
@@ -3206,6 +3289,16 @@ class _FakeManagedObjectPages:
                 or row.created_at > cursor[0]["created_at"]["gt"]
                 or (row.created_at == cursor[1]["created_at"] and row.id > cursor[1]["id"]["gt"])
             )
+        )
+
+    @staticmethod
+    def _matches(row: SimpleNamespace, clause: Mapping[str, object]) -> bool:
+        status: Final = clause.get("status", {})
+        return (
+            row.status not in status.get("not_in", ())
+            and row.status in status.get("in", (row.status,))
+            and row.unified_object_id.startswith(clause.get("unified_object_id", {"startswith": ""})["startswith"])
+            and ("OR" not in clause or any(_FakeManagedObjectPages._matches(row, option) for option in clause["OR"]))
         )
 
     async def _find_many(
@@ -3265,6 +3358,10 @@ class _FakeManagedObjectTable:
 
     def _matches(self, where: dict) -> bool:
         for key, value in where.items():
+            if key in ("AND", "OR"):
+                if not (all if key == "AND" else any)(self._matches(clause) for clause in value):
+                    return False
+                continue
             if key == "created_at":
                 if "gte" in value and not self.row.created_at >= value["gte"]:
                     return False
