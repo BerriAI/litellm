@@ -19439,7 +19439,8 @@ async def test_config_server_list_reports_whether_availability_is_editable(
     configured: Final = MCPServer(server_id="config-server", name="configured", transport=MCPTransport.http)
     manager.config_mcp_servers = {configured.server_id: configured}
 
-    (server,) = await manager.get_all_mcp_servers_unfiltered()
+    servers: Final = await manager.get_all_mcp_servers_unfiltered()
+    (server,) = (entry for entry in servers if entry.server_id == configured.server_id)
 
     assert (server.is_config, server.config_availability_editable) == (True, expected)
 
