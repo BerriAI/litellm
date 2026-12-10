@@ -97,9 +97,13 @@ fn proxy_range(range: &str) -> Option<IpNet> {
         .ok()
 }
 
-/// `ip_in_networks`, which also matches an IPv4-mapped IPv6 address against IPv4 ranges.
+/// `ip_in_networks`, which also matches an IPv4-mapped IPv6 address against IPv4 ranges and a
+/// scoped IPv6 address by its address alone.
 fn is_trusted_proxy(address: &str, proxies: &[IpNet]) -> bool {
-    address.parse::<IpAddr>().is_ok_and(|address| {
+    let unscoped = address
+        .split_once('%')
+        .map_or(address, |(address, _)| address);
+    unscoped.parse::<IpAddr>().is_ok_and(|address| {
         proxies
             .iter()
             .any(|proxy| proxy.contains(&address) || proxy.contains(&address.to_canonical()))
@@ -242,6 +246,8 @@ mod tests {
     #[case::an_unparsable_range_is_skipped(general(true, Some(&["proxy", "10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.9"], "203.0.113.9")]
     #[case::a_mapped_peer_matches_an_ipv4_range(general(true, Some(&["10.0.0.0/8"]), None), Some("::ffff:10.0.0.1"), &["203.0.113.9"], "203.0.113.9")]
     #[case::an_ipv6_range(general(true, Some(&["2001:db8::/32"]), None), Some("2001:db8::1"), &["203.0.113.9, 2001:db8::2"], "203.0.113.9")]
+    #[case::a_scoped_peer_inside_the_ranges(general(true, Some(&["fe80::/10"]), None), Some("fe80::1%3"), &["203.0.113.9"], "203.0.113.9")]
+    #[case::a_scoped_peer_outside_the_ranges(general(true, Some(&["10.0.0.0/8"]), None), Some("fe80::1%3"), &["203.0.113.9"], "fe80::1%3")]
     #[case::no_peer(general(true, Some(&["10.0.0.0/8"]), None), None, &["203.0.113.9"], "")]
     fn the_client_is_the_rightmost_forwarded_entry_outside_the_trusted_proxies(
         #[case] general: GeneralSettings,
