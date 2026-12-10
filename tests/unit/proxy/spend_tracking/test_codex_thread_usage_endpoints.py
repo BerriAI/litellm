@@ -130,6 +130,40 @@ def test_codex_thread_usage_falls_back_to_redis_session_totals_when_no_db() -> N
     assert session_totals.read.await_count == 2
 
 
+def test_codex_thread_usage_uses_redis_when_disable_spend_logs_enabled() -> None:
+    client = _test_client(UserAPIKeyAuth(api_key="hashed-key-disabled-logs"))
+
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    session_totals = MagicMock()
+    session_totals.read = AsyncMock(side_effect=[0.125, None])
+    proxy_logging = MagicMock()
+    proxy_logging.session_spend_totals = session_totals
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", True),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging),
+    ):
+        response = client.post(
+            "/api/codex/usage/thread_usage/query",
+            json={"thread_ids": ["thread-disabled-logs", "thread-missing"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "items": [
+            {
+                "thread_id": "thread-disabled-logs",
+                "estimated_usage_credits_micros": 125_000,
+                "estimated_usage_usd_micros": 125_000,
+            }
+        ]
+    }
+    prisma.db.query_raw.assert_not_awaited()
+    assert session_totals.read.await_count == 2
+
+
 @pytest.mark.parametrize(
     "route",
     [

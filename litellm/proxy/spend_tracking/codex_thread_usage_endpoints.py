@@ -115,7 +115,10 @@ async def _query_codex_thread_usage(
     request_body: CodexThreadUsageQueryRequest,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> CodexThreadUsageQueryResponse:
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import (
+        disable_spend_logs,  # pyright: ignore[reportUnknownVariableType]  # legacy untyped proxy_server global
+        prisma_client,
+    )
 
     thread_ids: Final = _dedupe_thread_ids(request_body.thread_ids)
     api_key: Final = user_api_key_dict.api_key
@@ -124,7 +127,7 @@ async def _query_codex_thread_usage(
 
     spend_by_thread: Final = (
         await _fetch_thread_spend_from_db(prisma_client, thread_ids, api_key)
-        if prisma_client is not None
+        if prisma_client is not None and disable_spend_logs is not True
         else await _fetch_thread_spend_from_redis(thread_ids, api_key)
     )
     items: Final = tuple(

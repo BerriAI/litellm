@@ -91,7 +91,6 @@ from litellm.proxy._types import (
     AddTeamCallback,
     CommonProxyErrors,
     LitellmDataForBackendLLMCall,
-    LitellmMetadataFromRequestHeaders,
     LiteLLMRoutes,
     LitellmUserRoles,
     ProxyErrorTypes,
@@ -372,20 +371,19 @@ def _get_responses_client_metadata_session_id(data: Mapping[str, object]) -> str
     )
 
 
-def _apply_client_metadata_session_id(
-    data: dict[str, object],  # mutable-ok: stamps session_id in place on request body
+def _resolve_fallback_session_id(
+    normalized_headers: Mapping[str, str],
     request_body: Mapping[str, object],
     metadata_variable_name: str,
-    metadata_from_headers: LitellmMetadataFromRequestHeaders,
-) -> None:
-    if "litellm_session_id" in data:
-        return
-    client_metadata_session_id: Final = _get_responses_client_metadata_session_id(request_body)
+) -> tuple[str, str] | None:
     metadata_session_id: Final = _caller_trace_field(request_body, metadata_variable_name, "session_id")
+    bedrock_session_id: Final = _get_bedrock_session_id_from_request_metadata(normalized_headers, request_body)
+    if bedrock_session_id and metadata_session_id in (None, bedrock_session_id):
+        return ("Bedrock request metadata", bedrock_session_id)
+    client_metadata_session_id: Final = _get_responses_client_metadata_session_id(request_body)
     if client_metadata_session_id and metadata_session_id in (None, client_metadata_session_id):
-        metadata_from_headers["session_id"] = client_metadata_session_id  # rebind-ok: out-param
-        data["litellm_session_id"] = client_metadata_session_id  # rebind-ok: data is an out-param
-        verbose_proxy_logger.debug("Extracted session_id from Responses client_metadata")
+        return ("Responses client_metadata", client_metadata_session_id)
+    return None
 
 
 def _caller_body_session_id(data: Mapping[str, object], metadata_variable_name: str) -> str | None:
@@ -2375,14 +2373,14 @@ class LiteLLMProxyRequestSetup:
                 verbose_proxy_logger.debug("Extracted session_id from Anthropic metadata.user_id")
 
         if "litellm_session_id" not in data:
-            bedrock_session_id: Final = _get_bedrock_session_id_from_request_metadata(normalized_headers, request_body)
-            metadata_session_id: Final = _caller_trace_field(request_body, _metadata_variable_name, "session_id")
-            if bedrock_session_id and metadata_session_id in (None, bedrock_session_id):
-                metadata_from_headers["session_id"] = bedrock_session_id
-                data["litellm_session_id"] = bedrock_session_id  # rebind-ok: data is an out-param
-                verbose_proxy_logger.debug("Extracted session_id from Bedrock request metadata")
-
-        _apply_client_metadata_session_id(data, request_body, _metadata_variable_name, metadata_from_headers)
+            fallback_session_id: Final = _resolve_fallback_session_id(
+                normalized_headers, request_body, _metadata_variable_name
+            )
+            if fallback_session_id is not None:
+                source, resolved_session_id = fallback_session_id
+                metadata_from_headers["session_id"] = resolved_session_id
+                data["litellm_session_id"] = resolved_session_id  # rebind-ok: data is an out-param
+                verbose_proxy_logger.debug("Extracted session_id from %s", source)
 
         # Last-resort fallback: the W3C standards for trace/session propagation
         # (https://www.w3.org/TR/trace-context/, https://www.w3.org/TR/baggage/).
