@@ -3019,6 +3019,50 @@ class TestStreamingScanDedup:
         assert any("blocked" in text for text in sent)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("replays_openai_history", [False, True], ids=["other_provider", "openai_or_azure"])
+    async def test_bridged_notes_released_right_before_a_provider_failure_are_scanned_on_every_provider(
+        self, replays_openai_history: bool
+    ):
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            OpenAiResponsesToChatCompletionStreamIterator,
+        )
+
+        note: Final = {
+            "id": "note",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Fetching BLOCKME before the lookup.", "annotations": []}],
+        }
+        events: Final = (
+            {"type": "response.output_item.added", "output_index": 0, "item": note},
+            {"type": "response.output_text.delta", "output_index": 0, "delta": "Fetching BLOCKME before the lookup."},
+            {"type": "response.output_item.done", "output_index": 0, "item": note},
+        )
+
+        async def provider_stream():
+            for event in events:
+                yield f"data: {json.dumps(event)}"
+            raise TimeoutError("provider timed out")
+
+        bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=provider_stream(), sync_stream=False, replays_openai_history=replays_openai_history
+        )
+        out = []
+        with contextlib.suppress(TimeoutError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=bridge,
+                request_data={"guardrail_to_apply": _MarkerBlockingScanGuardrail(sampling_rate=5), "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 

@@ -3039,16 +3039,17 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         notes_in_content: Final = self._notes_released_as_content
         if text and not self._answer_streamed:
             self._notes_released_as_content = True
-            phase: Final = (
-                {"provider_specific_fields": {**(translated.provider_specific_fields or {}), PHASE_FIELD: "commentary"}}
-                if self._replays_openai_history
-                else {}
-            )
             content_delta: Final = choice.delta.model_copy(
                 update={"content": ("\n\n" if notes_in_content else "") + text}
             )
             return translated.model_copy(
-                update={"choices": [choice.model_copy(update={"delta": content_delta})], **phase}
+                update={
+                    "choices": [choice.model_copy(update={"delta": content_delta})],
+                    "provider_specific_fields": {
+                        **(translated.provider_specific_fields or {}),
+                        PHASE_FIELD: "commentary",
+                    },
+                }
             )
         released_before: Final = self._notes_released_as_commentary
         self._notes_released_as_commentary = released_before or bool(text)

@@ -892,7 +892,7 @@ def _text_chunk_phases(chunks: Sequence[object]) -> list[tuple[object, object]]:
     [
         (OPENAI_MODEL, "commentary", "final_answer"),
         (AZURE_MODEL, "commentary", "final_answer"),
-        (XAI_MODEL, None, None),
+        (XAI_MODEL, "commentary", None),
     ],
     ids=["openai", "azure", "xai"],
 )
