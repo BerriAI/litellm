@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -28,7 +30,12 @@ class StreamChunk:
     chunk: object
 
 
-StreamStep = StreamOpen | StreamChunk
+@dataclass(frozen=True, slots=True)
+class StreamPipe:
+    socket: socket.socket
+
+
+StreamStep = StreamOpen | StreamChunk | StreamPipe
 Settled = Complete | StreamStep
 Step = Await | Settled
 
@@ -46,6 +53,44 @@ _REOPENED: Final = "execution opened a stream twice"
 
 def _headers(head: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", head)  # cast-ok: encode_stream_head always builds a str-keyed dict
+
+
+_PIPE_READ_SIZE: Final = 1 << 18
+_FRAME_ENDS: Final = (b"\n\n", b"\r\n\r\n")
+
+
+def _whole_frames_end(buffered: bytes) -> int:
+    return max((buffered.rfind(end) + len(end) for end in _FRAME_ENDS if end in buffered), default=0)
+
+
+class _FramePipe:
+    """The socket a native stream writes its remaining frames to, read as whole frames."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader: Final = reader
+        self._writer: Final = writer
+        self._held = b""
+
+    @classmethod
+    async def open(cls, pipe: socket.socket) -> _FramePipe:
+        reader, writer = await asyncio.open_connection(sock=pipe)
+        return cls(reader, writer)
+
+    async def read(self) -> bytes | None:
+        while True:
+            data: bytes = await self._reader.read(_PIPE_READ_SIZE)
+            if not data:
+                held: Final = self._held
+                self._held = b""
+                return held or None
+            buffered: Final = self._held + data
+            end: Final = _whole_frames_end(buffered)
+            self._held = buffered[end:]
+            if end:
+                return buffered[:end]
+
+    def close(self) -> None:
+        self._writer.close()
 
 
 class StreamClosed(Exception):
@@ -117,6 +162,7 @@ class AsyncStream(AsyncIterator[object]):
     def __init__(self, execution: Execution, head: object) -> None:
         self._execution: Final = execution
         self._done = False
+        self._pipe: _FramePipe | None = None
         self._hidden_params: dict[str, object] = dict(_headers(head))  # mutable-ok: header writers mutate it
 
     def __aiter__(self) -> AsyncStream:
@@ -125,6 +171,10 @@ class AsyncStream(AsyncIterator[object]):
     async def __anext__(self) -> object:
         if self._done:
             raise StopAsyncIteration
+        if self._pipe is not None:
+            frames: Final = await self._read_pipe(self._pipe)
+            if frames is not None:
+                return frames
         try:
             step: Final = await _settle(self._execution, self._execution.send(None))
         except BaseException:
@@ -133,6 +183,9 @@ class AsyncStream(AsyncIterator[object]):
         match step:
             case StreamChunk(chunk):
                 return chunk
+            case StreamPipe(pipe):
+                self._pipe = await _FramePipe.open(pipe)
+                return await self.__anext__()
             case Complete():
                 self._finish()
                 raise StopAsyncIteration
@@ -140,10 +193,30 @@ class AsyncStream(AsyncIterator[object]):
                 self._finish()
                 raise RuntimeError(_REOPENED)
 
+    async def _read_pipe(self, pipe: _FramePipe) -> bytes | None:
+        try:
+            frames: Final = await pipe.read()
+        except BaseException as error:
+            self._close_pipe()
+            try:
+                await _settle(self._execution, self._execution.throw(error))
+            finally:
+                self._finish()
+            raise
+        if frames is None:
+            self._close_pipe()
+        return frames
+
+    def _close_pipe(self) -> None:
+        if self._pipe is not None:
+            self._pipe.close()
+            self._pipe = None
+
     async def aclose(self) -> None:
         if self._done:
             return
         self._done = True
+        self._close_pipe()
         try:
             await _settle(self._execution, self._execution.throw(StreamClosed()))
         finally:
@@ -151,6 +224,7 @@ class AsyncStream(AsyncIterator[object]):
 
     def _finish(self) -> None:
         self._done = True
+        self._close_pipe()
         self._execution.close()
 
 
@@ -176,6 +250,9 @@ class SyncStream(Iterator[object]):
         match step:
             case StreamChunk(chunk):
                 return chunk
+            case StreamPipe():
+                self._finish()
+                raise RuntimeError("a sync stream cannot read a pipe")
             case Complete():
                 self._finish()
                 raise StopIteration

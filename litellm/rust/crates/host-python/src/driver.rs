@@ -19,16 +19,21 @@ use litellm_host::{
     },
 };
 
+use std::ops::ControlFlow;
+use std::os::fd::IntoRawFd;
+use std::os::unix::net::UnixStream;
+
 use crate::PythonHostCalls;
 use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
-use crate::rust::{RustMachine, RustPoll};
+use crate::rust::{RustMachine, RustPoll, pipe_enabled};
 use crate::{Error, InvokeError, PythonBinding};
 
 type ProtocolOf<H> = <H as PythonBinding>::Protocol;
 type ErrorOf<H> = <ProtocolOf<H> as Protocol>::Error;
 type ResponseOf<H> = <ProtocolOf<H> as Protocol>::Response;
+type ChunkOf<H> = <ProtocolOf<H> as Protocol>::Chunk;
 type Interruption<H> = Option<HostFailure<ErrorOf<H>>>;
 type StartMachine<D, M> =
     Box<dyn FnOnce(Python<'_>, &Bound<'_, PyDict>, D) -> PyResult<M> + Send + Sync>;
@@ -356,31 +361,104 @@ where
                 Ok(())
             }
             HostRequest::Stream(StreamDelivery::Chunk(chunk, reply)) => {
-                let observed = !self
-                    .unobserved_tail
-                    .as_ref()
-                    .is_some_and(UnobservedTail::has_begun);
-                let chunk = {
-                    let mut parts = self.parts();
-                    let Parts { binding, hooks, .. } = &mut *parts;
-                    Python::attach(|py| {
-                        let chunk = binding.encode_chunk(py, chunk)?;
-                        if observed {
-                            hooks.on_stream_chunk(py, &chunk)?;
-                        }
-                        Ok::<_, PyErr>(chunk)
-                    })?
-                };
-                if self.detached {
-                    reply.send(std::ops::ControlFlow::Break(()));
-                    return Ok(());
-                }
-                let flow = self.caller.yield_chunk(chunk).await;
-                self.detached = flow.is_break();
+                let flow = self.deliver_chunk(chunk).await?;
                 reply.send(flow);
+                if flow.is_continue() && self.pipes() {
+                    self.pipe().await?;
+                }
                 Ok(())
             }
         }
+    }
+
+    async fn deliver_chunk(&mut self, chunk: ChunkOf<H>) -> PyResult<ControlFlow<()>> {
+        let observed = !self
+            .unobserved_tail
+            .as_ref()
+            .is_some_and(UnobservedTail::has_begun);
+        let chunk = {
+            let mut parts = self.parts();
+            let Parts { binding, hooks, .. } = &mut *parts;
+            Python::attach(|py| {
+                let chunk = binding.encode_chunk(py, chunk)?;
+                if observed {
+                    hooks.on_stream_chunk(py, &chunk)?;
+                }
+                Ok::<_, PyErr>(chunk)
+            })?
+        };
+        if self.detached {
+            return Ok(ControlFlow::Break(()));
+        }
+        let flow = self.caller.yield_chunk(chunk).await;
+        self.detached = flow.is_break();
+        Ok(flow)
+    }
+
+    fn pipes(&self) -> bool {
+        self.rust.asynchronous()
+            && !self.detached
+            && pipe_enabled()
+            && self.parts().binding.chunk_bytes().is_some()
+    }
+
+    /// Lets the Rust runtime write the chunks that follow to a socket the caller reads, so the
+    /// call resumes once per stretch of chunks instead of once per chunk. The stream hooks see
+    /// the written chunks when the caller resumes the call at the stretch's end.
+    async fn pipe(&mut self) -> Result<(), InvokeError<ErrorOf<H>>> {
+        let chunk_bytes = self
+            .parts()
+            .binding
+            .chunk_bytes()
+            .ok_or_else(|| PyErr::from(Error::MissingState))?;
+        let (reader, writer) = UnixStream::pair().map_err(PyErr::from)?;
+        reader.set_nonblocking(true).map_err(PyErr::from)?;
+        writer.set_nonblocking(true).map_err(PyErr::from)?;
+        let tail = self.unobserved_tail.clone();
+        let (pumped, output) = Python::attach(|py| self.rust.pipe(py, writer, chunk_bytes, tail))?;
+        let socket = Python::attach(|py| {
+            let options = PyDict::new(py);
+            options.set_item("fileno", reader.into_raw_fd())?;
+            py.import("socket")?
+                .getattr("socket")?
+                .call((), Some(&options))
+                .map(Bound::unbind)
+        })?;
+        let interrupted = match self.caller.pipe_stream(socket).await {
+            Ok(_) => None,
+            Err(error) => self.end_pipe_early(error),
+        };
+        if interrupted.is_none() {
+            self.caller.await_python(pumped).await?;
+        }
+        let piped = output.lock().take();
+        self.detached |= piped.detached;
+        {
+            let mut parts = self.parts();
+            let Parts { binding, hooks, .. } = &mut *parts;
+            Python::attach(|py| {
+                piped.observed.into_iter().try_for_each(|chunk| {
+                    let chunk = binding.encode_chunk(py, chunk)?;
+                    hooks.on_stream_chunk(py, &chunk)
+                })
+            })?;
+        }
+        interrupted.map_or(Ok(()), |error| Err(InvokeError::Python(error)))
+    }
+
+    /// The caller stopped reading the socket. A cancellation of a stream with no detached drain
+    /// interrupts the call; anything else detaches it and lets the machine finish.
+    fn end_pipe_early(&mut self, error: PyErr) -> Option<PyErr> {
+        let cancelled = Python::attach(|py| is_cancellation(py, &error));
+        if cancelled && !self.drains {
+            self.rust.abort_pending();
+            return Some(error);
+        }
+        self.detached = true;
+        if cancelled && self.parts().interrupted.is_none() {
+            Python::attach(|py| self.parts().interrupted = Some(error.into_value(py)));
+        }
+        None
     }
 
     async fn host_call(

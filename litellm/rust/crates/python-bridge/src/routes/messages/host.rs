@@ -1377,6 +1377,12 @@ impl PythonBinding for MessagesPythonHost {
         Ok(head.unbind())
     }
 
+    fn chunk_bytes(&self) -> Option<fn(&Bytes) -> Bytes> {
+        self.stream_cost_model
+            .is_none()
+            .then_some(Bytes::clone as fn(&Bytes) -> Bytes)
+    }
+
     fn encode_chunk(&mut self, py: Python<'_>, chunk: Bytes) -> PyResult<Py<PyAny>> {
         let frames = PyBytes::new(py, &chunk).into_any();
         let Some(model) = &self.stream_cost_model else {
