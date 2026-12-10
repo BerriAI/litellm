@@ -1239,13 +1239,13 @@ class UnifiedLLMGuardrails(CustomLogger):
         background_requested: Final = bool(_streaming_setting("streaming_scan_in_background", False))
         configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
         holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
-        buffer_until_moderated: object = (  # rebind-ok: unsupported stream formats cannot replay masking rewrites
+        buffer_until_moderated: bool = (  # rebind-ok: unsupported stream formats cannot replay masking rewrites
             buffer_until_moderated_default
             and not end_of_stream_only
             and not background_requested
             and streaming_transform_mode != "incremental_diff"
             if holds_by_default
-            else configured_hold
+            else bool(configured_hold)
         )
         release_on_scan: Final = _streaming_setting(
             "streaming_buffer_release_on_scan",
