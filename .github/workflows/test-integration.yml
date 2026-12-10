@@ -145,6 +145,15 @@ jobs:
           uv pip install --no-config --exclude-newer "3 days" --python .venv-mcp-peer 'mcp==1.28.1' 'langchain-mcp-adapters==0.2.1'
           echo "MCP_TEST_PEER_PYTHON=$PWD/.venv-mcp-peer/bin/python" >> "$GITHUB_ENV"
 
+      - name: Install the requests versions the lite TLS test runs against
+        if: matrix.suite == 'sdk'
+        timeout-minutes: 5
+        run: |
+          for version in 2.32.4 2.32.5; do
+            uv pip install --no-config --exclude-newer "3 days" --no-deps --target "$RUNNER_TEMP/requests-$version" "requests==$version"
+          done
+          echo "LITE_TLS_REQUESTS_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Set up Node.js
         if: matrix.suite == 'browser'
         timeout-minutes: 5

@@ -7,7 +7,7 @@ import ssl
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
@@ -102,16 +102,10 @@ def test_lite_reaches_a_proxy_signed_by_a_root_in_the_system_trust_store(
     assert "LiteLLM Proxy Server Version: 9.9.9-private-ca" in output, output
 
 
-def _certifi_bundle_with(ca_file: Path, tmp_path: Path) -> Path:
-    bundle: Final = tmp_path / "certifi-bundle.pem"
-    bundle.write_bytes(Path(certifi.where()).read_bytes() + ca_file.read_bytes())
-    package: Final = tmp_path / "certifi-with-private-root" / "certifi"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text(f"def where() -> str:\n    return {str(bundle)!r}\n")
-    return package.parent
-
-
 def _requests_install(version: str, tmp_path: Path) -> Path:
+    prepared_root: Final = os.environ.get("LITE_TLS_REQUESTS_ROOT")
+    if prepared_root:
+        return Path(prepared_root) / f"requests-{version}"
     uv: Final = shutil.which("uv")
     assert uv is not None, "uv installs the requests version under test"
     target: Final = tmp_path / f"requests-{version}"
@@ -123,6 +117,24 @@ def _requests_install(version: str, tmp_path: Path) -> Path:
     return target
 
 
+def _where_returning(bundle: Path) -> str:
+    return f"def where() -> str:\n    return {str(bundle)!r}\n"
+
+
+def _bundled_through_certifi(bundle: Path, requests_dir: Path, tmp_path: Path) -> tuple[str, ...]:
+    certifi_package: Final = tmp_path / "certifi-with-private-root" / "certifi"
+    certifi_package.mkdir(parents=True)
+    (certifi_package / "__init__.py").write_text(_where_returning(bundle))
+    return str(requests_dir), str(certifi_package.parent)
+
+
+def _bundled_through_a_distro_patched_requests(bundle: Path, requests_dir: Path, tmp_path: Path) -> tuple[str, ...]:
+    patched: Final = tmp_path / "requests-with-distro-certs"
+    shutil.copytree(requests_dir / "requests", patched / "requests")
+    (patched / "requests" / "certs.py").write_text(_where_returning(bundle))
+    return (str(patched),)
+
+
 @pytest.mark.parametrize(
     "requests_version",
     [
@@ -130,12 +142,22 @@ def _requests_install(version: str, tmp_path: Path) -> Path:
         pytest.param("2.32.5", id="first-requests-without-a-preloaded-ssl-context"),
     ],
 )
-def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts(
-    requests_version: str, private_ca_proxy: tuple[str, Path], tmp_path: Path
+@pytest.mark.parametrize(
+    "bundled_through",
+    [
+        pytest.param(_bundled_through_certifi, id="certifi-bundle"),
+        pytest.param(_bundled_through_a_distro_patched_requests, id="distro-patched-requests-bundle"),
+    ],
+)
+def test_lite_reaches_a_proxy_signed_by_a_root_only_the_requests_ca_bundle_trusts(
+    requests_version: str,
+    bundled_through: Callable[[Path, Path, Path], tuple[str, ...]],
+    private_ca_proxy: tuple[str, Path],
+    tmp_path: Path,
 ):
     base_url, ca_file = private_ca_proxy
-    requests_dir: Final = _requests_install(requests_version, tmp_path)
-    certifi_dir: Final = _certifi_bundle_with(ca_file, tmp_path)
+    bundle: Final = tmp_path / "bundle-with-private-root.pem"
+    bundle.write_bytes(Path(certifi.where()).read_bytes() + ca_file.read_bytes())
     no_system_roots: Final = tmp_path / "no-system-roots.pem"
     no_system_roots.write_text("")
     inherited: Final = {
@@ -143,13 +165,15 @@ def test_lite_reaches_a_proxy_signed_by_a_root_only_certifi_trusts(
         for key, value in os.environ.items()
         if key not in {"REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"}
     }
-    python_path: Final = os.pathsep.join(
-        filter(None, (str(requests_dir), str(certifi_dir), inherited.get("PYTHONPATH")))
+    import_paths: Final = (
+        *bundled_through(bundle, _requests_install(requests_version, tmp_path), tmp_path),
+        *filter(None, inherited.get("PYTHONPATH", "").split(os.pathsep)),
     )
+    run_lite: Final = f"import sys; sys.path[:0] = {import_paths!r}; from litellm.cli.main import cli; cli()"
 
     lite: Final = subprocess.run(
-        [sys.executable, "-P", "-c", "from litellm.cli.main import cli; cli()", "--base-url", base_url, "--version"],
-        env={**inherited, "PYTHONPATH": python_path, "SSL_CERT_FILE": str(no_system_roots)},
+        [sys.executable, "-I", "-c", run_lite, "--base-url", base_url, "--version"],
+        env={**inherited, "SSL_CERT_FILE": str(no_system_roots)},
         capture_output=True,
         text=True,
         timeout=120,
