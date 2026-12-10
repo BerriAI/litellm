@@ -1,6 +1,7 @@
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
@@ -423,6 +424,23 @@ def _is_single_content(contents: object) -> bool:
     return isinstance(contents, dict)
 
 
+@dataclass(frozen=True, slots=True)
+class GenerateContentSSEStream:
+    """The SSE bytes a completion stream is served as, beside that stream, which holds the chunks read so far."""
+
+    sse: AsyncGenerator[bytes]
+    completion_stream: object
+
+    def __aiter__(self) -> "GenerateContentSSEStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        return await self.sse.__anext__()
+
+    async def aclose(self) -> None:
+        await self.sse.aclose()
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
@@ -553,7 +571,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
             else:
                 yield chunk
 
-    async def async_google_genai_sse_wrapper(self) -> AsyncIterator[bytes]:
+    async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes]:
         """
         Async version of google_genai_sse_wrapper.
         """
@@ -707,8 +725,9 @@ class GoogleGenAIAdapter:
     ) -> AsyncIterator[bytes] | None:
         """Transform streaming completion output to Google GenAI format"""
         google_genai_wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=completion_stream)
-        # Return the SSE-wrapped version for proper event formatting
-        return google_genai_wrapper.async_google_genai_sse_wrapper()
+        return GenerateContentSSEStream(
+            sse=google_genai_wrapper.async_google_genai_sse_wrapper(), completion_stream=completion_stream
+        )
 
     def _transform_google_genai_tools_to_openai(
         self,
