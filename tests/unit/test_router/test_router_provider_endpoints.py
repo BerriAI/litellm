@@ -745,7 +745,7 @@ async def test_video_status_without_tags_polls_the_tag_only_deployment_that_crea
     assert keys == {f"Bearer key-{created_on[-1]}"}
 
 
-def _tagged_sora_router(*deployments: tuple[str, list[str]]) -> Router:
+def _tagged_sora_router(*deployments: tuple[str, list[str]], match_any: bool = True) -> Router:
     return Router(
         model_list=[
             {
@@ -756,6 +756,7 @@ def _tagged_sora_router(*deployments: tuple[str, list[str]]) -> Router:
             for deployment_id, tags in deployments
         ],
         enable_tag_filtering=True,
+        tag_filtering_match_any=match_any,
     )
 
 
@@ -983,3 +984,15 @@ async def test_chat_404_still_cools_down_the_deployment(respx_mock: respx.MockRo
             await router.acompletion(model="chat", messages=list(ROUTING_MESSAGES))
 
     assert await router.cooldown_cache.async_get_active_cooldowns(["dep-chat", "dep-chat-b"], parent_otel_span=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("match_any", [True, False], ids=["match_any", "match_all"])
+async def test_video_status_pin_yields_to_a_key_routing_tag(match_any: bool, respx_mock: respx.MockRouter) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]), match_any=match_any)
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": ["region:eu"], "inherited_tags": ["region:eu"]}
+    )
+
+    assert keys == {"Bearer key-eu"}

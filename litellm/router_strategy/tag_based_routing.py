@@ -341,10 +341,25 @@ def _pinned_deployment(
         (
             d
             for d in healthy_deployments
-            if (d.get("model_info") or MappingProxyType({})).get("id") == pinned_deployment_id
+            if (model_info := d.get("model_info")) is not None and model_info.get("id") == pinned_deployment_id
         ),
         None,
     )
+
+
+def _pin_meets_inherited_policy(
+    pinned: _DeploymentLike,
+    excluded_set: frozenset[str],
+    required_set: frozenset[str],
+    inherited_excluded_set: frozenset[str] | None,
+    inherited_required_set: frozenset[str] | None,
+    inherited_positive_tags: Sequence[str],
+    match_any: bool,
+) -> bool:
+    if not _trusted_only_pool((pinned,), excluded_set, required_set, inherited_excluded_set, inherited_required_set):
+        return False
+    pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
+    return not inherited_positive_tags or is_valid_deployment_tag(pinned_tags, inherited_positive_tags, match_any)
 
 
 def _resolve_or_fail_open(
@@ -444,7 +459,7 @@ def _chain_tag_filtering_override(
 
 def _inherited_constraint_sets(
     inherited_tags: object, routing_prefix: str
-) -> tuple[frozenset[str] | None, frozenset[str] | None]:
+) -> tuple[frozenset[str] | None, frozenset[str] | None, tuple[str, ...]]:
     # None means no origin information is available at all (e.g. this request
     # bypassed the proxy layer that populates metadata.inherited_tags, as direct
     # SDK Router usage does) -- callers of this must treat that as "nothing is
@@ -458,10 +473,10 @@ def _inherited_constraint_sets(
     # correctly against the (already-stripped) required_set/excluded_set computed
     # from request_tags.
     if not isinstance(inherited_tags, (list, tuple)):
-        return None, None
+        return None, None, ()
     rewritten_inherited_tags: Final = _strip_routing_prefix(inherited_tags, routing_prefix)[0]
-    inherited_required, _inherited_positive, inherited_excluded = _split_tags(rewritten_inherited_tags)
-    return frozenset(inherited_required), frozenset(inherited_excluded)
+    inherited_required, inherited_positive, inherited_excluded = _split_tags(rewritten_inherited_tags)
+    return frozenset(inherited_required), frozenset(inherited_excluded), tuple(inherited_positive)
 
 
 def _tags_that_route(request_tags: Sequence[str], metadata: object, routing_prefix: str) -> tuple[str, ...]:
@@ -597,8 +612,8 @@ async def get_deployments_for_tag(
     cannot escape an operator's or a chain owner's tag-routing policy.
 
     A call on an existing upstream object (a video poll) names the deployment that object lives on
-    in pinned_deployment_id. That deployment is kept whenever the key and team tag constraints
-    (`&tag`, `!tag` in metadata.inherited_tags) allow it, whatever routing tags the call carries.
+    in pinned_deployment_id. That deployment is kept whenever the key and team tags in
+    metadata.inherited_tags allow it, whatever routing tags the caller adds.
     """
     if request_kwargs is None or not healthy_deployments:
         verbose_logger.debug(
@@ -643,14 +658,20 @@ async def get_deployments_for_tag(
         required_tags, positive_tags, excluded_patterns = _split_tags(
             _tags_that_route(request_tags or (), metadata, routing_prefix)
         )
-        inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
+        inherited_required_set, inherited_excluded_set, inherited_positive_tags = _inherited_constraint_sets(
             metadata.get("inherited_tags"), routing_prefix
         )
 
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
-        if pinned is not None and _trusted_only_pool(
-            (pinned,), excluded_set, required_set, inherited_excluded_set, inherited_required_set
+        if pinned is not None and _pin_meets_inherited_policy(
+            pinned,
+            excluded_set,
+            required_set,
+            inherited_excluded_set,
+            inherited_required_set,
+            inherited_positive_tags,
+            match_any,
         ):
             return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
