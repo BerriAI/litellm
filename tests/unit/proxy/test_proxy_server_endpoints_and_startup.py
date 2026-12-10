@@ -5910,7 +5910,7 @@ async def test_invalid_db_routing_groups_do_not_abort_other_router_settings():
         "num_retries": 7,
         "routing_groups": [
             {"group_name": "g1", "models": ["m1"], "routing_strategy": "latency-based-routing"},
-            {"group_name": "g2", "models": ["m1"], "routing_strategy": "least-busy"},
+            {"group_name": "g1", "models": ["m2"], "routing_strategy": "least-busy"},
         ],
     }
     mock_prisma_client = MagicMock()
@@ -10412,7 +10412,7 @@ def test_update_config_keeps_an_environment_variable_the_read_replica_has_not_ca
         restore()
 
 
-def test_update_config_rejects_overlapping_routing_groups_before_writing(_update_config_setup):
+def test_update_config_rejects_duplicate_routing_group_names_before_writing(_update_config_setup):
     existing_groups = [{"group_name": "g1", "models": ["m1"], "routing_strategy": "least-busy"}]
     client, prisma, restore = _update_config_setup(
         initial_rows={"router_settings": {"num_retries": 2, "routing_groups": existing_groups}}
@@ -10424,13 +10424,13 @@ def test_update_config_rejects_overlapping_routing_groups_before_writing(_update
                 "router_settings": {
                     "routing_groups": [
                         *existing_groups,
-                        {"group_name": "g2", "models": ["m1"], "routing_strategy": "latency-based-routing"},
+                        {"group_name": "g1", "models": ["m2"], "routing_strategy": "latency-based-routing"},
                     ]
                 }
             },
         )
         assert resp.status_code == 400
-        assert "'m1' appears in 'g1' and 'g2'" in resp.text
+        assert "duplicate group_name 'g1'" in resp.text
         assert prisma.db.litellm_config.upsert_calls == []
         assert prisma.db.litellm_config.rows["router_settings"]["routing_groups"] == existing_groups
     finally:
