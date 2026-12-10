@@ -777,6 +777,14 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
         assert token.status_code == 200, token.text
         access: Final = _AccessToken.model_validate_json(token.content)
         assert (access.user_id, access.team_id) == (user_id, default_team)
+        refresh: Final = gateway.client.post(
+            "/claude_code_gateway/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": access.refresh_token},
+        )
+        assert refresh.status_code == 200, refresh.text
+        refreshed: Final = _AccessToken.model_validate_json(refresh.content)
+        assert (refreshed.user_id, refreshed.team_id) == (user_id, default_team)
+        assert refreshed.refresh_token != access.refresh_token
         reply: Final = gateway.client.post(
             "/claude_code_gateway/v1/messages",
             json={**cc.claude_code_request("default-team-usage"), "model": model, "stream": False},

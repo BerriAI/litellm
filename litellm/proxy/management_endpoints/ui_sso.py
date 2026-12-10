@@ -76,6 +76,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy._types import (
     CLI_SSO_DEFAULT_TEAM_ID,
+    DB_CONNECTION_ERROR_TYPES,
     CommonProxyErrors,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -2735,7 +2736,12 @@ def selected_cli_sso_team_detail(team_details: object, team_id: str | None) -> C
 async def resolve_claude_sso_team(
     *, prisma_client: PrismaClient, user_id: str, team_id: str
 ) -> CliSsoTeamDetail | None:
-    user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    from prisma.errors import PrismaError
+
+    try:
+        user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    except (OSError, PrismaError, *DB_CONNECTION_ERROR_TYPES) as exc:
+        raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from exc
     if user is None or team_id not in user.teams:
         return None
     details: Final = await _cli_sso_team_details_or_raise(
@@ -2836,7 +2842,7 @@ async def _cli_sso_team_details_or_raise(
     )
     if team_details is None:
         raise HTTPException(
-            status_code=500,
+            status_code=503 if use_writer else 500,
             detail="Could not resolve team model grants for this login. Please try again",
         )
     return team_details
@@ -2849,7 +2855,7 @@ async def _enroll_claude_sso_team(
     user_id: str,
     team_id: str,
 ) -> tuple[CliSsoTeamDetail, ...]:
-    from litellm.proxy.auth.host.steps.team_member_add import add_team_member
+    from litellm.proxy.management_helpers.team_membership_add import add_team_member
     from litellm.proxy.proxy_server import litellm_proxy_admin_name
 
     await add_team_member(

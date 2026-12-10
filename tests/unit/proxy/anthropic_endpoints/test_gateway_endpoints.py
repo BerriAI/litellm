@@ -466,6 +466,30 @@ def test_device_grant_rejects_an_unverified_default_team(default_team_id: str, c
     }
 
 
+def test_configured_gateway_returns_oauth_503_when_the_membership_writer_is_unreachable() -> None:
+    from litellm.proxy import proxy_server
+
+    prisma: Final = MagicMock()
+    lookup: Final = AsyncMock(side_effect=ConnectionError("writer unreachable"))
+    prisma.writer_db.litellm_usertable.find_unique = lookup
+    with _gateway_env() as (client, cache):
+        with (
+            patch.object(proxy_server.proxy_config, "claude_code_gateway_default_team_id", "team-a"),
+            patch.object(proxy_server, "prisma_client", prisma),
+        ):
+            device_code: Final = _start_device_flow(client)
+            _complete_flow(cache, device_code)
+            key: Final = _get_cli_sso_flow_cache_key(_login_id(device_code))
+            flow: Final = cache.get_cache(key=key)
+            assert isinstance(flow, dict)
+            cache.set_cache(key=key, value={**flow, "chosen_team_id": "team-a"}, ttl=600)
+            response: Final = _request_token(client, device_code)
+
+    lookup.assert_awaited_once_with(where={"user_id": "user-123"})
+    assert response.status_code == 503, response.text
+    assert response.json() == {"error": "temporarily_unavailable"}
+
+
 def test_configured_gateway_rejects_an_unstamped_device_grant() -> None:
     from litellm.proxy.proxy_server import proxy_config
 

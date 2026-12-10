@@ -21,6 +21,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy._types import (
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_JWTAuth,
@@ -39,6 +40,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     MicrosoftSSOHandler,
     CliSsoTeamDetail,
     SSOAuthenticationHandler,
+    _complete_cli_sso_from_browser_session,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
     _setup_team_mappings,
@@ -10568,6 +10570,33 @@ def _cli_callback_user_info(teams):
     user_info.models = ["personal-only"]
     user_info.teams = teams
     return user_info
+
+
+@pytest.mark.asyncio
+async def test_dashboard_session_cannot_enroll_a_user_in_the_configured_claude_team(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    user_id: Final = "dashboard-user"
+    team_id: Final = "company-team"
+    rust_auth_stores.team.rows[team_id] = {"team_id": team_id}
+    user: Final = LiteLLM_UserTable(user_id=user_id, teams=[])
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=user)
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id=team_id)])
+    cache: Final = DualCache()
+
+    with pytest.raises(HTTPException) as denied:
+        await _complete_cli_sso_from_browser_session(
+            request=_cli_callback_request(),
+            key="cli-login-id",
+            flow={CLI_SSO_DEFAULT_TEAM_ID: team_id},
+            session_key=UserAPIKeyAuth(user_id=user_id),
+            prefill_user_code=None,
+            prisma_client=prisma,
+            cli_sso_session_cache=cache,
+        )
+
+    assert (denied.value.status_code, rust_auth_stores.team_membership.adds) == (403, [])
 
 
 @pytest.mark.asyncio
