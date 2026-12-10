@@ -109,7 +109,6 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.llms.base_llm.base_model_iterator import ReportsStreamCacheHit
-from litellm.router_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
@@ -8362,13 +8361,30 @@ class RecordsPartialStreamUsage(Protocol):
     def record_streamed_usage_for_failure(self) -> bool: ...
 
 
+@runtime_checkable
+class WrapsAStream(Protocol):
+    @property
+    def wrapped_stream(self) -> object: ...
+
+
 def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
-    unwrapped: Final = stream.inner if isinstance(stream, HiddenParamsAsyncIteratorWrapper) else stream
-    return unwrapped if isinstance(unwrapped, RecordsPartialStreamUsage) else None
+    match stream:
+        case RecordsPartialStreamUsage():
+            return stream
+        case WrapsAStream():
+            return partial_usage_recorder(stream.wrapped_stream)
+        case _:
+            return None
 
 
 def stream_served_from_cache(stream: object) -> bool:
-    return isinstance(stream, ReportsStreamCacheHit) and stream.streamed_from_cache
+    match stream:
+        case ReportsStreamCacheHit():
+            return stream.streamed_from_cache
+        case WrapsAStream():
+            return stream_served_from_cache(stream.wrapped_stream)
+        case _:
+            return False
 
 
 class TextCompletionStreamWrapper:

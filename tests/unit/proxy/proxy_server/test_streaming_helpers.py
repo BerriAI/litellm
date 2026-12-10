@@ -23,6 +23,7 @@ import logging
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -880,6 +881,19 @@ _BRIDGED_DEPLOYMENT: Final = MappingProxyType(
 )
 
 
+def _logged_in_chatgpt_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mapping[str, object]:
+    auth_file: Final = tmp_path / "chatgpt-auth.json"
+    auth_file.write_text(
+        json.dumps({"access_token": "<ACCESS_TOKEN>", "account_id": "acct-luna", "expires_at": 4102444800})
+    )
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_AUTH_FILE", auth_file.name)
+    monkeypatch.setenv("CHATGPT_API_BASE", str(_BRIDGED_DEPLOYMENT["api_base"]))
+    return MappingProxyType(
+        {"model": "chatgpt/gpt-6-luna", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000004}
+    )
+
+
 def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> None:
     completed: Final = {
         "id": "resp_four_trees",
@@ -1166,6 +1180,31 @@ async def test_a_content_filter_block_mid_stream_logs_the_provider_call_it_made_
     assert [(row["status"], row["api_base"]) for row in rows] == [("failure", provider_api_base)]
     assert logged.failures[0]["api_base"] == provider_api_base
     assert rows[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] > 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_content_filter_block_mid_stream_bills_a_chatgpt_stream_on_one_failure_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(_logged_in_chatgpt_deployment(monkeypatch, tmp_path)),
+        [_cedar_filter(), ProxyDBLogger()],
+        logged,
+    )
+
+    with pytest.raises(HTTPException, match="Content blocked: keyword 'cedar' detected"):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, database)
+    assert (len(logged.successes), len(logged.failures)) == (0, 1)
+    assert [row["status"] for row in rows] == ["failure"]
+    assert rows[0]["completion_tokens"] == logged.failures[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] == pytest.approx(logged.failures[0]["response_cost"])
     assert rows[0]["spend"] > 0
 
 
