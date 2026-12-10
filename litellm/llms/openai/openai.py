@@ -854,8 +854,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if custom_llm_provider is not None and custom_llm_provider != "openai":
                 model_response.model = f"{custom_llm_provider}/{model}"
 
-            retried_error: Exception | None = None
-            for _ in range(2):  # if call fails due to alternating messages, retry with reformatted message
+            for attempt in range(2):  # if call fails due to alternating messages, retry with reformatted message
                 try:
                     max_retries = inference_params.pop("max_retries", 2)
                     if acompletion is True:
@@ -989,7 +988,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         return final_response_obj
                 except openai.UnprocessableEntityError as e:
                     ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                    retried_error = e
+                    if attempt == 1:
+                        raise
                     if litellm.drop_params is True or drop_params is True:
                         inference_params = drop_params_from_unprocessable_entity_error(
                             e, inference_params, model=model, drop_params_gated=True
@@ -998,9 +998,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         raise e
                     # e.message
                 except Exception as e:
-                    retried_error = e
                     if print_verbose is not None:
                         print_verbose(f"openai.py: Received openai error - {e}")
+                    if attempt == 1:
+                        raise
                     if (
                         "Conversation roles must alternate user/assistant" in str(e)
                         or "user and assistant roles should be alternating" in str(e)
@@ -1026,8 +1027,6 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         litellm.remove_index_from_tool_calls(messages=messages)
                     else:
                         raise e
-            if retried_error is not None:
-                raise retried_error
         except (OpenAIError, UnsupportedParamsError):
             raise
         except Exception as e:
