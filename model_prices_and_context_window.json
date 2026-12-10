@@ -46741,6 +46741,24 @@
         "supports_system_messages": true,
         "supports_tool_choice": true
     },
+    "lokutor/default": {
+        "input_cost_per_character": 4.1e-06,
+        "litellm_provider": "lokutor",
+        "mode": "audio_speech",
+        "source": "https://lokutor.com/pricing/",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "lokutor/tts-1": {
+        "input_cost_per_character": 4.1e-06,
+        "litellm_provider": "lokutor",
+        "mode": "audio_speech",
+        "source": "https://lokutor.com/pricing/",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "low/1024-x-1024/gpt-image-1": {
         "deprecation_date": "2026-10-23",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
