@@ -1227,7 +1227,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
+                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},  # bounded-ok: four fixed statuses
                     },
                 )
                 self.batch_processed_support_confirmed = True

@@ -696,6 +696,16 @@ async def retrieve_batch(
         if executed_batch and response is None:
             raise batch_error(404, f"No batch found with id '{batch_id}'.")
 
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            _litellm_metadata_of(data).update(accounting_metadata)
+        elif not unified_batch_id:
+            # Set on the logging object, not in request metadata, which every logging callback receives
+            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
+                batch_id, prisma_client, user_api_key_dict.team_id
+            )
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
+
         # If batch is in a terminal state, return immediately.
         # Include "complete" (DB-normalized form of "completed").
         if response is not None and (
@@ -749,16 +759,6 @@ async def retrieve_batch(
             verbose_proxy_logger.debug(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
-
-        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
-        if accounting_metadata:
-            _litellm_metadata_of(data).update(accounting_metadata)
-        elif not unified_batch_id:
-            # Set on the logging object, not in request metadata, which every logging callback receives
-            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
-                batch_id, prisma_client, user_api_key_dict.team_id
-            )
-        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
