@@ -6568,6 +6568,26 @@ def test_injected_point_is_raised_by_a_marked_billing_header_only_where_the_prov
     assert messages[0] == {"role": "system", "content": "one", "cache_control": placed}
 
 
+@pytest.mark.parametrize("model", _BILLING_STRIPPING_MODELS)
+def test_injected_point_is_raised_by_a_marked_billing_header_in_a_mid_conversation_system_message(model: str) -> None:
+    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model=model,
+        messages=[
+            {"role": "system", "content": "one"},
+            {"role": "user", "content": "two"},
+            {"role": "assistant", "content": "three"},
+            {"role": "system", "content": [{"type": "text", "text": _BILLING_HEADER_TEXT, "cache_control": _ONE_HOUR}]},
+            {"role": "user", "content": "five"},
+        ],
+        non_default_params={"cache_control_injection_points": [{"location": "message", "index": 0}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert messages[0] == {"role": "system", "content": "one", "cache_control": _ONE_HOUR}
+
+
 @pytest.mark.parametrize(
     ("model", "placed"),
     [

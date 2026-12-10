@@ -1001,13 +1001,13 @@ def _client_marked_blocks(message: AllMessageValues, route: MarkRoute, leading: 
     changes what a request that already worked is billed, so a mark is left out unless the
     provider transformation is known to send it; a developer message's own mark never is,
     Bedrock Converse sends nothing of a function message, and a ``*_stripped`` route sends
-    no system text that opens with the billing header.
+    no leading system text that opens with the billing header.
     """
     converse: Final = route == "converse"
     role: Final = string_field(message, "role")
     if converse and role == "function":
         return
-    strips_billing: Final = route in _BILLING_STRIPPED_ROUTES and role in ("system", "developer")
+    strips_billing: Final = leading and route in _BILLING_STRIPPED_ROUTES and role in ("system", "developer")
     content: Final = _attribute_or_key(message, "content")
     if _own_mark_reaches_provider(message, content, converse) and not (
         strips_billing and _is_billing_metadata_text(content)
