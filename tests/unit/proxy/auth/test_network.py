@@ -100,12 +100,30 @@ def test_all_trusted_hops_fall_back_to_peer():
     assert via_proxy is True
 
 
-def test_invalid_xff_token_is_skipped():
+def test_invalid_xff_token_left_of_the_client_is_not_read():
     request = make_request(
         headers={"x-forwarded-for": "not-an-ip, 203.0.113.50"}, client=("10.0.0.1", 1)
     )
     ip, _ = resolve_client_ip(request, TRUSTED)
     assert ip == "203.0.113.50"
+
+
+def test_invalid_xff_token_stops_the_walk_before_entries_the_client_wrote():
+    request = make_request(headers={"x-forwarded-for": "203.0.113.66, unknown, 10.0.0.5"}, client=("10.0.0.1", 1))
+    ip, via_proxy = resolve_client_ip(request, TRUSTED)
+    assert (ip, via_proxy) == ("unknown", True)
+
+
+def test_repeated_xff_lines_are_read_as_one_chain():
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"203.0.113.66"), (b"x-forwarded-for", b"198.51.100.4")],
+            "client": ("10.0.0.1", 1),
+        }
+    )
+    ip, via_proxy = resolve_client_ip(request, TRUSTED)
+    assert (ip, via_proxy) == ("198.51.100.4", True)
 
 
 def test_network_context_captures_host_and_proxy_flag():

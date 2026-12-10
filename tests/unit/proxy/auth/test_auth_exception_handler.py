@@ -896,7 +896,11 @@ async def test_auth_error_preserves_classification_with_non_object_context(
                 param=None,
                 code=status.HTTP_401_UNAUTHORIZED,
             ),
-            {"allow_requests_on_db_unavailable": False, "use_x_forwarded_for": True},
+            {
+                "allow_requests_on_db_unavailable": False,
+                "use_x_forwarded_for": True,
+                "trusted_proxy_ranges": ["10.0.0.0/8"],
+            },
             {"headers": {"x-forwarded-for": "203.0.113.9"}},
             "203.0.113.9",
             id="401_x_forwarded_for",
@@ -940,7 +944,7 @@ async def test_auth_error_preserves_classification_with_non_object_context(
 )
 async def test_auth_failure_logs_requester_ip_address(
     auth_error: Exception,
-    general_settings: dict[str, bool],
+    general_settings: dict[str, object],
     request_kwargs: dict[str, str | dict[str, str]],
     expected_ip: str,
 ) -> None:

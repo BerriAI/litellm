@@ -114,6 +114,7 @@ bytes = "1"
 backon = { version = "1.6.0", default-features = false, features = ["std", "tokio-sleep"] }
 aws-sdk-s3 = { version = "1.146.1", default-features = false, features = ["rt-tokio"] }
 http = "1"
+ipnet = "2.12"
 google-cloud-auth = { version = "1.16.0", default-features = false }
 jiff = { version = "0.2.37", default-features = false, features = ["std"] }
 jsonwebtoken = { version = "11.1.0", default-features = false }

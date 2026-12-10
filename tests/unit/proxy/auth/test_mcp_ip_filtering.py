@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import Request
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 
 import litellm.proxy.auth.ip_address_utils as ip_mod
 from litellm._logging import verbose_proxy_logger
@@ -76,7 +77,7 @@ class TestMCPClientIPExtraction:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "203.0.113.5"
-        request.headers = {"x-forwarded-for": "10.0.0.1"}
+        request.headers = Headers({"x-forwarded-for": "10.0.0.1"})
 
         result = IPAddressUtils.get_mcp_client_ip(
             request,
@@ -95,7 +96,7 @@ class TestMCPClientIPExtraction:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "203.0.113.5"
-        request.headers = {"x-forwarded-for": "1.2.3.4, 10.0.0.1"}
+        request.headers = Headers({"x-forwarded-for": "1.2.3.4, 10.0.0.1"})
         general_settings = {"use_x_forwarded_for": True}
 
         with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
@@ -135,7 +136,7 @@ class TestMCPClientIPExtraction:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "10.0.0.7"
-        request.headers = {"x-forwarded-for": "8.8.8.8"}
+        request.headers = Headers({"x-forwarded-for": "8.8.8.8"})
 
         result = IPAddressUtils.get_mcp_client_ip(
             request,
@@ -149,7 +150,7 @@ class TestMCPClientIPExtraction:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "10.0.0.5"
-        request.headers = {"x-forwarded-for": "192.168.1.10"}
+        request.headers = Headers({"x-forwarded-for": "192.168.1.10"})
 
         result = IPAddressUtils.get_mcp_client_ip(
             request,
@@ -165,7 +166,7 @@ class TestMCPClientIPExtraction:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "203.0.113.5"
-        request.headers = {"x-forwarded-for": "10.0.0.1"}
+        request.headers = Headers({"x-forwarded-for": "10.0.0.1"})
 
         result = IPAddressUtils.get_mcp_client_ip(
             request,
@@ -195,7 +196,7 @@ def _make_request(client_host, xff):
     request = MagicMock(spec=Request)
     request.client = MagicMock()
     request.client.host = client_host
-    request.headers = {"x-forwarded-for": xff}
+    request.headers = Headers({"x-forwarded-for": xff})
     return request
 
 
@@ -377,7 +378,7 @@ class TestXffTrustedHopsAccessControl:
 
         assert result == ""
 
-    def test_unset_hops_keeps_legacy_leftmost_behavior(self):
+    def test_unset_hops_resolves_the_rightmost_entry_outside_the_trusted_ranges(self):
         request = _make_request("10.0.0.5", "10.0.0.99, 203.0.113.9")
 
         result = IPAddressUtils.get_mcp_client_ip(
@@ -388,7 +389,7 @@ class TestXffTrustedHopsAccessControl:
             },
         )
 
-        assert result == "10.0.0.99, 203.0.113.9"
+        assert result == "203.0.113.9"
 
     @pytest.mark.parametrize("bad_value", [0, -1, "abc", 1.5])
     def test_invalid_hops_config_fails_closed_not_legacy(self, bad_value):
@@ -421,7 +422,7 @@ class TestXffPresentButDisabledWarning:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "10.0.0.7"
-        request.headers = {"x-forwarded-for": "8.8.8.8"}
+        request.headers = Headers({"x-forwarded-for": "8.8.8.8"})
         return request
 
     def test_warns_and_does_not_fail_when_xff_present_but_disabled(self):
@@ -489,7 +490,7 @@ class TestXffPresentButDisabledWarning:
         request = MagicMock(spec=Request)
         request.client = MagicMock()
         request.client.host = "10.0.0.7"
-        request.headers = {}
+        request.headers = Headers({})
 
         with patch(
             "litellm.proxy.auth.ip_address_utils.verbose_proxy_logger.error"

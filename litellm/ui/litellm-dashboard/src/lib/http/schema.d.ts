@@ -34492,7 +34492,7 @@ export interface components {
             transcribe_media_buckets?: string[] | null;
             /**
              * Trusted Proxy Ranges
-             * @description CIDR ranges of trusted reverse proxies allowed to provide identity headers for header-based auth paths such as enable_oauth2_proxy_auth and custom_ui_sso_sign_in_handler, whose X-Forwarded-For attributes Admin UI sign-in attempts to a source address, and, when use_x_forwarded_for is on, is read as the client address for allowed_ips and request logs. A header from a peer outside these ranges is ignored, and with this and mcp_trusted_proxy_ranges both unset it is read only from a private, loopback or link-local peer. Set x_forwarded_for_from_any_peer: true to read it from any peer without changing the other uses of this list. Set it to an empty list when clients connect directly, so the peer address is the source. Left unset, or containing an entry that is not an address or CIDR range, the per-source sign-in limit is off.
+             * @description CIDR ranges of trusted reverse proxies allowed to provide identity headers for header-based auth paths such as enable_oauth2_proxy_auth and custom_ui_sso_sign_in_handler, whose X-Forwarded-For attributes Admin UI sign-in attempts to a source address, and, when use_x_forwarded_for is on, whose X-Forwarded-For names the client address for allowed_ips and request logs as its rightmost entry outside these ranges and mcp_trusted_proxy_ranges. With neither set, or from a peer outside them, X-Forwarded-For is ignored and the peer address is used unless x_forwarded_for_from_any_peer is true. Set it to an empty list when clients connect directly, so the peer address is the source. Left unset, or containing an entry that is not an address or CIDR range, the per-source sign-in limit is off.
              */
             trusted_proxy_ranges?: string[] | null;
             /**
@@ -34562,7 +34562,7 @@ export interface components {
             vertex_ai_pass_through_drop_anthropic_betas?: string[] | null;
             /**
              * X Forwarded For From Any Peer
-             * @description When True and use_x_forwarded_for is enabled, read X-Forwarded-For from any peer address even outside trusted_proxy_ranges and private/loopback networks.
+             * @description When True and use_x_forwarded_for is on, the client address for allowed_ips and request logs is the first X-Forwarded-For header as sent, from any peer, instead of being resolved through trusted_proxy_ranges. Use it only when every peer is a proxy that overwrites the header.
              */
             x_forwarded_for_from_any_peer?: boolean | null;
         };

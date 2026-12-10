@@ -4419,7 +4419,9 @@ async def test_load_config_warns_when_forwarded_for_is_on_without_trusted_proxy_
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
 
-    assert ("X-Forwarded-For is read only from a private, loopback or link-local peer" in caplog.text) is warns
+    assert (
+        "neither trusted_proxy_ranges nor mcp_trusted_proxy_ranges is set, so X-Forwarded-For is ignored" in caplog.text
+    ) is warns, caplog.text
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ use axum::{
 };
 use http_body::{Frame, SizeHint};
 use litellm_call_scope::Call;
+use litellm_gateway_auth_core::client_address::ForwardedFor;
 use litellm_router_core::Deployment;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -150,12 +151,12 @@ fn report_missing_scope(what: &str, error: impl std::fmt::Display) {
 /// request with it, the response body included, since hyper polls the body after the handler
 /// returned.
 pub(crate) async fn scope_call_record(
-    State(use_x_forwarded_for): State<bool>,
+    State(forwarded_for): State<ForwardedFor>,
     request: Request,
     next: Next,
 ) -> Response {
     let record = CallRecord::with_trace_id(trace::of(request.headers()));
-    record.0.lock().request_facts = RequestFacts::of(&request, use_x_forwarded_for);
+    record.0.lock().request_facts = RequestFacts::of(&request, &forwarded_for);
     let response = scope(record.clone(), next.run(request)).await;
     response.map(|body| {
         Body::new(Scoped {
@@ -233,7 +234,7 @@ mod tests {
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
-                false,
+                ForwardedFor::Unread,
                 scope_call_record,
             ))
     }
@@ -264,7 +265,7 @@ mod tests {
                 get(|| async { read(|entries| entries.trace_id.clone()).unwrap() }),
             )
             .layer(axum::middleware::from_fn_with_state(
-                false,
+                ForwardedFor::Unread,
                 scope_call_record,
             ));
         let request = Request::get("/")

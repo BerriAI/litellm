@@ -80,14 +80,20 @@ from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WI
         (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, False),
         (["2001:db8::/32"], "10.0.0.1", "2001:db8::7", False, False),
         (["192.0.2.0/24"], "192.0.2.7", None, True, True),
-        (["192.0.2.0/24"], "10.0.0.1", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.0/24"], "10.0.0.1", "192.0.2.7, 198.51.100.8", True, False),
         (["192.0.2.0/24"], "10.0.0.1", "", True, False),
         (["192.0.2.0/24"], None, None, False, False),
     ],
 )
 def test_key_ip_allowlist_enforces_the_resolved_address(
-    allowlist: list[str] | None, peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+    monkeypatch: pytest.MonkeyPatch,
+    allowlist: list[str] | None,
+    peer: str | None,
+    forwarded: str | None,
+    use_xff: bool,
+    permitted: bool,
 ) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"trusted_proxy_ranges": ["10.0.0.0/8"]})
     request: Final = Request(
         {
             "type": "http",
@@ -928,7 +934,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -7202,24 +7212,19 @@ def _peer_request(peer_host: str | None, *forwarded_for_lines: str) -> Request:
 
 
 _ANY_PEER: Final = {"x_forwarded_for_from_any_peer": True}
+_PROXIES: Final = {"trusted_proxy_ranges": ["10.0.0.0/8"]}
 
 
 @pytest.mark.parametrize(
     "peer, forwarded_for, general_settings, use_x_forwarded_for, expected",
     [
         pytest.param("198.51.100.99", ("192.0.2.10",), {}, True, "198.51.100.99", id="public_peer_no_ranges"),
-        pytest.param("100.64.0.5", ("192.0.2.10",), {}, True, "100.64.0.5", id="cgnat_peer_no_ranges"),
-        pytest.param(
-            "198.51.100.99", ("192.0.2.10",), {"trusted_proxy_ranges": []}, True, "198.51.100.99", id="empty_ranges"
+        *(
+            pytest.param(peer, ("192.0.2.10",), {}, True, peer, id=f"local_peer_no_ranges_{peer}")
+            for peer in ("10.0.0.9", "172.16.4.2", "192.168.1.5", "127.0.0.1", "169.254.1.1", "::1", "fd00::5")
         ),
-        pytest.param(
-            "198.51.100.99",
-            ("192.0.2.10",),
-            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
-            True,
-            "198.51.100.99",
-            id="peer_outside_range",
-        ),
+        pytest.param("10.0.0.9", ("192.0.2.10",), {"trusted_proxy_ranges": []}, True, "10.0.0.9", id="empty_ranges"),
+        pytest.param("198.51.100.99", ("192.0.2.10",), _PROXIES, True, "198.51.100.99", id="peer_outside_range"),
         pytest.param(
             "198.51.100.99",
             ("192.0.2.10",),
@@ -7229,55 +7234,52 @@ _ANY_PEER: Final = {"x_forwarded_for_from_any_peer": True}
             id="peer_outside_mcp_range",
         ),
         *(
-            pytest.param(peer, ("192.0.2.10",), {}, True, "192.0.2.10", id=f"local_peer_{peer}")
-            for peer in (
-                "10.0.0.9",
-                "172.16.4.2",
-                "192.168.1.5",
-                "127.0.0.1",
-                "169.254.1.1",
-                "::1",
-                "fd00::5",
-                "fe80::1",
-            )
+            pytest.param("10.0.0.9", (forwarded_for,), {key: ["10.0.0.0/8"]}, True, "192.0.2.10", id=f"{key}_{case}")
+            for key in ("trusted_proxy_ranges", "mcp_trusted_proxy_ranges")
+            for case, forwarded_for in (("one_hop", "192.0.2.10"), ("trusted_hop_skipped", "192.0.2.10, 10.0.0.7"))
         ),
         pytest.param(
-            "10.0.0.9", ("192.0.2.10",), {"trusted_proxy_ranges": []}, True, "10.0.0.9", id="empty_ranges_local_peer"
+            "10.0.0.9", ("203.0.113.66, 192.0.2.10",), _PROXIES, True, "192.0.2.10", id="entries_left_of_client_unread"
         ),
-        *(
-            pytest.param(
-                "198.51.100.99",
-                (forwarded_for,),
-                {key: ["198.51.100.0/24"]},
-                True,
-                forwarded_for,
-                id=f"declared_{key}_{forwarded_for}",
-            )
-            for key, forwarded_for in (
-                ("trusted_proxy_ranges", "192.0.2.10"),
-                ("trusted_proxy_ranges", "192.0.2.10, 10.0.0.9"),
-                ("mcp_trusted_proxy_ranges", "192.0.2.10"),
-                ("mcp_trusted_proxy_ranges", "192.0.2.10, 10.0.0.9"),
-            )
+        pytest.param(
+            "10.0.0.9",
+            ("192.0.2.10, 100.64.0.5",),
+            {**_PROXIES, "mcp_trusted_proxy_ranges": ["100.64.0.0/10"]},
+            True,
+            "192.0.2.10",
+            id="both_range_settings_trusted",
+        ),
+        pytest.param("10.0.0.9", ("10.0.0.7",), _PROXIES, True, "10.0.0.9", id="every_hop_trusted_is_peer"),
+        pytest.param("10.0.0.9", ("192.0.2.10, unknown",), _PROXIES, True, "unknown", id="non_address_hop_stops"),
+        pytest.param(
+            "10.0.0.9", ("203.0.113.66", "192.0.2.10"), _PROXIES, True, "192.0.2.10", id="repeated_lines_one_chain"
+        ),
+        pytest.param(
+            "10.0.0.9",
+            ("192.0.2.10",),
+            {"trusted_proxy_ranges": ["10.0.0.9"]},
+            True,
+            "192.0.2.10",
+            id="single_address_range",
         ),
         pytest.param(
             "100.64.0.5",
             ("192.0.2.10",),
-            {"trusted_proxy_ranges": ["100.64.0.0/10"]},
+            {"trusted_proxy_ranges": "10.0.0.0/8, 100.64.0.0/10"},
             True,
             "192.0.2.10",
-            id="cgnat_peer_declared",
+            id="ranges_as_text",
         ),
         pytest.param(
             "10.0.0.9",
-            ("192.0.2.10", "198.51.100.7"),
-            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+            ("192.0.2.10",),
+            {"trusted_proxy_ranges": ["proxy", "10.0.0.0/8"]},
             True,
             "192.0.2.10",
-            id="repeated_lines_give_first",
+            id="unparsable_range_skipped",
         ),
+        pytest.param("::ffff:10.0.0.9", ("192.0.2.10",), _PROXIES, True, "192.0.2.10", id="mapped_peer"),
         pytest.param("198.51.100.99", ("192.0.2.10",), _ANY_PEER, True, "192.0.2.10", id="any_peer_public"),
-        pytest.param("100.64.0.5", ("192.0.2.10",), _ANY_PEER, True, "192.0.2.10", id="any_peer_cgnat"),
         pytest.param(
             "198.51.100.99",
             ("192.0.2.10, 10.0.0.9",),
@@ -7288,11 +7290,11 @@ _ANY_PEER: Final = {"x_forwarded_for_from_any_peer": True}
         ),
         pytest.param(
             "198.51.100.99",
-            ("192.0.2.10",),
-            {**_ANY_PEER, "trusted_proxy_ranges": []},
+            ("192.0.2.10", "198.51.100.7"),
+            {**_ANY_PEER, **_PROXIES},
             True,
             "192.0.2.10",
-            id="any_peer_with_empty_ranges",
+            id="any_peer_first_line_over_ranges",
         ),
         pytest.param(
             "198.51.100.99",
@@ -7302,14 +7304,14 @@ _ANY_PEER: Final = {"x_forwarded_for_from_any_peer": True}
             "198.51.100.99",
             id="any_peer_needs_boolean_true",
         ),
-        pytest.param("198.51.100.99", ("192.0.2.10",), _ANY_PEER, False, "198.51.100.99", id="forwarded_for_off"),
-        pytest.param("10.0.0.9", ("192.0.2.10",), {}, None, "10.0.0.9", id="forwarded_for_unset"),
-        pytest.param("10.0.0.9", (), {}, True, "10.0.0.9", id="no_header"),
-        pytest.param(None, (), {}, True, "", id="no_client"),
-        pytest.param(None, ("192.0.2.10",), {}, True, "", id="no_client_with_header"),
+        pytest.param("10.0.0.9", ("192.0.2.10",), {**_ANY_PEER, **_PROXIES}, False, "10.0.0.9", id="forwarded_for_off"),
+        pytest.param("10.0.0.9", ("192.0.2.10",), _PROXIES, None, "10.0.0.9", id="forwarded_for_unset"),
+        pytest.param("10.0.0.9", (), _PROXIES, True, "10.0.0.9", id="no_header"),
+        pytest.param(None, (), _PROXIES, True, "", id="no_client"),
+        pytest.param(None, ("192.0.2.10",), _PROXIES, True, "", id="no_client_with_header"),
     ],
 )
-def test_the_client_address_reads_forwarded_for_only_from_a_declared_proxy_peer(
+def test_the_client_address_is_the_rightmost_forwarded_entry_outside_the_declared_proxies(
     monkeypatch: pytest.MonkeyPatch,
     peer: str | None,
     forwarded_for: tuple[str, ...],

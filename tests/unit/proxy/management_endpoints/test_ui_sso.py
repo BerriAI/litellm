@@ -16,6 +16,7 @@ import pytest
 import respx
 from fastapi import HTTPException, Request, Response
 from pydantic import SecretStr, ValidationError
+from starlette.datastructures import Headers
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -3666,7 +3667,7 @@ class TestCLIKeyRegenerationFlow:
     @pytest.mark.parametrize(
         "peer, general_settings, keys_follow_header",
         [
-            pytest.param("127.0.0.1", {}, True, id="private_peer_no_ranges_declared"),
+            pytest.param("127.0.0.1", {}, False, id="private_peer_no_ranges_declared"),
             pytest.param("198.51.100.99", {}, False, id="public_peer_no_ranges_declared"),
             pytest.param("198.51.100.99", {"trusted_proxy_ranges": ["10.0.0.0/8"]}, False, id="peer_outside_range"),
             pytest.param("198.51.100.99", {"trusted_proxy_ranges": ["198.51.100.0/24"]}, True, id="peer_in_range"),
@@ -3683,7 +3684,7 @@ class TestCLIKeyRegenerationFlow:
         def key_for(forwarded_for: str) -> str:
             request: Final = MagicMock(spec=Request)
             request.client = SimpleNamespace(host=peer)
-            request.headers = {"x-forwarded-for": forwarded_for}
+            request.headers = Headers({"x-forwarded-for": forwarded_for})
             return _get_cli_sso_start_rate_limit_cache_key(request, use_x_forwarded_for=True)
 
         with patch("litellm.proxy.proxy_server.general_settings", general_settings):

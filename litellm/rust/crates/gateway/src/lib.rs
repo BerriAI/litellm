@@ -59,6 +59,7 @@ use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
+use litellm_gateway_auth_core::client_address::ForwardedFor;
 use litellm_gateway_inference::RoutingCache;
 use litellm_http::{
     ClientVariant, HttpClientPool, HttpSettings, HttpSettingsLayer, Resolution,
@@ -225,7 +226,7 @@ pub(crate) async fn inference_over(
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
     ))
-    .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
+    .with_forwarded_for(ForwardedFor::new(&config.general_settings))
     .with_forward_client_headers_to_llm_api(
         config.general_settings.forward_client_headers_to_llm_api == Some(true),
     )

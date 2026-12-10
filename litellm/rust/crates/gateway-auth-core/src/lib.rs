@@ -255,7 +255,7 @@ mod tests {
     fn from(peer: &str) -> Origin<'_> {
         Origin {
             peer: Some(peer),
-            forwarded_for: None,
+            forwarded_for: &[],
         }
     }
 

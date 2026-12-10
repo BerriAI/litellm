@@ -46,7 +46,7 @@ from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGME
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.trusted_proxy_utils import is_forwarded_for_trusted
+from litellm.proxy.auth.trusted_proxy_utils import forwarded_client_ip
 from litellm.proxy.common_utils.http_parsing_utils import (
     extract_nested_form_metadata,
     read_request_path_params,
@@ -150,12 +150,8 @@ def get_request_ip_address(
     use_x_forwarded_for: bool | None = False,
     general_settings: Mapping[str, object] | None = None,
 ) -> str | None:
-    if (
-        use_x_forwarded_for is True
-        and "x-forwarded-for" in request.headers
-        and is_forwarded_for_trusted(request, general_settings)
-    ):
-        return request.headers["x-forwarded-for"]
+    if use_x_forwarded_for is True and "x-forwarded-for" in request.headers:
+        return forwarded_client_ip(request, general_settings)
     return "" if request.client is None else request.client.host
 
 

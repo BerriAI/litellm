@@ -4368,6 +4368,7 @@ dependencies = [
  "fancy-regex 0.19.2",
  "hex",
  "http 1.4.2",
+ "ipnet",
  "jiff",
  "jsonwebtoken",
  "litellm-config",

@@ -287,7 +287,7 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
 @pytest.mark.parametrize(
     "peer, extra_settings, expected_ip",
     [
-        pytest.param("10.0.0.9", {}, "203.0.113.9", id="private_peer_no_ranges_declared"),
+        pytest.param("10.0.0.9", {}, "10.0.0.9", id="private_peer_no_ranges_declared"),
         pytest.param("198.51.100.99", {}, "198.51.100.99", id="public_peer_no_ranges_declared"),
         pytest.param(
             "198.51.100.99", {"trusted_proxy_ranges": ["10.0.0.0/8"]}, "198.51.100.99", id="public_peer_outside_range"
@@ -296,7 +296,10 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
             "198.51.100.99", {"trusted_proxy_ranges": ["198.51.100.0/24"]}, "203.0.113.9", id="public_peer_in_range"
         ),
         pytest.param(
-            "198.51.100.99", {"x_forwarded_for_from_any_peer": True}, "203.0.113.9", id="public_peer_any_peer_setting"
+            "198.51.100.99",
+            {"x_forwarded_for_from_any_peer": True},
+            "198.51.100.7, 203.0.113.9",
+            id="public_peer_any_peer_setting",
         ),
     ],
 )
@@ -314,7 +317,7 @@ async def test_add_litellm_data_to_request_stamps_forwarded_for_only_from_a_trus
     request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
     request_mock.method = "POST"
     request_mock.query_params = {}
-    request_mock.headers = {"Content-Type": "application/json", "x-forwarded-for": "203.0.113.9"}
+    request_mock.headers = Headers({"Content-Type": "application/json", "x-forwarded-for": "198.51.100.7, 203.0.113.9"})
     request_mock.client = MagicMock()
     request_mock.client.host = peer
 
@@ -337,7 +340,11 @@ async def test_add_litellm_data_to_request_keeps_requester_ip_address_for_guardr
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
-    settings = {"use_x_forwarded_for": True, "disable_requester_ip_address_logging": disabled}
+    settings = {
+        "use_x_forwarded_for": True,
+        "trusted_proxy_ranges": ["127.0.0.1"],
+        "disable_requester_ip_address_logging": disabled,
+    }
     monkeypatch.setattr(proxy_server, "general_settings", settings)
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
@@ -345,7 +352,7 @@ async def test_add_litellm_data_to_request_keeps_requester_ip_address_for_guardr
     request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
     request_mock.method = "POST"
     request_mock.query_params = {}
-    request_mock.headers = {"Content-Type": "application/json", "x-forwarded-for": "203.0.113.9"}
+    request_mock.headers = Headers({"Content-Type": "application/json", "x-forwarded-for": "203.0.113.9"})
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
@@ -8734,9 +8741,7 @@ async def test_iap_provider_key_with_no_database_client(
     headers: Final = [(b"x-iap-assertion", assertion.encode())]
     if not from_body:
         headers.append((b"x-api-key", key.encode()))
-    request: Final = Request(
-        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers}
-    )
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers})
     request.state.iap_authenticated = True
     data: Final = {"model": "claude", "api_key": key} if from_body else {"model": "claude"}
 
@@ -11299,7 +11304,9 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("general_settings", [{}, {"missing_session_id": "generate"}])
-@pytest.mark.parametrize("path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")])
+@pytest.mark.parametrize(
+    "path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")]
+)
 async def test_client_supplied_generated_session_marker_keeps_its_session_out_of_totals(
     path: str, metadata_key: str, general_settings: dict[str, str]
 ):
