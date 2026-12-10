@@ -778,7 +778,11 @@ class Cache:
         for param in kwargs:
             if param in scope_excluded_params:
                 continue
-            if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
+            if (
+                param in combined_kwargs
+                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
+                or ModelParamHelper.is_image_config_form_field(param)
+            ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
                     param not in _ALWAYS_KEYED_PROVIDER_PARAMS or param_value
                 ):
@@ -1421,7 +1425,7 @@ class Cache:
 
         # when mode == default_off -> Cache is opt in only
         _cache: Final = as_str_mapping(kwargs.get("cache"))
-        verbose_logger.debug("should_use_cache: kwargs: %s; _cache: %s", kwargs, _cache)
+        verbose_logger.debug("should_use_cache: _cache: %s", _cache)
         if _cache is not None:
             if _cache.get("use-cache", False) is True:
                 return True
