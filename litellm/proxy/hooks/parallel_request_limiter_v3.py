@@ -1828,6 +1828,10 @@ def estimate_request_tokens(
     )
 
 
+def parse_native_rate_limit_response(reply: Mapping[str, object]) -> RateLimitResponse:
+    return _native_reply(reply)
+
+
 def _native_reply(reply: Mapping[str, object]) -> RateLimitResponse:
     if reply.get("unverifiable"):
         raise RateLimitUnverifiableError()

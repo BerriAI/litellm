@@ -944,13 +944,16 @@ class NativeBatchEnqueuedTokenStore(BatchEnqueuedTokenStore):
 
 
 def mirror_rate_limit_response(bridge: "ParallelRequestLimiter", state: "ParallelRequestLimiterState") -> None:
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import _native_reply, get_request_stash
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        get_request_stash,
+        parse_native_rate_limit_response,
+    )
 
     stash: Final = get_request_stash()
     response: Final = bridge.rate_limit_response(state)
     if stash is None or response is None:
         return
-    stash.rate_limit_response = _native_reply(response)
+    stash.rate_limit_response = parse_native_rate_limit_response(response)
 
 
 def policy(
