@@ -3,14 +3,14 @@ import contextlib
 import json
 import math
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 import anyio
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from litellm.constants import (
@@ -19,7 +19,7 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE,
 )
-from litellm.litellm_core_utils.core_helpers import process_response_headers
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -84,11 +84,15 @@ async def _next_relay_item(
     return _PUMP_EXITED
 
 
+def sse_event_name(line: bytes | bytearray) -> bytes | None:
+    return bytes(line[len(b"event:") :].removeprefix(b" ")) if line.startswith(b"event:") else None
+
+
 def is_message_stop_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "message_stop"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: message_stop" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"message_stop" for line in chunk.splitlines())
     return False
 
 
@@ -115,13 +119,18 @@ def is_anthropic_ping_chunk(chunk: object) -> bool:
         return chunk.get("type") == "ping"
     if not isinstance(chunk, (bytes, bytearray)):
         return False
-    event_lines: Final = tuple(line for line in chunk.splitlines() if line.startswith(b"event:"))
+    lines: Final = chunk.splitlines()
+    event_names: Final = tuple(name for name in map(sse_event_name, lines) if name is not None)
     return (
-        bool(event_lines)
-        and all(line == b"event: ping" for line in event_lines)
-        and chunk.startswith(b"event: ping")
+        bool(event_names)
+        and all(name == b"ping" for name in event_names)
+        and sse_event_name(lines[0]) == b"ping"
         and chunk.endswith((b"\n\n", b"\r\n\r\n"))
     )
+
+
+_MAX_CARRIED_LINE_BYTES: Final = 64 * 1024
+_NOT_A_LINE_START: Final = b"\xff"
 
 
 def is_anthropic_content_delta_chunk(chunk: object) -> bool:
@@ -135,20 +144,56 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "content_block_delta"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: content_block_delta" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"content_block_delta" for line in chunk.splitlines())
     return False
 
 
-_DECODED_SSE_DATA: Final = TypeAdapter(object)
+_TOOL_CALL_BLOCK_TYPES: Final = frozenset(("tool_use", "server_tool_use"))
+
+
+def _starts_tool_use_block(event: object) -> bool:
+    payload: Final = as_str_mapping(event)
+    if payload is None or payload.get("type") != "content_block_start":
+        return False
+    block: Final = as_str_mapping(payload.get("content_block"))
+    return block is not None and block.get("type") in _TOOL_CALL_BLOCK_TYPES
+
+
+def is_anthropic_first_output_chunk(chunk: object) -> bool:
+    """Whether a chunk carries the model's first output: a ``content_block_delta``, or a
+    ``content_block_start`` that already names the tool the model calls."""
+    if is_anthropic_content_delta_chunk(chunk):
+        return True
+    if isinstance(chunk, (bytes, bytearray)):
+        return any(_starts_tool_use_block(_decoded_sse_data_line(line)) for line in bytes(chunk).splitlines())
+    return _starts_tool_use_block(chunk)
+
+
+def anthropic_first_output_detector() -> Callable[[object], bool]:
+    """Detect the first output frame across transport chunk boundaries."""
+    pending = b""  # rebind-ok: the unterminated last line carried into the next chunk
+
+    def is_first_output(chunk: object) -> bool:
+        nonlocal pending
+        if not isinstance(chunk, (bytes, bytearray)):
+            pending = b""  # rebind-ok: a non-byte chunk ends any split line
+            return is_anthropic_first_output_chunk(chunk)
+        window: Final = pending + bytes(chunk)
+        if is_anthropic_first_output_chunk(window):
+            return True
+        last_line: Final = window.rpartition(b"\n")[2]
+        pending = (  # rebind-ok: carry this chunk's unterminated line
+            last_line if len(last_line) <= _MAX_CARRIED_LINE_BYTES else _NOT_A_LINE_START
+        )
+        return False
+
+    return is_first_output
 
 
 def _decoded_sse_data_line(line: bytes) -> object | None:
     if not line.startswith(b"data:"):
         return None
-    try:
-        return _DECODED_SSE_DATA.validate_python(json.loads(line[len(b"data:") :].strip()))
-    except (ValueError, TypeError):
-        return None
+    return loads_json_object(line[len(b"data:") :])
 
 
 def _anthropic_event_payload(chunk: object, event_type: str) -> Mapping[str, object] | None:
@@ -294,16 +339,11 @@ def _anthropic_content_block_start_and_deltas(
             )
         case "thinking":
             signature: Final = block.get("signature")
-            signature_deltas: Final = (
-                ({"signature": signature, "type": "signature_delta"},)
-                if isinstance(signature, str) and signature
-                else ()
-            )
             return (
                 {"thinking": "", "signature": "", "type": "thinking"},
                 (
                     {"thinking": block.get("thinking") or "", "type": "thinking_delta"},
-                    *signature_deltas,
+                    {"signature": signature if isinstance(signature, str) else "", "type": "signature_delta"},
                 ),
             )
         case "redacted_thinking":
@@ -436,9 +476,11 @@ class AnthropicMessagesStreamingResponse:
         self,
         completion_stream: AsyncIterator[bytes],
         hidden_params: AnthropicMessagesStreamHiddenParams,
+        litellm_logging_obj: LiteLLMLoggingObj | None = None,
     ) -> None:
         self.completion_stream = completion_stream
         self._hidden_params = hidden_params
+        self.litellm_logging_obj: Final = litellm_logging_obj
 
     @property
     def hidden_params(self) -> AnthropicMessagesStreamHiddenParams:
@@ -463,26 +505,21 @@ class AnthropicMessagesStreamingResponse:
 
 
 _SSE_FRAME_END: Final = re.compile(rb"(?<=\n\n)|(?<=\r\n\r\n)")
-_SSE_FRAME_TERMINATORS: Final = (b"\n\n", b"\r\n\r\n")
-_SSE_TERMINATOR_OVERLAP: Final = max(len(terminator) for terminator in _SSE_FRAME_TERMINATORS) - 1
-_SSE_EVENT: Final = TypeAdapter(Mapping[str, object])
+SSE_FRAME_TERMINATORS: Final = (b"\n\n", b"\r\n\r\n")
+_SSE_TERMINATOR_OVERLAP: Final = max(len(terminator) for terminator in SSE_FRAME_TERMINATORS) - 1
 
 
 def _sse_data_payload(line: bytes) -> bytes | None:
     return line[len(b"data:") :].removeprefix(b" ") if line.startswith(b"data:") else None
 
 
-def _sse_frame_event(frame: bytes) -> Mapping[str, object] | None:
+def sse_frame_event(frame: bytes) -> Mapping[str, object] | None:
     payloads: Final = (_sse_data_payload(line) for line in frame.splitlines())
-    data: Final = b"\n".join(payload for payload in payloads if payload is not None)
-    try:
-        return _SSE_EVENT.validate_python(json.loads(data))
-    except (ValueError, ValidationError):
-        return None
+    return loads_json_object(b"\n".join(payload for payload in payloads if payload is not None))
 
 
 async def _stamped_sse_frame(frame: bytes, safeguard_results: StreamedSafeguardResults) -> bytes:
-    event: Final = _sse_frame_event(frame)
+    event: Final = sse_frame_event(frame)
     if event is None:
         return frame
     stamped: Final = await safeguard_results.observe(event)
@@ -490,7 +527,7 @@ async def _stamped_sse_frame(frame: bytes, safeguard_results: StreamedSafeguardR
 
 
 def _ends_a_frame(open_frame: bytearray, scan_from: int) -> bool:
-    return any(open_frame.find(terminator, scan_from) != -1 for terminator in _SSE_FRAME_TERMINATORS)
+    return any(open_frame.find(terminator, scan_from) != -1 for terminator in SSE_FRAME_TERMINATORS)
 
 
 async def _stamped_sse_frames(
@@ -508,6 +545,41 @@ async def _stamped_sse_frames(
             yield await _stamped_sse_frame(frame, safeguard_results)
     if open_frame:
         yield await _stamped_sse_frame(bytes(open_frame), safeguard_results)
+
+
+async def sse_frames_by_read(stream: AsyncIterator[bytes]) -> AsyncGenerator[tuple[bytes, ...], None]:
+    open_frame: Final = bytearray()
+    try:
+        async for chunk in stream:
+            if not isinstance(chunk, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes
+                if open_frame:
+                    yield (bytes(open_frame),)
+                    open_frame.clear()
+                yield (chunk,)
+                continue
+            scan_from = max(len(open_frame) - _SSE_TERMINATOR_OVERLAP, 0)
+            open_frame.extend(chunk)
+            if not _ends_a_frame(open_frame, scan_from):
+                continue
+            *frames, unterminated = _SSE_FRAME_END.split(open_frame)
+            open_frame[:] = unterminated
+            yield tuple(bytes(frame) for frame in frames)
+    except Exception:
+        if open_frame:
+            yield (bytes(open_frame),)
+        raise
+    if open_frame:
+        yield (bytes(open_frame),)
+
+
+async def sse_frames(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+    reads: Final = sse_frames_by_read(stream)
+    try:
+        async for frames in reads:
+            for frame in frames:
+                yield frame
+    finally:
+        await reads.aclose()
 
 
 class SafeguardedAnthropicSSEStream:
@@ -539,7 +611,7 @@ class BaseAnthropicMessagesStreamingIterator:
     def __init__(
         self,
         litellm_logging_obj: LiteLLMLoggingObj,
-        request_body: dict,
+        request_body: dict[str, object],
     ):
         self.litellm_logging_obj = litellm_logging_obj
         self.request_body = request_body
@@ -581,10 +653,10 @@ class BaseAnthropicMessagesStreamingIterator:
 
     def get_async_streaming_response_iterator(
         self,
-        httpx_response,
-        request_body: dict,
+        httpx_response: httpx.Response,
+        request_body: dict[str, object],
         litellm_logging_obj: LiteLLMLoggingObj,
-    ) -> AsyncIterator:
+    ) -> AsyncIterator[bytes]:
         """Helper function to handle Anthropic streaming responses using the existing logging handlers"""
         from litellm.proxy.pass_through_endpoints.streaming_handler import (
             PassThroughStreamingHandler,
@@ -899,11 +971,8 @@ class BaseAnthropicMessagesStreamingIterator:
     async def _fire_detached_failure_hook(self, exc: Exception) -> None:
         from litellm._logging import verbose_proxy_logger
 
-        on_detached_failure: Final = getattr(self.litellm_logging_obj, "on_detached_stream_failure", None)
-        if on_detached_failure is None:
-            return
         try:
-            await on_detached_failure(exc)
+            await self.litellm_logging_obj.report_detached_stream_failure(exc)
         except Exception as hook_failure:  # noqa: BLE001  # a failing proxy hook must not crash the detached pump
             verbose_proxy_logger.warning(
                 "async_sse_wrapper detached failure hook raised: %s(%s)", type(hook_failure).__name__, hook_failure

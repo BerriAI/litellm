@@ -44,6 +44,7 @@ GPT_6_1_SOL_PREVIOUS_RESPONSE_ID_TEST_CASE: Final = replace(
     expected_litellm_response={
         **GPT_5_6_SOL_TEST_CASE.expected_litellm_response,
         "model": GPT_6_1_SOL_TEST_CASE.expected_litellm_response["model"],
+        "usage": {**GPT_5_6_SOL_TEST_CASE.expected_litellm_response["usage"], "cost": 9.8e-05},
     },
 )
 
@@ -61,7 +62,12 @@ def test_responses_keep_the_same_public_contract_on_native_and_bridged_routes(
     }
     native: Final = assert_translation(GPT_6_1_SOL_TEST_CASE, gateway, provider)
     compared: Final = assert_translation(case, gateway, provider)
-    assert responses_structure(compared) == responses_structure(native)
+    native_structure: Final = JSON_OBJECT.validate_python(responses_structure(native))
+    # the Anthropic bridge reports the speed the provider served, which a native OpenAI reply never carries
+    assert responses_structure(compared) == {
+        **native_structure,
+        "usage": {**object_value(native_structure["usage"]), "speed": "str"},
+    }
 
 
 def test_responses_preserves_multiple_message_items_before_tools(gateway: Gateway, provider: SharedProvider) -> None:

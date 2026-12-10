@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from types import MappingProxyType
 from typing import (
-    Concatenate,
     Final,
     Literal,
     ParamSpec,
@@ -41,7 +40,24 @@ _SyncLookup: TypeAlias = Future[list[_AddressInfo]]
 _AsyncLookup: TypeAlias = asyncio.Future[list[_AddressInfo]]
 _CacheKey: TypeAlias = tuple[str, int | None]
 _PodSelection: TypeAlias = tuple[str, int, Literal["round_robin", "session_affinity", "session_affinity_retry"]]
-_DeploymentT: Final = TypeVar("_DeploymentT")
+_DeploymentT = TypeVar("_DeploymentT")
+
+
+class _SessionHash(Protocol):
+    def copy(self) -> "_SessionHash": ...
+
+    def update(self, data: bytes, /) -> None: ...
+
+    def digest(self) -> bytes: ...
+
+
+def _session_hash_prefix(session_id: str) -> _SessionHash:
+    seed: Final = f"{session_id}\x00".encode()
+    try:
+        return hashlib.blake2b(seed, digest_size=8, usedforsecurity=False)
+    except (TypeError, ValueError):
+        # FIPS builds that route blake2b through OpenSSL accept no digest_size
+        return hashlib.sha256(seed, usedforsecurity=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,9 +451,7 @@ class KubernetesPodDiscovery:
         session_id: str | None,
         retry_count: int,
     ) -> _PodSelection | None:
-        session_hash_prefix: Final = (
-            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8) if session_id is not None else None
-        )
+        session_hash_prefix: Final = _session_hash_prefix(session_id) if session_id is not None else None
 
         def session_rank(address: str) -> int:
             if session_hash_prefix is None:
@@ -564,9 +578,9 @@ class _HasPodDiscovery(Protocol):
     kubernetes_pod_discovery: KubernetesPodDiscovery
 
 
-_P: Final = ParamSpec("_P")
-_R: Final = TypeVar("_R")
-_S: Final = TypeVar("_S", bound=_HasPodDiscovery)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_S = TypeVar("_S", bound=_HasPodDiscovery)
 
 
 def _request_kwargs_from_call(
@@ -595,46 +609,6 @@ def _mapping_request_kwargs(request_kwargs: object) -> Mapping[str, object] | No
         Mapping[str, object],
         request_kwargs,
     )
-
-
-def resolve_pods_after(
-    fn: Callable[Concatenate[_S, _P], _R],
-) -> Callable[Concatenate[_S, _P], _R]:
-    signature: Final = inspect.signature(fn)
-
-    @wraps(fn)
-    def wrapped(
-        self: _S,
-        *args: _P.args,
-        **kwargs: _P.kwargs,  # kwargs-ok: ParamSpec forwards the wrapped call signature
-    ) -> _R:
-        deployment: Final = fn(self, *args, **kwargs)
-        return self.kubernetes_pod_discovery.resolve_deployment(
-            deployment,
-            _request_kwargs_from_call(signature, self, *args, **kwargs),
-        )
-
-    return wrapped
-
-
-def async_resolve_pods_after(
-    fn: Callable[Concatenate[_S, _P], Awaitable[_R]],
-) -> Callable[Concatenate[_S, _P], Coroutine[object, object, _R]]:
-    signature: Final = inspect.signature(fn)
-
-    @wraps(fn)
-    async def wrapped(
-        self: _S,
-        *args: _P.args,
-        **kwargs: _P.kwargs,  # kwargs-ok: ParamSpec forwards the wrapped call signature
-    ) -> _R:
-        deployment: Final = await fn(self, *args, **kwargs)
-        return await self.kubernetes_pod_discovery.async_resolve_deployment(
-            deployment,
-            _request_kwargs_from_call(signature, self, *args, **kwargs),
-        )
-
-    return wrapped
 
 
 def resolve_pods_after_bound(
