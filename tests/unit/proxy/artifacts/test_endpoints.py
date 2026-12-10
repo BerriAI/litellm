@@ -57,8 +57,18 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
     assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert (
+        as_owner.json()["owner_user_email"],
+        as_owner.json()["allow_public_links"],
+        as_owner.json()["allow_sharing_with_everyone"],
+    ) == ("owner@example.com", False, True)
     assert as_owner.headers["cache-control"] == "private, no-store"
     assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
+    assert (
+        as_teammate.json()["owner_user_email"],
+        as_teammate.json()["allow_public_links"],
+        as_teammate.json()["allow_sharing_with_everyone"],
+    ) == ("owner@example.com", False, False)
     assert (
         (denied.status_code, denied.json())
         == (missing.status_code, missing.json())
@@ -156,10 +166,21 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
 
     malformed = gateway.get("/public/artifact", params={"artifact_id": "a\x00b\nforged log line"})
 
-    assert (opened.status_code, opened.json()["html"], opened.json()["shared_with"], opened.json()["can_edit"]) == (
+    assert (
+        opened.status_code,
+        opened.json()["html"],
+        opened.json()["shared_with"],
+        opened.json()["can_edit"],
+        opened.json()["owner_user_email"],
+        opened.json()["allow_public_links"],
+        opened.json()["allow_sharing_with_everyone"],
+    ) == (
         200,
         PAGE,
         [],
+        False,
+        "owner@example.com",
+        False,
         False,
     )
     assert opened.json()["team_id"] is None
@@ -187,9 +208,8 @@ async def test_a_key_with_no_user_is_turned_away(gateway):
 @pytest.mark.parametrize(
     "off",
     [
-        {},
-        {"artifact_settings": {}},
         {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
+        {"artifact_settings": {"storage_backend": "s3"}},
         {"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}},
     ],
 )
