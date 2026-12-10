@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -54,6 +54,17 @@ const aliceSpend: TeamUserSpendResponse = {
   ],
 };
 
+const emptySpend: TeamUserSpendResponse = { ...aliceSpend, results: [] };
+
+const renderCardWhoseRefreshFailed = async (cached: TeamUserSpendResponse, cachedText: string) => {
+  const client = rootPolicyClient();
+  vi.mocked(teamSpendByUserCall).mockResolvedValueOnce(cached).mockRejectedValueOnce(timeoutError);
+  renderCard(client);
+  await screen.findByText(cachedText);
+  await client.refetchQueries();
+  return client;
+};
+
 describe("TeamUserSpendCard", () => {
   beforeEach(() => {
     vi.mocked(teamSpendByUserCall).mockReset();
@@ -94,26 +105,67 @@ describe("TeamUserSpendCard", () => {
     expect(teamSpendByUserCall).toHaveBeenCalledTimes(2);
   });
 
-  it("reuses the in-flight read when Retry is clicked again after a refresh of an empty result failed", async () => {
+  it("shows loading instead of the error while a retry runs after a refresh of an empty result failed", async () => {
     const user = userEvent.setup();
-    const client = rootPolicyClient();
     const retried = Promise.withResolvers<TeamUserSpendResponse>();
-    vi.mocked(teamSpendByUserCall)
-      .mockResolvedValueOnce({ ...aliceSpend, results: [] })
-      .mockRejectedValueOnce(timeoutError)
-      .mockReturnValueOnce(retried.promise);
+    await renderCardWhoseRefreshFailed(emptySpend, "No user spend in this range");
+    vi.mocked(teamSpendByUserCall).mockReturnValue(retried.promise);
 
-    renderCard(client);
-
-    expect(await screen.findByText("No user spend in this range")).toBeInTheDocument();
-    await client.refetchQueries();
-
-    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(timeoutError.message)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
 
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByText(timeoutError.message)).not.toBeInTheDocument();
     expect(teamSpendByUserCall).toHaveBeenCalledTimes(3);
 
     retried.resolve(aliceSpend);
     expect(await screen.findByText("alice@example.com")).toBeInTheDocument();
+  });
+
+  it("sends one read when two Retry clicks land before the card shows loading", async () => {
+    const retried = Promise.withResolvers<TeamUserSpendResponse>();
+    await renderCardWhoseRefreshFailed(emptySpend, "No user spend in this range");
+    vi.mocked(teamSpendByUserCall).mockReturnValue(retried.promise);
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+    expect(teamSpendByUserCall).toHaveBeenCalledTimes(3);
+
+    retried.resolve(aliceSpend);
+    expect(await screen.findByText("alice@example.com")).toBeInTheDocument();
+  });
+
+  it("keeps cached rows on screen while a refresh runs after an earlier refresh failed", async () => {
+    const refreshed = Promise.withResolvers<TeamUserSpendResponse>();
+    const client = await renderCardWhoseRefreshFailed(aliceSpend, "alice@example.com");
+    vi.mocked(teamSpendByUserCall).mockReturnValue(refreshed.promise);
+
+    const refresh = client.refetchQueries();
+
+    await expect(screen.findByText("Loading…", undefined, { timeout: 250 })).rejects.toThrow();
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+
+    refreshed.resolve(aliceSpend);
+    await refresh;
+  });
+
+  it("keeps the empty message on screen while a refresh of an empty result runs", async () => {
+    const client = rootPolicyClient();
+    const refreshed = Promise.withResolvers<TeamUserSpendResponse>();
+    vi.mocked(teamSpendByUserCall).mockResolvedValueOnce(emptySpend).mockReturnValue(refreshed.promise);
+
+    renderCard(client);
+    expect(await screen.findByText("No user spend in this range")).toBeInTheDocument();
+    const refresh = client.refetchQueries();
+
+    await expect(screen.findByText("Loading…", undefined, { timeout: 250 })).rejects.toThrow();
+    expect(screen.getByText("No user spend in this range")).toBeInTheDocument();
+
+    refreshed.resolve(emptySpend);
+    await refresh;
   });
 });
