@@ -216,7 +216,7 @@ def test_image_edit_multipart_n_reaches_the_provider_as_an_int(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
     )
 
     assert response.status_code == 200
@@ -233,7 +233,7 @@ def test_image_edit_multipart_n_that_is_not_a_number_is_left_alone(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "two"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "two"},
     )
 
     assert response.status_code == 200

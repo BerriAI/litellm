@@ -5218,6 +5218,7 @@ admin-mcp = [
 ]
 benchmarks = [
     { name = "a2a-sdk" },
+    { name = "fastapi" },
     { name = "mcp" },
     { name = "pypdf" },
     { name = "pytest" },
@@ -5474,6 +5475,7 @@ provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", 
 admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/fcd6f9cb64d84a2ed6d3ff2d37741b2806f039fa.tar.gz" }]
 benchmarks = [
     { name = "a2a-sdk", specifier = "==1.1.0" },
+    { name = "fastapi", specifier = ">=0.136.3,<1.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "pypdf", specifier = ">=7.0.0,<8.0" },
     { name = "pytest", specifier = "==9.0.3" },

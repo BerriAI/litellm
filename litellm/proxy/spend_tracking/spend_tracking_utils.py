@@ -680,7 +680,10 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     if metadata is None or spend_logs_metadata is None or "prefix_block_hashes" not in spend_logs_metadata:
         return payload
     hashes: Final = as_str_mapping(spend_logs_metadata.get("prefix_block_hashes"))
-    if hashes is not None and _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"]):
+    if hashes is not None and (
+        hashes.get("tokenizer_source") != "model"
+        or _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"])
+    ):
         return payload
     retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
     status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}

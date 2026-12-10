@@ -1990,6 +1990,8 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "user_id",
         "team_id",
         "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, id_token_exchange.text
     assert id_token_exchange_body["token_type"] == "Bearer", id_token_exchange.text
@@ -2028,6 +2030,8 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "user_id",
         "team_id",
         "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, exchanged.text
     assert exchanged_body["token_type"] == "Bearer", exchanged.text
