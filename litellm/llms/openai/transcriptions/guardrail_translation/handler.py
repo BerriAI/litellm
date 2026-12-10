@@ -5,9 +5,11 @@ This module provides guardrail translation support for OpenAI's audio transcript
 The handler processes the output transcribed text (input is audio, so no text to guardrail).
 """
 
+import string
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from itertools import accumulate, chain
+from difflib import SequenceMatcher
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -95,10 +97,58 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> 
     )
 
 
+def _with_tokens(text: str, tokens: Iterator[str]) -> str:
+    return "".join("".join(run) if is_space else next(tokens) for is_space, run in groupby(text, key=str.isspace))
+
+
+def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(token.strip(string.punctuation).casefold() for token in tokens)
+
+
+def _punctuation_around(token: str) -> tuple[str, str]:
+    start: Final = len(token) - len(token.lstrip(string.punctuation))
+    end: Final = start + len(token.strip(string.punctuation))
+    return token[:start], token[end:]
+
+
+def _carried_token(copy: str, original: str, change: str) -> str:
+    if original == change:
+        return copy
+    if copy == original:
+        return change
+    copy_lead, copy_trail = _punctuation_around(copy)
+    original_lead, original_trail = _punctuation_around(original)
+    return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
+
+
+def _carried_span(
+    tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]
+) -> tuple[str, ...]:
+    if originals == changes:
+        return copies
+    if tag == "equal":
+        return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
+    return _merged_into_first(copies, tuple(change for change in changes if change))
+
+
+def _carried_text(copy: str, original: str, guardrailed: str) -> str:
+    copies: Final = tuple(copy.split())
+    originals: Final = tuple(original.split())
+    changes: Final = _aligned_texts(originals, tuple(guardrailed.split()))
+    opcodes: Final = SequenceMatcher(None, _normalized(copies), _normalized(originals)).get_opcodes()
+    carried: Final = chain.from_iterable(
+        _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2]) for tag, i1, i2, j1, j2 in opcodes
+    )
+    return _with_tokens(copy, iter(carried))
+
+
 def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
     if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
-    return _aligned_texts(sent_texts, returned_texts)
+    if len(returned_texts) >= len(sent_texts):
+        return _aligned_texts(sent_texts, returned_texts)
+    unreturned: Final = sent_texts[len(returned_texts) :]
+    return (*returned_texts, *(_carried_text(copy, sent_texts[0], returned_texts[0]) for copy in unreturned))
 
 
 def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
@@ -107,7 +157,13 @@ def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int
 
 
 def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
-    original_lines: Final = tuple(separator.join(texts).split(separator))
+    original_joined: Final = separator.join(texts)
+    original_tokens: Final = tuple(original_joined.split())
+    guardrailed_tokens: Final = tuple(joined.split())
+    if len(guardrailed_tokens) == len(original_tokens) or joined.count(separator) != original_joined.count(separator):
+        tokens: Final = iter(_aligned_texts(original_tokens, guardrailed_tokens))
+        return (_with_tokens(text, tokens) for text in texts)
+    original_lines: Final = tuple(original_joined.split(separator))
     aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(separator)))
     return (separator.join(aligned_lines[start:end]) for start, end in _entry_line_spans(texts, separator))
 
