@@ -769,6 +769,11 @@ class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
     text: str
 
 
+class ChatCompletionReasoningTextBlock(TypedDict, total=False):
+    type: ReadOnly[Required[Literal["reasoning_text"]]]
+    text: ReadOnly[str]
+
+
 class ChatCompletionReasoningItem(TypedDict, total=False):
     """Represents an OpenAI Responses API reasoning item for round-tripping in conversation history."""
 
@@ -776,6 +781,7 @@ class ChatCompletionReasoningItem(TypedDict, total=False):
     id: str
     encrypted_content: str | None
     summary: ReadOnly[list[ChatCompletionReasoningSummaryTextBlock]]
+    content: ReadOnly[Sequence[ChatCompletionReasoningTextBlock]]
 
 
 class WebSearchOptionsUserLocationApproximate(TypedDict, total=False):
@@ -852,10 +858,16 @@ class OpenAIChatCompletionTextObject(TypedDict):
     text: str
 
 
+class ChatCompletionSpeechMetadata(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
 class ChatCompletionTextObject(
     OpenAIChatCompletionTextObject, total=False
 ):  # litellm wrapper on top of openai object for handling cached content
     cache_control: ChatCompletionCachedContent
+    speech_metadata: ReadOnly[ChatCompletionSpeechMetadata]
 
 
 class ChatCompletionGuardedTextObject(TypedDict):

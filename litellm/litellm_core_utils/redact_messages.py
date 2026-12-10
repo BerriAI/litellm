@@ -278,6 +278,7 @@ def _redact_choice_content(choice: object) -> None:
     """Helper to redact content in a choice (message or delta)."""
     if isinstance(choice, (litellm.Choices, litellm.utils.StreamingChoices, litellm.utils.TextChoices)):
         drop_token_ids(choice)
+        _drop_field_when_present(choice, "logprobs")
         _drop_prompt_derived_fields(choice)
         _redact_provider_specific_fields(choice)
     if isinstance(choice, litellm.Choices):
@@ -311,7 +312,6 @@ def _redact_choice_content(choice: object) -> None:
     elif isinstance(choice, litellm.utils.TextChoices):
         _redact_field_when_present(choice, "text")
         _redact_field_when_present(choice, "reasoning_content")
-        _drop_field_when_present(choice, "logprobs")
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -790,6 +790,7 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
         for content_part in stream_item_items(output_item, "content"):
             _redact_field_when_present(content_part, "text")
             _redact_field_when_present(content_part, "refusal")
+            _drop_field_when_present(content_part, "logprobs")
 
         if output_type == "reasoning":
             for summary_item in stream_item_items(output_item, "summary"):
@@ -815,7 +816,11 @@ _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
 def _redacted_responses_api_output_part(part: object, fields: tuple[str, ...], redacted_str: str) -> object:
     if (part_mapping := _as_mapping(part)) is None:
         return part
-    return {key: redacted_str if key in fields and value is not None else value for key, value in part_mapping.items()}
+    return {
+        key: redacted_str if key in fields and value is not None else value
+        for key, value in part_mapping.items()
+        if key != "logprobs"
+    }
 
 
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
@@ -975,8 +980,9 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
         if isinstance(choice, dict):
             _redact_provider_specific_fields_dict(choice)
             _drop_prompt_derived_fields(choice)
-            if choice.get("token_ids") is not None:
-                choice["token_ids"] = None
+            for field in ("token_ids", "logprobs"):
+                if choice.get(field) is not None:
+                    choice[field] = None
             if (
                 body := next((choice[key] for key in ("message", "delta") if isinstance(choice.get(key), dict)), None)
             ) is not None:

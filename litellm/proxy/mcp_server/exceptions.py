@@ -49,6 +49,7 @@ class MCPUpstreamAuthError(Exception):
         server_id: str | None = None,
         public_detail: object = None,
         managed_reauth: bool = False,
+        local_challenge: bool = False,
     ) -> None:
         self.status_code = status_code
         self.www_authenticate = www_authenticate
@@ -57,6 +58,7 @@ class MCPUpstreamAuthError(Exception):
         self.server_id = server_id
         self.public_detail = TOKEN_EXCHANGE_SUBJECT_ERROR if public_detail == TOKEN_EXCHANGE_SUBJECT_ERROR else None
         self.managed_reauth = managed_reauth
+        self.local_challenge = local_challenge
         super().__init__(f"Upstream MCP server {server_name!r} returned {status_code}")
 
     def to_http_exception(
@@ -124,6 +126,12 @@ class MCPUpstreamAuthError(Exception):
         challenge: Final = (
             gateway_challenge
             if self.managed_reauth
+            else f"{gateway_challenge}, {self.www_authenticate.removeprefix('Bearer ')}"
+            if self.local_challenge
+            and gateway_challenge is not None
+            and not (request_path and request_path.startswith("/mcp-rest"))
+            and self.www_authenticate is not None
+            and self.www_authenticate.startswith("Bearer ")
             else self.www_authenticate
             if self.www_authenticate is not None
             else gateway_challenge

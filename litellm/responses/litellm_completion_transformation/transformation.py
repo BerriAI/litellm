@@ -1692,7 +1692,7 @@ class LiteLLMCompletionResponsesConfig:
         response_format = None
         text_param: Final = responses_api_request.get("text")
         if text_param:
-            response_format = LiteLLMCompletionResponsesConfig._transform_text_format_to_response_format(text_param)
+            response_format = LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(text_param)
 
         reasoning: Final = LiteLLMCompletionResponsesConfig._transform_reasoning_for_chat_completion(
             reasoning_param=responses_api_request.get("reasoning"),
@@ -4688,7 +4688,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_chat_completion_usage_to_responses_usage = transform_chat_completion_usage_to_responses_usage
 
     @staticmethod
-    def _transform_text_format_to_response_format(
+    def transform_text_format_to_response_format(
         text_param: object,
     ) -> dict[str, object] | None:
         """

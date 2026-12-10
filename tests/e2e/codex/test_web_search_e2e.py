@@ -9,15 +9,9 @@ from codex.setups import ModelSetup, require_feature, with_expected_failures
 pytestmark = pytest.mark.e2e
 
 LIVE_WEB_SEARCH: Final = ("--config", 'web_search="live"')
-CODE_MODE_GPT_GAP: Final = (
-    "Codex's bundled entry for this GPT model, which LiteLLM's model list serves, turns on use_responses_lite,"
-    " and in that mode Codex sends no web search tool."
-)
 IDENTITY_MAY_NOT_SEARCH: Final = "not authorized for this identity"
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
-        "openai": CODE_MODE_GPT_GAP,
-        "azure_openai": CODE_MODE_GPT_GAP,
         "bedrock_runtime": (
             "bedrock-runtime runs no server-side tools, so LiteLLM drops Codex's web search tool before the request"
             " goes out."

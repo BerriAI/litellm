@@ -375,6 +375,25 @@ class TestSurfaceNormalization:
         await _drain(logger)
         return prisma, router
 
+    async def test_chat_arm_keeps_image_settings_out_of_the_text_replay(self):
+        hook_kwargs = _success_kwargs()
+        hook_kwargs["standard_logging_object"]["model_parameters"] = {
+            "temperature": 0.5,
+            "imageConfig": {"imageSize": "2K"},
+            "imageConfig[imageSize]": "2K",
+            "imageSize": "2K",
+            "aspectRatio": "1:1",
+            "size": "1024x1024",
+            "quality": "low",
+        }
+
+        _, router = await self._drive(hook_kwargs, RESPONSE)
+
+        shadow_call = router.acompletion.call_args_list[0].kwargs
+        assert shadow_call["temperature"] == 0.5
+        image_settings = {"imageConfig", "imageConfig[imageSize]", "imageSize", "aspectRatio", "size", "quality"}
+        assert not image_settings & shadow_call.keys()
+
     async def test_anthropic_messages_arm_normalizes_blocks_and_system(self):
         hook_kwargs = _success_kwargs(call_type="anthropic_messages")
         hook_kwargs["messages"] = [{"role": "user", "content": [{"type": "text", "text": "what is 2+2"}]}]

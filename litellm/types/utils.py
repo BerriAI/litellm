@@ -221,6 +221,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_pdf_input: bool | None
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
+    supports_speech_metadata: ReadOnly[bool | None]
     supports_native_streaming: bool | None
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
@@ -1493,6 +1494,10 @@ class ChatCompletionMessageToolCall(OpenAIObject):
 
 def is_custom_tool_call_dict(tool_call: Mapping[str, Any]) -> bool:
     return tool_call.get("type") == "custom" or tool_call.get("custom") is not None
+
+
+def is_custom_tool_fields(tool_type: object, function: object, custom: object) -> bool:
+    return tool_type != "function" and not function and is_custom_tool_call_dict({"type": tool_type, "custom": custom})
 
 
 def chat_completion_tool_call_from_dict(

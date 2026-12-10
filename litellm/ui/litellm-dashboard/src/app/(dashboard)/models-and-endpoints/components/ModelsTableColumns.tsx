@@ -58,7 +58,15 @@ const formatShortDate = (value: string | null | undefined): string | null => {
   return Number.isNaN(date.getTime()) ? null : formatCellDate(date, "date");
 };
 
-function ModelInformationCell({ model, displayName }: { model: ModelData; displayName: string }) {
+function ModelInformationCell({
+  model,
+  displayName,
+  onOpen,
+}: {
+  model: ModelData;
+  displayName: string;
+  onOpen: (modelId: string) => void;
+}) {
   const { t } = useTranslation();
   const litellmModelName = model.litellm_model_name || "-";
 
@@ -77,9 +85,14 @@ function ModelInformationCell({ model, displayName }: { model: ModelData; displa
           </span>
         )}
         <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="max-w-60 truncate text-sm font-medium text-foreground" title={displayName}>
+          <button
+            type="button"
+            onClick={() => onOpen(model.model_info.id)}
+            className="max-w-72 truncate rounded-sm text-left text-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+            title={displayName}
+          >
             {displayName}
-          </span>
+          </button>
           <span className="max-w-60 truncate font-mono text-xs text-muted-foreground" title={litellmModelName}>
             {litellmModelName}
           </span>
@@ -224,7 +237,7 @@ function CreatedByCell({ model }: { model: ModelData }) {
 function CostRow({ label, value }: { label: string; value: string }) {
   return (
     <span className="flex items-baseline gap-1.5">
-      <span className="text-[10px] font-semibold tracking-wider text-muted-foreground">{label}</span>
+      <span className="text-xs text-muted-foreground">{label}</span>
       <span className="text-xs font-medium tabular-nums text-foreground">{value}</span>
     </span>
   );
@@ -431,6 +444,27 @@ export const getModelsTableColumns = (
   t: TFunction = i18n.t.bind(i18n),
 ): ColumnDef<ModelData>[] => [
   {
+    id: MODEL_NAME_COLUMN_ID,
+    accessorFn: (row) => row.model_name ?? "",
+    meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation"), skeleton: "twoLine" },
+    header: ({ column }) => (
+      <DataTableSortHeader
+        column={column}
+        title={t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation")}
+      />
+    ),
+    enableSorting: true,
+    size: 320,
+    minSize: 160,
+    cell: ({ row }) => (
+      <ModelInformationCell
+        model={row.original}
+        displayName={getDisplayModelName(row.original) || "-"}
+        onOpen={onModelIdClick}
+      />
+    ),
+  },
+  {
     id: MODEL_ID_COLUMN_ID,
     accessorFn: (row) => row.model_info.id,
     meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.modelId") },
@@ -444,23 +478,6 @@ export const getModelsTableColumns = (
         onClick={onModelIdClick}
         dataTestId={`model-id-${row.original.model_info.id}`}
       />
-    ),
-  },
-  {
-    id: MODEL_NAME_COLUMN_ID,
-    accessorFn: (row) => row.model_name ?? "",
-    meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation"), skeleton: "twoLine" },
-    header: ({ column }) => (
-      <DataTableSortHeader
-        column={column}
-        title={t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation")}
-      />
-    ),
-    enableSorting: true,
-    size: 280,
-    minSize: 160,
-    cell: ({ row }) => (
-      <ModelInformationCell model={row.original} displayName={getDisplayModelName(row.original) || "-"} />
     ),
   },
   {

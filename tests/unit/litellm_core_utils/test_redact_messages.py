@@ -13,6 +13,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
 from unittest.mock import patch
@@ -21,7 +22,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
@@ -192,6 +193,91 @@ def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted()
     assert redacted.choices[0].text == "redacted-by-litellm"
     assert SECRET not in redacted.model_dump_json()
     assert response.choices[0].text == SECRET, "the caller's own response is not redacted"
+
+
+def _as_plain_data(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return {key: _as_plain_data(item) for key, item in value.items()}
+    return [_as_plain_data(item) for item in value] if isinstance(value, list) else value
+
+
+def _nested_values(value: object) -> list[object]:
+    children: Final = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [value, *chain.from_iterable(map(_nested_values, children))]
+
+
+def _logprob_tokens() -> list[dict[str, object]]:
+    token: Final[dict[str, object]] = {"token": SECRET, "bytes": list(SECRET.encode()), "logprob": -0.1}
+    return [{**token, "top_logprobs": [token]}]
+
+
+def _chat_choice_with_logprobs(body: str) -> dict[str, object]:
+    return {
+        "index": 0,
+        body: {"role": "assistant", "content": SECRET},
+        "logprobs": {"content": _logprob_tokens(), "refusal": None},
+    }
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream_chunk", "opted_out_callback"])
+def test_redaction_drops_the_answer_tokens_in_chat_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ModelResponse(choices=[_chat_choice_with_logprobs("message")])
+    chunk: Final = ModelResponseStream(choices=[_chat_choice_with_logprobs("delta")])
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": chunk}
+        if shape == "stream_chunk"
+        else {"standard_logging_object": {"response": response.model_dump()}}
+        if shape == "standard"
+        else {}
+    )
+
+    redacted: Final = (
+        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if shape == "opted_out_callback"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert response.choices[0].logprobs.content[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream"])
+def test_redaction_drops_the_answer_tokens_in_responses_api_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [], "logprobs": _logprob_tokens()}],
+            }
+        ],
+    )
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": copy.deepcopy(response)} if shape == "stream" else {}
+    )
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": response.model_dump()})
+        if shape == "standard"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert REDACTED_BY_LITELLM in json.dumps(logged), logged
+    assert response.output[0].content[0].logprobs[0].token == SECRET, "the caller's own response keeps its logprobs"
 
 
 def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:

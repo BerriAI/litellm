@@ -37,3 +37,7 @@ def get_default_base_url(api_key: str | None = None) -> str:
 
 def get_voyage_api_base(api_base: str | None = None, api_key: str | None = None) -> str:
     return api_base or get_secret_str("VOYAGE_API_BASE") or get_default_base_url(api_key)
+
+
+def to_voyage_encoding_format(encoding_format: object) -> object:
+    return None if encoding_format == "float" else encoding_format
