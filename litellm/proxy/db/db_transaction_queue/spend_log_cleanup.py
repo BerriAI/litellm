@@ -544,31 +544,37 @@ class SpendLogCleanup:
             return default_seconds
         return parsed
 
-    def _retention_seconds_for(self, setting_name: str) -> int | None:
-        return self._parsed_retention_seconds(setting_name, self.general_settings.get(setting_name))
+    @staticmethod
+    def _retention_duration(configured: str | int) -> str:
+        return f"{configured}d" if isinstance(configured, int) else configured
 
     @staticmethod
-    def _parsed_retention_seconds(setting_name: str, configured: str | int | None) -> int | None:
+    def _duration_seconds(duration: str) -> int | ValueError:
+        try:
+            return duration_in_seconds(duration)
+        except ValueError as error:
+            return error
+
+    def _retention_seconds_for(self, setting_name: str) -> int | None:
         """
         Parse one retention setting into seconds, or None when unset or invalid.
         """
-        retention_setting = configured
-        verbose_proxy_logger.info("Checking %s: %s", setting_name, retention_setting)
+        configured: Final = self.general_settings.get(setting_name)
+        verbose_proxy_logger.info("Checking %s: %s", setting_name, configured)
 
-        if retention_setting is None:
+        if configured is None:
             return None
 
-        try:
-            if isinstance(retention_setting, int):
-                verbose_proxy_logger.warning(
-                    "%s is an integer (%s); treating as days. Use a string like '3d' to be explicit.",
-                    setting_name,
-                    retention_setting,
-                )
-                retention_setting = f"{retention_setting}d"
-            retention_seconds: Final = duration_in_seconds(retention_setting)
-        except ValueError as e:
-            verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, retention_setting, e)
+        if isinstance(configured, int):
+            verbose_proxy_logger.warning(
+                "%s is an integer (%s); treating as days. Use a string like '3d' to be explicit.",
+                setting_name,
+                configured,
+            )
+        duration: Final = self._retention_duration(configured)
+        retention_seconds: Final = self._duration_seconds(duration)
+        if isinstance(retention_seconds, ValueError):
+            verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, duration, retention_seconds)
             return None
         verbose_proxy_logger.info("%s set to %s seconds", setting_name, retention_seconds)
         return retention_seconds
@@ -583,15 +589,21 @@ class SpendLogCleanup:
     @staticmethod
     def daily_spend_cutoff_day(settings: Mapping[str, object], now: datetime) -> str | None:
         """
-        The day the entity daily spend rollups are kept from under these settings, or None when none is pruned.
+        The day the entity daily spend rollups are kept from under these settings, or None when none is pruned,
+        which includes a period the cleanup cannot turn into a day.
         """
         configured: Final = settings.get("maximum_daily_spend_retention_period")
         if not isinstance(configured, (str, int)):
             return None
-        retention_seconds: Final = SpendLogCleanup._parsed_retention_seconds(
-            "maximum_daily_spend_retention_period", configured
-        )
-        return None if retention_seconds is None else SpendLogCleanup._cutoff_day(retention_seconds, now)
+        try:
+            retention_seconds: Final = SpendLogCleanup._duration_seconds(
+                SpendLogCleanup._retention_duration(configured)
+            )
+            if isinstance(retention_seconds, ValueError):
+                return None
+            return SpendLogCleanup._cutoff_day(retention_seconds, now)
+        except OverflowError:
+            return None
 
     def _should_delete_spend_logs(self) -> bool:
         """

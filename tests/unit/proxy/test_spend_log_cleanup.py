@@ -862,12 +862,86 @@ async def test_daily_spend_retention_alone_prunes_the_seven_entity_rollups_by_ca
 
 @pytest.mark.parametrize(
     ("configured", "expected"),
-    [("30d", "2026-01-30"), (30, "2026-01-30"), ("0d", "2026-03-01"), (None, None), ("soon", None), (1.5, None)],
+    [
+        ("30d", "2026-01-30"),
+        (30, "2026-01-30"),
+        ("0d", "2026-03-01"),
+        ("36500d", "1926-03-26"),
+        (None, None),
+        ("soon", None),
+        (1.5, None),
+        ("999999d", None),
+        ("9999999d", None),
+        (1000000000, None),
+        ("99999999999mo", None),
+    ],
 )
 def test_the_daily_spend_cutoff_day_is_the_utc_day_one_period_before_now(configured, expected):
     now = datetime(2026, 3, 1, 0, 30, tzinfo=timezone.utc)
 
     assert SpendLogCleanup.daily_spend_cutoff_day({"maximum_daily_spend_retention_period": configured}, now) == expected
+
+
+_DAILY_SPEND_RETENTION: Final = "maximum_daily_spend_retention_period"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (
+            "30d",
+            [
+                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: 30d"),
+                ("INFO", f"{_DAILY_SPEND_RETENTION} set to 2592000 seconds"),
+            ],
+        ),
+        (
+            30,
+            [
+                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: 30"),
+                (
+                    "WARNING",
+                    f"{_DAILY_SPEND_RETENTION} is an integer (30); treating as days. "
+                    "Use a string like '3d' to be explicit.",
+                ),
+                ("INFO", f"{_DAILY_SPEND_RETENTION} set to 2592000 seconds"),
+            ],
+        ),
+        (
+            "soon",
+            [
+                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: soon"),
+                ("WARNING", f"Invalid {_DAILY_SPEND_RETENTION} value: soon, error: Invalid duration format"),
+            ],
+        ),
+        (
+            -3,
+            [
+                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: -3"),
+                (
+                    "WARNING",
+                    f"{_DAILY_SPEND_RETENTION} is an integer (-3); treating as days. "
+                    "Use a string like '3d' to be explicit.",
+                ),
+                ("WARNING", f"Invalid {_DAILY_SPEND_RETENTION} value: -3d, error: Invalid duration format"),
+            ],
+        ),
+        (None, [("INFO", f"Checking {_DAILY_SPEND_RETENTION}: None")]),
+    ],
+)
+async def test_a_cleanup_run_logs_once_how_it_read_the_daily_spend_retention(caplog, configured, expected):
+    client = _mock_prisma_for_retention([0] * 7)
+    cleaner = SpendLogCleanup(general_settings={_DAILY_SPEND_RETENTION: configured})
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await cleaner.cleanup_old_spend_logs(client)
+
+    assert [
+        (record.levelname, record.getMessage())
+        for record in caplog.records
+        if _DAILY_SPEND_RETENTION in record.getMessage()
+    ] == expected
 
 
 @pytest.mark.asyncio

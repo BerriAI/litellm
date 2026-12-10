@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from typing import Final
@@ -68,6 +69,9 @@ async def test_a_window_whose_lookup_would_read_a_pruned_day_is_not_narrowed_and
         {"maximum_daily_spend_retention_period": None},
         {"maximum_daily_spend_retention_period": "soon"},
         {"maximum_daily_spend_retention_period": 1.5},
+        {"maximum_daily_spend_retention_period": "999999d"},
+        {"maximum_daily_spend_retention_period": "9999999d"},
+        {"maximum_daily_spend_retention_period": 1000000000},
         {"maximum_daily_tag_spend_retention_period": "30d", "maximum_spend_logs_retention_period": "30d"},
     ],
 )
@@ -75,6 +79,27 @@ async def test_an_old_window_stays_narrowed_when_no_daily_spend_retention_prunes
     prisma, _ = _owner_keys()
 
     assert await owner_keys(prisma, date(2025, 6, 1), _kept_from(settings)) == ("sk-deleted", "sk-live", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_keys", [_user_keys, _team_keys])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        _THIRTY_DAYS,
+        {"maximum_daily_spend_retention_period": 30},
+        {"maximum_daily_spend_retention_period": "soon"},
+        {"maximum_daily_spend_retention_period": "999999d"},
+        {},
+    ],
+)
+async def test_deciding_whether_to_narrow_a_read_logs_nothing(caplog, owner_keys, settings):
+    prisma, _ = _owner_keys()
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM Proxy"):
+        await owner_keys(prisma, date(2026, 2, 1), _kept_from(settings))
+
+    assert [record.getMessage() for record in caplog.records if record.name == "LiteLLM Proxy"] == []
 
 
 @pytest.mark.asyncio
