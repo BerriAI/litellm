@@ -10846,8 +10846,8 @@ class TestLazyFeatureMiddleware:
         [
             # SERVER_ROOT_PATH set: incoming path includes prefix → strip and match.
             ("/api/v1", "/api/v1/dummy/x", True, "root_path strip + match"),
-            # Trailing-slash env var must be normalized.
-            ("/api/v1/", "/api/v1/dummy/x", True, "trailing-slash env normalization"),
+            # Starlette takes a trailing-slash root_path off only as written, so neither does the middleware.
+            ("/api/v1/", "/api/v1/dummy/x", False, "trailing-slash root_path is not normalized"),
             # Reverse proxy already stripped the prefix → original path still matches.
             ("/api/v1", "/dummy/x", True, "pre-stripped path still loads"),
             # No SERVER_ROOT_PATH set → unchanged behavior.
