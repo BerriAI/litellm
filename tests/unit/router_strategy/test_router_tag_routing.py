@@ -2891,17 +2891,17 @@ def test_tag_known_to_group_false_for_foreign_tag():
 def test_inherited_constraint_sets_none_when_inherited_tags_absent():
     from litellm.router_strategy.tag_based_routing import _inherited_constraint_sets
 
-    assert _inherited_constraint_sets(None, "") == (None, None)
+    assert _inherited_constraint_sets(None, "") == (None, None, ())
 
 
-def test_inherited_constraint_sets_splits_required_and_excluded():
+def test_inherited_constraint_sets_splits_required_excluded_and_plain():
     from litellm.router_strategy.tag_based_routing import _inherited_constraint_sets
 
-    inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
-        ["&region:eu", "!region:us", "plain"], ""
+    assert _inherited_constraint_sets(["&region:eu", "!region:us", "plain"], "") == (
+        frozenset({"region:eu"}),
+        frozenset({"region:us"}),
+        ("plain",),
     )
-    assert inherited_required_set == frozenset({"region:eu"})
-    assert inherited_excluded_set == frozenset({"region:us"})
 
 
 def test_inherited_constraint_sets_none_for_non_sequence_value():
@@ -2910,7 +2910,7 @@ def test_inherited_constraint_sets_none_for_non_sequence_value():
     # A malformed/unexpected inherited_tags value (anything but a list/tuple) must
     # be treated the same as "no origin information", never as "nothing is
     # inherited" -- the two are not interchangeable, see _trusted_only_pool.
-    assert _inherited_constraint_sets("not-a-sequence", "") == (None, None)
+    assert _inherited_constraint_sets("not-a-sequence", "") == (None, None, ())
 
 
 def test_trusted_only_pool_discards_everything_when_inherited_sets_are_none():
