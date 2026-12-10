@@ -13,6 +13,7 @@ from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -53,9 +54,13 @@ async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
     async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> AppliedDeliveries:
-        return await apply_deliveries(
-            transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
-        )
+        try:
+            return await apply_deliveries(
+                transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
+            )
+        except Exception as apply_error:
+            await destructive_migration_runner.refresh_after_key_mismatch(apply_error, prisma_client)
+            raise
 
     database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
         LedgerDatabase, prisma_client
