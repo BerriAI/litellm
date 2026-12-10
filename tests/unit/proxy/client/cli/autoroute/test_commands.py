@@ -1,4 +1,5 @@
 import json
+import signal
 import socket
 import stat
 from typing import Optional
@@ -39,6 +40,15 @@ def _patch_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(process_module, "PID_RECORD_PATH", pid_record_path)
 
     return config_path, log_path, claude_settings_path, backup_path, pid_record_path
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    stop_signals = commands_module._STOP_SIGNALS
+    saved = [signal.getsignal(stop_signal) for stop_signal in stop_signals]
+    yield
+    for stop_signal, handler in zip(stop_signals, saved):
+        signal.signal(stop_signal, handler)
 
 
 def _silence_signal_handling(monkeypatch):
@@ -231,6 +241,26 @@ class TestStartCommand:
         assert not pid_record_path.exists()
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == original_settings
+
+    def test_interrupting_startup_stops_the_proxy_that_no_longer_shares_the_terminal(self, monkeypatch, tmp_path):
+        config_path, _log_path, _settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        terminate_calls = []
+
+        def _hang_up_while_waiting(*args, **kwargs):
+            signal.raise_signal(signal.SIGHUP if hasattr(signal, "SIGHUP") else signal.SIGINT)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_while_waiting)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert terminate_calls == [555]
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
 
     def test_terminates_ephemeral_proxy_when_claude_settings_is_corrupt(self, monkeypatch, tmp_path):
         """The health check can pass and the proxy can come up fine, but if

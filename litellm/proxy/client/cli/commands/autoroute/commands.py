@@ -2,7 +2,7 @@ import atexit
 import secrets
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import FrameType
 from typing import Final
 
@@ -44,6 +44,16 @@ from .process import (
 from .wizard import run_configure_wizard
 
 _GENERATED_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+_STOP_SIGNALS: Final = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name))
+
+
+def _on_stop_signals(handler: Callable[[int, FrameType | None], None]) -> None:
+    for stop_signal in _STOP_SIGNALS:
+        signal.signal(stop_signal, handler)
+
+
+def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
 
 
 def _ensure_master_key() -> str:
@@ -145,17 +155,12 @@ def start(port: int) -> None:
 
     master_key: Final = _ensure_master_key()
     base_url: Final = f"http://127.0.0.1:{port}"
+    _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
-    write_pid_record(PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH)))
 
     try:
+        write_pid_record(PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH)))
         poll_liveliness(base_url, LOG_PATH, process)
-    except ProcessLaunchError as e:
-        terminate(process.pid)
-        clear_pid_record()
-        raise click.ClickException(str(e))
-
-    try:
         status_line: Final = install_statusline_script()
         original_existed: Final = CLAUDE_SETTINGS_PATH.exists()
         original_settings: Final = load_json_or_empty(CLAUDE_SETTINGS_PATH)
@@ -173,10 +178,14 @@ def start(port: int) -> None:
         )
         CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
-    except ClaudeSettingsError as e:
+    except (ProcessLaunchError, ClaudeSettingsError) as e:
         terminate(process.pid)
         clear_pid_record()
         raise click.ClickException(str(e))
+    except KeyboardInterrupt:
+        terminate(process.pid)
+        clear_pid_record()
+        raise
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")
@@ -207,8 +216,7 @@ def start(port: int) -> None:
     def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
 
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    _on_stop_signals(_handle_signal)
     atexit.register(_teardown)
 
     log_thread: Final = threading.Thread(target=stream_log, args=(LOG_PATH, stop_event), daemon=True)

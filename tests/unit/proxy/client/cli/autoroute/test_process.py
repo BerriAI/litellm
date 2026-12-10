@@ -1,7 +1,6 @@
 import os
+import signal
 import socket
-import stat
-import time
 from typing import Optional
 from unittest.mock import patch
 
@@ -67,48 +66,33 @@ class TestLaunchProxy:
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
 
+    @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+    def test_launches_the_proxy_as_leader_of_its_own_process_group(self, tmp_path, monkeypatch):
+        launched: list[dict[str, object]] = []
+        monkeypatch.setattr(process_module.subprocess, "Popen", lambda _args, **kwargs: launched.append(kwargs))
+
+        launch_proxy(tmp_path / "config.yaml", 12345, tmp_path / "proxy.log")
+
+        assert [kwargs["start_new_session"] for kwargs in launched] == [True]
+
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
-class TestTerminate:
-    def test_stops_a_worker_that_outlives_the_launched_master(self, tmp_path, monkeypatch):
-        worker_pid_path = tmp_path / "worker.pid"
-        fake_python = tmp_path / "fake_python"
-        fake_python.write_text(f"#!/bin/sh\ntrap '' TERM\nsleep 300 &\necho $! > {worker_pid_path}\nwait\n")
-        fake_python.chmod(fake_python.stat().st_mode | stat.S_IXUSR)
-        monkeypatch.setattr(process_module.sys, "executable", str(fake_python))
+@pytest.mark.parametrize(
+    ("leads_own_group", "expected_target"),
+    [(True, "group"), (False, "pid")],
+    ids=["launched_proxy_and_its_workers", "pid_sharing_the_callers_group"],
+)
+def test_terminate_signals_the_proxy_group_only_when_the_proxy_leads_it(monkeypatch, leads_own_group, expected_target):
+    proxy_pid = 4242
+    sent: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(process_module, "is_running", lambda _pid: True)
+    monkeypatch.setattr(process_module.os, "getpgid", lambda pid: pid if leads_own_group else pid - 1)
+    monkeypatch.setattr(process_module.os, "killpg", lambda pgid, sig: sent.append(("group", pgid, sig)))
+    monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
 
-        master = launch_proxy(tmp_path / "config.yaml", 4321, tmp_path / "proxy.log")
-        worker_pid: Optional[int] = None
-        try:
-            deadline = time.monotonic() + 10
-            while not (worker_pid_path.exists() and worker_pid_path.read_text().strip()):
-                assert time.monotonic() < deadline, "fake proxy never started its worker"
-                time.sleep(0.05)
-            worker_pid = int(worker_pid_path.read_text())
+    terminate(proxy_pid, grace_period=0)
 
-            terminate(master.pid, grace_period=0.4)
-            master.wait(timeout=10)
-
-            deadline = time.monotonic() + 5
-            while is_running(worker_pid) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not is_running(worker_pid), "worker survived terminate() of its master"
-        finally:
-            for pid in (master.pid, worker_pid):
-                if pid is not None and is_running(pid):
-                    os.kill(pid, 9)
-            master.wait(timeout=10)
-
-    def test_never_signals_the_callers_own_process_group(self, monkeypatch):
-        signalled_groups: list[int] = []
-        monkeypatch.setattr(process_module.os, "killpg", lambda pgid, _sig: signalled_groups.append(pgid))
-        monkeypatch.setattr(process_module.os, "kill", lambda _pid, _sig: None)
-        monkeypatch.setattr(process_module, "is_running", lambda _pid: True)
-        monkeypatch.setattr(process_module.os, "getpgid", lambda _pid: os.getpgrp())
-
-        terminate(os.getpid() + 1, grace_period=0)
-
-        assert signalled_groups == []
+    assert sent == [(expected_target, proxy_pid, signal.SIGTERM), (expected_target, proxy_pid, signal.SIGKILL)]
 
 
 class TestPidRecordRoundTrip:
