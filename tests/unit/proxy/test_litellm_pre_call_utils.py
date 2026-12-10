@@ -1801,7 +1801,8 @@ async def test_add_litellm_data_to_request_allows_redaction_opt_out_with_admin_o
 
 
 @pytest.mark.asyncio
-async def test_add_litellm_data_to_request_honors_header_tags():
+@pytest.mark.parametrize("header_tags", ["production,ab-test", "production,ab-test,"], ids=["plain", "trailing_comma"])
+async def test_add_litellm_data_to_request_honors_header_tags(header_tags: str):
     """Header-supplied tags flow through to request metadata."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
@@ -1813,7 +1814,7 @@ async def test_add_litellm_data_to_request_honors_header_tags():
     request_mock.query_params = {}
     request_mock.headers = {
         "Content-Type": "application/json",
-        "x-litellm-tags": "production,ab-test",
+        "x-litellm-tags": header_tags,
     }
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
@@ -1841,6 +1842,118 @@ async def test_add_litellm_data_to_request_honors_header_tags():
     )
 
     assert updated["metadata"].get("tags") == ["production", "ab-test"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"tags": ["other"]}], ids=["header_only", "header_and_body_tags"])
+async def test_repeated_tag_header_lines_give_the_budget_check_every_charged_tag(body: dict[str, list[str]]):
+    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"x-litellm-tags", b"first"), (b"x-litellm-tags", b"spent")],
+        }
+    )
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key")
+    pre_auth_body: Final = {"model": "gpt-4o", **copy.deepcopy(body)}
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
+        request=request, request_data=pre_auth_body, user_api_key_dict=user_api_key_dict
+    )
+
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], **copy.deepcopy(body)},
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+
+    assert set(enriched["metadata"]["tags"]) <= set(get_tags_from_request_body(request_body=pre_auth_body))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_tags", ["usecase:a", "usecase:a, ,"], ids=["header", "header_with_empty_entries"])
+@pytest.mark.parametrize(
+    "metadata",
+    [None, {}, {"tags": []}],
+    ids=["no_metadata", "empty_metadata", "empty_metadata_tags"],
+)
+@pytest.mark.parametrize(
+    "body_tags", [["other"], ["other", "usecase:a"]], ids=["header_tag_not_in_body", "header_tag_repeated_in_body"]
+)
+async def test_add_litellm_data_to_request_merges_header_tags_with_root_tags(
+    metadata: dict[str, list[str]] | None, header_tags: str, body_tags: list[str]
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-litellm-tags": header_tags}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "tags": body_tags,
+        **({"metadata": metadata} if metadata is not None else {}),
+    }
+
+    updated: Final = await add_litellm_data_to_request(
+        data=data,
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["metadata"]["tags"] == ["usecase:a", "other"]
+    assert tuple(updated["metadata"]["caller_tags"]) == ("usecase:a", "other")
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_applies_header_tag_policy_when_body_has_root_tags() -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.types.proxy.policy_engine import Policy, PolicyAttachment, PolicyGuardrails
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-litellm-tags": "usecase:a"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    policy_registry: Final = get_policy_registry()
+    attachment_registry: Final = get_attachment_registry()
+    policy_registry.add_policy("usecase", Policy(guardrails=PolicyGuardrails(add=["usecase_guard"])))
+    attachment_registry.add_attachment(PolicyAttachment(policy="usecase", tags=["usecase:a"]))
+    try:
+        updated: Final = await add_litellm_data_to_request(
+            data={"model": "gpt-3.5-turbo", "tags": ["other"]},
+            request=request_mock,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    finally:
+        policy_registry.clear()
+        attachment_registry.clear()
+
+    assert updated["metadata"]["guardrails"] == ["usecase_guard"]
 
 
 @pytest.mark.asyncio
