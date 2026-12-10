@@ -236,12 +236,16 @@ async def caller_may_use_artifacts(
     resource scopes, and ``no_mcp_servers`` opt-outs)."""
     if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
         return False
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+        MCPRequestHandler,
+        is_mcp_admitted_user_subject,
+    )
 
-    permission: Final = await MCPRequestHandler.key_object_permission_hydrated(user_api_key_auth)
-    granted: Final = (permission.mcp_servers if permission is not None else None) or []
-    if SpecialMCPServerNames.no_mcp_servers.value in granted:
-        return False
+    if not is_mcp_admitted_user_subject(user_api_key_auth):
+        permission: Final = await MCPRequestHandler.key_object_permission_hydrated(user_api_key_auth)
+        granted: Final = (permission.mcp_servers if permission is not None else None) or []
+        if SpecialMCPServerNames.no_mcp_servers.value in granted:
+            return False
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
     registered: Final = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
@@ -417,5 +421,5 @@ async def dispatch_artifact_tool(
         user_api_key_auth=user_api_key_auth,
         raw_headers=raw_headers,
         client_ip=client_ip,
-        rate_limit_server=builtin,
+        rate_limit_server=builtin or configured_artifacts_server(),
     )
