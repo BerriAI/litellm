@@ -4,9 +4,12 @@ the mode before it decides whether to export ``PROMETHEUS_MULTIPROC_DIR``."""
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 MetricsExportMode: TypeAlias = Literal["prometheus", "otlp", "both"]
+# A pushed-only worker resends every gauge it holds on each push, so an idle one is dropped after this long unless
+# ``prometheus_metrics_ttl_seconds`` says otherwise
+DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS: Final = 3600.0
 
 
 def metrics_export_mode(configured: object) -> MetricsExportMode:

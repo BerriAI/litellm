@@ -251,3 +251,17 @@ def test_importing_the_prometheus_logger_does_not_import_prometheus_client() -> 
         "import sys; import litellm.integrations.prometheus; sys.exit(int('prometheus_client' in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-P", "-c", probe], check=False).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("mode", "configured_ttl", "gauge_ttl"),
+    [("otlp", None, 3600.0), ("otlp", 120, 120.0), ("both", None, None), ("both", 120, 120.0)],
+)
+def test_pushed_only_gauges_expire_by_default(monkeypatch, pushing_logger, mode, configured_ttl, gauge_ttl) -> None:
+    """A pushed-only worker resends every gauge it holds, so without a TTL the budget gauges of every key it has
+    ever seen would stay. ``both`` keeps the scrape's behavior, where nothing expires unless a TTL is set."""
+    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", configured_ttl)
+    logger, _ = pushing_logger(mode)
+    assert logger.otlp_metrics_pusher is not None
+
+    assert logger.otlp_metrics_pusher._store.gauge_ttl_seconds == gauge_ttl

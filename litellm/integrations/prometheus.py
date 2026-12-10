@@ -46,7 +46,10 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
-from litellm.integrations.prometheus_helpers.metrics_export_mode import metrics_export_mode
+from litellm.integrations.prometheus_helpers.metrics_export_mode import (
+    DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
+    metrics_export_mode,
+)
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
@@ -787,12 +790,15 @@ class PrometheusLogger(CustomLogger):
                     pushed_metric_classes,
                 )
 
-                _push_store: Final = PushedSeriesStore(
-                    gauge_ttl_seconds=_positive_or_ignored(
-                        "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
-                    )
-                )
                 _keeps_prometheus: Final = _export_mode == "both"
+                _configured_gauge_ttl: Final = _positive_or_ignored(
+                    "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
+                )
+                _push_store: Final = PushedSeriesStore(
+                    gauge_ttl_seconds=_configured_gauge_ttl
+                    if _configured_gauge_ttl is not None or _keeps_prometheus
+                    else DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS
+                )
                 _pushed: Final = pushed_metric_classes(_push_store, keeps_prometheus=_keeps_prometheus)
                 self._counter_factory = self._create_metric_factory(_pushed.counter)
                 self._gauge_factory = self._create_metric_factory(_pushed.gauge, shares_overflow_series=False)
