@@ -2,6 +2,7 @@ import ast
 import os
 
 IGNORE_FUNCTIONS = [
+    "_send_repairing_rejected_requests",  # _MAX_REQUEST_REPAIRS bound, one tool-id rename and one thinking strip.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_format_type",

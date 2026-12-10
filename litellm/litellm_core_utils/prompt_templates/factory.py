@@ -23,7 +23,7 @@ from litellm._uuid import uuid
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -2784,22 +2784,88 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
 
 def _replayable_thinking_blocks(
     thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    *,
+    keeps_unsigned_thinking: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
     return [
-        _without_stream_index(_with_native_redacted_data(block))
+        _without_keys(_with_native_redacted_data(block), _keys_to_drop_on_replay(block))
         for block in thinking_blocks
-        if not is_unsignable_thinking_block(block)
+        if _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking)
     ]
 
 
-def _without_stream_index(
-    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
+def _is_replayable_thinking_block(block: object, *, keeps_unsigned_thinking: bool) -> bool:
+    if not is_unsignable_thinking_block(block):
+        return True
+    return keeps_unsigned_thinking and _is_unsigned_thinking_with_text(block)
+
+
+def _is_unsigned_thinking_with_text(block: object) -> bool:
+    if is_encrypted_reasoning_block(block):
+        return False
+    match block:
+        case {"type": "thinking", "thinking": str() as text}:
+            return bool(text.strip())
+        case _:
+            return False
+
+
+def _has_replayable_thinking_block(message: AllMessageValues) -> bool:
+    blocks: Final = (
+        _as_thinking_block(item) for item in as_object_list(message_field(message, "thinking_blocks")) or ()
+    )
+    return any(
+        _is_replayable_thinking_block(block, keeps_unsigned_thinking=True) for block in blocks if block is not None
+    )
+
+
+def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMessageValues:
+    match message:
+        case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
+            _has_replayable_thinking_block(message)
+        ):
+            thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
+            return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks
+                AllMessageValues, {**message, "thinking_blocks": [thinking_block]}
+            )
+        case _:
+            return message
+
+
+def _replayable_inline_thinking_blocks(
+    block: ChatCompletionThinkingBlock, *, keeps_unsigned_thinking: bool
+) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+    if not _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking):
+        return ()
+    if not is_unsignable_thinking_block(block):
+        return (block,)
+    return (_without_keys(block, _UNSIGNED_REPLAY_DROPPED_KEYS),)
+
+
+def _is_replayable_inline_thinking(part: object, *, keeps_unsigned_thinking: bool) -> bool:
+    match part:
+        case {"type": "thinking"}:
+            return _is_replayable_thinking_block(part, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        case _:
+            return False
+
+
+def _keys_to_drop_on_replay(block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> frozenset[str]:
+    return _UNSIGNED_REPLAY_DROPPED_KEYS if is_unsignable_thinking_block(block) else _STREAM_ONLY_THINKING_KEYS
+
+
+_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
+_UNSIGNED_REPLAY_DROPPED_KEYS: Final = frozenset({"index", "signature"})
+
+
+def _without_keys(
+    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, keys: frozenset[str]
 ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
-    if "index" not in block:
+    if keys.isdisjoint(block):
         return block
-    return cast(  # cast-ok: dropping one key keeps the block's TypedDict shape
+    return cast(  # cast-ok: dropping keys keeps the block's TypedDict shape
         ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
-        {key: value for key, value in block.items() if key != "index"},
+        {key: value for key, value in block.items() if key not in keys},
     )
 
 
@@ -2864,6 +2930,8 @@ def anthropic_messages_pt(
     model: str,
     llm_provider: str,
     rewrites_tool_use_ids: bool = True,
+    *,
+    keeps_unsigned_thinking: bool = False,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3054,7 +3122,9 @@ def anthropic_messages_pt(
 
             _raw_thinking_blocks = assistant_content_block.get("thinking_blocks", None)
             thinking_blocks = (
-                _replayable_thinking_blocks(_raw_thinking_blocks) if _raw_thinking_blocks is not None else None
+                _replayable_thinking_blocks(_raw_thinking_blocks, keeps_unsigned_thinking=keeps_unsigned_thinking)
+                if _raw_thinking_blocks is not None
+                else None
             )
 
             # Check if tool_calls contain server tool calls (web search, etc.)
@@ -3199,18 +3269,9 @@ def anthropic_messages_pt(
                     assistant_content_block["content"], list
                 )
                 _content_list = assistant_content_block.get("content") if _content_is_list else None
-                _list_has_thinking = False
-                if _content_is_list and _content_list is not None:
-                    for _item in _content_list:
-                        if isinstance(_item, dict) and _item.get("type") in (
-                            "thinking",
-                            "redacted_thinking",
-                        ):
-                            _list_has_thinking = True
-                            break
-
-                if (
-                    thinking_blocks is not None and not _list_has_thinking
+                if thinking_blocks is not None and not any(
+                    _is_replayable_inline_thinking(part, keeps_unsigned_thinking=keeps_unsigned_thinking)
+                    for part in _content_list or ()
                 ):  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(thinking_blocks)
                 if _content_is_list and _content_list is not None:
@@ -3219,11 +3280,13 @@ def anthropic_messages_pt(
                             continue
                         # handle thinking blocks
                         text_block = cast(str, m.get("text", ""))
-                        if m.get("type", "") == "thinking" and not is_unsignable_thinking_block(m):
-                            anthropic_message: ChatCompletionThinkingBlock | AnthropicMessagesTextParam = cast(
-                                ChatCompletionThinkingBlock, m
+                        if m.get("type", "") == "thinking":
+                            assistant_content.extend(
+                                _replayable_inline_thinking_blocks(
+                                    cast(ChatCompletionThinkingBlock, m),
+                                    keeps_unsigned_thinking=keeps_unsigned_thinking,
+                                )
                             )
-                            assistant_content.append(anthropic_message)
                         # handle text
                         elif (
                             m.get("type", "") == "text" and len(text_block) > 0
