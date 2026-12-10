@@ -593,25 +593,45 @@ def test_completion_raises_the_upstream_error_when_the_resend_is_also_rejected(
     assert outbound.qsize() == 2
 
 
-def test_completion_does_not_take_the_error_class_from_a_twice_rejected_request_naming_one(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "message"),
+    [
+        ("litellm_proxy/gpt-5.6", "input: litellm.RateLimitError: slow down"),
+        ("azure/o_series/gpt-5.6", "input: Internal server error"),
+        ("azure/o_series/gpt-5.6", "input: Connection error"),
+        ("azure/o_series/gpt-5.6", "input: DeploymentNotFound"),
+        ("inferenceapis/gpt-5.6", "input: maximum context length"),
+    ],
+)
+def test_completion_does_not_take_the_error_class_from_the_text_of_a_twice_rejected_request(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: str
 ):
     monkeypatch.setattr(litellm, "drop_params", True)
     outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
-    message: Final = "input: litellm.RateLimitError: slow down"
+    client_class: Final = AzureOpenAI if model.startswith("azure/") else OpenAI
 
     with httpx.Client(transport=_rejecting_every_request(outbound, 422, message)) as http_client:
+        client: Final = client_class(
+            api_key="transport-only",
+            base_url="http://upstream.invalid/v1",
+            http_client=http_client,
+            **({"api_version": "2025-04-01-preview"} if client_class is AzureOpenAI else {}),
+        )
         with pytest.raises(litellm.BadRequestError, match=message) as rejected:
             litellm.completion(
-                model="litellm_proxy/gpt-5.6",
+                model=model,
                 api_key="transport-only",
                 api_base="http://upstream.invalid/v1",
-                client=OpenAI(api_key="transport-only", http_client=http_client),
+                api_version="2025-04-01-preview",
+                client=client,
                 messages=[{"role": "user", "content": "hi"}],
                 num_retries=0,
                 max_retries=0,
             )
 
+    assert type(rejected.value) is litellm.BadRequestError
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
     assert rejected.value.status_code == 422
     assert outbound.qsize() == 2
 

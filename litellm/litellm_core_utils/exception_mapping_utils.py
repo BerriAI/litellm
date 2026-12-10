@@ -3034,7 +3034,8 @@ def exception_type(
                     body=getattr(mappable_exception, "body", None),
                 )
             if (
-                custom_llm_provider == "openai"
+                echoes_the_request
+                or custom_llm_provider == "openai"
                 or custom_llm_provider == "text-completion-openai"
                 or custom_llm_provider == "custom_openai"
                 or custom_llm_provider in litellm.openai_compatible_providers
