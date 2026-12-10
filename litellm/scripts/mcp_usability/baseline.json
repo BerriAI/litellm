@@ -1,0 +1,219 @@
+{
+  "measured_at": "2026-12-10T18:51:50+00:00",
+  "litellm_revision": "1a2db1761cb feat(mcp): add Agent MCP Usability score harness",
+  "models": [
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5"
+  ],
+  "repetitions": 3,
+  "agent": true,
+  "arms": {
+    "direct": {
+      "score": 95.8,
+      "profiles": {
+        "claude-sonnet-5-5 eager": {
+          "score": 95.6,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 0.9230769230769231,
+            "first_args_valid": 1.0,
+            "efficiency": 1.0,
+            "surface": 0.8866285403050109
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 0.9230769230769231,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0769230769230769,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 43482.38461538462,
+          "mean_latency_s": 1.9957765753846242,
+          "errors": 0
+        },
+        "claude-sonnet-5-5 tool_search": {
+          "score": 95.6,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 0.9230769230769231,
+            "first_args_valid": 1.0,
+            "efficiency": 1.0,
+            "surface": 0.8866285403050109
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 0.9230769230769231,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0769230769230769,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 5407.897435897436,
+          "mean_latency_s": 2.8229107893589744,
+          "errors": 0
+        },
+        "claude-haiku-5-5 eager": {
+          "score": 94.9,
+          "components": {
+            "task_success": 0.9743589743589743,
+            "first_tool_correct": 0.9230769230769231,
+            "first_args_valid": 1.0,
+            "efficiency": 1.0,
+            "surface": 0.8866285403050109
+          },
+          "runs": 39,
+          "task_success": 0.9743589743589743,
+          "first_tool_correct": 0.9230769230769231,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0769230769230769,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 43508.8717948718,
+          "mean_latency_s": 2.1982896107179632,
+          "errors": 0
+        },
+        "claude-haiku-5-5 tool_search": {
+          "score": 97.2,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 1.0,
+            "first_args_valid": 1.0,
+            "efficiency": 1.0,
+            "surface": 0.8866285403050109
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 1.0,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 5261.51282051282,
+          "mean_latency_s": 2.6208422362564168,
+          "errors": 0
+        }
+      },
+      "surface": {
+        "largest_catalog": 50,
+        "catalog_tokens": 13987,
+        "names": {
+          "tools": 153,
+          "truncated": 7,
+          "repeated_product": 51,
+          "stem_collisions": 3,
+          "mean_length": 37.81699346405229,
+          "score": 0.798270697167756
+        },
+        "metadata_fidelity": {
+          "direct": 1.0
+        },
+        "focused_endpoint": 1.0,
+        "flat_schemas": 0.673202614379085,
+        "metadata_score": 1.0,
+        "score": 0.8866285403050109
+      }
+    },
+    "litellm": {
+      "score": 95.2,
+      "profiles": {
+        "claude-sonnet-5-5 eager": {
+          "score": 96.4,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 1.0,
+            "first_args_valid": 1.0,
+            "efficiency": 1.0,
+            "surface": 0.8544662309368191
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 1.0,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0256410256410255,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 43143.743589743586,
+          "mean_latency_s": 1.9713322281538403,
+          "errors": 0
+        },
+        "claude-sonnet-5-5 tool_search": {
+          "score": 94.2,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 0.9230769230769231,
+            "first_args_valid": 1.0,
+            "efficiency": 0.9359476799947084,
+            "surface": 0.8544662309368191
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 0.9230769230769231,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0769230769230769,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 6202.461538461538,
+          "mean_latency_s": 2.9785839632307636,
+          "errors": 0
+        },
+        "claude-haiku-5-5 eager": {
+          "score": 94.2,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 0.9230769230769231,
+            "first_args_valid": 1.0,
+            "efficiency": 0.9415898892436372,
+            "surface": 0.8544662309368191
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 0.9230769230769231,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.1794871794871795,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 44848.205128205125,
+          "mean_latency_s": 2.2494162446922847,
+          "errors": 0
+        },
+        "claude-haiku-5-5 tool_search": {
+          "score": 95.8,
+          "components": {
+            "task_success": 1.0,
+            "first_tool_correct": 1.0,
+            "first_args_valid": 1.0,
+            "efficiency": 0.942426111029659,
+            "surface": 0.8544662309368191
+          },
+          "runs": 39,
+          "task_success": 1.0,
+          "first_tool_correct": 1.0,
+          "first_args_valid": 1.0,
+          "mean_tool_calls": 1.0,
+          "mean_retries": 0.0,
+          "mean_prompt_tokens": 5946.205128205128,
+          "mean_latency_s": 2.8275845586923154,
+          "errors": 0
+        }
+      },
+      "surface": {
+        "largest_catalog": 153,
+        "catalog_tokens": 14525,
+        "names": {
+          "tools": 153,
+          "truncated": 15,
+          "repeated_product": 51,
+          "stem_collisions": 4,
+          "mean_length": 45.26797385620915,
+          "score": 0.7178649237472766
+        },
+        "metadata_fidelity": {
+          "tools_listed": 1.0,
+          "descriptions": 1.0,
+          "input_schemas": 1.0,
+          "annotations": 1.0,
+          "output_schemas": 1.0,
+          "server_instructions": 1.0,
+          "structured_content": 1.0,
+          "upstream_errors": 1.0
+        },
+        "focused_endpoint": 1.0,
+        "flat_schemas": 0.673202614379085,
+        "metadata_score": 1.0,
+        "score": 0.8544662309368191
+      }
+    }
+  }
+}
