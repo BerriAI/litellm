@@ -17,6 +17,7 @@ import time
 import traceback
 import tracemalloc
 import types
+import uuid
 import wave
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -6155,6 +6156,49 @@ def test_logging_preserves_missing_usage_without_accepting_request_metadata(
     assert payload is not None
     assert payload["metadata"]["usage_object"] == (response.usage.model_dump() if usage is not None else {})
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("turn_off_message_logging", [True, False])
+def test_standard_logging_payload_redacts_recovered_provider_errors_when_message_logging_is_off(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, turn_off_message_logging: bool
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
+    echoed: Final = "-".join(("echoed", "prompt", str(uuid.uuid4())))
+    logging_obj.record_recovered_provider_errors(
+        [
+            {
+                "attempt": 1,
+                "status_code": 400,
+                "trigger": "thinking_strip",
+                "error_type": "invalid_request_error",
+                "error_message": f"messages.0.content: {echoed}",
+            }
+        ]
+    )
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    expected_message: Final = REDACTED_BY_LITELLM if turn_off_message_logging else f"messages.0.content: {echoed}"
+    assert payload["recovered_provider_errors"] == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": expected_message,
+        }
+    ], payload["recovered_provider_errors"]
 
 
 @pytest.mark.parametrize(
