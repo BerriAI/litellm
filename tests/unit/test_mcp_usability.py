@@ -186,3 +186,59 @@ def test_first_call_metrics_skip_discovery_calls():
     assert stats.first_tool_correct == 1.0
     assert stats.first_args_valid == 1.0
     assert stats.mean_tool_calls == 3.0
+
+
+def _executor_tool(name: str) -> ClientTool:
+    return ClientTool("executor", f"mcp__executor__{name}", name, types.Tool(name=name, input_schema={}), None)
+
+
+@pytest.mark.parametrize(
+    "calls, valid",
+    [
+        ({"path": "tools.statsig.Get_Gate_Details_by_ID", "input": {"pathParameters": {"id": "checkout_v2"}}}, True),
+        ([{"path": "tools.statsig.Get_Gate_Details_by_ID", "input": '{"pathParameters": {"id": "x"}}'}], True),
+        ({"path": "tools.statsig.Get_Gate_Details_by_ID", "input": {"id": "checkout_v2"}}, False),
+    ],
+)
+def test_executor_call_resolves_its_path_and_checks_the_upstream_schema(calls, valid):
+    recorded = _record(_executor_tool("call"), {"calls": calls}, '{"status":"completed"}', False, {})
+
+    assert (recorded.upstream, recorded.schema_valid, recorded.discovery) == (
+        "statsig/Get_Gate_Details_by_ID",
+        valid,
+        False,
+    )
+
+
+def test_executor_call_resolves_a_bracketed_app_slug():
+    path = 'tools["planetscale-insights"].planetscale_get_branch'
+    arguments = {"org": "acme", "database": "shop", "branch": "main"}
+
+    recorded = _record(_executor_tool("call"), {"calls": {"path": path, "input": arguments}}, "{}", False, {})
+
+    assert (recorded.upstream, recorded.schema_valid) == ("planetscale_insights/planetscale_get_branch", True)
+
+
+def test_executor_call_counts_a_failed_inner_call_as_an_error():
+    recorded = _record(
+        _executor_tool("call"),
+        {"calls": {"path": "tools.statsig.Get_Gate_Details_by_ID", "input": {}}},
+        '{"status":"completed","execution":{"ok": false}}',
+        False,
+        {},
+    )
+
+    assert recorded.is_error
+
+
+def test_executor_execute_credits_the_first_app_tool_its_program_calls():
+    code = (
+        'const hits = await tools.search({ query: "query latency" });\n'
+        'return await tools["planetscale-insights"].planetscale_list_query_insights_for_branch({ org: "acme" });'
+    )
+
+    recorded = _record(_executor_tool("execute"), {"code": code}, '{"status":"completed"}', False, {})
+    search = _record(_executor_tool("search"), {"query": "gate"}, "{}", False, {})
+
+    assert recorded.upstream == "planetscale_insights/planetscale_list_query_insights_for_branch"
+    assert search.discovery and search.upstream is None

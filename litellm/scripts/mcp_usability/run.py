@@ -35,6 +35,14 @@ from mcp_usability.tasks import TASKS  # noqa: E402
 
 GATEWAY_CONNECTION: Final = "litellm"
 DEFAULT_MODELS: Final = ("claude-sonnet-5-5", "claude-haiku-5-5")
+META_TOOL_SURFACE: Final = 10
+
+
+def _external(value: str) -> tuple[str, list[str]]:
+    name, _, urls = value.partition("=")
+    if not name or not urls:
+        raise argparse.ArgumentTypeError("expected NAME=URL or NAME=URL,FOCUSED_URL")
+    return name, urls.split(",")
 
 
 def _free_port_block(size: int) -> int:
@@ -86,8 +94,8 @@ def proxy_config(upstream_port: int) -> str:
 
 
 @contextmanager
-def running_stack(litellm_root: Path, workdir: Path, master_key: str):
-    upstream_port: Final = _free_port_block(len(SERVERS))
+def running_stack(litellm_root: Path, workdir: Path, master_key: str, fixed_upstream_port: int | None):
+    upstream_port: Final = fixed_upstream_port or _free_port_block(len(SERVERS))
     proxy_port: Final = _free_port_block(1)
     config: Final = workdir / "proxy_config.yaml"
     config.write_text(proxy_config(upstream_port))
@@ -153,18 +161,30 @@ async def measure(args: argparse.Namespace, upstream_port: int, proxy_port: int,
         proxy_surface: Final = await connect(
             stack, GATEWAY_CONNECTION, f"http://127.0.0.1:{proxy_port}/mcp/proxy", auth, None
         )
+        external: Final = {}
+        for name, urls in args.external:
+            token = os.environ.get(f"{name.upper()}_MCP_TOKEN")
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            conn = await connect(stack, name, urls[0], headers, None)
+            focused_external = await connect(stack, name, urls[1], headers, "statsig") if len(urls) > 1 else None
+            external[name] = (conn, await gateway_report(conn, focused_external, direct))
         gateway_surface: Final = await gateway_report(gateway, focused, direct)
         surfaces: Final = {
             "direct": direct_report(direct),
             "litellm": gateway_surface,
             "litellm_proxy": gateway_surface,
             "litellm_plus_direct_statsig": gateway_surface,
+            **{name: surface for name, (_, surface) in external.items()},
         }
         plan: Final = {
             "direct": (direct, PROFILES),
             "litellm": ([gateway], PROFILES),
             "litellm_proxy": ([proxy_surface], ("eager",)),
             "litellm_plus_direct_statsig": ([gateway, *(conn for conn in direct if conn.name == "statsig")], PROFILES),
+            **{
+                name: ([conn], PROFILES if len(conn.tools) > META_TOOL_SURFACE else ("eager",))
+                for name, (conn, _) in external.items()
+            },
         }
         runs: list[TaskRun] = []
         if not args.skip_agent:
@@ -196,7 +216,16 @@ async def measure(args: argparse.Namespace, upstream_port: int, proxy_port: int,
             if profiles
             else usability_score(components(None, None, surface))
         )
-        arms[arm] = {"score": overall, "profiles": profiles, "surface": surface_dict(surface)}
+        agent_only = [
+            usability_score({key: value for key, value in entry["components"].items() if key != "surface"})
+            for entry in profiles.values()
+        ]
+        arms[arm] = {
+            "score": overall,
+            "agent_score": round(sum(agent_only) / len(agent_only), 1) if agent_only else None,
+            "profiles": profiles,
+            "surface": surface_dict(surface),
+        }
     return {
         "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "litellm_revision": _git_revision(args.litellm_root),
@@ -212,7 +241,7 @@ def summary(result: dict[str, object]) -> str:
     arms = result["arms"]
     lines = [f"Agent MCP Usability at {result['litellm_revision']} ({result['measured_at']})"]
     for arm, data in arms.items():
-        lines.append(f"{arm}: {data['score']}")
+        lines.append(f"{arm}: {data['score']} (agent only {data.get('agent_score')})")
         for profile, entry in data["profiles"].items():
             lines.append(
                 f"  {profile}: score {entry['score']}, success {entry['task_success']:.0%}, "
@@ -254,12 +283,21 @@ def main() -> None:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=6)
     parser.add_argument("--skip-agent", action="store_true", help="surface checks only, no model calls")
+    parser.add_argument("--upstream-port", type=int, help="first port of the synthetic upstream servers")
+    parser.add_argument(
+        "--external",
+        type=_external,
+        action="append",
+        default=[],
+        help="score another MCP gateway serving the same upstreams: NAME=URL[,FOCUSED_STATSIG_URL], "
+        "with an optional bearer token in NAME_MCP_TOKEN",
+    )
     parser.add_argument("--compare", type=Path, default=Path(__file__).with_name("baseline.json"))
     args: Final = parser.parse_args()
     args.litellm_root = args.litellm_root.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     master_key: Final = "sk-" + secrets.token_hex(16)
-    with running_stack(args.litellm_root, args.out, master_key) as (upstream_port, proxy_port):
+    with running_stack(args.litellm_root, args.out, master_key, args.upstream_port) as (upstream_port, proxy_port):
         result: Final = asyncio.run(measure(args, upstream_port, proxy_port, master_key))
     stamp: Final = result["measured_at"].replace(":", "")
     (args.out / f"result-{stamp}.json").write_text(json.dumps(result, indent=2, default=str))

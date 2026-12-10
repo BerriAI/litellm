@@ -76,4 +76,20 @@ uv run --no-sync python litellm/scripts/mcp_usability/run.py --litellm-root ../l
 `--skip-agent` scores only the tool surface, with no model calls, which is enough to see whether a naming, metadata,
 or focused-endpoint change moved the score.
 
+## Comparing other gateways
+
+`--external NAME=URL[,FOCUSED_URL]` adds an arm for another MCP gateway that serves the same five upstream servers.
+`--upstream-port` pins the upstream ports so that gateway can be configured to reach them, and a bearer token for it
+can be passed in `NAME_MCP_TOKEN`. The optional second URL is a route that serves only the Statsig server. Gateways
+with at most 10 tools are treated like `/mcp/proxy` and run only the eager profile. Executor arms are recognized by
+the connection name `executor`, where `search`, `describe`, and `skills` count as discovery and `call` or `execute`
+is credited with the first app tool it reaches. Each arm also reports `agent_score`, the score without the surface
+part, because a gateway that only exposes discovery tools has no per-tool metadata to compare.
+
+```bash
+uv run --no-sync python litellm/scripts/mcp_usability/run.py --upstream-port 18100 \
+  --external agentgw=http://127.0.0.1:18200/mcp,http://127.0.0.1:18200/mcp/statsig \
+  --external executor=http://127.0.0.1:4312/mcp
+```
+
 `baseline.json` holds the summary of the first full run on `main`.

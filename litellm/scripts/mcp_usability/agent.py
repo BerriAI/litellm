@@ -24,6 +24,9 @@ PROFILES: Final[tuple[Profile, ...]] = ("eager", "tool_search")
 MAX_TURNS: Final = 10
 PROXY_DISCOVERY_TOOLS: Final = frozenset(("search_tools", "get_tool_schema"))
 PROXY_CALL_TOOL: Final = "call_tool"
+EXECUTOR_DISCOVERY_TOOLS: Final = frozenset(("search", "describe", "skills"))
+EXECUTOR_PATH: Final = r"tools(?:\.|\[\")([\w-]+)(?:\.|\"\]\.)(\w+)"
+EXECUTOR_PROGRAM_CALL: Final = re.compile(EXECUTOR_PATH + r"\s*\(")
 ANTHROPIC_URL: Final = "https://api.anthropic.com/v1/messages"
 SYSTEM_PROMPT: Final = (
     "You are an engineering assistant. Answer the user's question using the available MCP tools. "
@@ -128,6 +131,49 @@ def _learn_proxy_ids(text: str, proxied: dict[str, tuple[str, ToolSpec]]) -> Non
                 proxied[entry["tool_id"]] = upstream
 
 
+def _executor_target(path: str) -> tuple[str, ToolSpec] | None:
+    found: Final = re.fullmatch(EXECUTOR_PATH, path.strip())
+    return match_upstream(found[2], found[1].replace("-", "_")) if found else None
+
+
+def _executor_input(value: object) -> object:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value or {}
+
+
+def _executor_failed(text: str) -> bool:
+    return '"ok":false' in text.replace(" ", "") or '"isError":true' in text.replace(" ", "")
+
+
+def _record_executor(tool: ClientTool, arguments: dict[str, object], text: str, is_error: bool) -> ToolCall:
+    if tool.mcp_name in EXECUTOR_DISCOVERY_TOOLS:
+        return ToolCall(tool.visible_name, None, True, is_error, discovery=True)
+    failed: Final = is_error or _executor_failed(text)
+    if tool.mcp_name == "call":
+        calls = arguments.get("calls")
+        first = (calls[0] if calls else {}) if isinstance(calls, list) else calls
+        target = _executor_target(str(first.get("path", ""))) if isinstance(first, dict) else None
+        return ToolCall(
+            tool.visible_name,
+            f"{target[0]}/{target[1].name}" if target is not None else None,
+            target is not None and _schema_valid(target[1].input_schema, _executor_input(first.get("input"))),
+            failed,
+        )
+    used = next(
+        (
+            match_upstream(name, slug.replace("-", "_"))
+            for slug, name in EXECUTOR_PROGRAM_CALL.findall(str(arguments.get("code", "")))
+            if slug != "search"
+        ),
+        None,
+    )
+    return ToolCall(tool.visible_name, f"{used[0]}/{used[1].name}" if used is not None else None, not failed, failed)
+
+
 def _record(
     tool: ClientTool,
     arguments: dict[str, object],
@@ -135,6 +181,8 @@ def _record(
     is_error: bool,
     proxied: dict[str, tuple[str, ToolSpec]],
 ) -> ToolCall:
+    if tool.upstream is None and tool.connection == "executor":
+        return _record_executor(tool, arguments, text, is_error)
     if tool.upstream is None and tool.mcp_name in PROXY_DISCOVERY_TOOLS:
         _learn_proxy_ids(text, proxied)
         return ToolCall(tool.visible_name, None, True, is_error, discovery=True)
