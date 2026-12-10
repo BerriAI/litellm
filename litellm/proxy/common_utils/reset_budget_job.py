@@ -1199,9 +1199,7 @@ class ResetBudgetJob:
             )
             return None
 
-    def _next_budget_resets(
-        self, budgets: Sequence[LiteLLM_BudgetTableFull], now: datetime
-    ) -> Mapping[str, datetime]:
+    def _next_budget_resets(self, budgets: Sequence[LiteLLM_BudgetTableFull], now: datetime) -> Mapping[str, datetime]:
         return MappingProxyType(
             {
                 b.budget_id: reset_at
