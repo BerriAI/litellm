@@ -1156,6 +1156,7 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     update_spend,
 )
 from litellm.proxy.video_endpoints.endpoints import router as video_router
+from litellm.proxy.workspaces_endpoints import router as workspaces_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -23790,6 +23791,7 @@ app.include_router(debugging_endpoints_router)
 app.include_router(rust_control_plane_router)
 app.include_router(ui_crud_endpoints_router)
 app.include_router(moyai_router)
+app.include_router(workspaces_router)
 app.include_router(user_banner_endpoints_router)
 app.include_router(latest_release_endpoints_router)
 app.include_router(wrapped_endpoints_router)

@@ -1,4 +1,6 @@
 export const codeSamples = {
+  workspacesUrlEnv: "LITELLM_WORKSPACES_URL",
+  workspacesSigningKeyEnv: "LITELLM_WORKSPACES_SIGNING_KEY",
   agents: {
     identityScope: "Agent.Invoke",
     killSwitchAuthHeader: "X-API-Key",

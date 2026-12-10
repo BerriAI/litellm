@@ -27389,6 +27389,28 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
+    "/workspaces/ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Workspaces Ticket
+         * @description Sign a short-lived ticket that lets the caller open their LiteLLM Workspace.
+         *
+         *     Returns 404 until `LITELLM_WORKSPACES_URL` and `LITELLM_WORKSPACES_SIGNING_KEY` are set on the proxy.
+         */
+        get: operations["workspaces_ticket_workspaces_ticket_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/wrapped/summary": {
         parameters: {
             query?: never;
@@ -57411,6 +57433,15 @@ export interface components {
             } | null;
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
+        };
+        /** WorkspacesTicketResponse */
+        WorkspacesTicketResponse: {
+            /** Expires In */
+            expires_in: number;
+            /** Ticket */
+            ticket: string;
+            /** Workspaces Url */
+            workspaces_url: string;
         };
         /** WrappedDay */
         WrappedDay: {
@@ -99324,6 +99355,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    workspaces_ticket_workspaces_ticket_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspacesTicketResponse"];
                 };
             };
         };

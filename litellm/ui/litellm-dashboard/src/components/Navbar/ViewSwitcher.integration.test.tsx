@@ -293,4 +293,48 @@ describe("ViewSwitcher", () => {
     await user.click(await screen.findByRole("menuitem", { name: "AI Gateway" }));
     expect(assignSpy).toHaveBeenCalledWith("/ui/");
   });
+
+  it("should hide Workspaces by default and show it when enable_workspaces_ui is on", async () => {
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
+    expect(screen.queryByRole("menuitem", { name: /Workspaces/ })).not.toBeInTheDocument();
+  });
+
+  it("should open Workspaces from the gateway when enabled", async () => {
+    getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: false, enable_workspaces_ui: true } });
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Workspaces Beta Hosted coding agent workspace" }));
+    expect(pushMock).toHaveBeenCalledWith("/ui/workspaces");
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
+
+  it("should open Workspaces from Chat with a full page load when enabled", async () => {
+    state.pathname = "/ui/chat";
+    getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true, enable_workspaces_ui: true } });
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole("button", { name: "Switch workspace, current: Chat" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Workspaces Beta Hosted coding agent workspace" }));
+    expect(assignSpy).toHaveBeenCalledWith("/ui/workspaces");
+    expect(pushMock).not.toHaveBeenCalled();
+  });
+
+  it("should name Workspaces as the current workspace on the Workspaces page and return to the gateway", async () => {
+    state.pathname = "/ui/workspaces";
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    const trigger = screen.getByRole("button", { name: "Switch workspace, current: Workspaces" });
+    expect(trigger).toHaveTextContent("Workspaces");
+    await user.click(trigger);
+    await user.click(await screen.findByRole("menuitem", { name: "AI Gateway" }));
+    expect(pushMock).toHaveBeenCalledWith("/ui/");
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
 });

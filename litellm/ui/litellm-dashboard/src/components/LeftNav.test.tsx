@@ -1,12 +1,13 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ComponentProps } from "react";
+import { useEffect, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../tests/test-utils";
 import { TerminologyProvider } from "@/contexts/TerminologyContext";
 import { PluginModeProvider } from "@/contexts/PluginModeContext";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useCloseMobileSidebarOn } from "@/components/shared/MobileSidebar";
+import { WorkspaceSidebarProvider, useSetWorkspaceSidebar } from "@/components/workspaces/WorkspaceSidebar";
 import LeftNav, { menuGroups, getBreadcrumb } from "./LeftNav";
 
 const Sidebar = ({ collapsed = false, ...props }: ComponentProps<typeof LeftNav> & { collapsed?: boolean }) => (
@@ -989,6 +990,46 @@ describe("getBreadcrumb", () => {
   it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
     expect(getBreadcrumb("/ui/lens-settings")).toMatchObject({ title: "Lens Settings" });
     expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
+  });
+
+  it("resolves Workspaces with no section", () => {
+    expect(getBreadcrumb("/ui/workspaces")).toEqual({ section: null, title: "Workspaces" });
+  });
+
+  it("replaces AI Gateway navigation with the workspace sidebar on /ui/workspaces", async () => {
+    navState.pathname = "/ui/workspaces";
+    const PublishSidebar = () => {
+      const setSidebar = useSetWorkspaceSidebar();
+      useEffect(() => {
+        const sidebarModel = {
+          workspace: { id: "ab12", user_id: "dev-1", state: "running" as const, team_alias: "Platform", created_at: 0 },
+          usage: { spend: 1.5, budget: 6 },
+          machines: [],
+          deletingMachine: false,
+          onDeleteMachine: vi.fn(),
+          stopping: false,
+          onStop: vi.fn(),
+          onRepositoryAccess: vi.fn(),
+        };
+        setSidebar(sidebarModel);
+      }, [setSidebar]);
+      return null;
+    };
+
+    renderWithProviders(
+      <TerminologyProvider>
+        <PluginModeProvider accessToken="test-access-token">
+          <WorkspaceSidebarProvider>
+            <PublishSidebar />
+            <Sidebar />
+          </WorkspaceSidebarProvider>
+        </PluginModeProvider>
+      </TerminologyProvider>,
+    );
+
+    expect(await screen.findByText("$1.50 of $6.00")).toBeInTheDocument();
+    expect(screen.getByText("Platform")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Virtual Keys" })).not.toBeInTheDocument();
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

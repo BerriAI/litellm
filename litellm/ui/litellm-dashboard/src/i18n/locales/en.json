@@ -6035,6 +6035,11 @@
           "label": "Use the new Chat",
           "description": "Chat in the workspace switcher opens the new standalone Chat, with conversations saved on the gateway. When off, it opens the existing Chat page."
         },
+        "enableWorkspaces": {
+          "ariaLabel": "Enable Workspaces",
+          "label": "[BETA] Enable Workspaces",
+          "description": "Shows Workspaces in the workspace switcher dropdown. When off, Workspaces stays hidden."
+        },
         "enableMoyai": {
           "ariaLabel": "Enable Moyai",
           "label": "[BETA] Enable Moyai",
@@ -9172,6 +9177,7 @@
       "chatDescription": "Chat UI for using LLMs, MCPs, Agents",
       "chatDisabled": "Admins can enable in Settings",
       "lensDescription": "Agent traces and findings",
+      "workspacesDescription": "Hosted coding agent workspace",
       "trigger": "Switch workspace, current: {{workspace}}"
     },
     "navDisplayName": {
@@ -22564,6 +22570,105 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "workspaces": {
+    "loading": "Loading your workspace",
+    "retry": "Try again",
+    "disclaimer": "Workspaces run OpenCode, an open source coding agent. This feature is not built by or affiliated with the OpenCode team.",
+    "tabs": {
+      "mine": "My workspace",
+      "all": "All workspaces"
+    },
+    "state": {
+      "running": "Running",
+      "stopped": "Stopped",
+      "userRemoved": "User removed"
+    },
+    "unconfigured": {
+      "body": "Workspaces give each developer a hosted coding agent in the browser, with every model call going through this gateway. It is not set up on this deployment yet.",
+      "setup": "Ask your LiteLLM admin to deploy the Workspaces service and set these on the proxy:"
+    },
+    "unreachable": {
+      "title": "Workspaces is not reachable",
+      "body": "The Workspaces service did not answer. Check that it is running and that it allows this dashboard's address."
+    },
+    "starting": {
+      "title": "Starting your workspace",
+      "body": "This usually takes a few seconds. The page opens your workspace as soon as it is ready."
+    },
+    "removed": {
+      "title": "This workspace is on hold",
+      "body": "Your LiteLLM access for this workspace has ended, so it was stopped. Your files are kept. Ask your LiteLLM admin to restore access."
+    },
+    "launcher": {
+      "body": "Start a hosted coding agent that runs in the background, keeps your repositories between sessions, and uses only the models your team has in LiteLLM. No provider keys to set up.",
+      "stopped": "Your workspace is stopped. Your files and sessions are kept.",
+      "team": "Team",
+      "teamPlaceholder": "Choose a team",
+      "teamHelp": "Model access, spend, and budget for this workspace follow the team you choose.",
+      "start": "Start workspace",
+      "resume": "Resume workspace",
+      "errors": {
+        "teamRequired": "Choose a team to start your workspace.",
+        "teamNotAllowed": "You are not a member of that team.",
+        "userRemoved": "Your access to this workspace has ended. Ask your LiteLLM admin.",
+        "other": "The workspace did not start. Try again."
+      }
+    },
+    "panel": {
+      "team": "Team",
+      "workspaceSpend": "Workspace spend",
+      "teamSpend": "Team spend",
+      "spendOfBudget": "{{spend}} of {{budget}}",
+      "usage": "Usage",
+      "sessionCosts": "Session costs",
+      "repositoryAccess": "Repository access",
+      "machines": {
+        "title": "Machines",
+        "none": "None yet. The agent starts one when it needs it.",
+        "delete": "Delete machine {{name}}",
+        "confirmDelete": "Delete disk",
+        "state": {
+          "running": "Running",
+          "stopped": "Stopped"
+        }
+      },
+      "stop": "Stop",
+      "budgetReached": "Budget reached. New model calls will fail until your LiteLLM admin raises the budget or it resets."
+    },
+    "frame": {
+      "title": "OpenCode workspace",
+      "opening": "Opening your workspace",
+      "signInFailed": "Could not sign in to your workspace."
+    },
+    "repositories": {
+      "title": "Repository access",
+      "body": "Add an access token for your git host. It is stored encrypted by the Workspaces service and handed to git only when a command needs it; it is never written to your workspace disk.",
+      "connected": "Connected git hosts",
+      "remove": "Remove",
+      "removeHost": "Remove {{host}}",
+      "connectGithub": "Connect {{github}}",
+      "deviceCode": "Enter code {{code}} at",
+      "host": "Git host",
+      "token": "Access token",
+      "save": "Save token",
+      "failed": "That did not work. Check the host and token, then try again."
+    },
+    "admin": {
+      "empty": "No developer has started a workspace yet.",
+      "developer": "Developer",
+      "state": "State",
+      "sessions": "Sessions",
+      "spend": "Spend",
+      "actions": "Actions",
+      "retained": "Stopped, files kept",
+      "release": "Release",
+      "delete": "Delete",
+      "stopFor": "Stop workspace of {{developer}}",
+      "releaseFor": "Release workspace of {{developer}}",
+      "deleteFor": "Delete workspace of {{developer}}",
+      "deleteConfirm": "Delete the workspace of {{developer}} and all its files? This cannot be undone."
     }
   }
 }

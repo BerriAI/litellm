@@ -6001,6 +6001,11 @@
           "label": "使用新版聊天",
           "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
         },
+        "enableWorkspaces": {
+          "ariaLabel": "启用 Workspaces",
+          "label": "[BETA] 启用 Workspaces",
+          "description": "在工作区切换器下拉菜单中显示 Workspaces。关闭时保持隐藏。"
+        },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
           "label": "[BETA] 启用 Moyai",
@@ -9138,6 +9143,7 @@
       "chatDescription": "用于 LLM、MCP 和智能体的聊天 UI",
       "chatDisabled": "管理员可在设置中启用",
       "lensDescription": "智能体追踪与发现结果",
+      "workspacesDescription": "托管编码智能体工作区",
       "trigger": "切换工作区，当前为 {{workspace}}"
     },
     "navDisplayName": {
@@ -22427,6 +22433,105 @@
       "infrastructure": "集中管理，运行于您的基础设施",
       "findProblems": "找到需要修复的问题",
       "nextRun": "为下次运行提供洞察"
+    }
+  },
+  "workspaces": {
+    "loading": "正在加载你的工作区",
+    "retry": "重试",
+    "disclaimer": "工作区运行开源编码智能体 OpenCode。此功能并非由 OpenCode 团队构建，也与其无关联。",
+    "tabs": {
+      "mine": "我的工作区",
+      "all": "所有工作区"
+    },
+    "state": {
+      "running": "运行中",
+      "stopped": "已停止",
+      "userRemoved": "用户已移除"
+    },
+    "unconfigured": {
+      "body": "工作区为每位开发者提供浏览器中的托管编码智能体，所有模型调用都经过此网关。此部署尚未配置该功能。",
+      "setup": "请让你的 LiteLLM 管理员部署 Workspaces 服务，并在代理上设置："
+    },
+    "unreachable": {
+      "title": "无法连接 Workspaces",
+      "body": "Workspaces 服务没有响应。请确认它正在运行，并且允许此控制台的地址。"
+    },
+    "starting": {
+      "title": "正在启动你的工作区",
+      "body": "通常只需几秒。就绪后页面会自动打开你的工作区。"
+    },
+    "removed": {
+      "title": "此工作区已被暂停",
+      "body": "你对此工作区的 LiteLLM 访问权限已结束，因此它已被停止。你的文件已保留。请联系 LiteLLM 管理员恢复访问。"
+    },
+    "launcher": {
+      "body": "启动一个在后台运行的托管编码智能体，它会在会话之间保留你的代码仓库，并且只使用你的团队在 LiteLLM 中拥有的模型。无需配置任何提供商密钥。",
+      "stopped": "你的工作区已停止。文件和会话已保留。",
+      "team": "团队",
+      "teamPlaceholder": "选择团队",
+      "teamHelp": "此工作区的模型访问、支出和预算取决于你选择的团队。",
+      "start": "启动工作区",
+      "resume": "恢复工作区",
+      "errors": {
+        "teamRequired": "请选择团队以启动工作区。",
+        "teamNotAllowed": "你不是该团队的成员。",
+        "userRemoved": "你对此工作区的访问权限已结束。请联系 LiteLLM 管理员。",
+        "other": "工作区未能启动。请重试。"
+      }
+    },
+    "panel": {
+      "team": "团队",
+      "workspaceSpend": "工作区支出",
+      "teamSpend": "团队支出",
+      "spendOfBudget": "{{spend}} / {{budget}}",
+      "usage": "用量",
+      "sessionCosts": "会话费用",
+      "repositoryAccess": "仓库访问",
+      "machines": {
+        "title": "机器",
+        "none": "暂无。智能体会在需要时启动。",
+        "delete": "删除机器 {{name}}",
+        "confirmDelete": "删除磁盘",
+        "state": {
+          "running": "运行中",
+          "stopped": "已停止"
+        }
+      },
+      "stop": "停止",
+      "budgetReached": "预算已用尽。在 LiteLLM 管理员提高预算或预算重置之前，新的模型调用将失败。"
+    },
+    "frame": {
+      "title": "OpenCode 工作区",
+      "opening": "正在打开你的工作区",
+      "signInFailed": "无法登录你的工作区。"
+    },
+    "repositories": {
+      "title": "仓库访问",
+      "body": "为你的 git 主机添加访问令牌。它由 Workspaces 服务加密存储，仅在命令需要时交给 git，绝不会写入你的工作区磁盘。",
+      "connected": "已连接的 git 主机",
+      "remove": "移除",
+      "removeHost": "移除 {{host}}",
+      "connectGithub": "连接 {{github}}",
+      "deviceCode": "输入代码 {{code}}，网址：",
+      "host": "Git 主机",
+      "token": "访问令牌",
+      "save": "保存令牌",
+      "failed": "操作失败。请检查主机和令牌后重试。"
+    },
+    "admin": {
+      "empty": "还没有开发者启动工作区。",
+      "developer": "开发者",
+      "state": "状态",
+      "sessions": "会话数",
+      "spend": "支出",
+      "actions": "操作",
+      "retained": "已停止，文件已保留",
+      "release": "释放",
+      "delete": "删除",
+      "stopFor": "停止 {{developer}} 的工作区",
+      "releaseFor": "释放 {{developer}} 的工作区",
+      "deleteFor": "删除 {{developer}} 的工作区",
+      "deleteConfirm": "删除 {{developer}} 的工作区及其所有文件？此操作无法撤销。"
     }
   }
 }
