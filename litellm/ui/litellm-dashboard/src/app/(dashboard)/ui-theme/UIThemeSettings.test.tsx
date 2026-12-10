@@ -6,18 +6,29 @@ import { toast } from "@/lib/toast";
 
 import UIThemeSettings from "./UIThemeSettings";
 
-const setLogoUrl = vi.fn();
-const setLogoUrlDark = vi.fn();
-const setFaviconUrl = vi.fn();
+const shown = vi.hoisted(() => ({
+  logoUrl: null as string | null,
+  logoUrlDark: null as string | null,
+  faviconUrl: null as string | null,
+}));
+const setLogoUrl = vi.fn((url: string | null) => {
+  shown.logoUrl = url;
+});
+const setLogoUrlDark = vi.fn((url: string | null) => {
+  shown.logoUrlDark = url;
+});
+const setFaviconUrl = vi.fn((url: string | null) => {
+  shown.faviconUrl = url;
+});
 
 vi.mock("@/contexts/ThemeContext", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/contexts/ThemeContext")>()),
   useTheme: () => ({
-    logoUrl: null,
+    logoUrl: shown.logoUrl,
     setLogoUrl,
-    logoUrlDark: null,
+    logoUrlDark: shown.logoUrlDark,
     setLogoUrlDark,
-    faviconUrl: null,
+    faviconUrl: shown.faviconUrl,
     setFaviconUrl,
   }),
 }));
@@ -57,6 +68,7 @@ const bodyOf = (call: Parameters<typeof fetch>) => JSON.parse(String(call[1]?.bo
 describe("UIThemeSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    Object.assign(shown, { logoUrl: null, logoUrlDark: null, faviconUrl: null });
     uploads.available = false;
     fetchMock.mockImplementation(() => okResponse());
     vi.stubGlobal("fetch", fetchMock);
@@ -237,6 +249,25 @@ describe("UIThemeSettings", () => {
 
     await waitFor(() => expect(patchCalls()).toHaveLength(1));
     expect(bodyOf(patchCalls()[0])).toEqual({ logo_url: REFERENCE, logo_url_dark: null, favicon_url: null });
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Theme settings updated successfully!"));
+    expect(setLogoUrl).toHaveBeenLastCalledWith(`data:image/png;base64,${btoa("logo")}`);
+    expect(setLogoUrlDark).toHaveBeenLastCalledWith(null);
+  });
+
+  it("should point an already saved upload at the proxy when saving without a fresh preview", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        values: { logo_url: REFERENCE, logo_url_dark: null, favicon_url: null },
+        logo_url_via_proxy: true,
+      }),
+    );
+    render(<UIThemeSettings userID="user-1" userRole="Admin" accessToken="sk-test" />);
+    await waitFor(() => expect(setLogoUrl).toHaveBeenCalledWith(`/gateway/get_image?v=${DIGEST}`));
+    setLogoUrl.mockClear();
+
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
     await waitFor(() => expect(setLogoUrl).toHaveBeenLastCalledWith(`/gateway/get_image?v=${DIGEST}`));
   });
 

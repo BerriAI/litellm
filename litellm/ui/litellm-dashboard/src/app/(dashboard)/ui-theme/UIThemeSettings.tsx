@@ -22,9 +22,13 @@ interface UIThemeSettingsProps {
   accessToken: string | null;
 }
 
+const keepUploadPreview = (shown: string | null, savedValue: string | null, servedUrl: string | null) =>
+  isUploadedThemeImage(savedValue) && shown?.startsWith("data:") ? shown : servedUrl;
+
 const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, accessToken }) => {
   const { t } = useTranslation();
-  const { setLogoUrl, setLogoUrlDark, setFaviconUrl } = useTheme();
+  const theme = useTheme();
+  const { setLogoUrl, setLogoUrlDark, setFaviconUrl } = theme;
   const { control, getValues, reset } = useZodForm(uiThemeSchema, { defaultValues: toUIThemeFields() });
   const { field: logoUrl } = useController({ control, name: "logoUrl" });
   const { field: logoUrlDark } = useController({ control, name: "logoUrlDark" });
@@ -91,9 +95,9 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
           favicon_url_via_proxy: isUploadedThemeImage(payload.favicon_url),
         };
         const saved = resolveThemeImages(savedSettings, proxyBaseUrl);
-        setLogoUrl(saved.logoUrl);
-        setLogoUrlDark(saved.logoUrlDark);
-        setFaviconUrl(saved.faviconUrl);
+        setLogoUrl(keepUploadPreview(theme.logoUrl, payload.logo_url, saved.logoUrl));
+        setLogoUrlDark(keepUploadPreview(theme.logoUrlDark, payload.logo_url_dark, saved.logoUrlDark));
+        setFaviconUrl(keepUploadPreview(theme.faviconUrl, payload.favicon_url, saved.faviconUrl));
       } else {
         throw new Error("Failed to update settings");
       }
