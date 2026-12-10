@@ -12694,7 +12694,7 @@ class TestStreamingClientDisconnectBilling:
         served: Final = GoogleGenAIAdapter().translate_completion_output_params_streaming(completion_stream)
         return HiddenParamsAsyncIteratorWrapper(served), completion_stream
 
-    @pytest.mark.parametrize("request_logs_through_the_stream", [True, False], ids=["custom-handler", "built-in"])
+    @pytest.mark.parametrize("request_logs_through_the_stream", [True, False], ids=["one-shared-log", "stream-has-its-own-log"])
     @pytest.mark.asyncio
     async def test_generate_content_stream_served_from_a_completion_stream_bills_once_when_the_client_leaves(
         self, request_logs_through_the_stream: bool
