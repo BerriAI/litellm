@@ -78,7 +78,6 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 )
 
 
-
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
 

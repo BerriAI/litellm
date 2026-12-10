@@ -2189,8 +2189,6 @@ async def update_batch_in_database(
         db_status: Final = response.status if response.status != "completed" else "complete"
 
         poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
-        # Leave the status column alone for terminal statuses that CheckBatchCost excludes from polling
-        # so the poller still picks up and bills (or retires) the batch before stamping its final status.
         keep_stored_status: Final = poller_owns and db_status in UNPOLLED_BATCH_STATUSES
 
         update_data: Final[dict[str, object]] = {
