@@ -882,7 +882,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "input_cost_per_image_token": 2.2e-06,
         "output_cost_per_image_token": 5.1e-06,
     },
-    "amazon.nova-canvas-next": {
+    "amazon.titan-image-generator-next": {
         "litellm_provider": "bedrock",
         "mode": "image_generation",
         "output_cost_per_image": 0.045,
@@ -1951,6 +1951,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "output_cost_per_token_above_272k_tokens": 1.3e-06,
         "output_cost_per_token_above_272k_tokens_flex": 4.875e-07,
         "cache_read_input_token_cost_above_272k_tokens": 2.6e-08,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 6.5e-07,
         "cache_read_input_token_cost_above_272k_tokens_flex": 1.3e-08,
     },
     "azure/gpt-6-astra": {
@@ -2028,6 +2029,8 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "cache_read_input_token_cost": 9.5e-08,
         "cache_creation_input_token_cost": 2.375e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 4.75e-06,
+        "cache_creation_input_token_cost_above_12hr": 4.75e-06,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 9.5e-06,
         "input_cost_per_token": 1.9e-06,
         "litellm_provider": "azure",
         "max_input_tokens": 922000,
