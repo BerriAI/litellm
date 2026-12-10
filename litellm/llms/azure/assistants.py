@@ -1,26 +1,29 @@
+from __future__ import annotations
+
 from collections.abc import Coroutine, Iterable
-from typing import Final, Literal, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import httpx
 from openai import AsyncAzureOpenAI, AzureOpenAI
 from openai.types.shared_params.metadata import Metadata
 from typing_extensions import overload
 
-from ...types.llms.openai import (
-    Assistant,
-    AssistantEventHandler,
-    AssistantStreamManager,
-    AssistantToolParam,
-    AsyncAssistantEventHandler,
-    AsyncAssistantStreamManager,
-    AsyncCursorPage,
-    OpenAICreateThreadParamsMessage,
-    OpenAIMessage,
-    Run,
-    SyncCursorPage,
-    Thread,
-)
+from ...types.llms import openai as openai_types
+from ...types.llms.openai import AsyncCursorPage, SyncCursorPage, Thread
 from .common_utils import BaseAzureLLM
+
+if TYPE_CHECKING:
+    from ...types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
 
 
 class _RunThreadStreamData(TypedDict):
@@ -223,9 +226,9 @@ class AzureAssistantsAPI(BaseAzureLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     # fmt: off
@@ -312,9 +315,9 @@ class AzureAssistantsAPI(BaseAzureLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     async def async_get_messages(
@@ -1035,3 +1038,9 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         response: Final = azure_openai_client.beta.assistants.delete(assistant_id=assistant_id)
         return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

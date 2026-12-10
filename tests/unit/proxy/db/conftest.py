@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import signal
 import sys
 from collections.abc import Generator
@@ -84,7 +85,9 @@ def unset_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATABASE_URL")
 
 
-FAKE_PRISMA_CLI = """#!{python}
+FAKE_PRISMA_CLI = """#!/bin/sh
+'''exec' {python} "$0" "$@"
+' '''
 import json
 import os
 import pathlib
@@ -131,7 +134,7 @@ def fake_prisma_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generato
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA_CLI.format(python=sys.executable))
+    script.write_text(FAKE_PRISMA_CLI.format(python=shlex.quote(sys.executable).replace("\\", "'\\\\'")))
     script.chmod(0o755)
     cli = FakePrismaCli(
         calls_file=tmp_path / "calls.jsonl",

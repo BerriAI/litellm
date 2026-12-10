@@ -253,6 +253,7 @@ fn an_hour() -> i64 {
 enum AuthTable {
     Organization,
     Membership,
+    Config,
 }
 
 impl AuthTable {
@@ -263,6 +264,9 @@ impl AuthTable {
             }
             Self::Membership => {
                 r#"ALTER TABLE "LiteLLM_TeamMembership" RENAME COLUMN "total_spend" TO "unavailable_total_spend""#
+            }
+            Self::Config => {
+                r#"ALTER TABLE "LiteLLM_Config" RENAME COLUMN "param_value" TO "unavailable_param_value""#
             }
         }
     }
@@ -325,6 +329,9 @@ impl Sent {
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
+#[case::service_callback("service_callback")]
+#[case::service_callback_string("service_callback_string")]
+#[case::service_callback_beside_another("service_callback_beside_another")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
 #[case::response_cache_redis("response_cache_redis")]
 #[case::response_cache_redis_unread("response_cache_redis_unread")]
@@ -355,6 +362,7 @@ impl Sent {
 #[case::virtual_key_token_limits("virtual_key_token_limits")]
 #[case::dynamic_rate_limiter("dynamic_rate_limiter")]
 #[case::dynamic_rate_limiter_borrowing("dynamic_rate_limiter_borrowing")]
+#[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
@@ -363,6 +371,7 @@ impl Sent {
 )]
 #[case::pre_call_checks("pre_call_checks")]
 #[case::claude_only_providers("claude_only_providers")]
+#[case::cache_control_injection_points("cache_control_injection_points")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
 #[case::cloud_providers("cloud_providers")]
@@ -377,6 +386,13 @@ impl Sent {
 #[case::virtual_key_budgets_without_database("virtual_key_budgets_without_database")]
 #[case::end_user("end_user")]
 #[case::end_user_token_database("end_user_token_database")]
+#[case::outage_handling_token_database("outage_handling_token_database")]
+#[case::outage_handling_healthy_database("outage_handling_healthy_database")]
+#[case::outage_handling_stored_config_unread("outage_handling_stored_config_unread")]
+#[case::outage_handling_ui_settings_unread("outage_handling_ui_settings_unread")]
+#[case::outage_handling_token_database_stored_config(
+    "outage_handling_token_database_stored_config"
+)]
 #[case::virtual_key_team("virtual_key_team")]
 #[case::virtual_key_owner("virtual_key_owner")]
 #[case::virtual_key_project("virtual_key_project")]
@@ -402,6 +418,9 @@ impl Sent {
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
 #[case::model_info_mode("model_info_mode")]
+#[case::customer_apps("customer_apps")]
+#[case::customer_apps_undefined("customer_apps_undefined")]
+#[case::customer_apps_unread("customer_apps_unread")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
