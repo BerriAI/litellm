@@ -6467,6 +6467,13 @@ def get_optional_params(
         drop_params=drop_params,
     )
 
+    # The Responses bridge sends `tools` only, so a legacy `functions` list must fail loudly instead of vanishing.
+    bridge_lacks_functions: Final = (
+        custom_llm_provider == "bedrock"
+        and _litellm_bridges_to_responses_api
+        and "functions" not in allowed_openai_param_names(allowed_openai_params)
+    )
+
     def _check_valid_arg(supported_params: list[str]):
         """
         Check if the params passed to completion() are supported by the provider
@@ -6483,7 +6490,9 @@ def get_optional_params(
             {
                 k: non_default_params[k]
                 for k in non_default_params
-                if k not in supported_params and k not in PROVIDER_UNVALIDATED_PARAMS and not (k == "n" and n == 1)
+                if (k not in supported_params or (k == "functions" and bridge_lacks_functions))
+                and k not in PROVIDER_UNVALIDATED_PARAMS
+                and not (k == "n" and n == 1)
             }
         )
 
@@ -6534,9 +6543,6 @@ def get_optional_params(
 
     supported_params = supported_params or []
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
-    if custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api:
-        # The Responses bridge sends `tools` only, so a legacy `functions` list must fail loudly instead of vanishing.
-        supported_params = [param for param in supported_params if param != "functions"]
 
     _check_valid_arg(
         supported_params=supported_params or [],
