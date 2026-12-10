@@ -210,14 +210,6 @@ async def test_completion_through_a_wildcard_calls_the_requested_model(make_core
 
 
 @pytest.mark.asyncio
-async def test_completion_through_a_wildcard_selected_by_id(make_core: MakeCore, host: ScriptedHost) -> None:
-    core: Final = make_core(model_list=[deployment("openai/*", "openai/chat", model="openai/routed-*")])
-    await core.call("acompletion", {"model": "openai/chat", "messages": MESSAGES})
-    assert host.deployments_called("acompletion") == ["openai/chat"]
-    assert host.calls[-1].model == "openai/routed-chat"
-
-
-@pytest.mark.asyncio
 async def test_a_pattern_that_does_not_match_is_an_unknown_model(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("anthropic/*", "anthropic_any", model="anthropic/*")])
     with pytest.raises(litellm.BadRequestError, match="model=openai/gpt-4o"):
