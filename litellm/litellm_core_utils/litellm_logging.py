@@ -288,6 +288,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadStatus,
     StandardLoggingPayloadStatusFields,
     StandardLoggingPromptManagementMetadata,
+    StandardLoggingRecoveredProviderError,
     StandardLoggingVectorStoreRequest,
     StandardLoggingZeroCostDiagnostic,
     TextCompletionResponse,
@@ -1252,6 +1253,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms: float = 0.0
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
+        self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
@@ -1691,6 +1693,22 @@ class Logging(LiteLLMLoggingBaseClass):
         return deployment_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+        )
+
+    def record_recovered_provider_errors(
+        self,
+        errors: Sequence[StandardLoggingRecoveredProviderError],
+        retried_request_body: Mapping[str, object] | None = None,
+    ) -> None:
+        recorded: Final = list(errors)
+        self.recovered_provider_errors = recorded
+        self.model_call_details.update(
+            {"recovered_provider_errors": recorded}
+            if retried_request_body is None
+            else {
+                "recovered_provider_errors": recorded,
+                "retried_request_body": copy.deepcopy(retried_request_body),
+            }
         )
 
     def update_environment_variables(
@@ -9707,6 +9725,7 @@ def get_standard_logging_object_payload(
             model_map_information=model_cost_information,
             error_str=error_str,
             error_information=error_information,
+            recovered_provider_errors=logging_obj.recovered_provider_errors,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),
@@ -9893,6 +9912,7 @@ def create_dummy_standard_logging_payload() -> StandardLoggingPayload:
         autorouter_savings=None,
         response_cost_failure_debug_info=None,
         zero_cost_diagnostic=None,
+        recovered_provider_errors=None,
         status="success",
         total_tokens=int(DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT + DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT),
         prompt_tokens=int(DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT),
