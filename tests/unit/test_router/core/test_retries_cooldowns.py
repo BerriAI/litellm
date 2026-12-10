@@ -654,6 +654,24 @@ def test_a_sync_responses_call_whose_total_timeout_runs_out_before_its_attempt_c
     assert sum(core.total_calls.values()) == 0  # pyright: ignore[reportAttributeAccessIssue]  # a public counter
 
 
+def test_a_router_call_made_from_inside_a_sync_call_whose_total_timeout_ran_out_still_reaches_its_provider(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("judge", "b")])
+
+    def answer_then_judge(**_: object) -> litellm.ModelResponse:
+        host.sleep_sync(10)
+        _ = attempt_sync(core, model="judge")
+        return litellm.ModelResponse()
+
+    host.answer("openai/a", answer_then_judge)
+
+    answered: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(answered, litellm.ModelResponse)
+    assert [call.model for call in host.calls_to("completion")] == ["openai/a", "openai/b"]
+
+
 def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

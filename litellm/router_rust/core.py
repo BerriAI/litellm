@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.total_deadline import (
     current_total_deadline,
     enforce_total_timeout_scope,
     sync_total_timeout_keyword,
+    under_total_deadline,
     within_total_timeout,
 )
 from litellm.redis.stores.connection import connect
@@ -3227,6 +3228,7 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
+            under_total_deadline(None),
             (
                 sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
                 if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
@@ -3284,8 +3286,8 @@ class RustCore(
                         raise attempted
                     outcome = attempted
                 case "sleep":
-                    if (outlasted := _error_outlasting_total_timeout(driver, _sleep_seconds(step))) is not None:
-                        raise outlasted
+                    if _outlasts_total_timeout(_sleep_seconds(step)):
+                        raise _total_timeout_error(driver)
                     self._host.sleep_sync(_sleep_seconds(step))
                     outcome = None
                 case "allow_fallback":
@@ -4205,12 +4207,14 @@ def _origin_level(origin: Mapping[str, object]) -> int:
 
 
 def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseException | None:
-    """The error a retry or fallback would have answered when waiting ``seconds`` for it outlasts the request's
-    total_timeout: the call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
+    """The error a retry would have answered when its backoff outlasts the request's total_timeout: the
+    call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
+    return driver.last_error if _outlasts_total_timeout(seconds) else None
+
+
+def _outlasts_total_timeout(seconds: float) -> bool:
     deadline: Final = current_total_deadline()
-    if deadline is None or deadline.allows_wait(seconds):
-        return None
-    return _total_timeout_error(driver)
+    return deadline is not None and not deadline.allows_wait(seconds)
 
 
 def _total_timeout_error(driver: "_Driver") -> BaseException:

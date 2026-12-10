@@ -14,7 +14,6 @@ from litellm.exceptions import (
     GuardrailRaisedException,
     UnresolvablePreviousResponseError,
 )
-from litellm.litellm_core_utils.total_deadline import sync_total_deadline
 from litellm.responses.litellm_completion_transformation.transformation import (
     _redacted_history_error,
     previous_response_not_found,
@@ -1337,10 +1336,14 @@ def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
     outcome_type: type,
 ) -> None:
     core = build(make_core, model_list=model_list, fallbacks=[{"a": ["b"]}])
-    host.answer("openai/a", rate_limit())
 
-    with sync_total_deadline(budget, clock=lambda: 10.0 * len(host.calls_to("completion"))):
-        outcome: Final = attempt_sync(core, model="a")
+    def rate_limited_after_ten_seconds(**_: object) -> litellm.RateLimitError:
+        host.sleep_sync(10)
+        return rate_limit()
+
+    host.answer("openai/a", rate_limited_after_ten_seconds)
+
+    outcome: Final = attempt_sync(core, model="a", total_timeout=budget)
 
     assert host.deployments_called("completion") == deployments_called
     assert isinstance(outcome, outcome_type)
