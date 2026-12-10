@@ -887,8 +887,9 @@ async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode):
-    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (b"not a gzip stream",))
+@pytest.mark.parametrize("encoding", ("gzip", "br"))
+async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode, encoding):
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (b"not a compressed stream",))
 
     with pytest.raises(litellm.ImageFetchError, match="Unable to fetch image"):
         await _convert_url(mode, url, max_bytes=len(PNG_BODY))
@@ -903,6 +904,18 @@ def _unencoded(data: bytes) -> bytes:
     return data
 
 
+def _brotli(data: bytes) -> bytes:
+    return pytest.importorskip("brotli").compress(data)
+
+
+def _gzip_twice(data: bytes) -> bytes:
+    return gzip.compress(gzip.compress(data))
+
+
+def _gzip_over_brotli(data: bytes) -> bytes:
+    return gzip.compress(_brotli(data))
+
+
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(
     ("content_encoding", "encode"),
@@ -914,6 +927,12 @@ def _unencoded(data: bytes) -> bytes:
         ("deflate", _raw_deflate),
         ("X-GZIP", gzip.compress),
         ("gzip, identity", gzip.compress),
+        ("compress", _unencoded),
+        ("x-compress", _unencoded),
+        ("zstd", _unencoded),
+        ("br", _brotli),
+        ("gzip, gzip", _gzip_twice),
+        ("br, gzip", _gzip_over_brotli),
     ),
 )
 async def test_a_download_with_a_byte_limit_decodes_each_coding_it_can_bound_and_ignores_unknown_labels(
@@ -924,18 +943,6 @@ async def test_a_download_with_a_byte_limit_decodes_each_coding_it_can_bound_and
     assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
     )
-
-
-@pytest.mark.parametrize("mode", ("sync", "async"))
-@pytest.mark.parametrize("content_encoding", ("br", "zstd", "compress", "gzip, gzip"))
-async def test_a_download_with_a_byte_limit_refuses_a_coding_it_cannot_bound_without_retrying(
-    monkeypatch, mode, content_encoding
-):
-    url, fetched = _serve_streamed_png(monkeypatch, mode, content_encoding, lambda: (PNG_BODY,))
-
-    with pytest.raises(litellm.ImageFetchError, match=f"cannot decode a {content_encoding} response"):
-        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
-    assert len(fetched) == 1
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
@@ -992,7 +999,13 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(
     ("encoding", "compress"),
-    (("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", _raw_deflate)),
+    (
+        ("gzip", gzip.compress),
+        ("deflate", zlib.compress),
+        ("deflate", _raw_deflate),
+        ("br", _brotli),
+        ("gzip, gzip", _gzip_twice),
+    ),
 )
 async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
     monkeypatch, mode, encoding, compress
@@ -1015,13 +1028,31 @@ async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(
     ("encoding", "compress"),
-    (("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", _raw_deflate)),
+    (
+        ("gzip", gzip.compress),
+        ("deflate", zlib.compress),
+        ("deflate", _raw_deflate),
+        ("br", _brotli),
+        ("gzip, gzip", _gzip_twice),
+    ),
 )
 async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_sent_one_byte_at_a_time(
     monkeypatch, mode, encoding, compress
 ):
     body: Final = compress(PNG_BODY)
     url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body[i : i + 1] for i in range(len(body))))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(("encoding", "compress"), (("gzip", gzip.compress), ("br", _brotli)))
+async def test_a_download_with_a_byte_limit_ignores_bytes_sent_after_its_compressed_body_ends(
+    monkeypatch, mode, encoding, compress
+):
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (compress(PNG_BODY), b"\r\n"))
 
     assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
