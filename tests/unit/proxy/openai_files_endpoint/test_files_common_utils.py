@@ -638,12 +638,12 @@ async def test_a_caller_that_handed_off_accounting_still_leaves_the_marker_alone
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ("cancelled", "failed", "expired"))
 @pytest.mark.parametrize(
-    ("poller_owns_accounting", "marked_processed"),
-    ((False, True), (True, False), (None, False)),
-    ids=("retrieve_billed_it", "poller_bills_it", "caller_billed_nothing"),
+    ("poller_owns_accounting", "output_file_id", "marked_processed"),
+    ((False, "file-out", True), (False, None, False), (True, "file-out", False), (None, "file-out", False)),
+    ids=("retrieve_billed_it", "no_output_to_bill_yet", "poller_bills_it", "caller_billed_nothing"),
 )
 async def test_a_partial_batch_the_retrieve_path_billed_is_marked_processed_so_the_cost_poller_cannot_bill_it_again(
-    monkeypatch, status: str, poller_owns_accounting: bool | None, marked_processed: bool
+    monkeypatch, status: str, poller_owns_accounting: bool | None, output_file_id: str | None, marked_processed: bool
 ):
     import litellm.proxy.openai_files_endpoints.common_utils as cu
 
@@ -659,7 +659,7 @@ async def test_a_partial_batch_the_retrieve_path_billed_is_marked_processed_so_t
     await cu.update_batch_in_database(
         batch_id="unified-batch-id",
         unified_batch_id="unified-batch-id",
-        response=_completed_batch().model_copy(update={"status": status}),
+        response=_completed_batch().model_copy(update={"status": status, "output_file_id": output_file_id}),
         managed_files_obj=MagicMock(),
         prisma_client=prisma_client,
         verbose_proxy_logger=MagicMock(),

@@ -2195,7 +2195,10 @@ async def update_batch_in_database(
         }
 
         poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
-        accounted_by_the_caller: Final = db_status == "complete" or poller_owns_accounting is False
+        billed_from_its_output_by_the_caller: Final = (
+            poller_owns_accounting is False and response.output_file_id is not None
+        )
+        accounted_by_the_caller: Final = db_status == "complete" or billed_from_its_output_by_the_caller
         if accounted_by_the_caller and not poller_owns and _completed_batch_safe_to_retire(response):
             update_data["batch_processed"] = True
 
