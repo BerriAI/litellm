@@ -6444,11 +6444,12 @@ def get_optional_params(
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_bridges_to_responses_api", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
+    bridges_bedrock_to_responses: Final = custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api
     provider_config: BaseConfig | None = None
     if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
         provider_config = (
             litellm.AmazonBedrockRuntimeChatCompletionsConfig()
-            if custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api
+            if bridges_bedrock_to_responses
             else ProviderConfigManager.get_provider_chat_config(
                 model=model,
                 provider=LlmProviders(custom_llm_provider),
@@ -6471,13 +6472,6 @@ def get_optional_params(
         drop_params=drop_params,
     )
 
-    # The Responses bridge sends `tools` only, so a legacy `functions` list must fail loudly instead of vanishing.
-    bridge_lacks_functions: Final = (
-        custom_llm_provider == "bedrock"
-        and _litellm_bridges_to_responses_api
-        and "functions" not in allowed_openai_param_names(allowed_openai_params)
-    )
-
     def _check_valid_arg(supported_params: list[str]):
         """
         Check if the params passed to completion() are supported by the provider
@@ -6494,9 +6488,7 @@ def get_optional_params(
             {
                 k: non_default_params[k]
                 for k in non_default_params
-                if (k not in supported_params or (k == "functions" and bridge_lacks_functions))
-                and k not in PROVIDER_UNVALIDATED_PARAMS
-                and not (k == "n" and n == 1)
+                if k not in supported_params and k not in PROVIDER_UNVALIDATED_PARAMS and not (k == "n" and n == 1)
             }
         )
 
@@ -6528,7 +6520,7 @@ def get_optional_params(
     bedrock_route: Final = (
         (
             "chat_completions"
-            if _litellm_bridges_to_responses_api
+            if bridges_bedrock_to_responses
             else _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         )
         if custom_llm_provider == "bedrock"
@@ -6545,7 +6537,8 @@ def get_optional_params(
         fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
         supported_params = fallback_config.get_supported_openai_params(model=model)
 
-    supported_params = supported_params or []
+    bridge_unsupported: Final = ("functions", "function_call") if bridges_bedrock_to_responses else ()
+    supported_params = [param for param in supported_params or [] if param not in bridge_unsupported]
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
 
     _check_valid_arg(
