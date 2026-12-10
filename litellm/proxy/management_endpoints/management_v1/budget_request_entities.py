@@ -178,7 +178,7 @@ class Entity:
                 cap.source_id,
                 maximum,
                 actor,
-                from_team_default=cap.from_team_default,
+                clear_rollover=cap.clear_rollover,
                 for_team_member=self.type == "team_member",
             )
             await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
@@ -321,7 +321,7 @@ async def load_current_budget_figures(
 class _RequestCap:
     current: float | None
     source_id: str | None
-    from_team_default: bool = False
+    clear_rollover: bool = False
 
 
 async def _load_request_caps(
@@ -379,9 +379,11 @@ def _request_cap(
                 "unlimited is not available for team members whose team has a default budget; approve a finite amount",
             )
         cap: Final = _member_request_cap(row, budget, default, now)
-        if default is not None and (budget is None or budget.max_budget is None):
-            return _RequestCap(cap, default_id, from_team_default=True)
-        return _RequestCap(cap, budget_id)
+        if budget is not None:
+            return _RequestCap(cap, budget_id, clear_rollover=budget.max_budget is None)
+        if default is not None:
+            return _RequestCap(cap, default_id, clear_rollover=True)
+        return _RequestCap(cap, None)
     if entity_type == "organization" or budget_id is not None:
         return _RequestCap(budget.max_budget if budget is not None else None, budget_id)
     return _RequestCap(row.max_budget, None)
@@ -423,7 +425,7 @@ async def _copy_budget(
     maximum: float | None,
     actor: str,
     *,
-    from_team_default: bool = False,
+    clear_rollover: bool = False,
     for_team_member: bool = False,
 ) -> str:
     dedicated_id: Final = str(uuid4())
@@ -445,7 +447,7 @@ async def _copy_budget(
             dedicated_id,
             maximum,
             actor,
-            from_team_default,
+            clear_rollover,
             for_team_member,
         )
     if copied != 1:

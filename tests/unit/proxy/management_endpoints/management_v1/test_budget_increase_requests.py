@@ -98,7 +98,7 @@ class BudgetRequestDatabase(Database):
         return {"locked": True}
 
     async def execute_raw(self, _query: str, *args: object) -> int:
-        source, target, maximum, actor, from_team_default, for_team_member = args
+        source, target, maximum, actor, clear_rollover, for_team_member = args
         budget: Final = self.litellm_budgettable.rows[_STRING.validate_python(source)]
         await self.litellm_budgettable.create(
             data={
@@ -107,7 +107,7 @@ class BudgetRequestDatabase(Database):
                 "max_budget": maximum,
                 "updated_by": actor,
                 **({"temp_budget_increase": None, "temp_budget_expiry": None} if for_team_member is True else {}),
-                **({"rollover_max_budget": None} if from_team_default is True else {}),
+                **({"rollover_max_budget": None} if clear_rollover is True else {}),
             }
         )
         return 1
@@ -845,7 +845,7 @@ def test_team_member_budget_increase_approve_and_lens_insights(
     }
     asyncio.run(
         database.litellm_budgettable.create(
-            data={"budget_id": "default", "max_budget": 100, **policy, **default_grants}
+            data={"budget_id": "default", "max_budget": 100, "allowed_models": [], **policy, **default_grants}
         )
     )
     asyncio.run(
@@ -854,8 +854,19 @@ def test_team_member_budget_increase_approve_and_lens_insights(
         )
     )
     member_budget: Final = "member-budget" if has_member_budget else None
+    member_policy: Final = {
+        "allowed_models": ["member-model"],
+        "rpm_limit": 12,
+        "tpm_limit": 500,
+        "budget_duration": "7d",
+        "budget_reset_at": datetime(2027, 1, 3, tzinfo=timezone.utc),
+    }
     if member_budget is not None:
-        asyncio.run(database.litellm_budgettable.create(data={"budget_id": member_budget, "max_budget": None}))
+        asyncio.run(
+            database.litellm_budgettable.create(
+                data={"budget_id": member_budget, "max_budget": None, **member_policy, **default_grants}
+            )
+        )
     asyncio.run(
         database.litellm_teammembership.create(
             data={"user_id": "member-1", "team_id": "team-1", "spend": 90.0, "budget_id": member_budget}
@@ -886,7 +897,8 @@ def test_team_member_budget_increase_approve_and_lens_insights(
     linked_budget_id: Final = _STRING.validate_python(membership_row["budget_id"])
     dedicated: Final = database.litellm_budgettable.rows[linked_budget_id].model_dump()
     assert dedicated["max_budget"] == 175.0
-    assert {field: dedicated[field] for field in policy} == policy
+    expected_policy: Final = member_policy if has_member_budget else policy
+    assert {field: dedicated[field] for field in expected_policy} == expected_policy
     assert {field: dedicated[field] for field in default_grants} == dict.fromkeys(default_grants)
     default: Final = database.litellm_budgettable.rows["default"].model_dump()
     assert default["max_budget"] == 150.0
