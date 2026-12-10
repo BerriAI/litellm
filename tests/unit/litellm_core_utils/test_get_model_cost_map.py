@@ -578,6 +578,22 @@ def test_registering_a_model_added_to_a_provider_set_by_hand_lists_it():
         litellm.add_known_models({})
 
 
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+@pytest.mark.parametrize("registered", ["gpt-4o", "lit-registered-after-the-swap"])
+def test_a_registration_finds_a_key_swapped_in_by_hand_without_moving_the_last_key(registered: str):
+    install_model_cost_map(_BUNDLED)
+    removed, *_, last = litellm.model_cost
+    assert get_model_cost_key(removed.upper()) == removed
+    del litellm.model_cost[removed]
+    last_row: Final = litellm.model_cost.pop(last)
+    litellm.model_cost["Lit-Swapped-In-By-Hand"] = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.model_cost[last] = last_row
+
+    litellm.register_model({registered: {"litellm_provider": "openai", "mode": "chat"}})
+
+    assert get_model_cost_key("lit-swapped-in-by-hand") == "Lit-Swapped-In-By-Hand"
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]

@@ -308,7 +308,10 @@ impl ModelCostMap {
     }
 
     /// Writes each entry into `rows`, or into the published table when `rows` is `None`
-    #[pyo3(signature = (rows, entries, persist, custom_llm_provider = None))]
+    ///
+    /// The pass drops the name index first, which heals what the dict's stamp missed, unless `trust_index` says
+    /// nothing but registrations wrote `rows` since they were published, as when a reload replays them
+    #[pyo3(signature = (rows, entries, persist, custom_llm_provider = None, trust_index = false))]
     fn register(
         &self,
         py: Python<'_>,
@@ -316,6 +319,7 @@ impl ModelCostMap {
         entries: &Bound<'_, PyDict>,
         persist: bool,
         custom_llm_provider: Option<&str>,
+        trust_index: bool,
     ) -> PyResult<Py<PyAny>> {
         let entries: Vec<(String, Bound<'_, PyAny>)> = entries
             .iter()
@@ -325,7 +329,7 @@ impl ModelCostMap {
             true => self.merged_with_kept(&entries)?,
             false => Vec::new(),
         };
-        let pass = self.write_pass(rows, &entries, custom_llm_provider)?;
+        let pass = self.write_pass(rows, &entries, custom_llm_provider, trust_index)?;
         if persist {
             self.keep(kept, pass.landed_registrations());
         }
@@ -341,7 +345,7 @@ impl ModelCostMap {
             .entries()
             .map(|(key, kept)| (key.to_owned(), kept.bind(py).clone().into_any()))
             .collect();
-        let pass = self.write_pass(Some(rows), &entries, None)?;
+        let pass = self.write_pass(Some(rows), &entries, None, true)?;
         self.write_inputs()
             .registrations
             .record(pass.landed_registrations());
@@ -541,11 +545,13 @@ impl ModelCostMap {
         rows: Option<&Bound<'py, PyDict>>,
         entries: &'a [(String, Bound<'py, PyAny>)],
         custom_llm_provider: Option<&str>,
+        trust_index: bool,
     ) -> PyResult<Pass<'a, Bound<'py, PyAny>>> {
         let mut table = PublishedTable {
             map: self,
             rows,
             custom_llm_provider,
+            trust_index,
         };
         write_pass(&mut table, entries)
     }
@@ -571,6 +577,7 @@ struct PublishedTable<'a, 'py> {
     map: &'a ModelCostMap,
     rows: Option<&'a Bound<'py, PyDict>>,
     custom_llm_provider: Option<&'a str>,
+    trust_index: bool,
 }
 
 impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
@@ -586,9 +593,11 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
             Some(rows) => rows.clone(),
             None => host::find_published_table(registration.py())?,
         };
-        self.map
-            .index_over(&rows)
-            .write(|| table::write(&rows, &landing, registration))?;
+        let index = self.map.index_over(&rows);
+        if !std::mem::replace(&mut self.trust_index, true) {
+            index.invalidate();
+        }
+        index.write(|| table::write(&rows, &landing, registration))?;
         self.map.snapshots.forget();
         Ok(Some(Placed {
             key: landing.key,
