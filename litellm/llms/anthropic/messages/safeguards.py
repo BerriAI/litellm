@@ -63,6 +63,7 @@ _CLASSIFIER_CONTEXT_KEYS: Final = (
 )
 _GIT_STATE_KEYS: Final = ("cwd", "root", "branch", "default_branch", "visibility")
 _TRANSCRIPT_OMISSION_MARKER: Final = json.dumps({"meta": "earlier turns omitted"})
+_OMISSION_MARKER_SIZE: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
 _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL: Final = 100
 _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER: Final = 2
 _UnavailableReason: TypeAlias = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
@@ -122,6 +123,20 @@ class _TranscriptLine:
     from_user: bool = False
     tool_call: _ToolCall | None = None
     answers: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _EscapedCap:
+    """How long a field may grow once JSON escaped: twice its character limit, and never past the most given."""
+
+    most: int | None = None
+
+    def of(self, limit: int) -> int:
+        twice: Final = _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER * limit
+        return twice if self.most is None else min(twice, self.most)
+
+
+_TWICE_THE_LIMIT: Final = _EscapedCap()
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,36 +435,46 @@ DEFAULT_TRANSCRIPT_LIMITS: Final = TranscriptLimits()
 def render_transcript(
     messages: Sequence[Mapping[str, object]], limits: TranscriptLimits = DEFAULT_TRANSCRIPT_LIMITS
 ) -> str:
-    """Past the budget, each line the user did not type is cut to twice the line limit once JSON escaped.
-    Printable text takes at most twice its length once escaped, so this cuts only the lines that control
+    """Past the budget, each field the user did not type is cut to twice its character limit once JSON escaped.
+    Printable text takes at most twice its length once escaped, so this cuts only the fields that control
     characters grow, each of which takes six characters."""
     fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
     whole: Final = tuple(_transcript_lines(message, fitting, None) for message in messages)
     if sum(_rendered_size(lines) for lines in whole) <= fitting.char_budget:
         return "\n".join(line.text for line in chain.from_iterable(whole))
-    escaped_cap: Final = _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER * fitting.line_char_limit
-    capped: Final = tuple(
-        _with_escaped_cap(message, lines, fitting, escaped_cap) for message, lines in zip(messages, whole)
+    capped: Final = tuple(_with_escaped_cap(message, lines, fitting) for message, lines in zip(messages, whole))
+    newest: Final = max((index for index, lines in enumerate(capped) if lines), default=0)
+    newest_message_start: Final = sum(len(lines) for lines in capped[1:newest])
+    cut_newest_message: Final = partial(_newest_message_cut, messages[newest], capped[newest], fitting)
+    return "\n".join(
+        _lines_within_budget(
+            tuple(chain.from_iterable(capped[:1])),
+            tuple(chain.from_iterable(capped[1:])),
+            newest_message_start,
+            cut_newest_message,
+            fitting.char_budget,
+        )
     )
-    opening: Final = tuple(chain.from_iterable(capped[:1]))
-    per_message: Final = capped[1:]
-    later: Final = tuple(chain.from_iterable(per_message))
-    cut_newest_message: Final = partial(_newest_message_cut, messages[1:], per_message, fitting)
-    return "\n".join(_lines_within_budget(opening, later, cut_newest_message, fitting.char_budget))
 
 
 def _with_escaped_cap(
-    message: Mapping[str, object], lines: Sequence[_TranscriptLine], limits: TranscriptLimits, escaped_cap: int
+    message: Mapping[str, object], lines: Sequence[_TranscriptLine], limits: TranscriptLimits
 ) -> Sequence[_TranscriptLine]:
-    """Only a line longer than the cap is cut, so only a message holding one renders again."""
-    if all(_left_uncapped(line, escaped_cap) for line in lines):
+    """Only a control character escapes to more than two characters and only a cut in the middle adds characters
+    of its own, so a field outgrows twice its limit only on a line longer than that holding one of them."""
+    shortest_cap: Final = _TWICE_THE_LIMIT.of(min(limits.line_char_limit, limits.tool_result_char_limit))
+    if not any(_may_outgrow_its_cap(line, shortest_cap) for line in lines):
         return lines
-    capped: Final = _transcript_lines(message, limits, escaped_cap)
-    return tuple(line if _left_uncapped(line, escaped_cap) else capped_line for line, capped_line in zip(lines, capped))
+    capped: Final = _transcript_lines(message, limits, _TWICE_THE_LIMIT)
+    return tuple(line if line.from_user else capped_line for line, capped_line in zip(lines, capped))
 
 
-def _left_uncapped(line: _TranscriptLine, escaped_cap: int) -> bool:
-    return line.from_user or len(line.text) <= escaped_cap
+def _may_outgrow_its_cap(line: _TranscriptLine, shortest_cap: int) -> bool:
+    return (
+        not line.from_user
+        and len(line.text) > shortest_cap
+        and ("\\u" in line.text or _USER_TEXT_TRUNCATION_MARKER in line.text)
+    )
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -464,26 +489,54 @@ def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> Transc
 
 
 def _newest_message_cut(
-    messages: Sequence[Mapping[str, object]],
-    per_message: Sequence[Sequence[_TranscriptLine]],
-    limits: TranscriptLimits,
-    room: int,
-) -> Sequence[_TranscriptLine]:
-    """The newest message's lines with the ones the user did not type cut, by their JSON-escaped length, to share
-    the room. A control character takes six characters in the transcript, so a line within its character limit
-    could otherwise leave no room for the message it is in."""
-    newest: Final = max((index for index, lines in enumerate(per_message) if lines), default=None)
-    if newest is None:
-        return ()
-    lines: Final = per_message[newest]
-    share: Final = _largest_share(tuple(len(line.text) + 1 for line in lines if not line.from_user), room)
-    over: Final = tuple(not line.from_user and len(line.text) + 1 > share for line in lines)
+    message: Mapping[str, object], lines: Sequence[_TranscriptLine], limits: TranscriptLimits, room: int
+) -> tuple[Sequence[_TranscriptLine], frozenset[int]]:
+    """The newest message's lines with the ones the user did not type cut to share the room, and the positions
+    of the ones left out. A cut line keeps at least the default tool result limit, or the configured one when it
+    is lower, so when the room cannot give that to each of them, the oldest are left out, with a marker where
+    they were. The newest always stays, cut to the room if need be."""
+    agent_positions: Final = tuple(position for position, line in enumerate(lines) if not line.from_user)
+    newest_first: Final = tuple(len(lines[position].text) + 1 for position in reversed(agent_positions))
+    fewest: Final = min(limits.tool_result_char_limit, TOOL_RESULT_CHAR_LIMIT)
+    room_beside_the_markers: Final = partial(_room_beside_the_markers, room, agent_positions)
+    shown: Final = (
+        len(newest_first)
+        if _each_cut_keeps(newest_first, room, fewest)
+        else max(
+            bisect_left(
+                range(1, len(newest_first)),
+                True,
+                key=lambda count: not _each_cut_keeps(newest_first[:count], room_beside_the_markers(count), fewest),
+            ),
+            1,
+        )
+    )
+    left_out: Final = frozenset(agent_positions[: len(agent_positions) - shown])
+    share: Final = _largest_share(newest_first[:shown], room_beside_the_markers(shown))
+    over: Final = tuple(
+        position not in left_out and not line.from_user and len(line.text) + 1 > share
+        for position, line in enumerate(lines)
+    )
     if not any(over):
-        return lines
-    bare: Final = _transcript_lines(messages[newest], limits, 0)
+        return lines, left_out
+    bare: Final = _transcript_lines(message, limits, _EscapedCap(most=0))
     framing: Final = max(len(line.text) for line, cut in zip(bare, over) if cut)
-    capped: Final = _transcript_lines(messages[newest], limits, max(share - 1 - framing, 0))
-    return tuple(cut_line if cut else line for line, cut_line, cut in zip(lines, capped, over))
+    capped: Final = _transcript_lines(message, limits, _EscapedCap(most=max(share - 1 - framing, 0)))
+    return tuple(cut_line if cut else line for line, cut_line, cut in zip(lines, capped, over)), left_out
+
+
+def _room_beside_the_markers(room: int, agent_positions: Sequence[int], shown: int) -> int:
+    left_out: Final = frozenset(agent_positions[: len(agent_positions) - shown])
+    return room - _OMISSION_MARKER_SIZE * _gaps_left_by(left_out)
+
+
+def _gaps_left_by(positions: frozenset[int]) -> int:
+    return sum(1 for position in positions if position + 1 not in positions)
+
+
+def _each_cut_keeps(sizes: Sequence[int], room: int, fewest: int) -> bool:
+    share: Final = _largest_share(sizes, room)
+    return share >= fewest or all(size <= share for size in sizes)
 
 
 def _newest_message_room(budget: int) -> int:
@@ -495,7 +548,8 @@ def _newest_message_room(budget: int) -> int:
 def _lines_within_budget(
     opening: Sequence[_TranscriptLine],
     later: Sequence[_TranscriptLine],
-    cut_newest_message: Callable[[int], Sequence[_TranscriptLine]],
+    newest_message_start: int,
+    cut_newest_message: Callable[[int], tuple[Sequence[_TranscriptLine], frozenset[int]]],
     budget: int,
 ) -> Sequence[str]:
     """Keep the opening message's newest lines within half the budget, then the user's own later messages
@@ -505,16 +559,13 @@ def _lines_within_budget(
     message is what the agent just did or saw, so when it does not fit whole, its cut lines take its place,
     sharing the room the older lines leave and never less than the room the user's messages always leave."""
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
-    marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
+    marker_size: Final = _OMISSION_MARKER_SIZE
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
     user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
     user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
     kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
     kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
     budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
-    least_room: Final = _newest_message_room(budget)
-    least_cut: Final = cut_newest_message(least_room)
-    newest_message_start: Final = len(later) - len(least_cut)
     keeps_the_newest_message_whole: Final = _newest_start(later, kept_user, budget_for_rest) <= newest_message_start
     sizes_beside_the_cut: Final = (
         len(line.text) + 1
@@ -522,14 +573,25 @@ def _lines_within_budget(
         if index not in kept_user and (index < newest_message_start or line.from_user)
     )
     room_left: Final = budget_for_rest - sum(sizes_beside_the_cut)
-    newest_cut: Final = least_cut if room_left <= least_room else cut_newest_message(room_left)
+    newest_cut, left_out_positions = (
+        ((), frozenset[int]())
+        if keeps_the_newest_message_whole
+        else cut_newest_message(max(room_left, _newest_message_room(budget)))
+    )
     lines: Final = later if keeps_the_newest_message_whole else (*later[:newest_message_start], *newest_cut)
-    newest_start: Final = _newest_start(lines, kept_user, budget_for_rest)
+    left_out: Final = frozenset(newest_message_start + position for position in left_out_positions)
+    newest_start: Final = _newest_start(
+        lines, kept_user | left_out, budget_for_rest - _OMISSION_MARKER_SIZE * _gaps_left_by(left_out)
+    )
     kept: Final = _KeptLines(
         opening=tuple(kept_opening),
         opening_cut=len(kept_opening) < len(opening),
         later=tuple(lines),
-        indexes=frozenset(index for index in range(len(lines)) if index >= newest_start or index in kept_user),
+        indexes=frozenset(
+            index
+            for index in range(len(lines))
+            if (index >= newest_start or index in kept_user) and index not in left_out
+        ),
     )
     orphans: Final = _results_without_their_calls(kept)
     every_call: Final = _with_cut_calls(kept, orphans, len(orphans), budget)
@@ -544,8 +606,8 @@ def _lines_within_budget(
     return no_call if plan is None else plan
 
 
-def _newest_start(lines: Sequence[_TranscriptLine], kept_user: frozenset[int], budget: int) -> int:
-    sizes: Final = (0 if index in kept_user else len(lines[index].text) + 1 for index in reversed(range(len(lines))))
+def _newest_start(lines: Sequence[_TranscriptLine], set_apart: frozenset[int], budget: int) -> int:
+    sizes: Final = (0 if index in set_apart else len(lines[index].text) + 1 for index in reversed(range(len(lines))))
     return len(lines) - sum(1 for size in accumulate(sizes) if size <= budget)
 
 
@@ -629,7 +691,7 @@ def _rendered_size(lines: Sequence[_TranscriptLine]) -> int:
 
 
 def _transcript_lines(
-    message: Mapping[str, object], limits: TranscriptLimits, escaped_cap: int | None
+    message: Mapping[str, object], limits: TranscriptLimits, escaped_cap: _EscapedCap | None
 ) -> Sequence[_TranscriptLine]:
     role: Final = message.get("role")
     content: Final = message.get("content")
@@ -641,7 +703,7 @@ def _transcript_lines(
     return tuple(line for line in lines if line is not None)
 
 
-def _text_line(role: str, text: str, limits: TranscriptLimits, escaped_cap: int | None) -> _TranscriptLine:
+def _text_line(role: str, text: str, limits: TranscriptLimits, escaped_cap: _EscapedCap | None) -> _TranscriptLine:
     if role != "user":
         return _TranscriptLine(_prompt_json({role: _clipped(text, limits.line_char_limit, escaped_cap)}))
     return _TranscriptLine(
@@ -650,7 +712,9 @@ def _text_line(role: str, text: str, limits: TranscriptLimits, escaped_cap: int 
     )
 
 
-def _block_line(role: str, block: object, limits: TranscriptLimits, escaped_cap: int | None) -> _TranscriptLine | None:
+def _block_line(
+    role: str, block: object, limits: TranscriptLimits, escaped_cap: _EscapedCap | None
+) -> _TranscriptLine | None:
     fields: Final = _mapping(block)
     if fields is None:
         return None
@@ -697,29 +761,29 @@ def _tool_call_text(name: object, tool_input: object) -> str:
     return _prompt_json({"assistant_tool_call": {"name": name, "input": tool_input}})
 
 
-def _clipped_input(tool_input: object, rendered: str, limit: int, escaped_cap: int | None) -> object:
-    if len(rendered) <= (limit if escaped_cap is None else min(limit, escaped_cap)):
+def _clipped_input(tool_input: object, rendered: str, limit: int, escaped_cap: _EscapedCap | None) -> object:
+    if len(rendered) <= (limit if escaped_cap is None else min(limit, escaped_cap.of(limit))):
         return tool_input
     return _clipped(rendered, limit, escaped_cap)
 
 
-def _clipped(text: str, limit: int, escaped_cap: int | None) -> str:
-    kept: Final = text[:limit] if escaped_cap is None else _escaped_prefix(text[:limit], escaped_cap)
+def _clipped(text: str, limit: int, escaped_cap: _EscapedCap | None) -> str:
+    kept: Final = text[:limit] if escaped_cap is None else _escaped_prefix(text[:limit], escaped_cap.of(limit))
     return text if len(kept) == len(text) else kept + _TRUNCATION_MARKER
 
 
-def _clipped_in_the_middle(text: str, limit: int, escaped_cap: int | None) -> str:
+def _clipped_in_the_middle(text: str, limit: int, escaped_cap: _EscapedCap | None) -> str:
     """A long message from the user keeps both ends, since the ask or the approval often closes the message."""
     head: Final = text[: limit // 2]
     tail: Final = text[max(len(text) - (limit - limit // 2), 0) :]
-    if escaped_cap is None:
-        return text if len(text) <= limit else head + _USER_TEXT_TRUNCATION_MARKER + tail
-    if len(text) <= limit and _escaped_length(text) <= escaped_cap:
-        return text
+    clipped: Final = text if len(text) <= limit else head + _USER_TEXT_TRUNCATION_MARKER + tail
+    cap: Final = None if escaped_cap is None else escaped_cap.of(limit)
+    if cap is None or _escaped_length(clipped) <= cap:
+        return clipped
     return (
-        _escaped_prefix(head, escaped_cap // 2)
+        _escaped_prefix(head, cap // 2)
         + _USER_TEXT_TRUNCATION_MARKER
-        + _escaped_prefix(tail[::-1], escaped_cap - escaped_cap // 2)[::-1]
+        + _escaped_prefix(tail[::-1], cap - cap // 2)[::-1]
     )
 
 
