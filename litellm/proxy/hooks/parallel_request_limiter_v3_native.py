@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         ParallelRequestLimiterHook,
         RateLimitDescriptor,
-        RateLimitResponse,
         RequestRateLimiterStash,
     )
     from litellm.proxy.utils import InternalUsageCache
