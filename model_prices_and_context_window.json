@@ -108931,13 +108931,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.0665,
-        "output_cost_per_second_1080p": 0.084,
-        "output_cost_per_second_2k": 0.133,
-        "output_cost_per_second_4k": 0.273,
-        "output_cost_per_second_720p": 0.0665,
+        "output_cost_per_second": 0.095,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.19,
+        "output_cost_per_second_4k": 0.39,
+        "output_cost_per_second_720p": 0.095,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -108952,13 +108952,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.0665,
-        "output_cost_per_second_1080p": 0.084,
-        "output_cost_per_second_2k": 0.133,
-        "output_cost_per_second_4k": 0.273,
-        "output_cost_per_second_720p": 0.0665,
+        "output_cost_per_second": 0.095,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.19,
+        "output_cost_per_second_4k": 0.39,
+        "output_cost_per_second_720p": 0.095,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -109073,25 +109073,6 @@
         ],
         "supported_modalities": [
             "text"
-        ],
-        "supported_output_modalities": [
-            "video"
-        ]
-    },
-    "fal_ai/minimax/h3-max/recast": {
-        "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
-        "mode": "video_generation",
-        "output_cost_per_second": 0.45,
-        "output_cost_per_second_1080p": 0.45,
-        "output_cost_per_second_768p": 0.3,
-        "source": "https://fal.ai/models/minimax/h3-max/recast",
-        "supported_endpoints": [
-            "/v1/videos"
-        ],
-        "supported_modalities": [
-            "text",
-            "video"
         ],
         "supported_output_modalities": [
             "video"
@@ -134514,6 +134495,63 @@
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
     },
+    "fal_ai/google/nano-banana-3": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"text-to-image; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/google/nano-banana-3/edit": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image editing; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/edit",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/google/nano-banana-3/dense-perception": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image dense perception; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/dense-perception"
+    },
+    "fal_ai/google/nano-banana-3/layer-decomposition": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image layer decomposition; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/layer-decomposition"
+    },
+    "fal_ai/google/nano-banana-3/segment": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image segmentation; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/segment"
+    },
+    "fal_ai/google/nano-banana-3/svg-layering": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image SVG layering; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/svg-layering"
+    },
+    "fal_ai/google/nano-banana-3/upsample": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-image upsampling; fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The page publishes no per image price, so a response without the header is not priced; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 1.0,
+        "source": "https://fal.ai/models/google/nano-banana-3/upsample"
+    },
     "databricks/databricks-glm-5-4": {
         "cache_creation_input_token_cost": 1.4e-06,
         "cache_creation_input_token_cost_priority": 2.45e-06,
@@ -134546,6 +134584,59 @@
         "supports_vision": true,
         "thinking_always_on": true
     },
+    "fal_ai/sand-ai/magi-2/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/sand-ai/magi-2/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/sand-ai/magi-2/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video; 1080p is the only output resolution, so output_cost_per_second is the 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "source": "https://fal.ai/models/sand-ai/magi-2/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex-spot": {
         "cache_read_input_token_cost": 6.5e-08,
         "input_cost_per_token": 3.5e-07,
@@ -134562,6 +134653,68 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "fal_ai/blackforestlabs/flux-3.1/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.11,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_4k": 0.205,
+        "output_cost_per_second_720p": 0.06,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.11,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_4k": 0.205,
+        "output_cost_per_second_720p": 0.06,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.13, $0.23, $0.30, and $0.44 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.065, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.065,
+        "output_cost_per_second_1080p": 0.115,
+        "output_cost_per_second_2k": 0.15,
+        "output_cost_per_second_4k": 0.22,
+        "output_cost_per_second_720p": 0.065,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     },
     "fireworks_ai/accounts/fireworks/routers/ember-1-spot": {
         "cache_read_input_token_cost": 1.5e-07,
