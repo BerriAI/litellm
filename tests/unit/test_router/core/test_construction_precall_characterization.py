@@ -25,6 +25,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.router import Router, router_arguments
 from litellm.router_api import ChangeSet, router_init_args
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
@@ -863,24 +864,28 @@ def test_model_group_affinity_config_adds_an_affinity_callback_with_every_global
     assert callback.model_group_affinity_config == {"g": ["deployment_affinity"]}
 
 
-@pytest.mark.parametrize("optional_pre_call_checks", [None, ["session_affinity"]])
-def test_router_affinity_settings_reach_the_affinity_callback_a_complexity_router_registered(
-    make_core: MakeCore, optional_pre_call_checks: list[str] | None
+@pytest.mark.asyncio
+async def test_a_group_affinity_config_pins_responses_follow_ups_beside_a_complexity_router_with_affinity(
+    make_core: MakeCore,
 ) -> None:
+    group: Final = [deployment("g", "a"), deployment("g", "b")]
     core: Final = make_core(
         model_list=[
-            deployment("g", "a"),
+            *group,
             complexity_marker(config={"tiers": {tier: "g" for tier in TIERS}, "deployment_affinity": True}),
         ],
-        optional_pre_call_checks=optional_pre_call_checks,
         model_group_affinity_config={"g": ["responses_api_deployment_check"]},
         deployment_affinity_ttl_seconds=60,
-        session_affinity_repin_on_failover=True,
     )
     (callback,) = core.optional_callbacks  # pyright: ignore[reportAttributeAccessIssue]
-    assert callback.model_group_affinity_config == {"g": ["responses_api_deployment_check"]}
+    created_by_b: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "b", "resp_1")  # pyright: ignore[reportPrivateUsage]  # the id a response from "b" carries
+
+    candidates: Final = await callback.async_filter_deployments(
+        "g", group, None, {"previous_response_id": created_by_b}
+    )
+
+    assert [candidate["model_info"]["id"] for candidate in candidates] == ["b"]
     assert callback.ttl_seconds == 60
-    assert callback.session_affinity_repin_on_failover is True
 
 
 def test_model_group_encrypted_content_affinity_adds_both_affinity_callbacks(
