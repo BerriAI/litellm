@@ -10,7 +10,6 @@ export interface RoutingComparisonTotals {
   actualSpend: number;
   withoutRoutingSpend: number;
   savedSpend: number;
-  /** Signed percentage vs without-routing spend: positive = % lower, negative = % higher. */
   savingsPercent: number | null;
 }
 
@@ -29,10 +28,6 @@ function bucketDateFor(isoDate: string, originMs: number | null, granularity: Gr
   return new Date(originMs + index * 7 * DAY_MS).toISOString().slice(0, 10);
 }
 
-/**
- * Projects daily `autorouter_savings_spend` onto a daily or weekly `Series` so the chart
- * can stack a dashed counterfactual bar above each spend bucket and summarize total savings.
- */
 export function buildRoutingComparison(
   results: readonly DailyData[],
   series: Series,
