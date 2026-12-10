@@ -130,7 +130,7 @@ async def complete_scan(
             }
         )
         await submissions.finish_scan(submission_id, completed)
-    except (TimeoutError, asyncio.CancelledError) as error:
+    except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError) as error:
         await submissions.finish_scan(
             submission_id,
             target.scan.model_copy(

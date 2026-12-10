@@ -1004,6 +1004,25 @@ async def test_draft_scans_require_a_writer_and_configured_scanner(hub: HubClien
     assert response.status_code == status, response.text
 
 
+async def test_draft_scan_timeout_returns_gateway_timeout(hub: HubClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.discovery_endpoints import skill_scanning
+
+    def timed_out(_request: httpx.Request) -> httpx.Response:
+        raise asyncio.TimeoutError
+
+    handler = AsyncHTTPHandler(transport=httpx.MockTransport(timed_out))
+    monkeypatch.setattr(skill_scanning, "get_async_httpx_client", lambda *_args, **_kwargs: handler)
+    monkeypatch.setattr(proxy_server, "general_settings", {
+        "skill_scanner": {"endpoint": "https://scanner.example/scan", "api_key_env": "DRAFT_SCANNER_TEST_KEY"},
+    })
+    monkeypatch.setenv("DRAFT_SCANNER_TEST_KEY", "test")
+    async with handler.client:
+        result = await hub.client.post(f"{HUB}/scan", headers=_headers(MEMBER_KEY), files={"file": ("skill.zip", _zip(FILES))})
+    assert result.status_code == 504, result.text
+    assert result.json() == {"detail": "Scan timed out. Try scanning again."}
+
+
 async def test_draft_scan_limit_leaves_room_to_publish(hub: HubClient) -> None:
     archive = _zip(FILES)
     for _ in range(10):

@@ -556,7 +556,7 @@ async def scan_draft_skill(
     target: Final = SkillScanInput(running_scan(caller, config), {"source": "archive"}, content)
     try:
         report: Final = await run_scan(config, api_key, target)
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         raise HTTPException(504, "Scan timed out. Try scanning again.") from None
     if isinstance(report, str):
         raise HTTPException(502, report)
