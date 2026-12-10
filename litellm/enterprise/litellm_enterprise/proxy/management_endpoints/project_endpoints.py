@@ -1344,8 +1344,8 @@ async def project_info(
                 detail={"error": "You don't have access to this project"},
             )
 
-        return LiteLLM_ProjectTable.model_validate(record_to_dict(project)).model_copy(
-            update={"model_spend": await project_model_spend(prisma_client, project_id)}
+        return LiteLLM_ProjectTable.model_validate(project, from_attributes=True).model_copy(
+            update={"model_spend": await project_model_spend(prisma_client.db, project_id)}
         )
     except Exception as e:
         verbose_proxy_logger.exception(
