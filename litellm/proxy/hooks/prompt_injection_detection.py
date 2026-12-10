@@ -182,7 +182,8 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
 
             if self.prompt_injection_params is not None:
                 run_default_heuristics: Final = (
-                    "heuristics_check" not in self.prompt_injection_params.model_fields_set
+                    self.prompt_injection_params.fail_closed
+                    and "heuristics_check" not in self.prompt_injection_params.model_fields_set
                     and not self.prompt_injection_params.vector_db_check
                     and not self.prompt_injection_params.llm_api_check
                 )

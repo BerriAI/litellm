@@ -561,4 +561,15 @@ async def test_prompt_injection_detection_fail_closed_only_still_runs_default_he
         is attack_data
     )
 
+    empty_params = OPTIONAL_PromptInjectionDetection(prompt_injection_params=LiteLLMPromptInjectionParams())
+    assert (
+        await empty_params.async_pre_call_hook(
+            user_api_key_dict=user_key,
+            cache=cache,
+            data=attack_data,
+            call_type="completion",
+        )
+        is attack_data
+    )
+
 
