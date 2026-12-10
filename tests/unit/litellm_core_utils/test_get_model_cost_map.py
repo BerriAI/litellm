@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 import pytest
 
@@ -162,6 +162,7 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 
 _UNFETCHABLE: Final = "not a url"
 _LOADS_WITHOUT_A_REMOTE_MAP: Final = ("local-override", "local-override-reload", "failed-fetch", "import")
+_LoadWithoutARemoteMap: TypeAlias = Literal["local-override", "local-override-reload", "failed-fetch", "import"]
 
 
 @pytest.fixture
@@ -176,21 +177,22 @@ def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[bytes]
 
 
 def _await_refresh() -> None:
-    for thread in threading.enumerate():
-        if thread.name == "litellm-model-cost-map-refresh":
-            thread.join(timeout=60)
-            assert not thread.is_alive()
+    refreshes: Final = [thread for thread in threading.enumerate() if thread.name == "litellm-model-cost-map-refresh"]
+    for thread in refreshes:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in refreshes)
 
 
-def _revision_of(body: bytes) -> str:
-    """The revision the core records for a document, read from an instance that holds nothing else."""
+def _installed_on_its_own(body: bytes) -> tuple[Mapping[str, object], str]:
+    """The rows and the revision the core gives a document, read from an instance that holds nothing else."""
     instance: Final = ModelCostMap.from_bundled(0, 0.0)
-    assert isinstance(instance.install(body), RustInstalled)
-    return instance.provenance.revision
+    installed: Final = instance.install(body)
+    assert isinstance(installed, RustInstalled)
+    return installed.rows, instance.provenance.revision
 
 
 def _rows_loaded_without_a_remote_map(
-    load: Literal["local-override", "local-override-reload", "failed-fetch", "import"], monkeypatch: pytest.MonkeyPatch
+    load: _LoadWithoutARemoteMap, monkeypatch: pytest.MonkeyPatch
 ) -> Mapping[str, object]:
     """The rows of a load that fetches nothing, or whose fetch fails before it reaches the network."""
     match load:
@@ -202,10 +204,10 @@ def _rows_loaded_without_a_remote_map(
             asyncio.run(refetch_model_cost_map(_UNFETCHABLE))
             return litellm.model_cost
         case "failed-fetch":
-            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
+            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
             return get_model_cost_map(_UNFETCHABLE, max_attempts=1)
         case "import":
-            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
+            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
             rows: Final = load_model_cost_map_for_import(_UNFETCHABLE)
             _await_refresh()
             return rows
@@ -214,9 +216,7 @@ def _rows_loaded_without_a_remote_map(
 @pytest.mark.usefixtures("own_model_cost")
 @pytest.mark.parametrize("load", _LOADS_WITHOUT_A_REMOTE_MAP)
 def test_every_load_without_a_remote_map_serves_the_packaged_backup_file(
-    load: Literal["local-override", "local-override-reload", "failed-fetch", "import"],
-    package: Callable[[bytes], None],
-    monkeypatch: pytest.MonkeyPatch,
+    load: _LoadWithoutARemoteMap, package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
 ):
     row: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.5}
     body: Final = _document_with(**{"lit-packaged-only": row})
@@ -225,26 +225,45 @@ def test_every_load_without_a_remote_map_serves_the_packaged_backup_file(
     rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
 
     assert rows["lit-packaged-only"] == row
-    assert get_model_cost_map_provenance() == {"source_revision": _revision_of(body), "etag": None}
+    assert get_model_cost_map_provenance() == {"source_revision": _installed_on_its_own(body)[1], "etag": None}
+
+
+def _first_newline_is_a_tab(compiled: bytes) -> bytes:
+    return compiled.replace(b"\n", b"\t", 1)
+
+
+def _newline_added_at_the_end(compiled: bytes) -> bytes:
+    return compiled + b"\n"
+
+
+@pytest.mark.parametrize("one_byte_away", [_first_newline_is_a_tab, _newline_added_at_the_end])
+def test_a_packaged_backup_file_one_byte_away_from_the_compiled_map_is_installed_as_itself(
+    one_byte_away: Callable[[bytes], bytes], package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    body: Final = one_byte_away(bundled_model_cost_map())
+    package(body)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+    get_model_cost_map(_UNFETCHABLE)
+
+    assert get_model_cost_map_provenance() == {"source_revision": _installed_on_its_own(body)[1], "etag": None}
 
 
 @pytest.mark.usefixtures("own_model_cost")
-@pytest.mark.parametrize("load", _LOADS_WITHOUT_A_REMOTE_MAP)
-def test_an_untouched_packaged_backup_file_serves_the_rows_a_full_install_of_its_bytes_serves(
-    load: Literal["local-override", "local-override-reload", "failed-fetch", "import"],
-    package: Callable[[bytes], None],
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("load", ["local-override", "local-override-reload"])
+def test_an_untouched_packaged_backup_file_replaces_the_installed_map_with_the_compiled_one(
+    load: _LoadWithoutARemoteMap, package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
 ):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
     untouched: Final = bundled_model_cost_map()
-    install_model_cost_map(untouched)
-    fully_installed: Final = dict(litellm.model_cost)
-    provenance: Final = get_model_cost_map_provenance()
+    rows_on_its_own, revision = _installed_on_its_own(untouched)
     package(untouched)
 
     rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
 
-    assert rows == fully_installed
-    assert get_model_cost_map_provenance() == provenance
+    assert rows == rows_on_its_own
+    assert "lit-installed-before" not in GetModelCostMap.loaded_model_cost_map()
+    assert get_model_cost_map_provenance() == {"source_revision": revision, "etag": None}
 
 
 def test_an_untouched_packaged_backup_file_is_served_under_limits_that_reject_a_changed_file(

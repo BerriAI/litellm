@@ -13,7 +13,7 @@ Invariant: the Rust core holds the logic every host shares, and each host owns i
 A rule the Rust gateway would also need does not belong in this file.
 
 ``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off. The ``lite`` and ``litellm-proxy`` CLI
-entry points also serve the bundled map without fetching.
+entry points also serve the local map without fetching. The local map is the packaged backup file.
 """
 
 import atexit
@@ -82,7 +82,7 @@ def _is_uwsgi_process() -> bool:
 
 
 def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
-    """The remote cost map, or ``None`` when this process serves the bundled one only."""
+    """The remote cost map, or ``None`` when this process serves the local one only."""
     # Can't use get_secret_bool here: this runs during litellm.__init__ before litellm._key_management_settings is set
     return CostMapSource.remote(
         url,
@@ -536,16 +536,16 @@ def get_model_cost_map(
 
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
-    """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
+    """``litellm.model_cost`` at import: the local map, while a background thread fetches ``url`` and installs it.
     uWSGI forks its workers without that thread, so there the import waits for one attempt instead."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
     if source is None:
         return get_model_cost_map(url, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
-    bundled: Final = _install_local_model_cost_map()
+    local: Final = _install_local_model_cost_map()
     _start_refresh(source, None, None, started)
-    return _rows_with_rules_set(bundled)
+    return _rows_with_rules_set(local)
 
 
 def registration_rows(body: bytes) -> dict[str, dict[str, object]]:  # mutable-ok: register_model merges these rows
