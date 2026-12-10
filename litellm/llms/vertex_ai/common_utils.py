@@ -108,12 +108,26 @@ def gemini_media_capability(
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
 
 
+def gemini_takes_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return _gemini_catalog_flag(model, "supports_media_resolution", custom_llm_provider) is not False
+
+
 def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return False
     flag: Final = _gemini_catalog_flag(model, "supports_global_media_resolution", custom_llm_provider)
     return "gemini-2" in model if flag is None else flag
 
 
+def gemini_supports_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return gemini_takes_media_resolution(model, custom_llm_provider) and gemini_media_capability(
+        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
+    )
+
+
 def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return True
     return _gemini_catalog_flag(
         model, "supports_part_media_resolution", custom_llm_provider
     ) is False and not gemini_supports_global_media_resolution(model, custom_llm_provider)

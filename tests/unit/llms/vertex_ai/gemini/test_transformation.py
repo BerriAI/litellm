@@ -564,6 +564,53 @@ def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     )
 
 
+_IMAGE_WITH_DETAIL: Final = {
+    "type": "image_url",
+    "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "high"},
+}
+_LEADING_SYSTEM_IMAGE_MESSAGES: Final[list[openai.AllMessageValues]] = [
+    {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
+    {"role": "user", "content": "Draw a pelican"},
+]
+
+
+def test_a_leading_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = litellm.completion(
+        model="gemini/gemini-3-pro-image",
+        messages=_LEADING_SYSTEM_IMAGE_MESSAGES,
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),
+    )
+
+    assert json.loads(response.choices[0].message.content) == [{"text": "Draw a pelican"}]
+
+
+async def test_async_leading_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = await litellm.acompletion(
+        model="gemini/gemini-3-pro-image",
+        messages=_LEADING_SYSTEM_IMAGE_MESSAGES,
+        api_key="fake-gemini-key",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(_echo_request_parts)),
+    )
+
+    assert json.loads(response.choices[0].message.content) == [{"text": "Draw a pelican"}]
+
+
+def test_a_mid_conversation_system_image_with_detail_still_needs_drop_params_without_media_resolution() -> None:
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        litellm.completion(
+            model="gemini/gemini-3-pro-image",
+            messages=[
+                {"role": "user", "content": "Draw a pelican"},
+                {"role": "assistant", "content": "Here is a pelican"},
+                {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
+                {"role": "user", "content": "Draw it again"},
+            ],
+            api_key="fake-gemini-key",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),
+        )
+
+
 async def test_gemini_ai_studio_async_completion_sends_a_video_url_part_as_video(
     async_only_image_fetch: AsyncOnlyImageFetch,
 ) -> None:

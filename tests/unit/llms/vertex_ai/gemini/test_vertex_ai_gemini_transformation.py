@@ -650,15 +650,24 @@ def test_cost_map_controls_request_wide_media_resolution(
     ]
 
 
+_NO_MEDIA_RESOLUTION_ROWS: Final = pytest.mark.parametrize(
+    "cost_map_row",
+    [{"supports_part_media_resolution": False}, {"supports_media_resolution": False}],
+    ids=["no_part_or_global_resolution", "no_media_resolution"],
+)
+
+
+@_NO_MEDIA_RESOLUTION_ROWS
 @pytest.mark.parametrize("request_messages", [_image_request, _assistant_image_request], ids=["content", "images"])
 @pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
 def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
     monkeypatch: pytest.MonkeyPatch,
     detail: str,
     request_messages: Callable[[str | None], list[AllMessageValues]],
+    cost_map_row: Mapping[str, bool],
 ) -> None:
     model: Final = "gemini-4-argon-image"
-    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", cost_map_row)
 
     with pytest.raises(litellm.BadRequestError, match=f"detail='{detail}'"):
         transform_request_body(
@@ -683,6 +692,27 @@ def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_param
     ]
     assert [part["inline_data"] for part in image_parts] == [{"data": "aW1hZ2U=", "mime_type": "image/png"}]
     assert not any("media_resolution" in part for part in image_parts)
+
+
+@_NO_MEDIA_RESOLUTION_ROWS
+@pytest.mark.parametrize("detail", ["original", "auto", None])
+def test_a_model_without_media_resolution_gets_the_image_with_no_resolution_set(
+    monkeypatch: pytest.MonkeyPatch, detail: str | None, cost_map_row: Mapping[str, bool]
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", cost_map_row)
+
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+    assert "mediaResolution" not in (result.get("generationConfig") or {})
 
 
 @pytest.mark.parametrize(

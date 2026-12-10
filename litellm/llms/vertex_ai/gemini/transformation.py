@@ -90,9 +90,9 @@ from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
-    gemini_media_capability,
     gemini_rejects_part_media_resolution,
     gemini_supports_global_media_resolution,
+    gemini_supports_part_media_resolution,
     gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -266,11 +266,7 @@ def _get_highest_media_resolution(current: str | None, new_detail: str | None) -
 def gemini_part_media_resolution(
     model: str | None, detail: str | None, *, custom_llm_provider: str | None = None
 ) -> Mapping[str, str] | None:
-    if (
-        model is None
-        or detail is None
-        or not gemini_media_capability(model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider)
-    ):
+    if model is None or detail is None or not gemini_supports_part_media_resolution(model, custom_llm_provider):
         return None
     return _convert_detail_to_media_resolution_enum(detail)
 
@@ -310,18 +306,33 @@ def _assistant_image_detail(image_item: object) -> str | None:
     return detail if isinstance(detail, str) else None
 
 
+def _messages_sent_as_contents(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> Sequence[AllMessageValues]:
+    if get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider) is not True:
+        return messages
+    return split_leading_system_run(messages)[1]
+
+
 def reject_unsupported_part_media_resolution(
-    messages: Sequence[AllMessageValues], model: str, custom_llm_provider: str, *, drop_params: bool
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    *,
+    drop_params: bool,
 ) -> None:
     if drop_params or not gemini_rejects_part_media_resolution(model, custom_llm_provider):
         return
+    sent: Final = _messages_sent_as_contents(messages, model, custom_llm_provider)
     assistant_images: Final = chain.from_iterable(
-        as_object_list((as_str_mapping(message) or {}).get("images")) or () for message in messages
+        as_object_list((as_str_mapping(message) or {}).get("images")) or () for message in sent
     )
     requested: Final = reduce(
         _get_highest_media_resolution,
         map(_assistant_image_detail, assistant_images),
-        _extract_max_media_resolution_from_messages(messages),
+        _extract_max_media_resolution_from_messages(sent),
     )
     if requested is None:
         return
@@ -353,9 +364,7 @@ def _apply_gemini_metadata(
 
     part_dict: Final = dict(part)
 
-    if media_resolution_enum is not None and gemini_media_capability(
-        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-    ):
+    if media_resolution_enum is not None and gemini_supports_part_media_resolution(model, custom_llm_provider):
         part_dict["media_resolution"] = media_resolution_enum
 
     if video_metadata is not None:
@@ -1858,9 +1867,9 @@ def transform_request_body(
 
         generation_config: Final[GenerationConfig | None] = GenerationConfig(**filtered_params)
 
-        if gemini_supports_global_media_resolution(model, custom_llm_provider) and not gemini_media_capability(
-            model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-        ):
+        if gemini_supports_global_media_resolution(
+            model, custom_llm_provider
+        ) and not gemini_supports_part_media_resolution(model, custom_llm_provider):
             max_media_resolution: Final = _extract_max_media_resolution_from_messages(messages)
             if max_media_resolution:
                 media_resolution_value: Final = _convert_detail_to_media_resolution_enum(max_media_resolution)
