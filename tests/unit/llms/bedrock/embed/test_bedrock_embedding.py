@@ -314,13 +314,13 @@ def test_bedrock_embedding_model_id_arn_region_wins_over_the_model_path_region_a
     assert route.call_count == 1
 
 
-def test_bedrock_embedding_plain_model_id_calls_the_env_region_like_chat(
+def test_bedrock_embedding_plain_model_id_calls_the_model_path_region_over_the_env_region(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
     route = respx_mock.post(
-        "https://bedrock-runtime.us-west-2.amazonaws.com/model/cohere.embed-english-v3/invoke"
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-english-v3/invoke"
     ).mock(return_value=httpx.Response(200, json=cohere_embedding_response))
 
     litellm.embedding(

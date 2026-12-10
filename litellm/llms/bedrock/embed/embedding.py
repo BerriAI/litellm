@@ -642,7 +642,7 @@ class BedrockEmbedding(BaseAWSLLM):
         model_id_param: Final = _OPTIONAL_STR.validate_python(optional_params.pop("model_id", None)) or None
         has_async_invoke: Final = "async_invoke/" in model
         model_without_async_route: Final = model.replace("async_invoke/", "", 1)
-        path_region: Final = split_bedrock_region_path(model_without_async_route)[0] if model_id_param is None else None
+        path_region: Final = split_bedrock_region_path(model_without_async_route)[0]
         bedrock_model: Final = _without_region_path(model_without_async_route)
         credentials, aws_region_name = self._load_credentials(
             optional_params,
