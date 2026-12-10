@@ -54,11 +54,14 @@ def _scheduled_window(value: object) -> object:
     from litellm.litellm_core_utils.llm_cost_calc.utils import parse_scheduled_rate
 
     rates: Final = cast(Mapping[object, object], value)  # cast-ok: the mapping's keys and values need validation
-    return {
+    validated: Final = {
         key: rate
         for key, rate in rates.items()
         if key not in _WINDOW_RATE_FIELDS or parse_scheduled_rate(rate) is not None
     }
+    if len(validated) != len(rates) and not _WINDOW_RATE_FIELDS.isdisjoint(validated):
+        validated["_validated_scheduled_rates"] = True
+    return validated
 
 
 def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:

@@ -17,6 +17,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost_calculator import deployment_billing_entry
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
 from litellm.litellm_core_utils.llm_cost_calc.utils import get_billed_token_rates, is_active_scheduled_price_window
@@ -1633,7 +1634,8 @@ def _deployment_cost_infos(
     if deployment_model_info is None:
         return (base,)
     tiered_pricing: Final = deployment_model_info.get("tiered_pricing")
-    if is_active_scheduled_price_window(deployment_model_info.get("off_peak_pricing")) or (
+    billed_prices: Final = deployment_billing_entry(model_id) or deployment_model_info
+    if is_active_scheduled_price_window(billed_prices.get("off_peak_pricing")) or (
         tiered_pricing and any("_registered_output_by_tier" in tier for tier in tiered_pricing)
     ):
         return ({**deployment_model_info, "_deployment_service_tier": _get_value(params, "service_tier")},)

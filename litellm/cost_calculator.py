@@ -1038,6 +1038,11 @@ def _deployment_entry_prices_call(
     )
 
 
+def deployment_billing_entry(router_model_id: str) -> Mapping[str, object] | None:
+    entry: Final = _raw_cost_map_entry(router_model_id)
+    return entry if entry is not None and _cost_map_entry_prices_anything(entry) else None
+
+
 def _bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
     return _cost_map_entry_prices_anything(entry) or any(
         value is not None and field.startswith("cache_") and is_server_derived_pricing_key(field)

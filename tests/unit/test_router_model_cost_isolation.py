@@ -1302,8 +1302,15 @@ def test_invalid_registered_price_reserves_open_window_billed_cost(
     assert (estimate, sum(billed)) == (48.0, 48.0)
 
 
-def test_invalid_window_rate_does_not_reserve_window_for_custom_priced_deployment(
-    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+@pytest.mark.parametrize(
+    ("deployment_prices", "billed_cost"),
+    [({"input_cost_per_token": 2.0, "output_cost_per_token": 3.0}, 26.0), ({}, 30.0)],
+)
+def test_invalid_window_rate_reservation_matches_deployment_billing(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    deployment_prices: Mapping[str, float],
+    billed_cost: float,
 ) -> None:
     model: Final = "openai/scheduled-window-invalid-rate"
     alias: Final = "scheduled-window-custom-price"
@@ -1337,8 +1344,7 @@ def test_invalid_window_rate_does_not_reserve_window_for_custom_priced_deploymen
                 "litellm_params": {
                     "model": model,
                     "api_key": "sk-test",
-                    "input_cost_per_token": 1.0,
-                    "output_cost_per_token": 6.0,
+                    **deployment_prices,
                 },
             }
         ]
@@ -1360,7 +1366,7 @@ def test_invalid_window_rate_does_not_reserve_window_for_custom_priced_deploymen
             ),
         )
 
-    assert (estimate, response._hidden_params["response_cost"]) == (22.0, 22.0)
+    assert (estimate, response._hidden_params["response_cost"]) == (billed_cost, billed_cost)
 
 
 def test_off_peak_budget_estimates_keep_deployment_rates_together(
