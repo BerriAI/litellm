@@ -477,6 +477,17 @@ def test_unusable_billable_units_fall_back_to_the_resolution_price(model: str, h
     assert cost == 2 * entry["output_cost_per_image_2K"] > 0
 
 
+def test_ideogram_instant_charges_the_units_fal_reports_for_a_sub_megapixel_image() -> None:
+    unit_price: Final = litellm.model_cost["fal_ai/ideogram/v4/instant"]["output_cost_per_billable_unit"]
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="ideogram/v4/instant",
+        custom_llm_provider="fal_ai",
+        completion_response=_image_response_with_headers({FAL_BILLABLE_UNITS_HEADER: "1.125"}),
+        optional_params={"image_size": "landscape_4_3"},
+    )
+    assert cost == pytest.approx(1.125 * unit_price)
+
+
 def test_billable_units_are_ignored_without_a_unit_price() -> None:
     entry: Final = litellm.model_cost["fal_ai/fal-ai/nano-banana-2"]
     assert "output_cost_per_billable_unit" not in entry

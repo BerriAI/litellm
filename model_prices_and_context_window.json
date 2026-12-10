@@ -108970,8 +108970,9 @@
     },
     "fal_ai/ideogram/v4/instant": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"fal bills ideogram/v4/instant at $0.0075 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
+        "metadata": {"notes":"fal reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit, which is 1.5 units ($0.0075) per megapixel of output with no rounding (a 1024x768 image is 1.125 units). The per-pixel rate and the flat 1 MP per-image price are used when the header is absent"},
         "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.005,
         "output_cost_per_image": 0.0075,
         "output_cost_per_pixel": 7.152557373046875e-09,
         "source": "https://fal.ai/models/ideogram/v4/instant",

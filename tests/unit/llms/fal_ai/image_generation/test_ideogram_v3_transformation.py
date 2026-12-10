@@ -32,6 +32,18 @@ def test_transform_image_generation_response_maps_files_and_seed():
     assert response._hidden_params["seed"] == 42
 
 
+def test_transform_image_generation_response_returns_the_single_image_of_an_edit_endpoint():
+    response = _transform({"image": {"url": "https://fal.media/cutout.png", "content_type": "image/png"}})
+
+    assert [image.url for image in response.data] == ["https://fal.media/cutout.png"]
+
+
+def test_transform_image_generation_response_keeps_the_output_dimensions_fal_reports():
+    response = _transform({"images": [{"url": "https://fal.media/a.jpg", "width": 1024, "height": 768}]})
+
+    assert [image.provider_specific_fields for image in response.data] == [{"width": 1024, "height": 768}]
+
+
 @pytest.mark.parametrize("payload", [{}, {"images": None}, {"images": "https://fal.media/a.png"}])
 def test_transform_image_generation_response_without_an_image_list_is_empty(payload: dict[str, object]):
     response = _transform(payload)

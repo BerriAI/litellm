@@ -6,9 +6,9 @@ from pydantic import ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
-from litellm.types.utils import ImageObject, ImageResponse
+from litellm.types.utils import ImageResponse
 
-from .transformation import FalAIBaseConfig
+from .transformation import FalAIBaseConfig, fal_images_to_image_objects
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -177,20 +177,11 @@ class FalAIIdeogramV3Config(FalAIBaseConfig):
             model_response.data = []
 
         response_object: Final = _JSON_OBJECT.validate_python(response_data)
-        images: Final = response_object.get("images", [])
-        if isinstance(images, list):
-            for image_entry in images:
-                if isinstance(image_entry, dict):
-                    url = image_entry.get("url")
-                else:
-                    url = image_entry
-
-                model_response.data.append(
-                    ImageObject(
-                        url=url,
-                        b64_json=None,
-                    )
-                )
+        images: Final = response_object.get("images")
+        single_image: Final = response_object.get("image")
+        model_response.data.extend(
+            fal_images_to_image_objects([single_image] if images is None and single_image is not None else images)
+        )
 
         if hasattr(model_response, HIDDEN_PARAMS_ATTR) and "seed" in response_object:
             hidden_params: Final = cast(  # cast-ok: preserve mapping operations on dynamic response metadata
