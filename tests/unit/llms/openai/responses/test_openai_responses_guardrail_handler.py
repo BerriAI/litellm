@@ -3976,6 +3976,37 @@ class TestStructuredMessagesWriteBack:
         assert len(result["input"]) == 5
 
     @pytest.mark.asyncio
+    async def test_additional_tools_item_survives_the_conversion_fallback(self):
+        handler = OpenAIResponsesHandler()
+        additional_tools_item = {
+            "type": "additional_tools",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "shell",
+                    "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                }
+            ],
+        }
+        data = {
+            "model": "gpt-5.6",
+            "input": [
+                additional_tools_item,
+                {"role": "user", "content": "run ls"},
+                {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd": "ls"}'},
+                {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+                {"role": "assistant", "content": "Listed the directory."},
+                {"role": "user", "content": "now run pwd"},
+            ],
+        }
+
+        result = await handler.process_input_messages(data, DroppingRewriteGuardrail())
+
+        assert [item for item in result["input"] if item.get("type") == "additional_tools"] == [
+            additional_tools_item
+        ]
+
+    @pytest.mark.asyncio
     async def test_web_search_call_item_preserved_verbatim(self):
         handler = OpenAIResponsesHandler()
         web_search_item = {

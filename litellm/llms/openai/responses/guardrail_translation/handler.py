@@ -91,7 +91,7 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
 )
-from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE, additional_tools_in_input
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     output_compaction_summary,
@@ -1253,7 +1253,8 @@ def _patch_or_convert_request_fields(
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(structured_messages)
     )
     return _RequestFields(
-        input=_with_tool_searches_restored(input_items, raw_input), instructions=converted_instructions
+        input=_with_additional_tools_restored(_with_tool_searches_restored(input_items, raw_input), raw_input),
+        instructions=converted_instructions,
     )
 
 
@@ -1288,6 +1289,18 @@ def _with_tool_searches_restored(input_items: Sequence[object], raw_input: objec
     calls: Final = _tool_search_items_by_call_id(raw_items, _TOOL_SEARCH_CALL_TYPE)
     outputs: Final = _tool_search_items_by_call_id(raw_items, "tool_search_output")
     return tuple(chain.from_iterable(_restored_tool_search(item, calls, outputs) for item in input_items))
+
+
+def _with_additional_tools_restored(input_items: Sequence[object], raw_input: object) -> tuple[object, ...]:
+    raw_items: Final = _RAW_ITEMS_ADAPTER.validate_python(raw_input) if isinstance(raw_input, list) else ()
+    additional_tools: Final = tuple(
+        item for item in raw_items if stream_item_field(item, "type") == ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
+    )
+    if not additional_tools or any(
+        stream_item_field(item, "type") == ADDITIONAL_TOOLS_INPUT_ITEM_TYPE for item in input_items
+    ):
+        return tuple(input_items)
+    return (*additional_tools, *input_items)
 
 
 def _next_stream_sequence_number(responses_so_far: Sequence[object] | None) -> int:
