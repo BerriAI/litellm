@@ -83,6 +83,7 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
             ],
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=(sys.platform != "win32"),
         )
 
 
@@ -148,18 +149,55 @@ def is_running(pid: int) -> bool:
     return True
 
 
+def _dedicated_pgid(pid: int) -> int | None:
+    if sys.platform == "win32":
+        return None
+    try:
+        pgid: Final = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError):
+        return None
+    if pgid != pid or pgid == os.getpgrp():
+        return None
+    return pgid
+
+
+def _signal_target(pid: int, pgid: int | None, sig: int) -> None:
+    if sys.platform != "win32" and pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, sig)
+
+
+def _is_target_running(pid: int, pgid: int | None) -> bool:
+    if sys.platform != "win32" and pgid is not None:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    return is_running(pid)
+
+
 def terminate(pid: int, grace_period: float = 5.0) -> None:
-    """Terminate a process by pid, escalating from SIGTERM to SIGKILL if needed."""
+    """Terminate a process (and its dedicated process group, if any), escalating from SIGTERM to SIGKILL."""
     if not is_running(pid):
         return
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
+    pgid: Final = _dedicated_pgid(pid)
+    _signal_target(pid, pgid, signal.SIGTERM)
     deadline: Final = time.monotonic() + grace_period
-    while time.monotonic() < deadline and is_running(pid):
+    while time.monotonic() < deadline and _is_target_running(pid, pgid):
         time.sleep(0.2)
-    if is_running(pid):
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+    if _is_target_running(pid, pgid):
+        _signal_target(pid, pgid, signal.SIGKILL)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:
