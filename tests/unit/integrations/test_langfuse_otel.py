@@ -1967,3 +1967,117 @@ def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> No
     with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
+
+
+def test_langfuse_otel_aligns_model_with_prefixed_standard_logging_model() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+    from litellm.integrations.langfuse.langfuse_otel_attributes import (
+        LangfuseLLMObsOTELAttributes,
+    )
+
+    recorded_attributes: dict[str, object] = {}
+    mock_span = MagicMock()
+    mock_span.set_attribute.side_effect = recorded_attributes.__setitem__
+
+    callback_kwargs = {
+        "model": "gpt-6.1-sol",
+        "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+        "standard_logging_object": {
+            "model": "openai/gpt-6.1-sol",
+            "model_group": "openai/gpt-6.1-sol",
+            "call_type": "aresponses",
+        },
+    }
+    response_object = {"id": "chatcmpl-123", "model": "gpt-6.1-sol"}
+
+    LangfuseOtelLogger.set_langfuse_otel_attributes(
+        span=mock_span,
+        kwargs=callback_kwargs,
+        response_obj=response_object,
+    )
+
+    assert recorded_attributes[LangfuseLLMObsOTELAttributes.LLM_MODEL_NAME] == "openai/gpt-6.1-sol"
+    assert recorded_attributes["llm.response.model"] == "openai/gpt-6.1-sol"
+
+
+def test_langfuse_otel_uses_prefixed_model_group_for_anthropic_and_google() -> None:
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+
+    for expected_model_name, bare_model_name in [
+        ("anthropic/claude-mythos-5-2", "claude-mythos-5-2"),
+        ("google/gemini-3.8-flash-cyber", "gemini-3.8-flash-cyber"),
+    ]:
+        resolved_model_name = LangfuseOtelLogger._resolve_logged_model_name(
+            kwargs={
+                "standard_logging_object": {
+                    "model": bare_model_name,
+                    "model_group": expected_model_name,
+                }
+            },
+            metadata={},
+        )
+        assert resolved_model_name == expected_model_name
+
+
+def test_langfuse_otel_keeps_unprefixed_model_when_logged_without_prefix() -> None:
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+
+    resolved_model_name = LangfuseOtelLogger._resolve_logged_model_name(
+        kwargs={
+            "standard_logging_object": {
+                "model": "DeepSeek-V4.1-Flash",
+                "model_group": "DeepSeek-V4.1-Flash",
+            }
+        },
+        metadata={},
+    )
+    assert resolved_model_name == "DeepSeek-V4.1-Flash"
+
+
+def test_langfuse_otel_ignores_wildcard_model_group() -> None:
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+
+    resolved_model_name = LangfuseOtelLogger._resolve_logged_model_name(
+        kwargs={
+            "standard_logging_object": {
+                "model": "gpt-6.1-sol",
+                "model_group": "openai/*",
+            }
+        },
+        metadata={},
+    )
+    assert resolved_model_name == "gpt-6.1-sol"
+
+
+def test_langfuse_otel_skips_response_model_when_response_object_is_none() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+    from litellm.integrations.langfuse.langfuse_otel_attributes import (
+        LangfuseLLMObsOTELAttributes,
+    )
+
+    recorded_attributes: dict[str, object] = {}
+    mock_span = MagicMock()
+    mock_span.set_attribute.side_effect = recorded_attributes.__setitem__
+
+    callback_kwargs = {
+        "model": "gpt-6.1-sol",
+        "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+        "standard_logging_object": {
+            "model": "openai/gpt-6.1-sol",
+            "model_group": "openai/gpt-6.1-sol",
+            "call_type": "aresponses",
+        },
+    }
+
+    LangfuseOtelLogger.set_langfuse_otel_attributes(
+        span=mock_span,
+        kwargs=callback_kwargs,
+        response_obj=None,
+    )
+
+    assert recorded_attributes[LangfuseLLMObsOTELAttributes.LLM_MODEL_NAME] == "openai/gpt-6.1-sol"
+    assert "llm.response.model" not in recorded_attributes
