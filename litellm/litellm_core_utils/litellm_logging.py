@@ -10017,7 +10017,7 @@ def __getattr__(name: str) -> object:
     return getattr(importlib.import_module(module_name), name)
 
 
-def __dir__() -> list[str]:
+def __dir__() -> Sequence[str]:
     return sorted({*globals(), *_LAZY_INTEGRATION_MODULES})
 
 

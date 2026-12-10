@@ -1,13 +1,14 @@
-import importlib
-from types import ModuleType
+import importlib as _importlib
+from types import ModuleType as _ModuleType
+from typing import Final as _Final
 
 from . import *
 
 
-def __getattr__(name: str) -> ModuleType:
-    submodule_name = f"{__name__}.{name}"
+def __getattr__(name: str) -> _ModuleType:
+    submodule_name: _Final = f"{__name__}.{name}"
     try:
-        return importlib.import_module(submodule_name)
+        return _importlib.import_module(submodule_name)
     except ModuleNotFoundError as error:
         if error.name != submodule_name:
             raise
