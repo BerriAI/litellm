@@ -267,6 +267,30 @@ def test_a_rejected_mcp_request_cannot_name_a_session_or_a_user(
     assert user not in exported
 
 
+@on_langfuse
+def test_an_upstream_credential_header_named_like_a_session_header_never_reaches_a_span(
+    traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    credential: Final = "-".join(("upstream", "credential", uuid.uuid4().hex))
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(proxy, key, "mcp", alias, headers={f"x-mcp-{alias}-session-id": credential})
+        listing, listing_trace = _traced(caller)
+        assert listing.list_tools().error is None
+        calling, calling_trace = _traced(caller)
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
+        called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+
+    exported: Final = str([span["attributes"] for span in (*listed_spans, *called_spans)])
+    assert credential not in exported
+    assert _sessions(called_spans, _is_transport, _is_tool_call) == [None, None]
+
+
 @on_a_collector
 def test_a_collector_gets_no_langfuse_fields_on_mcp_spans(
     traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
