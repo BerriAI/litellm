@@ -1,4 +1,4 @@
-//! `str` operations that count code points the way Python does, where Rust counts bytes.
+//! `str` operations that count code points or read whitespace the way Python does.
 
 /// `len(text)`: the number of code points.
 pub fn len(text: &str) -> usize {
@@ -28,6 +28,11 @@ fn clamp_index(index: i64, length: i64) -> i64 {
 
 fn to_usize(index: i64) -> usize {
     usize::try_from(index).unwrap_or(0)
+}
+
+/// `text.strip()`: without the leading and trailing characters `str.isspace()` accepts.
+pub fn strip(text: &str) -> &str {
+    text.trim_matches(crate::unicode::isspace)
 }
 
 #[cfg(test)]
