@@ -380,6 +380,10 @@ class RelayOnlyBodyOpenAIError(OpenAIError, RelayOnlyBodyLLMException):
     pass
 
 
+class OpenAIRejectedResendError(OpenAIError):
+    """The provider answered 422 again after the drop_params resend, so the request itself is invalid."""
+
+
 def upstream_error_response(error: Exception) -> httpx.Response | None:
     if not isinstance(error, (openai.APIStatusError, httpx.HTTPStatusError)):
         return None
@@ -716,4 +720,14 @@ def get_openai_credentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         organization=resolved_organization,
+    )
+
+
+def rejected_resend_error(error: openai.UnprocessableEntityError) -> OpenAIRejectedResendError:
+    return OpenAIRejectedResendError(
+        status_code=error.status_code,
+        message=error.message,
+        response=upstream_error_response(error),
+        headers=error.response.headers,
+        body=error.body,
     )
