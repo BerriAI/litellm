@@ -2,7 +2,7 @@ import asyncio
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -706,15 +706,11 @@ class _ProxyDBLogger(CustomLogger):
     def _mark_local_cost_tracked(kwargs: ObjectMapping) -> None:
         litellm_params: Final = kwargs.get("litellm_params")
         if isinstance(litellm_params, Mapping):
-            litellm_params_map: Final[Mapping[object, object]] = cast(
-                Mapping[object, object], litellm_params
-            )  # cast-ok: isinstance(Mapping) leaves key/value types unknown
-            metadata: Final = litellm_params_map.get("metadata")
+            params_map: Final = cast(ObjectMapping, litellm_params)  # cast-ok: isinstance(Mapping)
+            metadata: Final = params_map.get("metadata")
             if isinstance(metadata, dict):
-                metadata_dict: Final[dict[object, object]] = cast(
-                    dict[object, object], metadata
-                )  # cast-ok: isinstance(dict) leaves key/value types unknown
-                metadata_dict["_litellm_cost_tracked_in_process"] = True
+                meta_map: Final = cast(MutableMapping[str, object], metadata)  # cast-ok: isinstance(dict)
+                meta_map["_litellm_cost_tracked_in_process"] = True
 
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
