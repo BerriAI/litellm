@@ -6,6 +6,7 @@ Reference: https://platform.minimax.io/docs
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -30,6 +31,53 @@ else:
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+
+_BASE_RESP_HTTP_STATUS: Final[Mapping[object, int]] = MappingProxyType(
+    {
+        1004: 401,
+        2049: 401,
+        1002: 429,
+        1039: 429,
+        1041: 429,
+        1045: 429,
+        2045: 429,
+        2046: 429,
+        2047: 429,
+        2056: 429,
+        2062: 429,
+        1001: 408,
+        2066: 408,
+        1042: 400,
+        2013: 400,
+        2014: 400,
+        20132: 400,
+        2043: 400,
+        2054: 400,
+        1026: 400,
+        1027: 400,
+        1008: 402,
+        2053: 402,
+        2067: 402,
+        1040: 400,
+        1043: 400,
+        1044: 400,
+        1046: 400,
+        2037: 400,
+        2039: 400,
+        2048: 400,
+        2051: 400,
+        2057: 401,
+        2052: 402,
+        2038: 403,
+        2042: 403,
+        2061: 403,
+        2068: 403,
+        2022: 404,
+        2069: 404,
+        2064: 503,
+        2160: 503,
+    }
+)
 
 
 class MinimaxException(BaseLLMException):
@@ -76,7 +124,7 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
         "flac": "flac",
     }
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         MiniMax TTS supports these OpenAI parameters
         """
@@ -126,10 +174,10 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         optional_params: dict,
-        voice: str | dict | None = None,
+        voice: str | Mapping[str, object] | None = None,
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
-    ) -> tuple[str | None, dict]:
+    ) -> tuple[str | None, dict[str, object]]:
         """
         Map OpenAI parameters to MiniMax TTS parameters
         """
@@ -184,11 +232,11 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate MiniMax environment and set up authentication headers
         """
@@ -216,9 +264,9 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
         model: str,
         input: str,
         voice: str | None,
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
     ) -> TextToSpeechRequestData:
         """
         Build the MiniMax TTS request payload.
@@ -323,6 +371,21 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
                     headers=dict(raw_response.headers),
                 )
 
+            raw_base_resp: Final = response_json.get("base_resp")
+            base_resp: Final = _JSON_OBJECT.validate_python(raw_base_resp if isinstance(raw_base_resp, Mapping) else {})
+            raw_base_status: Final = base_resp.get("status_code") or 0
+            base_status: Final = (
+                int(raw_base_status)
+                if isinstance(raw_base_status, str) and raw_base_status.isdecimal()
+                else raw_base_status
+            )
+            if base_status != 0:
+                raise MinimaxException(
+                    status_code=_BASE_RESP_HTTP_STATUS.get(base_status, 500) if isinstance(base_status, int) else 500,
+                    message=f"MiniMax TTS error {base_status}: {base_resp.get('status_msg') or 'Unknown error'}",
+                    headers=dict(raw_response.headers),
+                )
+
             # Extract audio data
             # MiniMax returns audio in "data" field
             data: Final = _JSON_OBJECT.validate_python(response_json.get("data", {}))
@@ -400,7 +463,7 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
     ) -> str:
         """
         Construct the MiniMax endpoint URL.

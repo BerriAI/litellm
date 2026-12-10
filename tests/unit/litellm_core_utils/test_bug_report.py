@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 
 import httpx
 import pytest
+import yaml
 
 import litellm
 from litellm._version import version
@@ -164,6 +165,22 @@ def test_proxy_known_provider_uses_translation_domain():
     assert report.custom_llm_provider == "openai"
     assert query["domain"] == ["LLM translation: a specific provider's request or response"]
     assert "Endpoint / call: /v1/chat/completions" in query["description"][0]
+
+
+@pytest.mark.parametrize(
+    ("surface", "custom_llm_provider"),
+    [("sdk", None), ("proxy", "openai"), ("proxy", None)],
+)
+def test_prefilled_domain_is_an_option_in_the_bug_report_template(surface: str, custom_llm_provider: str | None):
+    template = Path(litellm.__file__).parents[1] / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+    if not template.exists():
+        pytest.skip("the issue template is not shipped in the installed package")
+    fields = yaml.safe_load(template.read_text())["body"]
+    options = next(field for field in fields if field.get("id") == "domain")["attributes"]["options"]
+    report = build_bug_report(RuntimeError("boom"), surface=surface, custom_llm_provider=custom_llm_provider)
+    query = parse_qs(urlparse(bug_report_issue_url(report)).query)
+
+    assert query["domain"][0] in options
 
 
 def test_strip_bug_report_notice():

@@ -1,12 +1,15 @@
 import dataclasses
+import datetime
 import functools
 import json
 import os
 import stat
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 import requests
@@ -34,10 +37,16 @@ from litellm.proxy.client.cli.commands.auth import (
     get_stored_api_key,
     login,
     logout,
+    models_summary,
     print_token,
+    stored_pkce_key_provider,
     whoami,
 )
-from litellm.proxy.client.cli.commands.claude_settings import SettingsFileOwner, installed_executable, lite_api_key_helper
+from litellm.proxy.client.cli.commands.claude_settings import (
+    SettingsFileOwner,
+    installed_executable,
+    lite_api_key_helper,
+)
 
 
 @pytest.fixture
@@ -1025,6 +1034,20 @@ class TestPrintTokenCommand:
         assert result.output.strip() == "sk-prod-fresh"
         mock_post.assert_not_called()
 
+    def test_otel_headers_prints_the_same_key_as_the_headers_claude_code_sends_telemetry_with(self):
+        with patch(
+            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            return_value=CliTokenRecord(
+                base_url="https://litellm-proxy.corp.com",
+                key="sk-prod-fresh",
+                timestamp=time.time(),
+            ),
+        ):
+            result = self.runner.invoke(print_token, ["--otel-headers"], obj={})
+
+        assert result.exit_code == 0
+        assert json.loads(result.output) == {"Authorization": "Bearer sk-prod-fresh"}
+
     def test_explicit_base_url_mismatch_fails_cleanly(self):
         """When the caller *does* explicitly pass --base-url, a token issued
         for a different server must never be printed. This is the exact
@@ -1932,7 +1955,7 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert "Login successful!" in result.output
-        assert "JWT Token: sk-cli-fresh..." in result.output
+        assert "JWT Token:" not in result.output
         sso_start.assert_not_called()
         assert run.call_args.args[0] == f"{PKCE_BASE_URL}/"
         saved = save.call_args.args[0]
@@ -1945,6 +1968,93 @@ class TestPkceLoginCommand:
         assert saved["resource"] == PKCE_BASE_URL
         assert saved["user_id"] == "u1"
         assert saved["team_id"] == "team-b"
+
+    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(
+        self, isolated_home, monkeypatch
+    ):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        api_key = _pkce_credential().access_token
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        ca_bundle = isolated_home / "proxy ca.pem"
+        monkeypatch.setenv("AGY_LLM_GATEWAY_CA_CERT", str(ca_bundle))
+        shell_profile = isolated_home / ".bashrc"
+        shell_profile.write_text("export OTHER_SETTING=keep\n")
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = b'{"data":[{"id":"other"},{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
+            patch.object(inquirer, "select") as picker,
+            patch.object(
+                antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]
+            ) as models,
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+        ):
+            picker.return_value.execute.side_effect = [
+                "antigravity",
+                "back",
+                "antigravity",
+                "subscription",
+                "gateway",
+                "0",
+            ]
+            launch.return_value.returncode = 0
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert api_key not in result.output
+        assert "Credential stored in your OS keychain." not in result.output
+        assert "Setup saved. Run agy in a new terminal." in result.output
+        assert "Antigravity subscription routing is not enabled on this proxy." in result.output
+        saved_setup = isolated_home / ".litellm" / "antigravity.sh"
+        assert saved_setup.stat().st_mode & 0o777 == 0o600
+        assert api_key not in saved_setup.read_text()
+        assert f"--base-url {PKCE_BASE_URL} auth print-token" in saved_setup.read_text()
+        assert f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'" in saved_setup.read_text().splitlines()
+        assert 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' in saved_setup.read_text()
+        assert "AGY_LLM_GATEWAY_MODELS=gemini-team" in saved_setup.read_text()
+        assert shell_profile.read_text().startswith("export OTHER_SETTING=keep\n")
+        assert str(saved_setup) in shell_profile.read_text()
+        assert [
+            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"] if hasattr(choice, "value")])
+            for call in picker.call_args_list
+        ] == [
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
+        ]
+        tool_picker: Final = picker.call_args_list[0].kwargs
+        antigravity_choice: Final = next(choice for choice in tool_picker["choices"] if choice.value == "antigravity")
+        assert tool_picker["transformer"](antigravity_choice.name) == "Λ  Antigravity"
+        assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
+        assert models.call_count == 2
+        assert models.call_args_list[0].args == (f"{PKCE_BASE_URL}/antigravity/code-assist/status",)
+        models.assert_called_with(
+            f"{PKCE_BASE_URL}/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+            allow_redirects=False,
+            verify=str(ca_bundle),
+        )
+        assert launch.call_args.args == (("agy",),)
+        assert launch.call_count == 1
+        env = launch.call_args.kwargs["env"]
+        assert tuple(
+            env[name]
+            for name in (
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+                "AGY_LLM_GATEWAY_MODELS",
+            )
+        ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure
@@ -2040,9 +2150,7 @@ class TestPkceLogoutCommand:
         assert "Logged out successfully" not in result.output
         clear.assert_not_called()
 
-    def test_a_logout_that_reaches_the_keychain_late_still_revokes_the_login(
-        self, isolated_home, secret_vault_factory
-    ):
+    def test_a_logout_that_reaches_the_keychain_late_still_revokes_the_login(self, isolated_home, secret_vault_factory):
         unlocked = secret_vault_factory()
         save_cli_token(CliTokenRecord(**_pkce_record()), vault=unlocked)
         locked = secret_vault_factory(blob=unlocked.blob, available=False)
@@ -2097,9 +2205,7 @@ class TestPkceLogoutCommand:
             patch("litellm.proxy.client.cli.interface.show_commands"),
         ):
             self.runner.invoke(logout, obj={"secret_vault": locked})
-            result = self.runner.invoke(
-                login, ["--pkce"], obj={"base_url": PKCE_BASE_URL, "secret_vault": unlocked}
-            )
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL, "secret_vault": unlocked})
 
         assert result.exit_code == 0, result.output
         assert "Could not revoke" not in result.output
@@ -2298,7 +2404,10 @@ class TestPkceLogoutCommand:
         assert printed.stdout == "sk-cli-rotated\n"
         assert ("Could not revoke" in printed.stderr) is (revocation_status != 200)
         assert [
-            post["token"] for session in _FakeSession.instances for url, post in session.posts if url.endswith("/revoke")
+            post["token"]
+            for session in _FakeSession.instances
+            for url, post in session.posts
+            if url.endswith("/revoke")
         ] == ["llm_srefresh_old", "llm_srefresh_rotated"]
 
     def test_a_logout_after_the_keychain_refused_the_erase_does_not_revoke_the_login_again(
@@ -2540,6 +2649,29 @@ class TestGetStoredApiKeyRefresh:
         save.assert_not_called()
 
 
+@pytest.mark.parametrize("replacement", [{"user_id": "another-user"}, {"client_id": "replacement-registration"}])
+@responses.activate
+def test_running_pkce_session_renews_its_key_without_switching_logins(isolated_home, secret_vault_factory, replacement):
+    key = uuid4().hex
+    rotated = uuid4().hex
+    vault = secret_vault_factory()
+    original = _pkce_record(key=key, timestamp=1.0, expires_at=1.0, refresh_token=uuid4().hex)
+    save_cli_token(CliTokenRecord(**original), vault=vault)
+    responses.post(
+        original["token_endpoint"],
+        json={**PKCE_TOKEN_RESPONSE, "access_token": rotated, "refresh_token": uuid4().hex},
+    )
+
+    current_key = stored_pkce_key_provider(PKCE_BASE_URL, key, vault)
+    assert current_key is not None
+    assert current_key() == rotated
+    assert current_key() == rotated
+    assert len(responses.calls) == 1
+
+    save_cli_token(CliTokenRecord(**{**original, "key": uuid4().hex, **replacement}), vault=vault)
+    assert current_key() is None
+
+
 @pytest.mark.parametrize(
     "body, expected_detail",
     [
@@ -2628,7 +2760,10 @@ def test_print_token_without_a_context_object_reports_no_login_when_nothing_is_s
 @pytest.mark.parametrize(
     ("obj", "expected_command"),
     [
-        ({"base_url": "https://proxy.example.com/", "base_url_explicit": True}, "lite --base-url https://proxy.example.com login --pkce"),
+        (
+            {"base_url": "https://proxy.example.com/", "base_url_explicit": True},
+            "lite --base-url https://proxy.example.com login --pkce",
+        ),
         ({"base_url": "https://proxy.example.com", "base_url_explicit": False}, "lite login --pkce"),
     ],
     ids=["helper-names-its-proxy", "default-proxy"],
@@ -2679,3 +2814,23 @@ def test_login_without_a_context_object_fails_before_any_request():
     assert type(result.exception) is TypeError
     assert result.output == ""
     assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "models, builtin",
+    [
+        (datetime.date(2024, 1, 1), len),
+        (["gpt-a", datetime.date(2024, 1, 1)], ", ".join),
+        ((datetime.date(2024, 1, 1), "gpt-a", "gpt-b", "gpt-c"), ", ".join),
+    ],
+)
+def test_models_summary_raises_the_builtin_error_for_models_it_cannot_list(
+    models: object, builtin: Callable[[object], object]
+) -> None:
+    with pytest.raises(TypeError) as builtin_error:
+        builtin(models)
+
+    with pytest.raises(TypeError) as summary_error:
+        models_summary(models)
+
+    assert str(summary_error.value) == str(builtin_error.value)

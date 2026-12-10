@@ -23,8 +23,9 @@ use pyo3::{
 use rstest::rstest;
 use support::{
     HookScript, Interpreter, Log, MachineFactory, OpScript, Synthetic, binding, call_options,
-    failing_machine, handed, hooks, interpreter, lifecycle_module, open_stream, read_all,
-    run_composed, run_scripted, settled, success_machine,
+    draining_streaming_machine, failing_machine, handed, hooks, interpreter, lifecycle_module,
+    open_stream, open_stream_from, read_all, run_composed, run_scripted, settled, success_machine,
+    tailed_streaming_machine,
 };
 
 fn observed(capacity: usize) -> (CallOptions, impl FnMut() -> Vec<CallEvent>) {
@@ -40,7 +41,7 @@ fn observed(capacity: usize) -> (CallOptions, impl FnMut() -> Vec<CallEvent>) {
 }
 
 #[rstest]
-#[case::success(OpScript::AwaitAnswer)]
+#[case::success(OpScript::AwaitResponse)]
 #[case::failure(OpScript::AwaitFailure)]
 fn asynchronous_host_operations_resume_the_same_machine(
     #[from(interpreter)] _python: Interpreter,
@@ -54,7 +55,7 @@ fn asynchronous_host_operations_resume_the_same_machine(
         });
         let (result, log) = run_scripted(py, machine, op, HookScript::Plain, true);
         match op {
-            OpScript::AwaitAnswer => {
+            OpScript::AwaitResponse => {
                 assert_eq!(result.unwrap().extract::<String>(py).unwrap(), "awaited")
             }
             OpScript::AwaitFailure => {
@@ -88,7 +89,7 @@ fn composed_hooks_share_prepared_arguments_and_one_execution(
             run_call(
                 py,
                 move |_, _, request| Ok(success_machine()(request)),
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 chain,
                 PyDict::new(py).unbind(),
                 call_options(asynchronous),
@@ -135,7 +136,7 @@ fn observation_delivery_preserves_callback_order_and_response(
         let (expected, expected_log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::ReplaceResponse,
             asynchronous,
         );
@@ -147,7 +148,7 @@ fn observation_delivery_preserves_callback_order_and_response(
         let (actual, actual_log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::ReplaceResponse),
             std::convert::identity,
             CallOptions {
@@ -197,7 +198,7 @@ fn a_terminal_hook_failure_is_reported_once_and_never_replays_callbacks(
         let (result, log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, script),
             std::convert::identity,
             CallOptions {
@@ -246,8 +247,8 @@ fn a_terminal_hook_failure_is_reported_once_and_never_replays_callbacks(
 }
 
 #[rstest]
-#[case::preparation(HookScript::FailBegin, OpScript::Answer)]
-#[case::native_decode(HookScript::Plain, OpScript::RejectRequestNatively)]
+#[case::preparation(HookScript::FailBegin, OpScript::Respond)]
+#[case::rust_decode(HookScript::Plain, OpScript::RejectRequestInRust)]
 #[case::python_decode(HookScript::Plain, OpScript::RaiseRequestPython)]
 fn startup_failures_release_the_factory_without_constructing_a_machine(
     #[from(interpreter)] _python: Interpreter,
@@ -298,7 +299,7 @@ fn success_runs_every_step_in_order_and_returns_the_public_response(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::Plain,
             asynchronous,
         );
@@ -403,30 +404,177 @@ fn a_stream_carries_its_head_before_the_first_chunk(
     });
 }
 
+#[rstest]
+fn chunks_on_the_unobserved_tail_reach_the_caller_without_the_stream_hooks(
+    #[from(interpreter)] _python: Interpreter,
+    #[values(false, true)] asynchronous: bool,
+) {
+    Python::attach(|py| {
+        let log = Log::default();
+        let stream = open_stream_from(
+            py,
+            tailed_streaming_machine(),
+            hooks(&log, HookScript::Plain),
+            call_options(asynchronous),
+        );
+        assert_eq!(
+            read_all(py, &stream, asynchronous),
+            ["first", "second", "trailer"]
+        );
+        assert_eq!(
+            log.entries(),
+            [
+                "started",
+                "begin",
+                "opened",
+                "delivered",
+                "delivered",
+                "succeeded:None",
+                "adapter.close"
+            ]
+        );
+    });
+}
+
+#[rstest]
+#[case::complete(false, &["delivered", "succeeded:None", "adapter.close"])]
+#[case::failed(true, &["failed:DetachedStream:classified: upstream stream failed", "adapter.close"])]
+fn a_draining_stream_reports_its_outcome_to_hooks_after_the_caller_closes(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] fails: bool,
+    #[case] terminal_events: &[&str],
+    #[values(false, true)] asynchronous: bool,
+) {
+    Python::attach(|py| {
+        let log = Log::default();
+        let stream = open_stream_from(
+            py,
+            draining_streaming_machine(true, std::time::Duration::ZERO, fails),
+            hooks(&log, HookScript::Plain),
+            call_options(asynchronous),
+        );
+        if asynchronous {
+            for method in ["__anext__", "aclose"] {
+                let stop = stream
+                    .call_method0(method)
+                    .unwrap()
+                    .call_method1("send", (py.None(),))
+                    .unwrap_err();
+                assert!(stop.is_instance_of::<PyStopIteration>(py));
+            }
+        } else {
+            stream.call_method0("__next__").unwrap();
+            stream.call_method0("close").unwrap();
+        }
+        let events = ["started", "begin", "opened", "delivered", "delivered"];
+        assert_eq!(log.entries(), [events.as_slice(), terminal_events].concat());
+    });
+}
+
+#[rstest]
+#[case::draining(
+    true,
+    false,
+    "cancelled",
+    &["started", "begin", "opened", "delivered", "delivered", "delivered", "succeeded:None", "adapter.close"]
+)]
+#[case::drain_fails(
+    true,
+    true,
+    "cancelled",
+    &["started", "begin", "opened", "delivered", "delivered", "failed:DetachedStream:classified: upstream stream failed", "adapter.close"]
+)]
+#[case::not_draining(false, false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
+fn a_caller_cancelled_mid_read_leaves_only_a_draining_stream_reading_on(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] drain: bool,
+    #[case] fails: bool,
+    #[case] outcome: &str,
+    #[case] logged: &[&str],
+) {
+    Python::attach(|py| {
+        let log = Log::default();
+        let opened = handed(
+            py,
+            run_call(
+                py,
+                move |_, _, request| {
+                    Ok(draining_streaming_machine(
+                        drain,
+                        std::time::Duration::from_millis(200),
+                        fails,
+                    )(request))
+                },
+                support::StreamingBinding,
+                hooks(&log, HookScript::Plain),
+                PyDict::new(py).unbind(),
+                call_options(true),
+            ),
+            true,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("opened", opened).unwrap();
+        py.run(
+            c"
+import asyncio
+
+async def read_then_cancel():
+    stream = await opened
+    await stream.__anext__()
+    reading = asyncio.ensure_future(stream.__anext__())
+    await asyncio.sleep(0.05)
+    reading.cancel()
+    try:
+        await reading
+    except asyncio.CancelledError:
+        outcome = 'cancelled'
+    else:
+        outcome = 'read'
+    await stream.aclose()
+    return outcome
+
+outcome = asyncio.run(read_then_cancel())
+",
+            Some(&locals),
+            Some(&locals),
+        )
+        .unwrap();
+        let actual: String = locals
+            .get_item("outcome")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(actual, outcome);
+        assert_eq!(log.entries(), logged);
+    });
+}
+
 struct Classification {
     provider_fails: bool,
     op: OpScript,
     classifier_fails: bool,
     message: &'static str,
-    native_context: Option<&'static str>,
+    rust_context: Option<&'static str>,
     steps: &'static [&'static str],
 }
 
 #[rstest]
 #[case::provider_failure(Classification {
     provider_fails: true,
-    op: OpScript::Answer,
+    op: OpScript::Respond,
     classifier_fails: false,
     message: "classified: provider exploded",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "classify:provider exploded"],
 })]
 #[case::host_op_rejection(Classification {
     provider_fails: false,
-    op: OpScript::RejectNatively,
+    op: OpScript::RejectInRust,
     classifier_fails: false,
     message: "classified: op rejected",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "op:sign", "classify:op rejected"],
 })]
 #[case::host_op_python_exception(Classification {
@@ -434,18 +582,18 @@ struct Classification {
     op: OpScript::RaisePython,
     classifier_fails: false,
     message: "op failed",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "op:sign"],
 })]
 #[case::failing_classifier(Classification {
     provider_fails: true,
-    op: OpScript::Answer,
+    op: OpScript::Respond,
     classifier_fails: true,
     message: "classifier failed",
-    native_context: Some("provider exploded"),
+    rust_context: Some("provider exploded"),
     steps: &["project", "classify:provider exploded"],
 })]
-fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
+fn a_rust_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
     #[from(interpreter)] _python: Interpreter,
     #[case] case: Classification,
     #[values(false, true)] asynchronous: bool,
@@ -456,7 +604,7 @@ fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
             op,
             classifier_fails,
             message,
-            native_context,
+            rust_context,
             steps,
         } = case;
         let log = Log::default();
@@ -480,7 +628,7 @@ fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
         );
         let error = result.unwrap_err();
         assert_eq!(error.value(py).to_string(), message);
-        match native_context {
+        match rust_context {
             Some(context) => {
                 assert!(error.is_instance_of::<PyTypeError>(py));
                 let chained = error.context(py).unwrap();
@@ -511,7 +659,7 @@ fn begin_failures_are_host_failures_without_provider_mapping(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::FailBegin,
             false,
         );
@@ -580,7 +728,7 @@ fn resource_setup_uses_prepared_arguments_and_failures_are_terminal(
                     }
                     Ok(success_machine()(request))
                 },
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 HookChain::new()
                     .with(hooks(&log, HookScript::RewriteArguments))
                     .with(ArgumentPolicy::Inherit),
@@ -646,7 +794,7 @@ fn closing_an_unstarted_call_never_initializes_resources(
                     setup_log.push("setup");
                     Ok(success_machine()(request))
                 },
-                binding(&log, OpScript::Answer),
+                binding(&log, OpScript::Respond),
                 hooks(&log, HookScript::Plain),
                 PyDict::new(py).unbind(),
                 call_options(true),
@@ -672,7 +820,7 @@ fn an_argument_policy_rejection_is_the_callers_error_and_the_machine_never_start
         let (result, log) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::Plain),
             |hooks| {
                 HookChain::new()
@@ -705,7 +853,7 @@ fn the_host_projects_from_the_keyword_view_the_argument_policy_rewrote(
         let (result, _) = run_composed(
             py,
             success_machine(),
-            binding(&log, OpScript::Answer),
+            binding(&log, OpScript::Respond),
             hooks(&log, HookScript::Plain),
             |hooks| HookChain::new().with(hooks).with(ArgumentPolicy::Inherit),
             call_options(asynchronous),
@@ -726,7 +874,7 @@ fn a_failure_while_finalizing_fails_the_call_instead_of_succeeding(
         let (result, log) = run_scripted(
             py,
             success_machine(),
-            OpScript::Answer,
+            OpScript::Respond,
             HookScript::FailAfterSuccess,
             asynchronous,
         );

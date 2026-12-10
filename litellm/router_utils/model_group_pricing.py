@@ -4,8 +4,8 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.cost.shared.utils import get_vertex_regional_endpoint_uplift
 from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
-from litellm.litellm_core_utils.llm_cost_calc.utils import get_vertex_regional_endpoint_uplift
 from litellm.types.router import DeploymentPricing, PriceTier
 
 _RAW_PRICE_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])

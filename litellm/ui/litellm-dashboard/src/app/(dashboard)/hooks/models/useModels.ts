@@ -1,4 +1,11 @@
-import { useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
+import {
+  hashKey,
+  useQuery,
+  useInfiniteQuery,
+  useQueryClient,
+  type UseQueryOptions,
+  UseQueryResult,
+} from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
@@ -212,16 +219,20 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
     },
   });
 
+export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
+
 const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
-  return useQuery<AutoRouterDeployment[], Error, TSelected>({
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, TSelected> = {
     queryKey: autoRouterListKey(userId, userRole),
     queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
     enabled: Boolean(accessToken && userId && userRole),
     select,
-  });
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
+  };
+  return useQuery(options);
 };
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
@@ -246,6 +257,28 @@ export const useInvalidateAutoRouters = (): (() => Promise<void>) => {
   };
 };
 
+export const useShowCreatedAutoRouter = (): ((created: AutoRouterDeployment) => Promise<void>) => {
+  const queryClient = useQueryClient();
+  const { userId, userRole } = useAuthorized();
+  return async (created) => {
+    const listKey = autoRouterListKey(userId, userRole);
+    if (queryClient.getQueryData(listKey) === undefined) {
+      await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+      return;
+    }
+    await queryClient.cancelQueries({ queryKey: listKey, exact: true });
+    queryClient.setQueryData<AutoRouterDeployment[]>(listKey, (previous) => [
+      ...(previous ?? []).filter((row) => row.model_info?.id !== created.model_info?.id),
+      created,
+    ]);
+    const listHash = hashKey(listKey);
+    await queryClient.invalidateQueries({
+      queryKey: modelKeys.lists(),
+      predicate: (query) => query.queryHash !== listHash,
+    });
+  };
+};
+
 export const useModelHub = () => {
   const { accessToken } = useAuthorized();
   return useQuery({
@@ -255,12 +288,12 @@ export const useModelHub = () => {
   });
 };
 
-export const useAllProxyModels = () => {
+export const useAllProxyModels = ({ enabled = true }: { enabled?: boolean } = {}) => {
   const { accessToken, userId, userRole } = useAuthorized();
   return useQuery<AllProxyModelsResponse>({
     queryKey: allProxyModelsKeys.list({}),
     queryFn: async () => await modelAvailableCall(accessToken!, userId!, userRole!, true, null, true, false, "expand"),
-    enabled: Boolean(accessToken && userId && userRole),
+    enabled: enabled && Boolean(accessToken && userId && userRole),
   });
 };
 

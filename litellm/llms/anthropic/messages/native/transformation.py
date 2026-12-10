@@ -1,8 +1,10 @@
-from collections.abc import AsyncIterator, Mapping, Sequence
+from asyncio import to_thread
+from collections.abc import AsyncIterator, Mapping, MutableMapping, Sequence
 from typing import ClassVar, Final
 
 import httpx
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
@@ -18,16 +20,22 @@ from litellm.anthropic_beta_headers_manager import (
     is_beta_header_supported_by_bundled_config,
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
-from litellm.exceptions import AuthenticationError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.exceptions import AuthenticationError, UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
-from litellm.llms.anthropic.messages.convertible_blocks import drop_non_string_tool_result_texts
+from litellm.llms.anthropic.messages.api_versions import (
+    requested_api_version,
+    sampling_params_to_drop,
+    serves_anthropic_api_versions,
+)
+from litellm.llms.anthropic.messages.convertible_blocks import drop_non_string_texts
 from litellm.llms.anthropic.messages.safeguards import proxy_serves_safeguards
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
+from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -46,12 +54,17 @@ from ...common_utils import (
     AnthropicError,
     AnthropicModelInfo,
     context_management_betas,
+    disables_thinking,
+    drop_clear_thinking_edits_for_model,
     is_claude_model_target,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
+    requests_thinking,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
+    strip_unsignable_thinking_blocks_for_claude,
+    supports_per_turn_effort,
     tools_without_custom_field,
 )
 from .mid_conversation_system import (
@@ -66,6 +79,13 @@ DEFAULT_ANTHROPIC_API_VERSION: Final = "2023-06-01"
 _CALLER_CREDENTIAL_HEADERS: Final = frozenset({"x-api-key", "authorization"})
 
 _MESSAGE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_OAUTH_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+class _AnthropicMessagesResponseFields(TypedDict, total=False, extra_items=object):
+    pass
 
 
 def _carries_caller_credential(headers: Mapping[str, str]) -> bool:
@@ -115,7 +135,44 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     def _resolved_provider(self) -> str:
         return self.custom_llm_provider or "anthropic"
 
-    def get_supported_anthropic_messages_params(self, model: str) -> list:
+    def _drop_thinking(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+    ) -> None:
+        optional_params.pop("thinking", None)
+        self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+
+    def _drop_clear_thinking_edits(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
+    ) -> None:
+        drop_clear_thinking_edits_for_model(
+            optional_params, model, custom_llm_provider, warn=warn, effort_decided=effort_decided
+        )
+
+    def keeps_clear_thinking_edits_under_effort_none(
+        self, context_management: object, model: str, custom_llm_provider: str, max_tokens: int | None
+    ) -> bool:
+        pinned: Final[dict[str, object]] = {  # mutable-ok: the effort translation rewrites the trial params in place
+            "context_management": context_management,
+            "thinking": {"type": "adaptive"},
+            "reasoning_effort": "none",
+        }
+        self._translate_reasoning_effort_to_anthropic(
+            model, pinned, max_tokens, custom_llm_provider, drop_params=True, warn_on_edit_removal=False
+        )
+        return pinned.get("context_management") == context_management
+
+    def get_supported_anthropic_messages_params(self, model: str) -> list[str]:
         return [
             "messages",
             "model",
@@ -184,7 +241,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             if isinstance(cache_control, dict):
                 cache_control.pop("scope", None)
 
-        def _process_content_list(content: list) -> None:
+        def _process_content_list(content: list[object]) -> None:
             for item in content:
                 if isinstance(item, dict) and "cache_control" in item:
                     _sanitize(item["cache_control"])
@@ -238,13 +295,17 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             return system_param
         elif isinstance(system_param, list):
             # Filter list of system content blocks
-            filtered_list: Final = []
+            filtered_list: Final[list[object]] = []
             for content_block in system_param:
                 if isinstance(content_block, dict):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
                     # Skip text blocks that start with billing header
-                    if content_type == "text" and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX):
+                    if (
+                        content_type == "text"
+                        and isinstance(text, str)
+                        and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+                    ):
                         continue
                     filtered_list.append(content_block)
                 else:
@@ -259,12 +320,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> Sequence[Mapping[str, object]]:
         if not has_beta_headers_config(self._resolved_provider):
             return messages
-        gated: Final = strip_beta_gated_system_messages(messages, frozenset(), drop_params=drop_params)
+        gated: Final = strip_beta_gated_system_messages(
+            messages, frozenset(), drop_params=drop_params, supports_per_turn_effort=False
+        )
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
         return _MESSAGE_MAPPINGS.validate_python(gated.messages) if gated.stripped else messages
 
     def _normalize_system_role_messages(
-        self, anthropic_messages_request: dict, model: str, drop_params: object
+        self, anthropic_messages_request: dict[str, object], model: str, drop_params: object
     ) -> None:
         """Normalize ``role: "system"`` entries in ``messages`` per the Anthropic
         ``/v1/messages`` contract, which the first-party API, Bedrock Invoke,
@@ -358,30 +421,37 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         self,
         headers: dict,
         model: str,
-        messages: list[object],
-        optional_params: dict,
-        litellm_params: dict,
+        messages: Sequence[object],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict, str | None]:
-        # Check for Anthropic OAuth token in Authorization header
-        headers, api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
-
-        if not _carries_caller_credential(headers):
-            self._apply_env_auth_header(
-                headers,
-                self._require_auth_header(
-                    AnthropicModelInfo.get_auth_header(api_key, api_base=api_base),
-                    model=model,
-                ),
-            )
-        return self.finalize_messages_headers(headers, optional_params, messages), api_base
+        provider_token: Final = self._provider_oauth_token(
+            _OAUTH_MAPPING.validate_python(litellm_params), api_base, model
+        )
+        if provider_token is None:
+            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
+            if not _carries_caller_credential(oauth_headers):
+                self._apply_env_auth_header(
+                    oauth_headers,
+                    self._require_auth_header(
+                        AnthropicModelInfo.get_auth_header(oauth_api_key, api_base=api_base),
+                        model=model,
+                    ),
+                )
+        else:
+            oauth_headers = {  # rebind-ok: both branches provide headers for the existing finalizer
+                **oauth_credential_free_headers(_OAUTH_MAPPING.validate_python(headers)),
+                "authorization": f"Bearer {provider_token}",
+            }
+        return self.finalize_messages_headers(oauth_headers, optional_params, messages), api_base
 
     async def avalidate_anthropic_messages_environment(
         self,
-        headers: dict,  # mutable-ok: mirrors the sync validate_anthropic_messages_environment contract
+        headers: dict[str, object],  # mutable-ok: mirrors the sync validate_anthropic_messages_environment contract
         model: str,
-        messages: list[object],  # mutable-ok: mirrors the sync validate_anthropic_messages_environment contract
+        messages: Sequence[object],
         optional_params: dict,  # mutable-ok: mirrors the sync validate_anthropic_messages_environment contract
         litellm_params: dict,  # mutable-ok: mirrors the sync validate_anthropic_messages_environment contract
         api_key: str | None = None,
@@ -400,17 +470,33 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 api_key=api_key,
                 api_base=api_base,
             )
-        oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
-
-        if not _carries_caller_credential(oauth_headers):
-            self._apply_env_auth_header(
-                oauth_headers,
-                self._require_auth_header(
-                    await AnthropicModelInfo.aget_auth_header(oauth_api_key, api_base=api_base),
-                    model=model,
-                ),
-            )
+        params: Final = _OAUTH_MAPPING.validate_python(litellm_params)
+        provider_token: Final = (
+            await to_thread(self._provider_oauth_token, params, api_base, model)
+            if params.get("oauth_client_credentials") is True
+            else None
+        )
+        if provider_token is None:
+            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
+            if not _carries_caller_credential(oauth_headers):
+                self._apply_env_auth_header(
+                    oauth_headers,
+                    self._require_auth_header(
+                        await AnthropicModelInfo.aget_auth_header(oauth_api_key, api_base=api_base),
+                        model=model,
+                    ),
+                )
+        else:
+            oauth_headers = {  # rebind-ok: both branches provide headers for the existing finalizer
+                **oauth_credential_free_headers(_OAUTH_MAPPING.validate_python(headers)),
+                "authorization": f"Bearer {provider_token}",
+            }
         return self.finalize_messages_headers(oauth_headers, optional_params, messages), api_base
+
+    def _provider_oauth_token(self, params: Mapping[str, object], api_base: str | None, model: str) -> str | None:
+        if self._resolved_provider != "anthropic":
+            return None
+        return provider_oauth_token(params, api_base=api_base, provider=self._resolved_provider, model=model)
 
     def _require_auth_header(self, auth_header: Mapping[str, str] | None, model: str) -> Mapping[str, str]:
         if auth_header is None:
@@ -440,7 +526,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         self,
         headers: dict,  # mutable-ok: out-param
         optional_params: dict,  # mutable-ok: out-param
-        messages: list[object],  # mutable-ok: mirrors the validate_anthropic_messages_environment contract
+        messages: Sequence[object],
     ) -> dict:  # mutable-ok: out-param
         if "anthropic-version" not in headers:
             headers["anthropic-version"] = DEFAULT_ANTHROPIC_API_VERSION
@@ -452,9 +538,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             messages=messages,
         )
 
-    @staticmethod
     def _translate_reasoning_effort_to_anthropic(
-        model: str, optional_params: dict, max_tokens: int | None, custom_llm_provider: str
+        self,
+        model: str,
+        optional_params: dict[str, object],
+        max_tokens: int | None,
+        custom_llm_provider: str,
+        drop_params: bool = False,
+        *,
+        warn_on_edit_removal: bool = True,
     ) -> None:
         """Map OpenAI-style ``reasoning_effort`` to native Anthropic params.
 
@@ -473,6 +565,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if not isinstance(reasoning_effort, str):
             return
 
+        drops_clear_thinking_edits: Final = drop_params or requests_thinking(optional_params.get("thinking"))
         if reasoning_effort == "none":
             optional_params.pop("thinking", None)
             optional_params.pop("output_config", None)
@@ -482,22 +575,43 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 reasoning_effort=reasoning_effort,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
+                drop_params=drop_params,
             )
         except _BadRequestError as e:
             raise AnthropicError(message=str(e.message), status_code=400)
 
         if mapped_thinking is None:
+            if drops_clear_thinking_edits:
+                self._drop_clear_thinking_edits(
+                    optional_params,
+                    model,
+                    custom_llm_provider,
+                    max_tokens,
+                    warn=warn_on_edit_removal,
+                    effort_decided=True,
+                )
             return
 
         fitted_thinking: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(mapped_thinking, max_tokens)
         if fitted_thinking is None:
             verbose_logger.warning(DROP_UNFITTING_REASONING_EFFORT_WARNING, reasoning_effort, model, max_tokens)
+            if "thinking" not in optional_params:
+                self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
             return
 
         optional_params.setdefault("thinking", fitted_thinking)
-        if fitted_thinking.get("type") != "disabled" and AnthropicModelInfo.is_adaptive_thinking_model(
-            model, custom_llm_provider
-        ):
+        if fitted_thinking.get("type") in ("disabled", "between_tools"):
+            if drops_clear_thinking_edits:
+                self._drop_clear_thinking_edits(
+                    optional_params,
+                    model,
+                    custom_llm_provider,
+                    max_tokens,
+                    warn=warn_on_edit_removal,
+                    effort_decided=True,
+                )
+            return
+        if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
             mapped_effort: Final = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)
             if mapped_effort is None:
                 raise AnthropicError(
@@ -517,9 +631,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             existing_output_config.setdefault("effort", mapped_effort)
             optional_params["output_config"] = existing_output_config
 
-    @staticmethod
     def _translate_adaptive_effort_for_non_adaptive_model(
-        model: str, optional_params: dict, max_tokens: int | None, custom_llm_provider: str
+        self, model: str, optional_params: dict[str, object], max_tokens: int | None, custom_llm_provider: str
     ) -> None:
         """Translate the 4.6+ adaptive-thinking interface (``thinking.type=adaptive``
         and/or ``output_config.effort``) down to what an older Anthropic model
@@ -582,7 +695,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             or AnthropicConfig.validate_effort_for_model(model, effort, custom_llm_provider) is None
         ):
             if adaptive_thinking:
-                optional_params.pop("thinking", None)
+                self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
             return
 
         supports_thinking: Final = AnthropicModelInfo.supports_model_capability(
@@ -610,7 +723,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params["thinking"] = capped_thinking
         else:
             verbose_logger.warning(DROP_UNSUPPORTED_ADAPTIVE_EFFORT_WARNING, model)
-            optional_params.pop("thinking", None)
+            self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
 
         if isinstance(output_config, dict) and "effort" in output_config:
             residual: Final = {k: v for k, v in output_config.items() if k != "effort"}
@@ -621,7 +734,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
     @staticmethod
     def _drop_incompatible_temperature_for_thinking(
-        model: str, optional_params: dict, custom_llm_provider: str
+        model: str, optional_params: dict[str, object], custom_llm_provider: str
     ) -> None:
         """Anthropic rejects any ``temperature`` other than 1 while extended thinking
         is enabled ("temperature may only be set to 1 when thinking is enabled").
@@ -649,6 +762,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if thinking_enabled or effort_enabled:
             optional_params.pop("temperature", None)
 
+    def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
+        serves_versions: Final = self._resolved_provider == "anthropic" and serves_anthropic_api_versions(
+            AnthropicModelInfo.resolve_anthropic_api_base(api_base)
+        )
+        return requested_api_version(headers) if serves_versions else None
+
     def strips_beta_gated_fields_from_final_headers(self) -> bool:
         """False on legs whose final ``anthropic_beta`` list is only known after this transform (Bedrock Invoke),
         which strip beta-gated fields themselves once that list exists, and on providers with no row in
@@ -662,7 +781,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         anthropic_messages_optional_request_params: dict,
         litellm_params: GenericLiteLLMParams,
         headers: dict,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         No transformation is needed for Anthropic messages
 
@@ -690,24 +809,28 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("output_format")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
+        thinking_drop_params: Final = drops_unsupported_params(getattr(litellm_params, "drop_params", None))
         requested_reasoning_effort: Final = OPAQUE_VALUE.validate_python(
             anthropic_messages_optional_request_params.get("reasoning_effort")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
         )
         self._translate_reasoning_effort_to_anthropic(
             model=model,
-            optional_params=anthropic_messages_optional_request_params,
+            optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
+            drop_params=thinking_drop_params,
         )
         if self._report_reasoning_drops:
             warn_non_string_reasoning_effort(requested_reasoning_effort, model)
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        requested_thinking: Final = OPAQUE_VALUE.validate_python(
+            anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        )
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
-
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
@@ -719,16 +842,33 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
         self._translate_adaptive_effort_for_non_adaptive_model(
             model=model,
-            optional_params=anthropic_messages_optional_request_params,
+            optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
+        if thinking_drop_params and disables_thinking(requested_thinking):
+            self._drop_clear_thinking_edits(
+                optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+                model=model,
+                custom_llm_provider=self._resolved_provider,
+                max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            )
 
         self._drop_incompatible_temperature_for_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
+
+        dropped_sampling_params: Final = sampling_params_to_drop(
+            anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+            self.anthropic_api_version(headers, getattr(litellm_params, "api_base", None)),  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+            model=model,
+            provider=self._resolved_provider,
+            drop_params=drops_unsupported_params(getattr(litellm_params, "drop_params", None)),
+        )
+        if isinstance(dropped_sampling_params, UnsupportedParamsError):
+            raise dropped_sampling_params
 
         system_param: Final = anthropic_messages_optional_request_params.get("system")
         if self.should_strip_billing_metadata() and system_param is not None:
@@ -766,7 +906,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if not _has_advisor and not continues_message_thread(
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
         ):
-            messages = strip_advisor_blocks_from_messages(messages)
+            messages = strip_advisor_blocks_from_messages(
+                messages, drop_params=getattr(litellm_params, "drop_params", None), model=model
+            )
 
         gated: Final = (
             strip_beta_gated_native_request(
@@ -774,21 +916,33 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
                 messages,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare list
                 drop_params=getattr(litellm_params, "drop_params", None),
+                supports_per_turn_effort=supports_per_turn_effort(model, self._resolved_provider, litellm_params),
             )
             if self.strips_beta_gated_fields_from_final_headers()
             else unstripped_native_request(anthropic_messages_optional_request_params, messages)  # pyright: ignore[reportUnknownArgumentType]  # the base signature types these as bare dicts
         )
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
+        base_model: Final = getattr(litellm_params, "base_model", None)
         anthropic_messages_request: Final[AnthropicMessagesRequest] = AnthropicMessagesRequest(
-            messages=strip_encrypted_reasoning_blocks_from_anthropic_messages(
-                drop_non_string_tool_result_texts(
-                    _MESSAGES_ADAPTER.validate_python(gated.messages) if gated.messages_stripped else messages,
-                    getattr(litellm_params, "drop_params", None),
-                )
+            messages=strip_unsignable_thinking_blocks_for_claude(
+                strip_encrypted_reasoning_blocks_from_anthropic_messages(
+                    drop_non_string_texts(
+                        _MESSAGES_ADAPTER.validate_python(gated.messages) if gated.messages_stripped else messages,
+                        getattr(litellm_params, "drop_params", None),
+                    )
+                ),
+                model=model,
+                base_model=base_model if isinstance(base_model, str) else None,
+                custom_llm_provider=self._resolved_provider,
+                api_base=getattr(litellm_params, "api_base", None),
             ),
             max_tokens=max_tokens,
             model=model,
-            **anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+            **{  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+                name: value
+                for name, value in anthropic_messages_optional_request_params.items()  # pyright: ignore[reportUnknownVariableType]  # the base signature types this as a bare dict
+                if name not in dropped_sampling_params
+            },
         )
         request: Final = (
             {**dict(anthropic_messages_request), "thinking": gated.thinking}
@@ -811,10 +965,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         logging_obj: LiteLLMLoggingObj,
     ) -> AnthropicMessagesResponse:
         try:
-            raw_response_json: Final[AnthropicMessagesResponse] = raw_response.json()
+            raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception:
             raise AnthropicError(message=raw_response.text, status_code=raw_response.status_code)
-        response: Final = AnthropicMessagesResponse(**raw_response_json)
+        response: Final = AnthropicMessagesResponse(
+            **_AnthropicMessagesResponseFields(**keyword_arguments(raw_response_json, AnthropicMessagesResponse))
+        )
         return _ensure_stop_sequence(response)
 
     def get_async_streaming_response_iterator(
