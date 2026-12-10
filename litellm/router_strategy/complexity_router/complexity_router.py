@@ -2359,15 +2359,15 @@ class ComplexityRouter(CustomLogger):
         try:
             if self.config.classifier_type == "llm_v2":
                 v2_outcome: Final = await self._classify_with_llm_v2(prompt, system_prompt, request_kwargs, messages)
-                latency_ms: Final = _elapsed_ms(started)
+                v2_latency_ms: Final = _elapsed_ms(started)
                 if breaker is not None and permit is not None:
                     if v2_outcome.cause == "llm_v2_fallback":
                         breaker.record_failure(permit, is_timeout=False)
                     else:
                         breaker.record_success(permit)
-                return v2_outcome._replace(classifier_latency_ms=latency_ms)
+                return v2_outcome._replace(classifier_latency_ms=v2_latency_ms)
             tier, classifier_cost = await self._classify_with_llm(prompt, system_prompt, request_kwargs, messages)
-            latency_ms = _elapsed_ms(started)
+            latency_ms: Final = _elapsed_ms(started)
             if breaker is not None and permit is not None:
                 breaker.record_success(permit)
             return ClassificationOutcome(
