@@ -54153,6 +54153,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
                 [key: string]: unknown;

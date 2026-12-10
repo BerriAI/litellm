@@ -6,7 +6,7 @@ import { ExternalLink, Link2, MoreHorizontal, Share2, Trash2 } from "lucide-reac
 import { useTranslation } from "react-i18next";
 
 import { Artifact } from "../api";
-import { DateCell, IdCell } from "@/components/shared/table_cells";
+import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import {
@@ -18,7 +18,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
 import { toast } from "@/lib/toast";
-import { userDetailHref } from "@/utils/entityLinks";
 
 import { artifactViewerHref } from "../utils";
 
@@ -115,12 +114,19 @@ export const getArtifactsTableColumns = ({
   },
   {
     id: "owner",
-    accessorKey: "owner_user_id",
+    accessorFn: (row) => row.owner_user_email ?? row.owner_user_id,
     meta: { title: t("artifacts.table.columns.owner") },
     header: t("artifacts.table.columns.owner"),
-    size: 180,
+    size: 220,
     enableSorting: false,
-    cell: ({ row }) => <IdCell value={row.original.owner_user_id} href={userDetailHref(row.original.owner_user_id)} />,
+    cell: ({ row }) => (
+      <UserPopoverCell
+        userAlias={null}
+        userEmail={row.original.owner_user_email ?? null}
+        userId={row.original.owner_user_id}
+        width={220}
+      />
+    ),
   },
   {
     id: "updated_at",

@@ -167,8 +167,8 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
                 },
                 {
                   label: t("artifacts.view.deleteModal.fields.owner"),
-                  value: artifactToDelete.owner_user_id,
-                  code: true,
+                  value: artifactToDelete.owner_user_email ?? artifactToDelete.owner_user_id,
+                  code: !artifactToDelete.owner_user_email,
                 },
               ]
             : []
