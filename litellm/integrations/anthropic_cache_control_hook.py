@@ -921,13 +921,16 @@ _CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
 )
 
 
-def _converse_blocks(block: object) -> tuple[object, ...]:
+def _converse_blocks(block: object, system: bool) -> tuple[object, ...]:
     """The part of a non-text block whose mark Bedrock Converse is known to send.
 
     A tool result sends its own mark, never one nested in its content. A document sends one
-    only as base64, and a search result, tool use or thinking block sends none.
+    only as base64, and a search result, tool use or thinking block sends none. A system
+    message sends only its guarded text.
     """
     block_type: Final = _attribute_or_key(block, "type")
+    if system:
+        return (block,) if block_type == "guarded_text" else ()
     if block_type == "tool_result":
         return ({"cache_control": _attribute_or_key(block, "cache_control")},)
     if block_type == "document":
@@ -943,14 +946,16 @@ def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator
     provider transformation is known to send it; a developer message's own mark never is,
     and Bedrock Converse sends nothing of a function message.
     """
-    if converse and string_field(message, "role") == "function":
+    role: Final = string_field(message, "role")
+    if converse and role == "function":
         return
+    system: Final = role in ("system", "developer")
     content: Final = _attribute_or_key(message, "content")
     if _own_mark_reaches_provider(message, content, converse):
         yield message
     for block in _as_object_list(content) or ():
         if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
-            yield from _converse_blocks(block) if converse else (block,)
+            yield from _converse_blocks(block, system) if converse else (block,)
         elif _text_mark_reaches_provider(message, _attribute_or_key(block, "text"), True, converse):
             yield block
 
