@@ -75,7 +75,9 @@ from litellm.router_rust.invoke.streaming import (
     _is_retriable_anthropic_status,
     _responses_stream_holds_event,
 )  # noqa: PLC2701
-from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_python_host import python_host
+from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, PreCallFacts, stand_in_tokenizer
 from litellm.router_rust.surface.registry import _search_tool_support  # noqa: PLC2701
 from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 from litellm.router_strategy import simple_shuffle
@@ -20957,6 +20959,49 @@ def test_pre_call_checks_enforce_an_operator_cap_below_the_cost_map_window_exact
 
     with pytest.raises(litellm.ContextWindowExceededError, match=f"Max Input Tokens={tokens - 1}, Got={tokens}"):
         _kept_ids(_single_deployment(model, tokens - 1), _RUSSIAN_PROMPT)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("counted_async", [False, True])
+@pytest.mark.parametrize(
+    "first_cap",
+    [
+        pytest.param(lambda tokens: 100_000, id="prompt-fits"),
+        pytest.param(lambda tokens: tokens // 4, id="prompt-over-twice-every-cap"),
+        pytest.param(lambda tokens: tokens - 20, id="prompt-over-every-cap-within-the-margin"),
+    ],
+)
+async def test_pre_call_facts_read_each_capped_stand_in_deployment_model_info_at_most_once(
+    counted_async: bool, first_cap: Callable[[int], int]
+):
+    tokens: Final = _stand_in_tokens(_RUSSIAN_PROMPT)
+    model: Final = _cost_map_window("anthropic/my-fake-claude-model", 200_000)
+    caps: Final = {f"d{index}": first_cap(tokens) + index for index in range(20)}
+    records: Final = {
+        id: {
+            "model_name": "m",
+            "litellm_params": {"model": model, "api_key": "my-fake-key"},
+            "model_info": {"id": id, "max_input_tokens": cap},
+        }
+        for id, cap in caps.items()
+    }
+    registry: Final = Mock(wraps=Router(model_list=list(records.values()), enable_pre_call_checks=True)._registry_state)
+    facts: Final = PreCallFacts(
+        python_host,
+        registry,
+        {"model_group": "m", "model": "m", "candidates": list(caps), "pool": list(caps)},
+        records.__getitem__,
+        {},
+        _RUSSIAN_PROMPT,
+        None,
+    )
+
+    answer: Final = await facts.answer_async() if counted_async else facts.answer()
+
+    rows: Final = as_str_mapping(answer.get("deployments")) or {}
+    assert {id: (as_str_mapping(row) or {}).get("max_input_tokens") for id, row in rows.items()} == caps
+    assert {(as_str_mapping(row) or {}).get("input_tokens") for row in rows.values()} == {tokens}
+    assert registry._core_get_router_model_info.call_count <= len(caps)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

@@ -7369,14 +7369,17 @@ async def test_revalidate_active_subject_dispatches_on_subject_type():
     with (
         patch(
             "litellm.proxy.mcp_server.bridge_token_flow._reload_active_key_by_hash",
-            new=AsyncMock(return_value=_ResolvedKey(key_hash="kh", key=MagicMock())),
+            new=AsyncMock(return_value=_ResolvedKey(key_hash="kh", key=MagicMock(allowed_ips=None))),
         ) as key_reload,
         patch(
             "litellm.proxy.mcp_server.bridge_token_flow.reload_active_user_by_id",
             new=AsyncMock(return_value=None),
         ) as user_reload,
     ):
-        assert await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh")) is None
+        assert (
+            await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh"), _token_request({}))
+            is None
+        )
         key_reload.assert_awaited_once_with("kh")
         user_reload.assert_not_awaited()
 
@@ -7390,7 +7393,10 @@ async def test_revalidate_active_subject_dispatches_on_subject_type():
             new=AsyncMock(return_value="no_active_key"),
         ) as user_reload2,
     ):
-        assert await _revalidate_active_subject(user_identity(server_id="s", user_id="u42")) == "no_active_key"
+        assert (
+            await _revalidate_active_subject(user_identity(server_id="s", user_id="u42"), _token_request({}))
+            == "no_active_key"
+        )
         user_reload2.assert_awaited_once_with("u42")
         key_reload2.assert_not_awaited()
 
@@ -7539,7 +7545,7 @@ async def test_revalidate_key_subject_revoked_when_owner_scim_deactivated(proxy_
             new=AsyncMock(return_value=MagicMock(metadata={"scim_active": False})),
         ),
     ):
-        result = await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh"))
+        result = await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh"), _token_request({}))
 
     assert result == "no_active_key"
 
@@ -7555,7 +7561,7 @@ async def test_revalidate_key_subject_active_owner_renews_and_missing_owner_fail
 
     proxy_globals.user_api_key_cache = UserApiKeyCache()
     proxy_globals.prisma_client = object()
-    resolved = _ResolvedKey(key_hash="kh", key=MagicMock(user_id="live-owner"))
+    resolved = _ResolvedKey(key_hash="kh", key=MagicMock(user_id="live-owner", allowed_ips=None))
     identity = key_hash_identity(server_id="s", key_hash="kh")
 
     with (
@@ -7568,7 +7574,7 @@ async def test_revalidate_key_subject_active_owner_renews_and_missing_owner_fail
             new=AsyncMock(return_value=MagicMock(metadata={"scim_active": True})),
         ),
     ):
-        assert await _revalidate_active_subject(identity) is None
+        assert await _revalidate_active_subject(identity, _token_request({})) is None
 
     with (
         patch(
@@ -7580,7 +7586,7 @@ async def test_revalidate_key_subject_active_owner_renews_and_missing_owner_fail
             new=AsyncMock(side_effect=_wrapped_user_lookup_error(Exception())),
         ),
     ):
-        assert await _revalidate_active_subject(identity) is None
+        assert await _revalidate_active_subject(identity, _token_request({})) is None
 
 
 @pytest.mark.asyncio
@@ -7914,6 +7920,30 @@ async def test_jwt_mapped_to_service_account_key_without_user_id_resolves():
     assert isinstance(mint, bridge_token_flow._BridgeMintReady)
     assert mint.identity.subject_type == "key_hash"
     assert mint.identity.subject == "svc-key-hash-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["identity", "mint"])
+async def test_mcp_bridge_enforces_the_jwt_mapped_keys_ip_allowlist(mode: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server.bridge_token_flow import prepare_bridge_mint, resolve_mcp_request_auth
+    from litellm.types.mcp import MCPAuth
+
+    mapped: Final = UserAPIKeyAuth(token="mapped-key-hash", allowed_ips=["192.0.2.0/24"])
+    patches, token = _jwt_auth_patches(mapped)
+    request: Final = _token_request({"x-litellm-api-key": token})
+    auth: Final = (
+        resolve_mcp_request_auth(request)
+        if mode == "identity"
+        else prepare_bridge_mint(request, _bridge_server(auth_type=MCPAuth.oauth_delegate))
+    )
+    with (
+        patches,
+        patch("litellm.proxy.proxy_server.master_key", _BRIDGE_MASTER_KEY),
+        pytest.raises(HTTPException) as denial,
+    ):
+        await auth
+    assert denial.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -8566,6 +8596,37 @@ async def test_resolve_active_litellm_key_returns_resolved_key_for_active_key(pr
     resolved = await _resolve_active_litellm_key(request)
     assert isinstance(resolved, _ResolvedKey)
     assert resolved.key_hash == hash_token(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["presented", "refresh"])
+async def test_mcp_bridge_enforces_the_backing_keys_ip_allowlist(
+    proxy_globals, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server.bridge_token_flow import _resolve_active_litellm_key, _revalidate_active_subject
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import key_hash_identity
+
+    key: Final = "sk-" + "bridge-allowlist"
+    key_hash: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        AuthObject.virtual_key(key_hash), UserAPIKeyAuth(token=key_hash, allowed_ips=["192.0.2.0/24"])
+    )
+    proxy_globals.user_api_key_cache = cache
+    proxy_globals.prisma_client = object()
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_x_forwarded_for": True})
+    request: Final = _token_request({"x-litellm-api-key": key, "x-forwarded-for": "198.51.100.7"})
+    auth: Final = (
+        _resolve_active_litellm_key(request)
+        if mode == "presented"
+        else _revalidate_active_subject(key_hash_identity(server_id="bridge", key_hash=key_hash), request)
+    )
+    with pytest.raises(HTTPException) as denial:
+        await auth
+    assert denial.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -12369,7 +12430,8 @@ def _native_client_app(monkeypatch):
     [("/authorize", None), ("/authorize/mcp-session", None), ("/authorize", "http://testserver")],
 )
 @pytest.mark.parametrize(
-    "session_state", ["valid", "revoked", "blocked", "expired", "wrong_owner", "missing_key", "no_database"]
+    "session_state",
+    ["valid", "revoked", "blocked", "expired", "wrong_owner", "missing_key", "no_database", "denied_ip"],
 )
 def test_gateway_authorize_requires_live_browser_session(
     monkeypatch: pytest.MonkeyPatch,
@@ -12393,6 +12455,7 @@ def test_gateway_authorize_requires_live_browser_session(
                 "blocked": session_state == "blocked",
                 "expires": datetime(2000 if session_state == "expired" else 2099, 1, 1, tzinfo=timezone.utc),
                 "user_id": "another-user" if session_state == "wrong_owner" else "u1",
+                "allowed_ips": ["192.0.2.0/24"] if session_state == "denied_ip" else None,
             }
         )
     )
@@ -12416,7 +12479,9 @@ def test_gateway_authorize_requires_live_browser_session(
         },
         follow_redirects=False,
     )
-    if session_state == "valid" and resource:
+    if session_state == "denied_ip":
+        assert response.status_code == 403, response.text
+    elif session_state == "valid" and resource:
         assert response.status_code == 200 and 'name="decision"' in response.text, response.text
     else:
         assert response.status_code == 303, response.text

@@ -304,6 +304,16 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       "href",
       "https://docs.litellm.ai/docs/proxy/lens/agent-development",
     );
+    send({
+      ...message,
+      navigation: { ...message.navigation, activeTab: "findings", docsUrl: "https://other.example/docs" },
+    });
+    expect(sidebar.getByRole("button", { name: "Findings" })).toHaveAttribute("aria-current", "page");
+    expect(sidebar.getByRole("link", { name: "Lens documentation" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/lens",
+    );
+    send(message);
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(
       { channel: "litellm-lens:v1", command: { type: "tab", value: "findings" } },

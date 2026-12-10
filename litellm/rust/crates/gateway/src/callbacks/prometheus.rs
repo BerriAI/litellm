@@ -44,6 +44,7 @@ use litellm_callbacks_prometheus::{
     labels::{LabelValues, Settings},
     multiproc::Files,
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
+    services::Services,
     store::OVERFLOW_LABEL_VALUE,
 };
 use litellm_config::{Config, Environment, IsTrueFlag, LitellmRole};
@@ -134,8 +135,12 @@ impl Metrics {
         )))
     }
 
-    /// With `emit_stream_label` the logger also reads the body at the pre-call hook, for the
-    /// `stream` it sent, which only the body tells apart from a `stream` left out.
+    /// The families `prometheus_system` records Redis and Postgres calls in, registered beside
+    /// the logger's.
+    pub(crate) fn services(&self) -> Result<Services, FamiliesError> {
+        Services::register(self.logger.store().clone())
+    }
+
     fn over(store: Store, is_created_written: bool, emit_stream_label: bool) -> Self {
         let reads: Vec<Field> = READS
             .into_iter()
@@ -358,6 +363,13 @@ impl Metrics {
             .raw(Field::Model)?
             .cloned()
             .unwrap_or_else(|| Value::from(""));
+        let service_tier = litellm_gateway_inference::record::try_read(|entries| {
+            entries.service_tier().and_then(|tier| {
+                super::logged_fields::normalize_requested_service_tier(&Value::from(tier))
+            })
+        })
+        .flatten()
+        .or_else(|| super::logged_fields::requested_service_tier(payload));
         let values = json!({
             "end_user": metadata["user_api_key_end_user_id"],
             "user": metadata["user_api_key_user_id"],
@@ -380,6 +392,7 @@ impl Metrics {
             "user_agent": metadata["user_agent"],
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
+            "service_tier": service_tier,
             "stream": match configured.settings.emit_stream_label {
                 true => Value::from(
                     sent.and_then(|sent| sent.0.get().cloned())
@@ -580,7 +593,6 @@ impl Callback for Recording {
     }
 }
 
-/// Keeps the `stream` the body sends for the proxy failure hook.
 fn pre_call(input: &HookInput, sent: Option<&SentStream>) -> HookOutput {
     let (Some(sent), Some(body)) = (sent, input.fields.raw(Field::RequestBody)?) else {
         return Ok(None);
@@ -1007,6 +1019,38 @@ mod tests {
         assert!(
             total[0].contains(&format!("status_code=\"{status}\"")),
             "{text}"
+        );
+    }
+
+    #[rstest]
+    #[case::known_tier(json!({"service_tier": "flex"}), "flex")]
+    #[case::uppercase_tier(json!({"service_tier": "Priority"}), "priority")]
+    #[case::unknown_tier(json!({"service_tier": "attacker-controlled"}), "None")]
+    #[case::missing_tier(json!({}), "None")]
+    fn a_proxy_failure_labels_bounded_service_tier(
+        #[case] model_parameters: Value,
+        #[case] expected_tier: &str,
+    ) {
+        let metrics = metrics();
+        let mut fields = FieldValues::new(metrics.manifest.subscriptions[1].reads);
+        let mut payload = failed_payload(json!("deployment-1"));
+        payload["model_parameters"] = model_parameters;
+        fields.insert(Field::StandardLoggingPayload, payload);
+        fields.insert(Field::Model, json!("claude"));
+        let input = HookInput {
+            hook: Hook::PostCallFailure,
+            fields,
+            call: Some(CallFacts::default()),
+        };
+        let ran = metrics.post_call_failure(&input, &every_model(), None);
+        assert!(matches!(ran, Ok(None)), "{ran:?}");
+        let text = metrics.scrape(Vec::new());
+        let failed = sample(&text, "litellm_proxy_failed_requests_metric_total");
+        assert_eq!(failed.len(), 1, "{text}");
+        let expected_label = format!("service_tier=\"{expected_tier}\"");
+        assert!(
+            failed[0].contains(&expected_label),
+            "{expected_label} in {text}"
         );
     }
 

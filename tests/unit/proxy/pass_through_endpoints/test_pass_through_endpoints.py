@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID
 
 import httpx
+import jwt
 import pytest
 import respx
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response, UploadFile, WebSocketDisconnect
@@ -3703,6 +3704,7 @@ async def _run_pass_through_and_capture_wire_url(
     custom_llm_provider: str | None = None,
     managed_files_hook: _FakeManagedFilesHook | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    iap_authenticated: bool = False,
 ) -> httpx.URL:
     import litellm
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -3730,6 +3732,7 @@ async def _run_pass_through_and_capture_wire_url(
     mock_request.method = "GET"
     mock_request.headers = Headers({})
     mock_request.query_params = QueryParams(incoming_query)
+    mock_request.state.iap_authenticated = iap_authenticated
     mock_request.body = AsyncMock(return_value=b"")
 
     mock_proxy_logging = MagicMock()
@@ -3766,6 +3769,22 @@ async def _run_pass_through_and_capture_wire_url(
     assert response.status_code == 200
     assert len(recorded_requests) == 1
     return recorded_requests[0].url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iap_authenticated", [False, True])
+async def test_passthrough_query_keeps_gateway_key_only_without_iap(monkeypatch, iap_authenticated):
+    key = uuid.uuid4().hex
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+
+    wire_url = await _run_pass_through_and_capture_wire_url(
+        target="https://upstream.example.test/search",
+        incoming_query=f"api-key={key}&api-version=example",
+        iap_authenticated=iap_authenticated,
+    )
+
+    expected = {"api-version": "example"} if iap_authenticated else {"api-version": "example", "api-key": key}
+    assert dict(wire_url.params) == expected
 
 
 @pytest.mark.asyncio
@@ -6543,6 +6562,67 @@ def _relay_client_request(method: str = "GET", headers: Mapping[str, str] | None
 
 
 @pytest.mark.asyncio
+async def test_forward_all_passthrough_headers_excludes_proxy_assertion(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"})
+    assertion: Final = uuid.uuid4().hex.encode()
+    request: Final = Request(
+        {
+            "type": "http",
+            "path": "/vendor",
+            "headers": [(b"x-iap-assertion", assertion), (b"x-pass-x-iap-assertion", assertion), (b"x-test", b"ok")],
+        }
+    )
+    result: Final = await _relay_request_headers(request, {}, True, True, lambda headers: headers, None)
+
+    assert result == {"x-test": "ok"}
+
+
+@pytest.mark.parametrize("with_iap", [True, False])
+@pytest.mark.asyncio
+async def test_forward_all_passthrough_headers_keeps_cookies_only_without_iap(
+    with_iap: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_jwt_auth": True, "litellm_key_header_name": "X-Iap-Assertion"}
+    )
+    assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+    cookie: Final = f"session={uuid.uuid4().hex}"
+    headers: Final = [(b"cookie", cookie.encode()), (b"x-test", b"ok")]
+    if with_iap:
+        headers.extend([(b"x-iap-assertion", assertion.encode()), (b"x-pass-cookie", cookie.encode())])
+    request: Final = Request({"type": "http", "path": "/vendor", "headers": headers})
+
+    result: Final = await _relay_request_headers(request, {}, True, True, lambda incoming: incoming, None)
+
+    assert result == ({"x-test": "ok"} if with_iap else {"x-test": "ok", "cookie": cookie})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [True, False])
+async def test_iap_passthrough_drops_litellm_key_before_header_alias_expansion(
+    forward_headers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    key: Final = uuid.uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {"type": "http", "headers": [(b"x-pass-custom-provider-key", key.encode()), (b"x-pass-region", b"test")]}
+    )
+    request.state.iap_authenticated = True
+    headers: Final = await _relay_request_headers(request, {}, forward_headers, True, lambda incoming: incoming, None)
+
+    assert headers == ({"x-pass-region": "test", "region": "test"} if forward_headers else {"region": "test"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("span_source", ["auth_parent_span", "ambient_span"])
 async def test_pass_through_request_propagates_active_trace_context(span_source: str):
     from opentelemetry.sdk.trace import TracerProvider
@@ -7903,9 +7983,16 @@ async def test_websocket_passthrough_propagates_active_trace_context(
 
 
 @pytest.mark.asyncio
-async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(monkeypatch):
+@pytest.mark.parametrize(
+    ("configured_header", "iap_authenticated"), [(None, False), ("X-Goog-User-Project", False), (None, True)]
+)
+async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
+    monkeypatch, configured_header, iap_authenticated
+):
     from starlette.websockets import WebSocketState
 
+    if configured_header is not None:
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
     captured: dict[str, dict[str, str]] = {}
     upstream_ws = FakeUpstreamWebSocket("{}")
 
@@ -7914,6 +8001,10 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
         return FakeUpstreamConnect(upstream_ws)
 
     websocket = MagicMock()
+    project = uuid.uuid4().hex if iap_authenticated else "caller-project"
+    if iap_authenticated:
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", project)
+    websocket.state.iap_authenticated = iap_authenticated
     websocket.accept = AsyncMock()
     websocket.send_text = AsyncMock()
     websocket.send_bytes = AsyncMock()
@@ -7924,7 +8015,7 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
         "api-key": "sk-caller-virtual-key",
         "x-api-key": "sk-caller-virtual-key",
         "x-goog-api-key": "sk-caller-virtual-key",
-        "x-goog-user-project": "caller-project",
+        "x-goog-user-project": project,
     }
     websocket.client_state = WebSocketState.CONNECTED
     websocket.application_state = WebSocketState.CONNECTED
@@ -7961,7 +8052,10 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
     assert all("sk-caller-virtual-key" not in value for value in captured["headers"].values())
     assert captured["headers"]["Authorization"] == "Bearer upstream-admin-secret"
     assert captured["headers"]["x-api-key"] == "upstream-admin-key"
-    assert captured["headers"]["x-goog-user-project"] == "caller-project"
+    if configured_header is None and not iap_authenticated:
+        assert captured["headers"]["x-goog-user-project"] == "caller-project"
+    else:
+        assert "x-goog-user-project" not in captured["headers"]
 
 
 class ClosingUpstreamWebSocket:

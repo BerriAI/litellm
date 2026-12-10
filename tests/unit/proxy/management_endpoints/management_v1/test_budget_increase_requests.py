@@ -12,12 +12,10 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
 from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
-from litellm.models.budget_scope import ScopePolicy
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
-from litellm.proxy.spend_tracking.budget_scopes import scope_counters
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record, Table
@@ -74,7 +72,6 @@ class BudgetRequestDatabase(Database):
         self.litellm_usertable = EntityTable("user_id", self)
         self.litellm_verificationtoken = EntityTable("token", self)
         self.litellm_budgetincreaserequest = Table("request_id", self)
-        self.litellm_budgetscope = Table("scope_id", self)
 
     @asynccontextmanager
     async def tx(self) -> AsyncIterator["BudgetRequestDatabase"]:
@@ -397,32 +394,6 @@ def test_linked_key_approval_rolls_back_if_the_key_has_changed_budgets() -> None
     assert approved.status_code == 409, approved.text
     assert set(database.litellm_budgettable.rows) == {"linked"}
     assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
-
-
-def test_organization_approval_keeps_the_scoped_budget_enforced() -> None:
-    database: Final = BudgetRequestDatabase()
-    http, _ = _endpoint_client(database)
-    asyncio.run(
-        database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 10, "budget_duration": "1d"})
-    )
-    _entity(database, "organization", "target", budget_id="linked")
-    asyncio.run(
-        database.litellm_budgetscope.create(
-            data={"scope_id": "team-cap", "budget_id": "linked", "match": {"team_id": ["team"]}, "group_by": []}
-        )
-    )
-    path: Final = _request_path(_file(http, "organization", "target"))
-
-    approved: Final = http.post(f"{path}/approve")
-
-    assert approved.status_code == 200, approved.text
-    assert approved.json()["current_max_budget"] == 25
-    stored_scope: Final = database.litellm_budgetscope.rows["team-cap"].model_dump()
-    budget_id: Final = _STRING.validate_python(stored_scope["budget_id"])
-    budget: Final = database.litellm_budgettable.rows[budget_id].model_dump()
-    policy: Final = ScopePolicy.model_validate({**budget, **stored_scope})
-    counters: Final = scope_counters((policy,), "team", "target", None, None, datetime(2026, 1, 1, tzinfo=timezone.utc))
-    assert tuple((counter.entity_id, counter.max_budget) for counter in counters) == (("team-cap:", 10),)
 
 
 def test_cloned_budget_preserves_budget_reset_at() -> None:

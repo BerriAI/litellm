@@ -53,6 +53,7 @@ from litellm.constants import (
 )
 from litellm.integrations.lens.policy import (
     LENS_ENABLED_METADATA_KEY,
+    keeping_lens_switch,
     lens_logging_metadata_error,
     lens_switch_changed,
 )
@@ -95,10 +96,12 @@ from litellm.proxy.auth.auth_utils import (
     enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    parse_key_ip_network,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_and_broadcast,
 )
@@ -596,7 +599,11 @@ def _key_expiry_at(duration: str, start: datetime) -> datetime:
 
 
 def _effective_key_for_generate(
-    data: GenerateKeyRequest, now: datetime, member_expiry: datetime | None = None
+    data: GenerateKeyRequest,
+    now: datetime,
+    member_expiry: datetime | None = None,
+    *,
+    allowed_ips: Sequence[str] | None = None,
 ) -> LiteLLM_VerificationToken:
     requested: Final = _as_object_dict(data.model_dump(exclude_unset=True, exclude_none=True))
     metadata_fields: Final = MappingProxyType(
@@ -629,6 +636,7 @@ def _effective_key_for_generate(
         MappingProxyType(
             {
                 **columns,
+                "allowed_ips": list(allowed_ips or ()),
                 "metadata": encrypt_callback_vars(folded_metadata, logging_references_approved=True),
                 "expires": expires,
                 "budget_reset_at": budget_reset_at,
@@ -1263,6 +1271,27 @@ def _validate_caller_can_change_key_ownership(
         )
 
 
+def resolve_key_allowed_ips(
+    allowed_ips: list[str] | None,  # mutable-ok: validated JSON list passed through to Prisma
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> list[str] | None:  # mutable-ok: validated JSON list passed through to Prisma
+    if user_api_key_dict is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return allowed_ips
+    caller_ips: Final = user_api_key_dict.allowed_ips
+    if allowed_ips is None:
+        return caller_ips
+    if not caller_ips:
+        raise HTTPException(status_code=403, detail="Only proxy admins can change a key's allowed_ips")
+    caller_networks: Final = tuple(parse_key_ip_network(entry) for entry in caller_ips)
+    requested_networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
+    if not requested_networks or any(
+        not any(network.version == parent.version and network.subnet_of(parent) for parent in caller_networks)
+        for network in requested_networks
+    ):
+        raise HTTPException(status_code=403, detail="A key's allowed_ips cannot exceed the caller's allowed_ips")
+    return allowed_ips
+
+
 def _check_allowed_routes_caller_permission(
     allowed_routes: Sequence[object] | None,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1782,6 +1811,9 @@ async def _common_key_generation_helper(
     raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
     raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
 
+    allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data.allowed_ips)
+    effective_allowed_ips: Final = resolve_key_allowed_ips(allowed_ips, user_api_key_dict)
+
     enforce_budget_throttle_is_admin_only(data=data, stored_throttle=None, user_api_key_dict=user_api_key_dict)
 
     await _validate_end_user_budget_id_change(
@@ -1890,6 +1922,7 @@ async def _common_key_generation_helper(
                 data=_member_key_request(data, acting_as_team_admin),
                 now=datetime.now(timezone.utc),
                 member_expiry=member_expiry,
+                allowed_ips=effective_allowed_ips,
             ),
             request=data,
         ),
@@ -1938,7 +1971,7 @@ async def _common_key_generation_helper(
             )
             delattr(data, field)
 
-    data_json = data.model_dump(exclude_unset=True, exclude_none=True)
+    data_json = data.model_dump(exclude={"allowed_ips"}, exclude_unset=True, exclude_none=True)
     if member_expiry is not None:
         data_json["duration"] = member_expiry
 
@@ -2112,6 +2145,7 @@ async def _common_key_generation_helper(
         response = await generate_key_helper_fn(
             request_type="key",
             **data_json,
+            allowed_ips=effective_allowed_ips,
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
@@ -2805,6 +2839,8 @@ async def generate_key_fn(
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
+    - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+      Restricted non-admin callers inherit their list unless they request a narrower one.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -3013,6 +3049,8 @@ async def generate_service_account_key_fn(
     - soft_budget: Optional[float] - Specify soft budget for a given key. Will trigger a slack alert when this soft budget is reached.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
+    - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+      Restricted non-admin callers inherit their list unless they request a narrower one.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
     Examples:
@@ -3533,6 +3571,8 @@ async def prepare_key_update_data(
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ):
     if user_api_key_dict is not None:
+        if data.allowed_ips is not None:
+            resolve_key_allowed_ips(data.allowed_ips, user_api_key_dict)
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
@@ -3552,7 +3592,14 @@ async def prepare_key_update_data(
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
-    data_json: Final[dict] = data.model_dump(exclude_unset=True, exclude={LENS_ENABLED_METADATA_KEY})
+    excluded_fields: Final = (
+        frozenset({LENS_ENABLED_METADATA_KEY, "allowed_ips"})
+        if data.allowed_ips is None
+        else frozenset({LENS_ENABLED_METADATA_KEY})
+    )
+    data_json: Final[dict[str, object]] = data.model_dump(  # mutable-ok: update preparation enriches this payload
+        exclude_unset=True, exclude=set(excluded_fields)
+    )
     if "metadata" in data_json:
         customer_binding: Final = validated_customer_key_metadata(
             data.metadata,
@@ -3569,10 +3616,22 @@ async def prepare_key_update_data(
             **(as_str_mapping(requested_metadata) or {}),
             LENS_ENABLED_METADATA_KEY: data.lens_enabled,
         }
-    if user_api_key_dict is not None and "metadata" in data_json:
-        raise_on_lens_switch_change(
-            _StoredKeyMetadata.model_validate(data_json).metadata, existing_key_row, user_api_key_dict
+    if (
+        user_api_key_dict is not None
+        and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        and "metadata" in data_json
+    ):
+        sent_metadata: Final = as_str_mapping(_StoredKeyMetadata.model_validate(data_json).metadata)
+        kept_metadata: Final = (
+            keeping_lens_switch(
+                sent_metadata,
+                as_str_mapping(_StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata),
+            )
+            if sent_metadata is not None
+            else None
         )
+        data_json["metadata"] = None if kept_metadata is None else dict(kept_metadata)
+        raise_on_lens_switch_change(kept_metadata, existing_key_row, user_api_key_dict)
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
@@ -4576,6 +4635,8 @@ async def update_key_fn(
     - config: Optional[dict] - [DEPRECATED PARAM] Key-specific config.
     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
+    - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+      Restricted non-admin callers may set a list within their own.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -6042,6 +6103,7 @@ async def generate_key_helper_fn(
     created_by: str | None = None,
     updated_by: str | None = None,
     allowed_routes: list | None = None,
+    allowed_ips: list[str] | None = None,  # mutable-ok: this JSON list passes through to Prisma
     key_type: str | None = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
@@ -6189,6 +6251,7 @@ async def generate_key_helper_fn(
             "created_by": created_by,
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
+            "allowed_ips": allowed_ips or [],
             "key_type": key_type,
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
@@ -6324,44 +6387,6 @@ async def generate_key_helper_fn(
         key_data.update(user_data)
 
     return key_data
-
-
-async def _team_key_deletion_check(
-    user_api_key_dict: UserAPIKeyAuth,
-    key_info: LiteLLM_VerificationToken,
-    prisma_client: PrismaClient,
-    user_api_key_cache: UserApiKeyCache,
-):
-    is_team_key: Final = _is_team_key(data=key_info)
-
-    if is_team_key and key_info.team_id is not None:
-        team_table: Final = await get_team_object(
-            team_id=key_info.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-        if litellm.key_generation_settings is not None and "team_key_generation" in litellm.key_generation_settings:
-            _team_key_generation = litellm.key_generation_settings["team_key_generation"]
-        else:
-            _team_key_generation = TeamUIKeyGenerationConfig(
-                allowed_team_member_roles=["admin", "user"],
-            )
-        # check if user is team admin
-        if team_table is not None:
-            return _team_key_operation_team_member_check(
-                assigned_user_id=user_api_key_dict.user_id,
-                team_table=team_table,
-                user_api_key_dict=user_api_key_dict,
-                team_key_generation=_team_key_generation,
-                route=KeyManagementRoutes.KEY_DELETE,
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error": f"Team not found in db, and user not proxy admin. Team id = {key_info.team_id}"},
-            )
-    return False
 
 
 async def can_modify_verification_token(
@@ -6548,6 +6573,9 @@ async def delete_verification_tokens(
         hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
@@ -7063,6 +7091,9 @@ async def _execute_virtual_key_regeneration(
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import hash_token
 
+    if user_api_key_dict.allowed_ips and (data is None or data.allowed_ips is None):
+        resolve_key_allowed_ips(key_in_db.allowed_ips or [], user_api_key_dict)
+
     # Mirror the /key/update ownership rebind guard. See helper docstring.
     _validate_caller_can_change_key_ownership(
         data=data,
@@ -7323,6 +7354,8 @@ async def regenerate_key_fn(
         - key: Optional[str] - The key to regenerate.
         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+        - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+          The regenerated key must stay within a restricted non-admin caller's list.
         - key_alias: Optional[str] - User-friendly key alias
         - user_id: Optional[str] - User ID associated with key
         - team_id: Optional[str] - Team ID associated with key
