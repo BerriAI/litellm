@@ -20,7 +20,7 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example")
     return database
 
@@ -69,6 +69,13 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
         "general_settings",
         {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
     )
+    assert await artifact_tool_definitions(OWNER_KEY) == ()
+    assert (
+        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY)
+    ).is_error
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert (
         await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY)
@@ -423,7 +430,7 @@ async def test_a_call_that_cannot_succeed_is_refused_before_any_guardrail_is_giv
 async def test_dispatch_leaves_the_call_to_normal_routing_when_artifacts_are_off_or_the_name_is_not_ours(
     prisma, monkeypatch, name
 ):
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
     assert await dispatch_artifact_tool(name, {"artifact_id": "a"}, OWNER_KEY) is None
     result = await _call_gateway_tool(name, {"artifact_id": "a"}, OWNER_KEY)
     if name == "some_upstream_tool":
@@ -451,6 +458,7 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "title": "Report",
         "visibility": "private",
         "owner_user_id": "owner",
+        "owner_user_email": "owner@example.com",
         "team_id": "team-a",
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
