@@ -6516,7 +6516,9 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info, _litellm_bridges_to_responses_api)
+        _bedrock_route_for_request(
+            model, passed_params, additional_drop_params, model_info, _litellm_bridges_to_responses_api
+        )
         if custom_llm_provider == "bedrock"
         else None
     )
