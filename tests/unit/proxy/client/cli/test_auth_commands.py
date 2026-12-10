@@ -1430,7 +1430,7 @@ class TestKeychainBackedCommands:
         _write_home_json(
             isolated_home,
             "token.json",
-            {"base_url": "https://test.example.com", "user_id": "u-1", "timestamp": time.time()},
+            {"base_url": "https://test.example.com", "user_id": "u-1", "timestamp": STALE_TOKEN_TIMESTAMP},
         )
         obj = {"base_url": "https://test.example.com", "secret_vault": secret_vault_factory(available=False)}
 
@@ -1439,6 +1439,7 @@ class TestKeychainBackedCommands:
         assert "Authenticated" not in result.output
         assert "the credential cannot be read" in result.output
         assert "could not be read" in result.output
+        assert "Token expired" not in result.output
 
     def test_whoami_names_the_kill_switch_rather_than_a_missing_package(self, isolated_home, secret_vault_factory):
         """Every unreachable keychain used to be described as a locked one needing the keyring

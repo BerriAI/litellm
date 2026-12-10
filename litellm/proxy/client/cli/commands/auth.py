@@ -1295,7 +1295,7 @@ def whoami(ctx: click.Context):
     expires_at: Final = token_data.get("expires_at")
     if isinstance(expires_at, (int, float)):
         click.echo(_key_expiry_line(expires_at, renews="refresh_token" in token_data))
-    elif token_expired(token_data):
+    elif key_readable and token_expired(token_data):
         click.echo("Token expired. Run 'lite login' again.")
 
 

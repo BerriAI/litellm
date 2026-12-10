@@ -899,6 +899,8 @@ def test_openai_and_azure_audio_chat_probe_asks_for_audio_output(
         ({}, {"model": "gemini/lyria-3-clip-preview"}),
         ({}, {"model": "azure/my-audio-deployment"}),
         ({}, {"model": "unmapped-model-name"}),
+        ({"base_model": "openai/gpt-audio-mini"}, {"model": "openai/*"}),
+        ({}, {"model": "azure/audio-*", "base_model": "azure/gpt-audio-mini"}),
         ({"mode": "responses"}, {"model": "openai/gpt-audio-mini"}),
         ({"mode": "completion"}, {"model": "openai/gpt-audio-mini"}),
         ({"base_model": "gemini/lyria-3-clip-preview"}, {"model": "azure/my-audio-deployment"}),
@@ -927,6 +929,15 @@ def test_probe_without_openai_audio_chat_model_asks_for_no_audio_output(
 
     assert "modalities" not in updated
     assert "audio" not in updated
+
+
+def test_wildcard_with_an_explicit_audio_probe_asks_for_audio_output():
+    updated: Final = update_litellm_params_for_health_check(
+        {"health_check_model": "openai/gpt-audio-mini"}, {"model": "openai/*"}
+    )
+
+    assert updated["modalities"] == ["text", "audio"]
+    assert updated["audio"] == {"voice": "alloy", "format": "wav"}
 
 
 @pytest.mark.parametrize(
