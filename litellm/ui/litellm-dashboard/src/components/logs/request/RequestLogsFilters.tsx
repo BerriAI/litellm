@@ -7,7 +7,6 @@ import { useTranslation } from "react-i18next";
 import { useInfiniteSpendLogEndUsers } from "@/app/(dashboard)/hooks/spendLogs/useSpendLogEndUsers";
 import { useInfiniteSpendLogUsers } from "@/app/(dashboard)/hooks/spendLogs/useSpendLogUsers";
 import { useInfiniteKeyAliases } from "@/app/(dashboard)/hooks/keys/useKeyAliases";
-import { useInfiniteModelInfo } from "@/app/(dashboard)/hooks/models/useModels";
 import { DataTableFilterField } from "@/components/shared/DataTable";
 import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect";
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
@@ -24,6 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 import type { Team } from "../../key_team_helpers/key_list";
 import { CREDENTIAL_LABELS, ERROR_CODE_OPTIONS, requestSpanTypeItems } from "../constants";
+import { ModelFilterField } from "./ModelFilterField";
 import { LOG_FILTER_IDS, type LogsWindow } from "./useLogFilterLogic";
 
 const ALL_VALUE = "all";
@@ -131,51 +131,6 @@ function KeyAliasFilterField({
         isFetchingNextPage={isFetchingNextPage}
         placeholder={t("logs.request.filters.keyAliasPlaceholder")}
         emptyText={t("logs.request.filters.noKeyAliases")}
-      />
-    </DataTableFilterField>
-  );
-}
-
-function ModelFilterField({ value, onChange }: { value: string; onChange: (value: string | undefined) => void }) {
-  const { t } = useTranslation();
-  const [search, setSearch] = useState("");
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading } = useInfiniteModelInfo(
-    PAGE_SIZE,
-    emptyToUndefined(search),
-  );
-
-  const options = useMemo<SearchSelectOption[]>(() => {
-    const seen = new Set<string>();
-    return (data?.pages ?? []).flatMap((page) =>
-      page.data.flatMap((model) => {
-        const modelId = model.model_info?.id ?? "";
-        const modelName = model.model_name ?? "";
-        if (!modelId || seen.has(modelId)) return [];
-        seen.add(modelId);
-        return [
-          {
-            label: modelName || modelId,
-            value: modelId,
-            sublabel: t("logs.request.filters.modelIdSublabel", { modelId }),
-          },
-        ];
-      }),
-    );
-  }, [data, t]);
-
-  return (
-    <DataTableFilterField label={t("logs.request.filters.model")}>
-      <PaginatedSearchSelect
-        options={options}
-        value={value}
-        onValueChange={(next) => onChange(next ?? undefined)}
-        onSearchChange={setSearch}
-        onLoadMore={() => void fetchNextPage()}
-        hasNextPage={hasNextPage}
-        isLoading={isLoading}
-        isFetchingNextPage={isFetchingNextPage}
-        placeholder={t("logs.request.filters.modelPlaceholder")}
-        emptyText={t("logs.request.filters.noModels")}
       />
     </DataTableFilterField>
   );
@@ -490,7 +445,12 @@ export function RequestLogsFilters({ get, set, teams, logsWindow }: RequestLogsF
         />
       </DataTableFilterField>
 
-      <ModelFilterField value={valueOf(LOG_FILTER_IDS.MODEL_ID)} onChange={setter(LOG_FILTER_IDS.MODEL_ID)} />
+      <ModelFilterField
+        value={get(LOG_FILTER_IDS.MODEL_ID)}
+        onChange={(value) => set(LOG_FILTER_IDS.MODEL_ID, value)}
+        logsWindow={logsWindow}
+        teamId={valueOf(LOG_FILTER_IDS.TEAM_ID)}
+      />
 
       <DataTableFilterField label={t("logs.request.filters.publicModelOrSearchTool")}>
         <Input

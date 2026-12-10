@@ -9,6 +9,7 @@ import { fetchAllTeams } from "../../key_team_helpers/filter_helpers";
 import { teamListScopeUserId } from "../../../utils/roles";
 import { defaultPageSize } from "../../constants";
 import { LOGS_SORT_FIELD_MAP, type LogEntry, type LogsSortField } from "../types";
+import { isResolvedModelSelection } from "./modelFilterSelection";
 
 export interface PaginatedResponse {
   data: LogEntry[];
@@ -147,6 +148,8 @@ export function useLogFilterLogic({
     const window = formatLogsWindow(startTime, endTime, isCustomDate);
 
     const userIdFilter = getFilterValue(columnFilters, LOG_FILTER_IDS.USER_ID);
+    const modelFilter = columnFilters.find((filter) => filter.id === LOG_FILTER_IDS.MODEL_ID)?.value;
+    const resolvedModel = isResolvedModelSelection(modelFilter) ? modelFilter : undefined;
 
     return {
       accessToken: accessToken ?? "",
@@ -166,7 +169,8 @@ export function useLogFilterLogic({
         cache_hit_filter: getFilterValue(columnFilters, LOG_FILTER_IDS.CACHE_STATUS),
         used_client_oauth_token: getFilterValue(columnFilters, LOG_FILTER_IDS.CREDENTIAL),
         span_type: getFilterValue(columnFilters, LOG_FILTER_IDS.SPAN_TYPE),
-        model_id: getFilterValue(columnFilters, LOG_FILTER_IDS.MODEL_ID),
+        model_id: resolvedModel?.deploymentId ?? getFilterValue(columnFilters, LOG_FILTER_IDS.MODEL_ID),
+        model: resolvedModel?.model,
         model_group: getFilterValue(columnFilters, LOG_FILTER_IDS.PUBLIC_MODEL_OR_SEARCH_TOOL),
         key_alias: getFilterValue(columnFilters, LOG_FILTER_IDS.KEY_ALIAS),
         error_code: getFilterValue(columnFilters, LOG_FILTER_IDS.ERROR_CODE),

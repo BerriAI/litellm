@@ -106,6 +106,24 @@ describe("useLogFilterLogic", () => {
       expect(lastCallParams()?.params).toMatchObject({ [param]: value });
     });
 
+    it("filters on the resolved model and its deployment together", async () => {
+      renderFilterHook({
+        columnFilters: [
+          {
+            id: LOG_FILTER_IDS.MODEL_ID,
+            value: { deploymentId: "wildcard-id", deploymentName: "openai/*", model: "openai/gpt-4o" },
+          },
+        ],
+      });
+
+      await waitFor(() =>
+        expect(lastCallParams()?.params).toMatchObject({
+          model_id: "wildcard-id",
+          model: "openai/gpt-4o",
+        }),
+      );
+    });
+
     it("omits params for filters that are absent, blank, or whitespace-only", async () => {
       renderFilterHook({
         columnFilters: [

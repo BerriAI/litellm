@@ -23,7 +23,7 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -83,6 +83,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team,
     get_spend_by_team_and_customer,
 )
+from litellm.proxy.spend_tracking.wildcard_model_logs import resolved_model_counts, wildcard_deployment_name
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
 from litellm.redis.stores.spend_counters import key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
@@ -2676,6 +2677,7 @@ async def ui_view_spend_logs(
             "match inside start_date/end_date, which stay required"
         ),
     ),
+    count_resolved_models: Annotated[bool, fastapi.Query(include_in_schema=False)] = False,
 ):
     """
     View spend logs with pagination support.
@@ -2703,6 +2705,15 @@ async def ui_view_spend_logs(
     from litellm.proxy.auth.auth_utils import get_request_route  # noqa: PLC0415
 
     is_v2: Final = "/spend/logs/v2" in get_request_route(request)
+    is_lookup: Final = request_id is not None or search is not None
+    can_count_resolved_models: Final = not is_v2 and bool(model_id) and not is_lookup
+    if count_resolved_models and not can_count_resolved_models:
+        raise ProxyException(
+            message="Resolved model counts require a deployment ID and date range on the Logs UI route",
+            type="bad_request",
+            param="count_resolved_models",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
 
     # Validate sort_by and sort_order
     valid_sort_fields: Final = {
@@ -2987,7 +2998,9 @@ async def ui_view_spend_logs(
             p += 1  # rebind-ok: advances the file's shared $N placeholder counter
 
         # Status filter
-        if status_filter is not None and not (group_by_session is True and not is_search_lookup):
+        if status_filter is not None and (
+            count_resolved_models or not (group_by_session is True and not is_search_lookup)
+        ):
             if status_filter == "success":
                 sql_conditions.append("(status = 'success' OR status IS NULL)")
             else:
@@ -3040,6 +3053,9 @@ async def ui_view_spend_logs(
             sql_conditions.append(f"metadata->>'used_client_oauth_token' = ${p}")
             sql_params.append(json.dumps(used_client_oauth_token))
             p += 1
+
+        if count_resolved_models:
+            return await resolved_model_counts(prisma_client, sql_conditions, sql_params)
 
         if (
             group_by_session is True
@@ -4723,9 +4739,13 @@ async def ui_view_session_spend_logs(
             )
 
 
+def _spend_row_field(row: Mapping[str, object] | BaseModel, field: str) -> object:
+    return getattr(row, field, None) if isinstance(row, BaseModel) else row.get(field)
+
+
 async def _build_ui_spend_logs_response(
     prisma_client: "PrismaClient",
-    data: list,
+    data: Sequence[Mapping[str, object] | BaseModel],
     total_records: int,
     page: int,
     page_size: int,
@@ -4767,29 +4787,28 @@ async def _build_ui_spend_logs_response(
         A dict with ``data`` (enriched rows), ``total``, ``page``,
         ``page_size``, ``total_pages``, and ``total_is_capped``.
     """
-    if enrich_session_counts:
-        session_ids: Final[Sequence[str | None]] = list(
+    session_ids: Final = (
+        tuple(
             {
-                (row.get("session_id") if isinstance(row, dict) else getattr(row, "session_id", None))
+                session_id
                 for row in data
-                if (row.get("session_id") if isinstance(row, dict) else getattr(row, "session_id", None))
+                if isinstance(session_id := _spend_row_field(row, "session_id"), str) and session_id
             }
         )
+        if enrich_session_counts
+        else ()
+    )
 
     session_spend_map: _SessionSpendMap = {}
-    if enrich_session_counts and session_ids:
+    if session_ids:
         from prisma.errors import PrismaError
 
         try:
             # Collect api_keys already present in the authorized page rows so the
             # aggregate is scoped to the same ownership as the main query — prevents
             # cross-tenant disclosure via a colliding session_id.
-            authorized_api_keys: Final[Sequence[str | None]] = list(
-                {
-                    (row.get("api_key") if isinstance(row, dict) else getattr(row, "api_key", None))
-                    for row in data
-                    if (row.get("api_key") if isinstance(row, dict) else getattr(row, "api_key", None)) is not None
-                }
+            authorized_api_keys: Final = tuple(
+                {api_key for row in data if isinstance(api_key := _spend_row_field(row, "api_key"), str)}
             )
             rows: Final[Sequence[_SessionSpendRow]] = await _query_spend_logs(
                 prisma_client,
@@ -4839,8 +4858,8 @@ async def _build_ui_spend_logs_response(
                     ) d
                 ) m ON TRUE
                 """,
-                session_ids,
-                authorized_api_keys,
+                list(session_ids),
+                list(authorized_api_keys),
                 _SESSION_MODEL_NAME_MAX_LEN,
                 _SESSION_MODELS_LIMIT + 1,
                 *((organization_ids,) if organization_ids is not None else ()),
@@ -4872,12 +4891,24 @@ async def _build_ui_spend_logs_response(
             )
 
     if enrich_session_counts:
+        from litellm.proxy.proxy_server import llm_router
+
+        registry: Final = llm_router.registry() if llm_router is not None else None
         enriched: Final[list[dict[str, object]]] = []
         for row in data:
-            row_dict = dict(row) if isinstance(row, dict) else row.model_dump()
+            row_fields: Mapping[str, object] = row.model_dump() if isinstance(row, BaseModel) else row
+            row_dict = dict(row_fields)
+            if registry is not None:
+                wildcard_name = wildcard_deployment_name(registry, row_dict.get("model_id"), row_dict.get("team_id"))
+                if wildcard_name is not None:
+                    row_dict["wildcard_deployment"] = wildcard_name
             sid = row_dict.get("session_id")
             row_api_key = row_dict.get("api_key")
-            session_stats = session_spend_map.get((sid, row_api_key)) if sid and row_api_key is not None else None
+            session_stats = (
+                session_spend_map.get((sid, row_api_key))
+                if isinstance(sid, str) and sid and isinstance(row_api_key, str)
+                else None
+            )
             row_dict["session_total_count"] = session_stats.session_total_count if session_stats else 1
             if session_stats:
                 row_dict["session_total_spend"] = session_stats.session_total_spend
@@ -4894,7 +4925,7 @@ async def _build_ui_spend_logs_response(
                 row_dict["session_models"] = session_stats.session_models
                 row_dict["session_models_truncated"] = session_stats.session_models_truncated
             enriched.append(row_dict)
-        response_data: list = enriched
+        response_data: Sequence[Mapping[str, object] | BaseModel] = enriched
     else:
         # v2 path: return raw Prisma model instances so FastAPI applies its
         # own Pydantic-aware serialisation (preserves alias handling, custom
