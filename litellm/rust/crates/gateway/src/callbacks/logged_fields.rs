@@ -195,6 +195,15 @@ fn guardrail_info(payload: &Value) -> Option<Value> {
     })
 }
 
+pub(super) fn requested_service_tier(payload: &Value) -> Option<String> {
+    let requested = get(get(payload, "model_parameters"), "service_tier")
+        .as_str()?
+        .to_lowercase();
+    KNOWN_REQUEST_SERVICE_TIERS
+        .contains(&requested.as_str())
+        .then_some(requested)
+}
+
 /// `get_service_tier_from_standard_logging_payload`: the tier the provider served, else a known
 /// tier the caller asked for.
 fn service_tier(payload: &Value) -> Option<String> {
@@ -209,12 +218,7 @@ fn service_tier(payload: &Value) -> Option<String> {
     {
         return Some(tier.to_owned());
     }
-    let requested = get(get(payload, "model_parameters"), "service_tier")
-        .as_str()?
-        .to_lowercase();
-    KNOWN_REQUEST_SERVICE_TIERS
-        .contains(&requested.as_str())
-        .then_some(requested)
+    requested_service_tier(payload)
 }
 
 /// `logged_request`.

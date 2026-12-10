@@ -387,6 +387,7 @@ impl Metrics {
             "user_agent": metadata["user_agent"],
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
+            "service_tier": super::logged_fields::requested_service_tier(payload),
             "stream": match configured.settings.emit_stream_label {
                 true => Value::from(
                     sent.and_then(|sent| sent.0.get().cloned())
@@ -1014,6 +1015,38 @@ mod tests {
         assert!(
             total[0].contains(&format!("status_code=\"{status}\"")),
             "{text}"
+        );
+    }
+
+    #[rstest]
+    #[case::known_tier(json!({"service_tier": "flex"}), "flex")]
+    #[case::uppercase_tier(json!({"service_tier": "Priority"}), "priority")]
+    #[case::unknown_tier(json!({"service_tier": "attacker-controlled"}), "None")]
+    #[case::missing_tier(json!({}), "None")]
+    fn a_proxy_failure_labels_bounded_service_tier(
+        #[case] model_parameters: Value,
+        #[case] expected_tier: &str,
+    ) {
+        let metrics = metrics();
+        let mut fields = FieldValues::new(metrics.manifest.subscriptions[1].reads);
+        let mut payload = failed_payload(json!("deployment-1"));
+        payload["model_parameters"] = model_parameters;
+        fields.insert(Field::StandardLoggingPayload, payload);
+        fields.insert(Field::Model, json!("claude"));
+        let input = HookInput {
+            hook: Hook::PostCallFailure,
+            fields,
+            call: Some(CallFacts::default()),
+        };
+        let ran = metrics.post_call_failure(&input, &every_model(), None);
+        assert!(matches!(ran, Ok(None)), "{ran:?}");
+        let text = metrics.scrape(Vec::new());
+        let failed = sample(&text, "litellm_proxy_failed_requests_metric_total");
+        assert_eq!(failed.len(), 1, "{text}");
+        let expected_label = format!("service_tier=\"{expected_tier}\"");
+        assert!(
+            failed[0].contains(&expected_label),
+            "{expected_label} in {text}"
         );
     }
 
