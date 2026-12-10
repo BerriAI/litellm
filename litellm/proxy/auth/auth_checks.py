@@ -1385,6 +1385,19 @@ async def _check_advisor_models_access(
 ) -> None:
     if valid_token is None:
         return
+    advisor_models: Final = request_advisor_model_names(request_body)
+    if not advisor_models:
+        return
+    if len(advisor_models) > _MAX_ADVISOR_MODELS_PER_REQUEST:
+        raise ProxyException(
+            message=(
+                f"Request references {len(advisor_models)} distinct advisor models; "
+                f"maximum allowed is {_MAX_ADVISOR_MODELS_PER_REQUEST}."
+            ),
+            type=ProxyErrorTypes.bad_request_error,
+            param="tools",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
     token: Final = (
         valid_token.model_copy(update={"aliases": {}, "team_model_aliases": {}})
         if valid_token.aliases or valid_token.team_model_aliases
@@ -1437,19 +1450,6 @@ async def _check_advisor_models_access(
                 model=name, end_user_object=resolved_end_user, llm_router=llm_router, valid_token=token
             )
 
-    advisor_models: Final = request_advisor_model_names(request_body)
-    if not advisor_models:
-        return
-    if len(advisor_models) > _MAX_ADVISOR_MODELS_PER_REQUEST:
-        raise ProxyException(
-            message=(
-                f"Request references {len(advisor_models)} distinct advisor models; "
-                f"maximum allowed is {_MAX_ADVISOR_MODELS_PER_REQUEST}."
-            ),
-            type=ProxyErrorTypes.bad_request_error,
-            param="tools",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
     registry: Final = llm_router.registry() if llm_router is not None else None
     group_names: Final = registry.names(kind="group_set") if registry is not None else frozenset[str]()
     parsed_deployments: Final = (
