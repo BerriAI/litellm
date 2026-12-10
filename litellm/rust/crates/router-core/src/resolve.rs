@@ -280,10 +280,13 @@ fn filled_from_own_pattern(deployment: &Arc<Deployment>, spellings: &[&str]) -> 
 }
 
 fn filled_from_own_patterns(
-    deployments: &[Arc<Deployment>],
+    deployments: Vec<Arc<Deployment>>,
     name: &str,
     wildcard_request: Option<&str>,
 ) -> Vec<Arc<Deployment>> {
+    if !deployments.iter().any(|d| d.params.model.contains('*')) {
+        return deployments;
+    }
     let spellings: Vec<&str> = [Some(name), wildcard_request]
         .into_iter()
         .flatten()
@@ -305,8 +308,8 @@ fn misses_own_patterns(deployment: &Deployment, name: &str) -> bool {
 
 /// The name resolution would look for under its provider (`get_pattern`'s second spelling), which
 /// only the host can infer: one that reaches the pattern routers and that no pattern matches as
-/// spelled, or the id of (or an alias to the group of) a wildcard deployment none of its own
-/// patterns match as spelled.
+/// spelled, or one that names (by id, group, routing group, or an alias to either) a wildcard
+/// deployment none of its own patterns match as spelled.
 pub(crate) fn wildcard_name<'a>(
     registry: &'a Registry,
     name: &'a str,
@@ -321,22 +324,25 @@ pub(crate) fn wildcard_name<'a>(
     {
         return misses_own_patterns(&deployment, name).then_some(name);
     }
-    let aliased = registry.alias_of(name);
-    let model = aliased.unwrap_or(name);
-    if aliased.is_some() && registry.has_name(model) {
-        return registry
-            .group(model)
-            .unwrap_or_default()
+    let lookup = crate::lookup::Lookup::new(registry);
+    let team_patterns = team_id.is_some_and(|team| lookup.has_team_wildcards(team));
+    if !team_patterns && !registry.has_wildcards() {
+        return None;
+    }
+    let model = registry.alias_of(name).unwrap_or(name);
+    let listed = match registry.routing_group_named(model) {
+        Some(group) => routing_group_rows(registry, group, team_id),
+        None => all_deployments(registry, model, team_id).unwrap_or_default(),
+    };
+    if !listed.is_empty() {
+        return listed
             .iter()
             .any(|deployment| misses_own_patterns(deployment, name))
             .then_some(name);
     }
-    let lookup = crate::lookup::Lookup::new(registry);
-    let team_patterns = team_id.is_some_and(|team| lookup.has_team_wildcards(team));
     let team_misses = || team_id.is_none_or(|team| lookup.team_wildcard(model, team).is_empty());
     let global_misses = || registry.has_wildcards() && registry.wildcard_for(model).is_none();
-    ((team_patterns || registry.has_wildcards())
-        && !registry.has_name(model)
+    (!registry.has_name(model)
         && registry.routing_group_named(model).is_none()
         && team_misses()
         && (team_patterns || global_misses()))
@@ -446,7 +452,7 @@ pub fn resolve_request(
             return Ok(None);
         }
         let kept = filter_reserved_deployments(&litellm_model, accessible, caller, now)?;
-        let served = filled_from_own_patterns(&kept, name, caller.wildcard_request);
+        let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
         return resolved(ResolveKind::Id, &group, served);
     }
     let aliased = registry.alias_of(name);
@@ -463,7 +469,8 @@ pub fn resolve_request(
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
             let kept = filter_reserved_deployments(model, deployments, caller, now)?;
-            return resolved(ResolveKind::Group, model, kept);
+            let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
+            return resolved(ResolveKind::Group, model, served);
         }
         // `_core_wildcard_route_deployments`: the team's own pattern, else the proxy-wide one,
         // each tried as spelled and then under the name's provider (`get_pattern`).
@@ -524,12 +531,9 @@ pub fn resolve_request(
     };
     let listed_any = !listed.is_empty();
     let deployments = narrow(model, listed)?;
-    if !deployments.is_empty() && kind == ResolveKind::Alias {
-        let served = filled_from_own_patterns(&deployments, name, caller.wildcard_request);
-        return resolved(kind, model, served);
-    }
     if !deployments.is_empty() {
-        return resolved(kind, model, deployments);
+        let served = filled_from_own_patterns(deployments, name, caller.wildcard_request);
+        return resolved(kind, model, served);
     }
     let mut access_emptied = listed_any;
     if !listed_any {
@@ -871,6 +875,66 @@ mod tests {
                 None
             ),
             expected
+        );
+    }
+
+    fn wildcards_behind_groups(aliases: &[(&str, &str)], group_name: &str) -> Registry {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "w"}},
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "azure/*"},
+             "model_info": {"id": "tw", "team_id": "T", "team_public_model_name": "team-a/*"}},
+        ]))
+        .unwrap();
+        let group: litellm_router_types::RoutingGroupSpec = serde_json::from_value(json!({
+            "group_name": group_name, "models": ["openai/*"], "routing_strategy": "simple-shuffle",
+        }))
+        .unwrap();
+        let aliases = aliases
+            .iter()
+            .map(|(alias, target)| ((*alias).to_owned(), (*target).to_owned()))
+            .collect();
+        Registry::build(specs, aliases, vec![group]).unwrap()
+    }
+
+    #[rstest]
+    #[case::a_routing_group("gpt-4o", &[], "gpt-4o", None, Some("gpt-4o"), "openai/gpt-4o")]
+    #[case::an_alias_to_a_routing_group("gpt-4o", &[("gpt-4o", "rg")], "rg", None, Some("gpt-4o"), "openai/gpt-4o")]
+    #[case::an_alias_to_a_team_wildcard(
+        "team-a/fast-alias",
+        &[("team-a/fast-alias", "team-a/*")],
+        "rg",
+        Some("T"),
+        None,
+        "azure/fast-alias"
+    )]
+    fn a_wildcard_reached_through_a_group_is_filled_from_the_requested_name(
+        #[case] name: &str,
+        #[case] aliases: &[(&str, &str)],
+        #[case] group_name: &str,
+        #[case] team_id: Option<&str>,
+        #[case] expected_wildcard_name: Option<&str>,
+        #[case] expected_model: &str,
+    ) {
+        let registry = wildcards_behind_groups(aliases, group_name);
+        let asked = wildcard_name(&registry, name, false, team_id);
+        assert_eq!(asked, expected_wildcard_name);
+        let provider_spelling = asked.map(|asked| format!("openai/{asked}"));
+        let caller = Caller {
+            team_id,
+            wildcard_request: provider_spelling.as_deref(),
+            ..Caller::default()
+        };
+        let resolution =
+            resolve_request(&registry, name, false, caller, None, None, Timestamp::now())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            resolution
+                .deployments
+                .iter()
+                .map(|d| d.params.model.as_str())
+                .collect::<Vec<_>>(),
+            [expected_model]
         );
     }
 

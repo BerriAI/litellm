@@ -351,6 +351,44 @@ async def test_a_wildcard_served_under_another_name_is_filled_and_keeps_its_own_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "aliases", "group_name", "team_id", "expected_upstream"),
+    [
+        ("gpt-4o", {}, "gpt-4o", None, "openai/gpt-4o"),
+        ("gpt-4o", {"gpt-4o": "rg"}, "rg", None, "openai/gpt-4o"),
+        ("team-a/fast-alias", {"team-a/fast-alias": "team-a/*"}, "rg", "T", "azure/fast-alias"),
+    ],
+    ids=["a-routing-group", "an-alias-to-a-routing-group", "an-alias-to-a-team-wildcard"],
+)
+async def test_a_wildcard_reached_through_a_group_is_filled_from_the_requested_name(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    requested: str,
+    aliases: dict[str, str],
+    group_name: str,
+    team_id: str | None,
+    expected_upstream: str,
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("openai/*", "w", model="openai/*"),
+            deployment(
+                "model_name_T_1",
+                "tw",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "team-a/*"},
+            ),
+        ],
+        routing_groups=[{"group_name": group_name, "models": ["openai/*"], "routing_strategy": "simple-shuffle"}],
+        model_group_alias=aliases,
+        num_retries=0,
+    )
+    metadata: Final = {"user_api_key_team_id": team_id}
+    await core.call("acompletion", {"model": requested, "messages": MESSAGES, "metadata": metadata})
+    assert host.calls[-1].model == expected_upstream
+
+
+@pytest.mark.asyncio
 async def test_select_by_litellm_model_name_finds_the_deployment(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")])
     assert await _picked_ids(core, "openai/b") == {"b"}
