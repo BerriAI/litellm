@@ -1582,10 +1582,10 @@ def _team_redaction_flag(value: object) -> str | None:
 
 
 def _team_callback_var(name: str, value: object) -> str | None:
-    if is_callback_env_reference(value):
-        return None
     if name == "turn_off_message_logging":
         return _team_redaction_flag(value)
+    if is_callback_env_reference(value) and name not in _request_blocked_callback_params:
+        return None
     if name in _TEAM_CALLBACK_VAR_NAMES and isinstance(value, (str, bool, int, float)):
         return str(value)
     return None

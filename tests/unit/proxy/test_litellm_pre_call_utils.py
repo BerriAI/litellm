@@ -3388,11 +3388,32 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
             id="env-reference-var-drops-the-team-langfuse-keys",
         ),
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"turn_off_message_logging": "os.environ/REDACT"}},
-            [],
-            {"turn_off_message_logging": "True"},
-            (_GUESSED_TEAM_REDACTION_WARNING, f"{_INVALID_TEAM_VARS_WARNING}callback_vars.turn_off_message_logging"),
-            id="env-reference-redaction-flag-turns-redaction-on",
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"turn_off_message_logging": "os.environ/REDACT", "langfuse_secret_key": "stored-marker-value"},
+            },
+            ["langfuse"],
+            {"turn_off_message_logging": "True", "langfuse_secret_key": "stored-marker-value"},
+            (_GUESSED_TEAM_REDACTION_WARNING,),
+            id="env-reference-redaction-flag-turns-redaction-on-and-keeps-the-team-langfuse-keys",
+        ),
+        pytest.param(
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {
+                    "gcs_bucket_name": "os.environ/GCS_BUCKET",
+                    "dd_site": "os.environ/DD_SITE",
+                    "langfuse_secret_key": "stored-marker-value",
+                },
+            },
+            ["langfuse"],
+            {
+                "gcs_bucket_name": "os.environ/GCS_BUCKET",
+                "dd_site": "os.environ/DD_SITE",
+                "langfuse_secret_key": "stored-marker-value",
+            },
+            (),
+            id="env-reference-in-gcs-or-datadog-var-keeps-the-team-settings-as-written",
         ),
         pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
@@ -3460,6 +3481,10 @@ def test_team_callback_settings_drop_invalid_callback_names_and_keep_only_the_re
         pytest.param({"turn_off_message_logging": ["true"]}, id="list-flag"),
         pytest.param({"turn_off_message_logging": {"on": True}}, id="object-flag"),
         pytest.param({"turn_off_message_logging": "os.environ/REDACT"}, id="env-reference-flag"),
+        pytest.param(
+            {"turn_off_message_logging": "true", "gcs_bucket_name": "os.environ/GCS_BUCKET"},
+            id="beside-an-env-reference-gcs-var",
+        ),
     ],
 )
 @pytest.mark.asyncio
