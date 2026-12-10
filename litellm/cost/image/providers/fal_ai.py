@@ -234,7 +234,7 @@ def fal_ai_passthrough_result_cost(path: str, response_headers: Mapping[str, str
 
 def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> float | None:
     entry: Final = _passthrough_entry(model)
-    if entry is None or fal_ai_passthrough_bills_from_result(model):
+    if entry is None or entry.get("output_cost_per_billable_unit") is not None:
         return None
     clip_cost: Final = video_clip_cost(entry, request_body.get("duration"), request_body.get("resolution"))
     if clip_cost is not None:
