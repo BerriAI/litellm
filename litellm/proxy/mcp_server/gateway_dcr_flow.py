@@ -60,7 +60,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
@@ -179,12 +181,15 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
-HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes", "skill_hub_catalog_routes", "skill_hub_upload_routes")
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
-a server rather than the user's machine, so it gets the inference routes, never the management ones,
-and expires in minutes. The rotating refresh token, which a revocation ends, renews it. Both are bound
-to the key the client proved at the token endpoint (RFC 9449), so neither is usable without it."""
+a server rather than the user's machine, so it gets the routes a user works with (models, MCP tools,
+A2A agents, and listing, downloading and uploading Skills Hub skills), each under that user's and team's
+current grants, never the key, team or user management ones nor the Skills Hub's editing, deleting,
+importing, publishing, review and version ones, and expires in minutes. The rotating refresh token, which a revocation ends,
+renews it. Both are bound to the key the client proved at the token endpoint (RFC 9449), so neither is
+usable without it."""
 _DPOP_REPLAY_CACHE_PREFIX: Final = "mcp_gateway_dcr_dpop_used:"
 _DPOP_REQUIRED_DESCRIPTION: Final = (
     f"a grant for a hosted callback needs a DPoP proof ({DPOP_ALGORITHM}) for POST on the token endpoint"
@@ -203,6 +208,8 @@ class MintedProxyCredential(LiteLLMBaseModel):
     user_id: str = Field(min_length=1)
     team_id: str | None = None
     user_role: str | None = None
+    user_email: str | None = None
+    user_alias: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -515,7 +522,10 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    serialized: Final = payload.model_dump_json(exclude_none=True)
+    if prefix == GATEWAY_AUTH_CODE_PREFIX:
+        return encrypt_bearer_token(serialized, prefix=prefix)
+    return prefix + encrypt_value_helper(serialized)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
@@ -526,7 +536,11 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
     or does not validate returns ``None`` for the caller to map onto an OAuth error."""
     if not value.startswith(prefix):
         return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    decrypted: Final = (
+        decrypt_bearer_token(value, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    )
     if not isinstance(decrypted, str):
         return None
     try:
@@ -832,6 +846,7 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
@@ -841,7 +856,11 @@ async def native_client_authorize(
     ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
     credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
-    into the per-flow cookie and its handle carried only in the form, never in a URL."""
+    into the per-flow cookie and its handle carried only in the form, never in a URL. Connecting
+    that hosted app was the admin's approval of its sign-in callback, so a user returning to exactly
+    that callback is not asked again: they go straight back, or first pick a team when they have several.
+    Nobody reviews a team picked that way, so those teams are read from the database row the minter
+    re-checks instead of the cached user."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
@@ -850,19 +869,16 @@ async def native_client_authorize(
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
-    if (
-        not is_loopback_redirect_host(urlparse(redirect_uri))
-        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
-    ):
+    hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
+    if hosted and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None:
         return _oauth_error(
             400,
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    teams: Final = await lookup_consent_teams(session_user_id)
+    teams: Final = await (lookup_teams_from_database if hosted else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
-    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -872,12 +888,17 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
+    if hosted and len(teams) <= 1:
+        team_id: Final = teams[0].team_id if teams else None
+        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
+    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
+        team_choice_only=hosted,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -1414,7 +1435,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303)
+    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:
@@ -1596,6 +1617,8 @@ class _ProxyCredentialTokenResponse(TypedDict):
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
     user_role: ReadOnly[str | None]
+    user_email: NotRequired[ReadOnly[str | None]]
+    user_alias: NotRequired[ReadOnly[str | None]]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
     agent_id: NotRequired[ReadOnly[str]]
@@ -1614,7 +1637,9 @@ def proxy_credential_response(
     the refresh token is a gateway-sealed rotating token bound to the team the credential
     was minted for, so a renewal keeps the team the user consented to, and to the rotation
     chain (``family``) the presented token belonged to. ``user_role`` is the role the credential
-    carries, so an application that signs people in here can follow it. A token exchange also states
+    carries, so an application that signs people in here can follow it, and ``user_email`` and
+    ``user_alias`` are the email and name the proxy stores for the user, for that application to show
+    who signed in; the proxy does not verify either. A token exchange also states
     ``issued_token_type``, which RFC 8693 section 2.2.1 requires."""
     bound_principal: Final = principal.model_copy(update=MappingProxyType({"team_id": minted.team_id}))
     refresh: Final = mint_session_refresh_token(bound_principal, signing.keys, signing.now, family=family)
@@ -1628,6 +1653,8 @@ def proxy_credential_response(
         "user_id": minted.user_id,
         "team_id": minted.team_id,
         "user_role": minted.user_role,
+        "user_email": minted.user_email,
+        "user_alias": minted.user_alias,
     }
     credential: Final[_ProxyCredentialTokenResponse] = renewable if scope is None else {**renewable, "scope": scope}
     if issued_token_type is None:
@@ -1640,7 +1667,9 @@ def assertion_credential_response(
     minted: MintedProxyCredential, scope: str | None, agent: AgentStamp | None = None
 ) -> Response:
     """The proxy-API token response for an assertion grant: the same access token, with the
-    scope the assertion carried, the agent it was stamped for, and no refresh token."""
+    scope the assertion carried, the agent it was stamped for, and no refresh token. It leaves out
+    the user's email and name: the requesting app has them from its identity provider, and a
+    credential narrowed to a scope could not read them from the proxy."""
     unscoped: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
         "token_type": "Bearer",

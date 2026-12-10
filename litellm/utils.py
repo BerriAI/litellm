@@ -5165,11 +5165,14 @@ def _should_drop_param(k: object, additional_drop_params: object) -> bool:
 
 
 def _bedrock_route_for_request(
-    model: str, passed_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    passed_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(model, passed_params, additional_drop_params)
+    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
 
 
 def _get_non_default_params(
@@ -5507,6 +5510,9 @@ def get_optional_params_image_gen(
     return optional_params
 
 
+_FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "triton", "databricks"})
+
+
 def get_optional_params_embeddings(
     # 2 optional params
     model: str,
@@ -5566,6 +5572,9 @@ def get_optional_params_embeddings(
         additional_drop_params=additional_drop_params,
         model=model,
     )
+
+    if custom_llm_provider in _FLOAT_ONLY_EMBEDDING_PROVIDERS and non_default_params.get("encoding_format") == "float":
+        non_default_params.pop("encoding_format")
 
     provider_config: BaseEmbeddingConfig | None = None
 
@@ -5652,12 +5661,6 @@ def get_optional_params_embeddings(
             non_default_params=non_default_params, optional_params={}, kwargs=provider_kwargs
         )
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "gemini":
-        # OpenAI SDKs send encoding_format="float" by default; float lists are
-        # exactly what the vertex API returns, so the param is a no-op and the
-        # provider default is not rejected. Other values (e.g. "base64") stay
-        # on the unsupported-param path below.
-        if non_default_params.get("encoding_format") == "float":
-            non_default_params.pop("encoding_format")
         supported_params = get_supported_openai_params(
             model=model,
             custom_llm_provider="vertex_ai",
@@ -6508,7 +6511,7 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params)
+        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -12511,11 +12514,9 @@ class ProviderConfigManager:
 
             return get_stability_image_edit_config(model)
         elif LlmProviders.BEDROCK == provider:
-            from litellm.llms.bedrock.image_edit.amazon_nova_canvas_image_edit_transformation import (
-                get_bedrock_image_edit_config_for_model,
-            )
+            from litellm.llms.bedrock.image_edit.handler import BedrockImageEdit
 
-            return get_bedrock_image_edit_config_for_model(model)
+            return BedrockImageEdit.get_config_class(model)()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.image_edit import (
                 get_openrouter_image_edit_config,

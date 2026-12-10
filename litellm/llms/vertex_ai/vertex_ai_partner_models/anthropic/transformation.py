@@ -12,11 +12,14 @@ import litellm
 from litellm.anthropic_beta_headers_manager import get_header_only_betas
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, inline_remote_image_urls
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
     is_vertex_labels_header,
+    string_labels,
     vertex_partner_labels_header,
+    vertex_partner_metadata_labels,
     vertex_request_label_fields,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
@@ -31,18 +34,12 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
-_LABELS: Final = TypeAdapter(Mapping[object, object])
 
 
-def _vertex_labels_header(labels: object, header_names: Mapping[str, object]) -> str | None:
-    if not isinstance(labels, dict) or any(map(is_vertex_labels_header, header_names)):
+def _vertex_labels_header(labels: Mapping[str, str], header_names: Mapping[str, object]) -> str | None:
+    if not labels or any(map(is_vertex_labels_header, header_names)):
         return None
-    string_labels: Final = {
-        key: value
-        for key, value in _LABELS.validate_python(labels).items()
-        if isinstance(key, str) and isinstance(value, str)
-    }
-    return base64.b64encode(json.dumps(string_labels).encode()).decode() if string_labels else None
+    return base64.b64encode(json.dumps(dict(labels)).encode()).decode()
 
 
 _BETA_VALUE: Final[TypeAdapter[str | tuple[str, ...] | None]] = TypeAdapter(str | tuple[str, ...] | None)
@@ -154,19 +151,23 @@ class VertexAIAnthropicConfig(AnthropicConfig):
     ) -> dict:
         params: Final = _NON_DEFAULT_PARAMS.validate_python(optional_params)
         outbound_headers: Final = _NON_DEFAULT_PARAMS.validate_python(headers)
+        typed_litellm_params: Final = _NON_DEFAULT_PARAMS.validate_python(litellm_params)
+        explicit_labels: Final = dict(string_labels(params.get("labels")))
         allowed_fields: Final = vertex_request_label_fields()
+        metadata_labels: Final[Mapping[str, str]] = (
+            {}
+            if explicit_labels or "labels" in drop_policy(typed_litellm_params).additional_drop_params
+            else vertex_partner_metadata_labels(typed_litellm_params, allowed_fields)
+        )
         labels_header, replaced_headers = (
             (
                 vertex_partner_labels_header(
-                    allowed_fields,
-                    params.get("labels"),
-                    outbound_headers,
-                    _NON_DEFAULT_PARAMS.validate_python(litellm_params),
+                    allowed_fields, explicit_labels, outbound_headers, typed_litellm_params, metadata_labels
                 ),
                 tuple(filter(is_vertex_labels_header, outbound_headers)),
             )
             if allowed_fields
-            else (_vertex_labels_header(params.get("labels"), outbound_headers), ())
+            else (_vertex_labels_header(explicit_labels, outbound_headers), ())
         )
         if "labels" in params:
             del optional_params["labels"]  # rebind-ok: labels travel in the X-Vertex-AI-Labels header, not the body

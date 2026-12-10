@@ -1725,6 +1725,7 @@ class TestUpdateModel:
         litellm_params: Mapping[str, object] = _AZURE_DEPLOYMENT_PARAMS,
         upstream_model_card: Mapping[str, object] | None = None,
         other_writers: tuple[Mapping[str, object], ...] = (),
+        incoming_params: Mapping[str, object] = MappingProxyType({}),
     ) -> "_ContendedModelDb":
         db: Final = _ContendedModelDb(
             LiteLLM_ProxyModelTable(
@@ -1754,11 +1755,83 @@ class TestUpdateModel:
             ),
         ):
             await update_model(
-                model_params=updateDeployment(litellm_params=updateLiteLLMParams(), model_info=model_info),
+                model_params=updateDeployment(
+                    litellm_params=updateLiteLLMParams(**incoming_params), model_info=model_info
+                ),
                 user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
             )
 
         return db
+
+    @pytest.mark.asyncio
+    async def test_update_model_keeps_stored_litellm_params_the_request_does_not_send(self):
+        stored: Final = {
+            **_AZURE_DEPLOYMENT_PARAMS,
+            "guardrails": ["pii-mask"],
+            "policies": ["eu-policy"],
+            "request_timeout": 600,
+            "cooldown_time": 5,
+            "custom_flag": "keep-me",
+        }
+
+        db: Final = await self._update_model(
+            {"id": "m1"}, ModelInfo(id="m1"), litellm_params=stored, incoming_params={"max_budget": 80}
+        )
+
+        expected: Final = {**stored, "max_budget": 80}
+        assert {key: db.row.litellm_params.get(key) for key in expected} == expected
+
+    @pytest.mark.asyncio
+    async def test_update_model_removes_undeclared_litellm_params_the_request_sends_as_null(self):
+        stored: Final = {
+            **_AZURE_DEPLOYMENT_PARAMS,
+            "guardrails": ["pii-mask"],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "request_timeout": 600,
+        }
+
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1"),
+            litellm_params=stored,
+            incoming_params={"guardrails": None, "thinking": None, "api_key": None},
+        )
+
+        persisted: Final = db.row.litellm_params
+        assert {key: persisted.get(key) for key in ("guardrails", "thinking", "api_key", "request_timeout")} == {
+            "guardrails": None,
+            "thinking": None,
+            "api_key": stored["api_key"],
+            "request_timeout": 600,
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_model_resets_a_declared_flag_sent_as_null_and_keeps_one_left_out(self):
+        stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "use_xai_oauth": True, "use_in_pass_through": True}
+
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1"),
+            litellm_params=stored,
+            incoming_params={"use_xai_oauth": None},
+        )
+
+        persisted: Final = db.row.litellm_params
+        assert (persisted.get("use_xai_oauth"), persisted.get("use_in_pass_through")) == (False, True)
+
+    @pytest.mark.asyncio
+    async def test_update_model_replaces_stored_litellm_params_the_request_sends(self):
+        stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "guardrails": ["pii-mask"], "request_timeout": 600}
+
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1"),
+            litellm_params=stored,
+            incoming_params={"guardrails": ["toxicity"], "request_timeout": 30},
+        )
+
+        expected: Final = {**stored, "guardrails": ["toxicity"], "request_timeout": 30}
+        assert {key: db.row.litellm_params.get(key) for key in expected} == expected
 
     @pytest.mark.asyncio
     async def test_update_model_persists_sent_model_info_over_stored_fields(self):
