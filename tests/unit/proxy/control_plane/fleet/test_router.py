@@ -2,6 +2,7 @@ from typing import Final
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from litellm.litellm_core_utils.oauth_token_exchange import OAuthTokenExchangeConfig
 from litellm.proxy.control_plane.auth.rbac import (
@@ -11,6 +12,7 @@ from litellm.proxy.control_plane.auth.rbac import (
     build_principal,
     default_policy,
 )
+from litellm.proxy.control_plane.common.exceptions import service_unavailable
 from litellm.proxy.control_plane.common.fanout import Failure
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.credentials import Caller, OidcTokenExchange, ServiceTokenImpersonation
@@ -23,8 +25,9 @@ from litellm.proxy.control_plane.fleet.models import _status
 from litellm.proxy.control_plane.fleet.service import fetch_teams
 from litellm.proxy.control_plane.store.fleet_keys import MappedKey
 from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
-from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits
-from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison
+from litellm.proxy.control_plane.store.runtime import NOT_CONFIGURED
+from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits, KeyAdoptionProblem
+from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelAdoptionProblem, ModelComparison
 from tests.unit.proxy.control_plane.support import MASTER_KEY, RoutedTransport, response, rig
 
 EU_MODELS: Final = "https://eu.test/model/info"
@@ -295,7 +298,18 @@ def test_fleet_key_writes_require_fleet_write_and_runtime_storage(
     unavailable: Final = client.request(method, url, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=payload)
     assert denied.status_code == 403, denied.text
     assert unavailable.status_code == 503, unavailable.text
+    assert unavailable.headers["content-type"] == "application/problem+json"
+    assert unavailable.json() == service_unavailable(NOT_CONFIGURED).model_dump(exclude_none=True)
     assert transport.calls == []
+
+
+@pytest.mark.parametrize("problem_type", [KeyAdoptionProblem, ModelAdoptionProblem])
+def test_fleet_adoption_problem_is_frozen(problem_type: type[KeyAdoptionProblem | ModelAdoptionProblem]) -> None:
+    problem: Final = problem_type(
+        type="about:blank", title="Conflict", status=409, detail="Adoption failed", conflicts=()
+    )
+    with pytest.raises(ValidationError, match="Instance is frozen"):
+        problem.detail = "Replacement"
 
 
 def _model(name: str, provider: str, model_id: str, upstream: str | None = None) -> dict[str, object]:
