@@ -29,7 +29,6 @@ use litellm_env::Lookup;
 use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
 use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
-use litellm_llms::anthropic::common_utils::final_turn_unsigned_thinking_block_count;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
@@ -38,6 +37,7 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::MessagesTransformContext,
+        final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
@@ -252,7 +252,7 @@ pub(super) async fn provider_call(
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
     let transform_context = MessagesTransformContext {
-        caller_final_turn_unsigned_thinking_blocks: final_turn_unsigned_thinking_block_count(
+        caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
             &trimmed.messages,
         ),
         ..transform_context

@@ -2297,12 +2297,6 @@ def _is_unsigned_thinking_block(block: object) -> bool:
             return False
 
 
-def _unsigned_thinking_blocks_in(message: object) -> int:
-    fields: Final = as_str_mapping(message)
-    content: Final = as_object_list(fields.get("content")) if fields is not None else None
-    return sum(1 for block in content or () if _is_unsigned_thinking_block(block))
-
-
 def _is_tool_result(block: object) -> bool:
     match block:
         case {"type": "tool_result"}:
@@ -2318,12 +2312,26 @@ def _continues_the_final_turn(message: object) -> bool:
     return any(map(_is_tool_result, as_object_list(fields.get("content")) or ()))
 
 
-def _final_turn_unsigned_thinking_block_count(messages: Sequence[object]) -> int:
-    return sum(map(_unsigned_thinking_blocks_in, takewhile(_continues_the_final_turn, reversed(messages))))
+def _is_assistant(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") == "assistant"
 
 
-def stripped_unsigned_thinking_from_the_final_turn(caller_messages: Sequence[object], sent_messages: object) -> bool:
-    return _final_turn_unsigned_thinking_block_count(caller_messages) > _final_turn_unsigned_thinking_block_count(
+def _opens_with_unsigned_thinking(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return _is_unsigned_thinking_block(next(iter(content or ()), None))
+
+
+def _final_turn_opens_with_unsigned_thinking(messages: Sequence[object]) -> bool:
+    final_turn: Final = tuple(takewhile(_continues_the_final_turn, reversed(messages)))
+    return _opens_with_unsigned_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
+
+
+def stripped_the_unsigned_thinking_that_opened_the_final_turn(
+    caller_messages: Sequence[object], sent_messages: object
+) -> bool:
+    return _final_turn_opens_with_unsigned_thinking(caller_messages) and not _final_turn_opens_with_unsigned_thinking(
         as_object_list(sent_messages) or ()
     )
 

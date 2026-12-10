@@ -226,7 +226,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
-            stripped_unsigned_thinking_from_the_final_turn,
+            stripped_the_unsigned_thinking_that_opened_the_final_turn,
             strips_thinking_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
@@ -256,7 +256,7 @@ class BaseAnthropicMessagesConfig(ABC):
         lost_leading_thinking_to_the_strip: Final = (
             is_anthropic_missing_leading_thinking_error(error_text)
             and body is not None
-            and stripped_unsigned_thinking_from_the_final_turn(caller_messages, body.get("messages"))
+            and stripped_the_unsigned_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
         )
         return (
             not caller_asked_for_this_error

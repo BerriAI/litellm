@@ -2,6 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
+use crate::base_llm::messages::final_turn::{
+    is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+};
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
 use litellm_secret_value::SecretValue;
@@ -700,11 +703,6 @@ pub fn strip_billing_metadata_from_system(
 /// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
-}
-
-fn is_unsigned_thinking_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Thinking)
-        && block.signature.as_deref().is_none_or(str::is_empty)
 }
 
 /// Python's `strip_unsignable_thinking_blocks_for_claude` once the encrypted strip has run: Claude
@@ -1419,14 +1417,6 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_unsigned_thinking_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("thinking")
-        && block
-            .get("signature")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-}
-
 pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
@@ -1436,68 +1426,6 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
             .collect();
         (kept == blocks || !kept.is_empty()).then_some(kept)
     })
-}
-
-fn continues_the_final_turn(message: &Recognized<Message>) -> bool {
-    match message {
-        Recognized::Known(message) => {
-            message.role != "user"
-                || message
-                    .blocks()
-                    .iter()
-                    .any(|block| block.is_type(ContentBlockType::ToolResult))
-        }
-        Recognized::Unrecognized(message) => raw_continues_the_final_turn(message),
-    }
-}
-
-fn raw_continues_the_final_turn(message: &Value) -> bool {
-    message.get("role").and_then(Value::as_str) != Some("user")
-        || message
-            .get(CONTENT)
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| raw_block_type(block) == Some("tool_result"))
-            })
-}
-
-pub fn final_turn_unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize {
-    messages
-        .iter()
-        .rev()
-        .take_while(|message| continues_the_final_turn(message))
-        .map(|message| match message {
-            Recognized::Known(message) => message
-                .blocks()
-                .iter()
-                .filter(|block| is_unsigned_thinking_block(block))
-                .count(),
-            Recognized::Unrecognized(message) => message
-                .get(CONTENT)
-                .and_then(Value::as_array)
-                .map_or(0, |blocks| {
-                    blocks
-                        .iter()
-                        .filter(|block| is_raw_unsigned_thinking_block(block))
-                        .count()
-                }),
-        })
-        .sum()
-}
-
-pub fn raw_final_turn_unsigned_thinking_block_count(messages: Option<&Value>) -> usize {
-    messages
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .rev()
-        .take_while(|message| raw_continues_the_final_turn(message))
-        .filter_map(|message| message.get(CONTENT).and_then(Value::as_array))
-        .flatten()
-        .filter(|block| is_raw_unsigned_thinking_block(block))
-        .count()
 }
 
 pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {

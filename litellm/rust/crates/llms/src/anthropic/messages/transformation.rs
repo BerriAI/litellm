@@ -43,17 +43,20 @@ use crate::{
         is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
         is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
         minted_oauth_environment, optionally_handle_anthropic_oauth,
-        raw_final_turn_unsigned_thinking_block_count, requires_native_compaction_beta,
-        strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
-        strip_raw_advisor_blocks, strip_raw_encrypted_reasoning_blocks,
-        strip_raw_unsigned_thinking_blocks, strip_thinking_blocks_from_anthropic_messages_request,
-        strip_unsigned_thinking_blocks, tools_without_strict,
+        requires_native_compaction_beta, strip_advisor_blocks,
+        strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
+        strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
+        strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
+        tools_without_strict,
     },
     base_llm::{
         auth::AuthScheme,
-        messages::transformation::{
-            FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
-            MessagesReply, ValidatedEnvironment,
+        messages::{
+            final_turn::raw_final_turn_opens_with_unsigned_thinking,
+            transformation::{
+                FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
+                MessagesReply, ValidatedEnvironment,
+            },
         },
     },
 };
@@ -309,8 +312,8 @@ pub fn should_retry_anthropic_messages_on_http_error(
             && is_anthropic_thinking_binding_mismatch_error(error_text);
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
-            && raw_final_turn_unsigned_thinking_block_count(request_body.get("messages"))
-                < context.caller_final_turn_unsigned_thinking_blocks;
+            && context.caller_final_turn_opens_with_unsigned_thinking
+            && !raw_final_turn_opens_with_unsigned_thinking(request_body.get("messages"));
     !caller_requested_this_error
         && (is_anthropic_invalid_thinking_block_error(error_text)
             || lost_leading_thinking_to_the_strip)
@@ -892,10 +895,9 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
-    use crate::anthropic::common_utils::{
-        ENCRYPTED_REASONING_SIGNATURE_PREFIX, final_turn_unsigned_thinking_block_count,
-    };
+    use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::final_turn_opens_with_unsigned_thinking;
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1894,7 +1896,7 @@ mod tests {
                     global_drop_params: false,
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
-                    caller_final_turn_unsigned_thinking_blocks: 0,
+                    caller_final_turn_opens_with_unsigned_thinking: false,
                 }
             );
             return;
@@ -2637,8 +2639,8 @@ mod tests {
                 )
                 .unwrap();
                 let context = MessagesTransformContext {
-                    caller_final_turn_unsigned_thinking_blocks:
-                        final_turn_unsigned_thinking_block_count(&caller_messages),
+                    caller_final_turn_opens_with_unsigned_thinking:
+                        final_turn_opens_with_unsigned_thinking(&caller_messages),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(

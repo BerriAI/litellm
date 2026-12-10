@@ -350,8 +350,52 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
         {"role": "assistant", "content": "The color is"}
     ])
 )]
+#[case::text_before_the_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+)]
+#[case::unsigned_thinking_only_on_a_later_tool_step(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Now Rome.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ])
+)]
 #[tokio::test]
-async fn a_final_turn_the_caller_sent_without_thinking_reaches_the_caller_without_a_retry(
+async fn a_final_turn_that_did_not_open_with_unsigned_thinking_reaches_the_caller_without_a_retry(
     call: MessagesCall,
     #[case] messages: Value,
     #[case] sent_messages: Value,

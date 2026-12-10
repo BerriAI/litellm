@@ -762,9 +762,54 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
             ],
             id="prefill-after-an-earlier-turn-lost-unsigned-thinking",
         ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me check."},
+                        {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
+                },
+            ],
+            id="text-before-the-unsigned-thinking",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Paris and Rome?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Now Rome.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}],
+                },
+            ],
+            id="unsigned-thinking-only-on-a-later-tool-step",
+        ),
     ],
 )
-async def test_a_final_turn_the_caller_sent_without_thinking_gets_the_providers_400(
+async def test_a_final_turn_that_did_not_open_with_unsigned_thinking_gets_the_providers_400(
     monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

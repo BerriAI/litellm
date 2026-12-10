@@ -227,7 +227,7 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
     ids=["anthropic", "deepseek"],
 )
 @pytest.mark.parametrize("case", [pytest.param(case, id=case["name"]) for case in LEADING_THINKING_RETRY["cases"]])
-def test_a_final_turn_without_leading_thinking_is_retried_only_when_litellm_stripped_unsigned_thinking(
+def test_a_final_turn_without_leading_thinking_is_retried_only_when_the_strip_removed_its_opening_thinking(
     config: BaseAnthropicMessagesConfig, case: _LeadingThinkingRetryCase
 ) -> None:
     rejection: Final = _rejection({"status": LEADING_THINKING_RETRY["status"], "error_text": case["error_text"]})
