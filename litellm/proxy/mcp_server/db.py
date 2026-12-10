@@ -1113,6 +1113,18 @@ async def delete_mcp_server(
         },
     )
     if deleted_server is not None:
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoids circular import
+            global_mcp_server_manager,
+        )
+
+        # A quarantined submission was never served under this server_id; any
+        # credentials, env vars, or OAuth client rows keyed by it belong to the
+        # live config.yaml server and must stay intact.
+        if global_mcp_server_manager.is_config_declared_server(
+            server_id
+        ) and global_mcp_server_manager.quarantines_submission(deleted_server):
+            return deleted_server  # pyright: ignore[reportReturnType]  # prisma row, not domain LiteLLM_MCPServerTable
+
         credential_user_ids: list[str] = []
         try:
             credential_rows: Sequence[prisma_db_models.LiteLLM_MCPUserCredentials] = await _user_credential_actions(
