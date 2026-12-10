@@ -2,7 +2,7 @@
 //! anything, so every host gets the same answer from the same settings.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -106,16 +106,30 @@ fn proxy_range(range: &str) -> Option<IpNet> {
         .ok()
 }
 
-/// `ip_in_networks`, which also matches an IPv4-mapped IPv6 address against IPv4 ranges and a
-/// scoped IPv6 address by its address alone.
+fn ip_in_proxies(address: IpAddr, proxies: &[IpNet]) -> bool {
+    proxies
+        .iter()
+        .any(|proxy| proxy.contains(&address) || proxy.contains(&address.to_canonical()))
+}
+
+/// `ip_in_networks`, which also matches an IPv4-mapped IPv6 address against IPv4 ranges.
 fn is_trusted_proxy(address: &str, proxies: &[IpNet]) -> bool {
-    let unscoped = address
-        .split_once('%')
-        .map_or(address, |(address, _)| address);
-    unscoped.parse::<IpAddr>().is_ok_and(|address| {
-        proxies
-            .iter()
-            .any(|proxy| proxy.contains(&address) || proxy.contains(&address.to_canonical()))
+    address
+        .parse::<IpAddr>()
+        .is_ok_and(|address| ip_in_proxies(address, proxies))
+}
+
+/// Like [`is_trusted_proxy`], but also strips a non-empty IPv6 scope id produced by
+/// [`peer_address`] on a socket peer.
+fn is_trusted_peer(peer: &str, proxies: &[IpNet]) -> bool {
+    if is_trusted_proxy(peer, proxies) {
+        return true;
+    }
+    peer.split_once('%').is_some_and(|(address, scope)| {
+        !scope.is_empty()
+            && address
+                .parse::<Ipv6Addr>()
+                .is_ok_and(|address| ip_in_proxies(IpAddr::V6(address), proxies))
     })
 }
 
@@ -137,7 +151,7 @@ impl<'a> Origin<'a> {
             (ForwardedFor::Unread, _) | (_, []) => peer,
             (ForwardedFor::FromAnyPeer, [first, ..]) => first,
             (ForwardedFor::FromTrustedProxies(proxies), lines) => {
-                if !is_trusted_proxy(peer, proxies) {
+                if !is_trusted_peer(peer, proxies) {
                     return peer;
                 }
                 lines
@@ -250,13 +264,21 @@ mod tests {
     #[case::separate_header_lines_are_one_chain(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.66", "198.51.100.4"], "198.51.100.4")]
     #[case::every_hop_trusted_is_the_peer(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["10.1.1.1, 10.0.0.9"], "10.0.0.1")]
     #[case::an_empty_header_is_the_peer(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &[" , "], "10.0.0.1")]
+    #[case::a_blank_header_is_the_peer(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &[""], "10.0.0.1")]
+    #[case::a_trailing_empty_hop_is_skipped(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.4, "], "203.0.113.4")]
     #[case::a_hop_that_is_no_address_is_the_client(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.4, unknown"], "unknown")]
+    #[case::a_malformed_hop_with_percent_stops_the_walk(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.4, garbage%x"], "garbage%x")]
+    #[case::a_scoped_ipv4_hop_is_not_trusted_and_stops_the_walk(general(true, Some(&["10.0.0.0/8", "1.2.3.4/32"]), None), Some("10.0.0.1"), &["203.0.113.4, 1.2.3.4%3"], "1.2.3.4%3")]
+    #[case::a_scoped_trusted_ipv4_hop_is_not_skipped(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.4, 10.0.0.2%3"], "10.0.0.2%3")]
+    #[case::a_scoped_ipv6_hop_is_not_stripped(general(true, Some(&["fe80::/10"]), None), Some("fe80::1%3"), &["203.0.113.4, fe80::2%3"], "fe80::2%3")]
     #[case::a_range_with_host_bits(general(true, Some(&["10.9.9.9/8"]), None), Some("10.0.0.1"), &["203.0.113.9"], "203.0.113.9")]
     #[case::an_unparsable_range_is_skipped(general(true, Some(&["proxy", "10.0.0.0/8"]), None), Some("10.0.0.1"), &["203.0.113.9"], "203.0.113.9")]
     #[case::a_mapped_peer_matches_an_ipv4_range(general(true, Some(&["10.0.0.0/8"]), None), Some("::ffff:10.0.0.1"), &["203.0.113.9"], "203.0.113.9")]
     #[case::an_ipv6_range(general(true, Some(&["2001:db8::/32"]), None), Some("2001:db8::1"), &["203.0.113.9, 2001:db8::2"], "203.0.113.9")]
     #[case::a_scoped_peer_inside_the_ranges(general(true, Some(&["fe80::/10"]), None), Some("fe80::1%3"), &["203.0.113.9"], "203.0.113.9")]
     #[case::a_scoped_peer_outside_the_ranges(general(true, Some(&["10.0.0.0/8"]), None), Some("fe80::1%3"), &["203.0.113.9"], "fe80::1%3")]
+    #[case::a_scoped_peer_with_empty_scope_is_not_trusted(general(true, Some(&["fe80::/10"]), None), Some("fe80::1%"), &["203.0.113.9"], "fe80::1%")]
+    #[case::a_scoped_ipv4_peer_is_not_trusted(general(true, Some(&["10.0.0.0/8"]), None), Some("10.0.0.1%3"), &["203.0.113.9"], "10.0.0.1%3")]
     #[case::no_peer(general(true, Some(&["10.0.0.0/8"]), None), None, &["203.0.113.9"], "")]
     fn the_client_is_the_rightmost_forwarded_entry_outside_the_trusted_proxies(
         #[case] general: GeneralSettings,
@@ -298,7 +320,10 @@ mod tests {
     #[rstest]
     #[case::no_ranges(general(true, None, None), true)]
     #[case::use_x_forwarded_for_off(general(false, None, None), false)]
-    #[case::empty_ranges(general(true, Some(&[]), None), false)]
+    #[case::empty_ranges(general(true, Some(&[]), None), true)]
+    #[case::empty_mcp_ranges(general(true, None, Some(&[])), true)]
+    #[case::unparsable_ranges_only(general(true, Some(&["not-a-cidr"]), None), true)]
+    #[case::trusted_ranges(general(true, Some(&["10.0.0.0/8"]), None), false)]
     #[case::mcp_ranges(general(true, None, Some(&["10.0.0.0/8"])), false)]
     #[case::any_peer(GeneralSettings { x_forwarded_for_from_any_peer: true, ..general(true, None, None) }, false)]
     fn only_forwarding_with_no_proxy_ranges_names_no_proxy(
