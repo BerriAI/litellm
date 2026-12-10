@@ -475,7 +475,7 @@ async def test_guarded_chat_stream_bridged_to_the_responses_api_bills_its_usage_
         model="openai/responses/gpt-4o-mini",
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
-        api_key="sk-guarded-bridged-chat",
+        api_key="<API_KEY>",
         litellm_logging_obj=logging_obj,
     )
     ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
@@ -513,7 +513,7 @@ async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=16,
         stream=True,
-        api_key="sk-guarded-bridged-messages",
+        api_key="<API_KEY>",
         litellm_logging_obj=logging_obj,
     )
     if guard != "off":
