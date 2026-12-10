@@ -52,9 +52,26 @@ def test_no_allowed_dataplane_route_needs_a_multipart_body(dataplane_routes: tup
     assert multipart == [], f"the passthrough only forwards JSON bodies, deny these routes: {multipart}"
 
 
+def _has_oauth_segment(route: BaseRoute) -> bool:
+    template: Final[str] = getattr(route, "path")
+    return any(segment.lower().startswith("oauth") for segment in template.split("/"))
+
+
+def test_no_allowed_dataplane_route_is_an_oauth_route(dataplane_routes: tuple[BaseRoute, ...]) -> None:
+    oauth: Final = sorted(
+        {
+            path
+            for route in dataplane_routes
+            if _has_oauth_segment(route) and isinstance(decide(path := _concrete(route)), Allowed)
+        }
+    )
+    assert oauth == [], f"OAuth routes never go through the control plane, deny these routes: {oauth}"
+
+
 @pytest.mark.parametrize(
     "path",
     [
+        "/credentials/by_name/oauth-provider",
         "/v1/access_group",
         "/v1/access_group/group-1",
         "/v1/unified_access_group/group-1",
@@ -97,6 +114,15 @@ def test_management_families_the_dataplane_serves_are_allowed(path: str) -> None
         ("/upload/logo", "multipart"),
         ("/skill-hub/skills/my-skill/upload", "multipart"),
         ("/prompts/test", "guardrail apply"),
+        ("/policy/templates/enrich", "AI helper"),
+        ("/policy/templates/enrich/stream", "AI helper"),
+        ("/policy/templates/suggest", "AI helper"),
+        ("/auto_router/test_routing", "AI helper"),
+        ("/guardrails/test_custom_code", "AI helper"),
+        ("/v1/mcp/oauth/token", "OAuth"),
+        ("/ui", "UI assets"),
+        ("/_next", "UI assets"),
+        ("/litellm-asset-prefix/_next", "UI assets"),
         ("/scim/v2/Users", "SCIM"),
         ("/lens/login", "Lens"),
         ("/openapi.json", "UI assets"),

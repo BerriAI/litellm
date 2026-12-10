@@ -37,6 +37,9 @@ GUARDED_FAMILIES: Final = (
             "/api/plugins/auth-token",
             "/liteadmin/slack/connect/",
             "/moyai/connect/",
+            "/mcp/oauth",
+            "/claude_code_gateway/oauth/",
+            "/claude_code_gateway/.well-known/",
         ),
     ),
     RouteFamily(
@@ -60,8 +63,13 @@ GUARDED_FAMILIES: Final = (
         ),
     ),
     RouteFamily(
-        "guardrail apply and prompt test routes run models or guardrails on caller input, which is dataplane traffic",
+        "guardrail apply, prompt test and AI helper routes run models, guardrails or code on caller input, "
+        "which is dataplane traffic",
         (
+            "/guardrails/test_custom_code",
+            "/policy/templates/enrich",
+            "/policy/templates/suggest",
+            "/auto_router/test_routing",
             "/guardrails/apply_guardrail",
             "/apply_guardrail",
             "/policy/test",
@@ -277,6 +285,9 @@ UNMANAGED_FAMILIES: Final = (
             "/",
             "/docs",
             "/redoc",
+            "/ui",
+            "/_next",
+            "/litellm-asset-prefix/",
             "/openapi.json",
             "/swagger",
             "/scalar",
@@ -352,7 +363,7 @@ def decide(raw_path: str) -> Allowed | Denied:
     guarded: Final = _family_reason(path, GUARDED_FAMILIES) or _family_reason(unversioned, GUARDED_FAMILIES)
     if guarded is not None:
         return Denied(path, guarded)
-    if any(segment.lower().startswith("oauth") for segment in segments):
+    if _matches(unversioned, "/mcp/server") and any(segment.lower().startswith("oauth") for segment in segments):
         return Denied(path, "OAuth routes never go through the control plane")
     if path in HEALTH_READ_ROUTES or any(_matches(path, prefix) for prefix in MANAGEMENT_PREFIXES):
         return Allowed(path)
