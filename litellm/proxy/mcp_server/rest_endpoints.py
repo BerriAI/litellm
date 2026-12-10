@@ -86,6 +86,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers
 from litellm.types.mcp import MCPAuth
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
 
@@ -1424,13 +1425,13 @@ if MCP_AVAILABLE:
                 response=result,
                 request_headers=dict(request.headers),
             )
-            return {
-                name: value
-                for name, value in headers.items()
-                if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
-                and isinstance(value, str)  # pyright: ignore[reportUnnecessaryIsInstance]  # callbacks return any value
-                and all(ord(char) < 256 for char in value)
-            }
+            return sendable_headers(
+                {
+                    name: value
+                    for name, value in headers.items()
+                    if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS and isinstance(value, str)  # pyright: ignore[reportUnnecessaryIsInstance]  # callbacks return any value
+                }
+            )
 
         try:
             result: Final = await _call_tool_rest(request, user_api_key_dict, processor)

@@ -5444,8 +5444,10 @@ async def test_failed_rest_tool_call_gives_the_headers_callback_the_request_data
         {"X-Frame-Options": "from-callback"},
         {"x-callback-count": 5},
         {"x-callback-label": "中文"},
+        {"x-callback-€": "named"},
+        {"x-callback-split": "a\r\nSet-Cookie: injected=1"},
     ],
-    ids=["content-length", "X-Frame-Options", "non_string_value", "non_latin1_value"],
+    ids=["content-length", "X-Frame-Options", "non_string_value", "non_latin1_value", "non_token_name", "crlf_value"],
 )
 @pytest.mark.parametrize("succeeds", [True, False], ids=["success", "failure"])
 async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_headers(
