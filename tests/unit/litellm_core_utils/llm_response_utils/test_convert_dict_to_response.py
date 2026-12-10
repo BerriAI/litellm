@@ -1530,7 +1530,7 @@ def test_convert_to_model_response_object_with_real_error():
         },
     }
 
-    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # message rides on .message, str() is empty
+    with pytest.raises(Exception, match=r"^Rate limit exceeded$") as exc_info:
         convert_to_model_response_object(
             model_response_object=ModelResponse(),
             response_object=response_object,
@@ -1542,9 +1542,8 @@ def test_convert_to_model_response_object_with_real_error():
             convert_tool_call_to_json_mode=False,
         )
 
-    # The exception should have the error message
-    assert hasattr(exc_info.value, "message")
-    assert "Rate limit exceeded" in str(exc_info.value.message)
+    assert exc_info.value.message == "Rate limit exceeded"
+    assert exc_info.value.status_code == 429
 
 def test_convert_to_model_response_object_with_empty_dict_error():
     """

@@ -676,6 +676,24 @@ def test_azure_o_series_fake_stream_keeps_every_tool_call_and_token_detail():
     assert rebuilt.usage.completion_tokens_details.reasoning_tokens == 1920
 
 
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_error_keeps_the_provider_message_from_a_200_error_body(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"error": {"message": "Upstream overloaded", "code": 502}})
+    )
+
+    with pytest.raises(litellm.BadGatewayError) as exc_info:
+        litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}],
+            num_retries=0,
+        )
+
+    assert exc_info.value.message == "litellm.BadGatewayError: BadGatewayError: OpenAIException - Upstream overloaded"
+
+
 @respx.mock
 def test_completion_defaults_missing_message_role_and_preserves_omitted_fields() -> None:
     route: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
