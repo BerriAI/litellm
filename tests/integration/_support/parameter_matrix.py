@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import assert_never
 
 import litellm
+from litellm.litellm_core_utils.bridged_audio_output import AudioOnlyModel, bridged_audio_output_request
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.types.llms.anthropic import AnthropicMessagesRequestOptionalParams
 from litellm.types.llms.openai import ResponsesAPIRequestParams
@@ -89,6 +90,7 @@ _STAND_INS: Final[Mapping[str, str]] = MappingProxyType(
     {"max_tokens": "max_completion_tokens", "thinking": "reasoning_effort"}
 )
 
+PEER_HOST: Final = "http://127.0.0.1"
 _SPECIALISED: Final = re.compile(
     r"ft:|guard|embed|whisper|tts|audio|realtime|image|search|moderation|transcribe|computer-use|codex|deep-research|instruct",
     re.IGNORECASE,
@@ -102,6 +104,11 @@ class _Listing(BaseModel):
 
     mode: str | None = None
     litellm_provider: str | None = None
+    supported_output_modalities: tuple[str, ...] | None = None
+
+    @property
+    def audio_only(self) -> bool:
+        return self.supported_output_modalities == ("audio",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +116,7 @@ class Model:
     key: str
     name: str
     provider: str
+    audio_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +170,7 @@ def _listed_route(key: str, listing: _Listing) -> Model | None:
     provider: Final = listing.litellm_provider
     if provider is None or provider not in _PROVIDERS:
         return None
-    return Model(key=key, name=key.removeprefix(f"{provider}/"), provider=provider)
+    return Model(key=key, name=key.removeprefix(f"{provider}/"), provider=provider, audio_only=listing.audio_only)
 
 
 def _route(key: str, listing: _Listing) -> Model | None:
@@ -170,7 +178,7 @@ def _route(key: str, listing: _Listing) -> Model | None:
         name, provider = resolve_model_and_provider_for_metadata(key)
     except litellm.BadRequestError:
         return _listed_route(key, listing)
-    return Model(key=key, name=name, provider=provider)
+    return Model(key=key, name=name, provider=provider, audio_only=listing.audio_only)
 
 
 @lru_cache(maxsize=1)
@@ -206,7 +214,9 @@ def _chat(model: Model) -> frozenset[str]:
 
 def _responses(model: Model) -> tuple[frozenset[str], bool]:
     config: Final = (
-        ProviderConfigManager.get_provider_responses_api_config(provider=LlmProviders(model.provider), model=model.name)
+        ProviderConfigManager.get_provider_responses_api_config(
+            provider=LlmProviders(model.provider), model=model.name, api_base=PEER_HOST
+        )
         if model.provider in _PROVIDERS
         else None
     )
@@ -271,10 +281,20 @@ def _group(endpoint: Endpoint, members: tuple[_Member, ...]) -> Group:
     )
 
 
+def _refused_as_audio_only(model: Model) -> bool:
+    return model.audio_only and isinstance(bridged_audio_output_request({}, model.name, model.provider), AudioOnlyModel)
+
+
+def _served(endpoint: Endpoint) -> tuple[Model, ...]:
+    if endpoint is Endpoint.CHAT:
+        return models()
+    return tuple(model for model in models() if not _refused_as_audio_only(model))
+
+
 @lru_cache(maxsize=None)
 def groups(endpoint: Endpoint) -> tuple[Group, ...]:
     with _unconfigured():
-        members: Final = sorted((_member(model, endpoint) for model in models()), key=_pattern)
+        members: Final = sorted((_member(model, endpoint) for model in _served(endpoint)), key=_pattern)
     return tuple(_group(endpoint, tuple(batch)) for _, batch in itertools.groupby(members, key=_pattern))
 
 
@@ -335,7 +355,7 @@ SAMPLES: Final[Mapping[Endpoint, Mapping[str, Sample]]] = MappingProxyType(
                 "presence_penalty": Sample(0.1, alternatives=(0.5,), otherwise=(Sample(0.1, _CHAT_REASONING_OFF),)),
                 "prompt_cache_key": Sample("matrix"),
                 "prompt_cache_retention": Sample("24h"),
-                "reasoning_effort": Sample("low", alternatives=("high",)),
+                "reasoning_effort": Sample("low", alternatives=("high", "medium")),
                 "response_format": Sample(
                     {"type": "json_schema", "json_schema": {"name": "matrix", "schema": _SCHEMA, "strict": True}},
                     alternatives=(
@@ -345,7 +365,7 @@ SAMPLES: Final[Mapping[Endpoint, Mapping[str, Sample]]] = MappingProxyType(
                 ),
                 "safety_identifier": Sample("matrix-user"),
                 "seed": Sample(7, alternatives=(11,)),
-                "service_tier": Sample("auto", alternatives=("default",)),
+                "service_tier": Sample("auto", alternatives=("default", "flex", "priority")),
                 "stop": Sample(["zzz"], alternatives=(["yyy"],)),
                 "store": Sample(False),
                 "stream": Sample(True),
@@ -366,6 +386,11 @@ SAMPLES: Final[Mapping[Endpoint, Mapping[str, Sample]]] = MappingProxyType(
         Endpoint.RESPONSES: MappingProxyType(
             {
                 "background": Sample(True),
+                "background_options": Sample(
+                    {"completion_window": "2h"},
+                    alternatives=({"completion_window": "8h"},),
+                    otherwise=(Sample({"completion_window": "2h"}, {"background": True}),),
+                ),
                 "context_management": Sample([{"type": "compaction", "compact_threshold": 100000}]),
                 "include": Sample(["message.output_text.logprobs"]),
                 "instructions": Sample("Be brief."),
@@ -380,9 +405,9 @@ SAMPLES: Final[Mapping[Endpoint, Mapping[str, Sample]]] = MappingProxyType(
                 "prompt_cache_key": Sample("matrix"),
                 "prompt_cache_options": Sample({"mode": "explicit"}),
                 "prompt_cache_retention": Sample("24h"),
-                "reasoning": Sample({"effort": "low"}),
+                "reasoning": Sample({"effort": "low"}, alternatives=({"effort": "high"}, {"effort": "medium"})),
                 "safety_identifier": Sample("matrix-user"),
-                "service_tier": Sample("auto", alternatives=("default",)),
+                "service_tier": Sample("auto", alternatives=("default", "flex", "priority")),
                 "store": Sample(False),
                 "stream": Sample(True),
                 "stream_options": Sample({"include_obfuscation": False}, {"stream": True}),
@@ -413,9 +438,9 @@ SAMPLES: Final[Mapping[Endpoint, Mapping[str, Sample]]] = MappingProxyType(
                 "max_tokens": Sample(32),
                 "mcp_servers": Sample([{"type": "url", "url": "https://example.com/mcp", "name": "matrix"}]),
                 "metadata": Sample({"user_id": "matrix"}),
-                "output_config": Sample({"effort": "low"}, alternatives=({"effort": "high"},)),
+                "output_config": Sample({"effort": "low"}, alternatives=({"effort": "high"}, {"effort": "medium"})),
                 "output_format": Sample({"type": "json_schema", "schema": _SCHEMA}),
-                "reasoning_effort": Sample("low", alternatives=("high",)),
+                "reasoning_effort": Sample("low", alternatives=("high", "medium")),
                 "safeguards": Sample([{"type": "dangerous_tool_use"}]),
                 "service_tier": Sample("auto", alternatives=("standard_only",)),
                 "speed": Sample("fast", alternatives=("standard",)),

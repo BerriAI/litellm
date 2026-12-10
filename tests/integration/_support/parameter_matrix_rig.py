@@ -589,11 +589,15 @@ def _claim(cell: Cell) -> str:
     )
 
 
-def _consumed_by_litellm(cell: Cell) -> bool:
+def _bridge_session_state(cell: Cell) -> bool:
     group: Final = cell.group
-    if cell.attribute in PROVIDER_UNVALIDATED_PARAMS or chat_name(group, cell.attribute) in _HANDLED_BY_LITELLM:
-        return True
     return not group.native and group.endpoint is Endpoint.RESPONSES and cell.attribute in BRIDGE_SESSION_STATE
+
+
+def _consumed_by_litellm(cell: Cell) -> bool:
+    if cell.attribute in PROVIDER_UNVALIDATED_PARAMS:
+        return True
+    return chat_name(cell.group, cell.attribute) in _HANDLED_BY_LITELLM or _bridge_session_state(cell)
 
 
 def _dropped(cell: Cell) -> Gap | None:
@@ -617,7 +621,7 @@ def _dropped(cell: Cell) -> Gap | None:
 
 def _refused(cell: Cell, reason: str) -> Gap | None:
     attribute: Final = cell.attribute
-    if attribute in _PROMPT_CONTENT:
+    if attribute in _PROMPT_CONTENT or _bridge_session_state(cell):
         return None
     where: Final = f"{cell.group.provider} on {cell.group.endpoint.value}"
     if cell.drop_params:
