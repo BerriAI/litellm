@@ -6674,7 +6674,7 @@ def completion(
         deployment_mapping_info: Final = (
             _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
-        # A `responses/` prefix leaves no trace in the model id, so tell Bedrock's route decision it is bridged.
+        # The `responses/` prefix is stripped from the model id, so the route decision needs the mode.
         validated_model_info: Final = (
             {**(deployment_mapping_info or {}), "mode": "responses"}
             if bridges_to_responses_api and custom_llm_provider == "bedrock"
