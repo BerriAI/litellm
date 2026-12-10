@@ -113,6 +113,7 @@ def test_editable_cli_imports_live_source_without_initializing_sdk(
     mapper.map_wheel(wheel, source=source)
     with ZipFile(wheel) as archive:
         support: Final = archive.read("_litellm_cli_editable.py")
+        assert archive.read("litellm.pth") == f"{tmp_path}\n".encode()
     with monkeypatch.context() as context:
         context.syspath_prepend(str(tmp_path))
         context.setattr(sys, "meta_path", list(sys.meta_path))
