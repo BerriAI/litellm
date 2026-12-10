@@ -58,7 +58,7 @@ _UNFINISHED_FRAME: Final = json.dumps(
 )
 _CUSTOM_DEPLOYMENT: Final = "vertex-custom-priced"
 # Google ranks with this model when the request names none (checked 2026-12-10):
-# https://cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.rankingConfigs/rank
+# https://cloud.google.com/generative-ai-app-builder/docs/ranking
 _DEFAULT_RANKER: Final = "semantic-ranker-default@latest"
 _CUSTOM_INPUT_RATE: Final = 1e-06
 _CUSTOM_OUTPUT_RATE: Final = 2e-06
