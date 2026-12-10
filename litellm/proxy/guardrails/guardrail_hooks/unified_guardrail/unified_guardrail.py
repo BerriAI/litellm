@@ -1228,6 +1228,23 @@ class UnifiedLLMGuardrails(CustomLogger):
             guardrail_to_apply = request_data.pop("guardrail_to_apply", None)
         typed_request_data: Final[_RequestData] = request_data
 
+        if guardrail_to_apply is None:
+            async for item in response:
+                yield item
+            return
+
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.post_call
+        if guardrail_to_apply.should_run_guardrail(data=request_data, event_type=event_type) is not True:
+            verbose_proxy_logger.debug(
+                "UnifiedLLMGuardrails: Post-call streaming scanning disabled for %s",
+                guardrail_to_apply.guardrail_name,
+            )
+            async for item in response:
+                yield item
+            return
+
+        mappings: Final = load_guardrail_translation_mappings()
+
         def _streaming_setting(name: str, default: object) -> object:
             return self.resolve_streaming_flag(guardrail_to_apply, name, default)
 
@@ -1236,6 +1253,11 @@ class UnifiedLLMGuardrails(CustomLogger):
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
         requested_end_only: Final = end_of_stream_only
         streaming_transform_mode: Final = _streaming_setting("streaming_transform_mode", "block_only")
+        transform_call_type: Final = (
+            self._resolve_transform_call_type(user_api_key_dict, mappings)
+            if streaming_transform_mode == "incremental_diff"
+            else None
+        )
         background_requested: Final = bool(_streaming_setting("streaming_scan_in_background", False))
         configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
         holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
@@ -1243,7 +1265,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             buffer_until_moderated_default
             and not end_of_stream_only
             and not background_requested
-            and streaming_transform_mode != "incremental_diff"
+            and transform_call_type is None
             if holds_by_default
             else bool(configured_hold)
         )
@@ -1269,32 +1291,11 @@ class UnifiedLLMGuardrails(CustomLogger):
             buffer_until_moderated or end_of_stream_only
         )
 
-        if guardrail_to_apply is None:
-            async for item in response:
-                yield item
-            return
-
-        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.post_call
-        if guardrail_to_apply.should_run_guardrail(data=request_data, event_type=event_type) is not True:
-            verbose_proxy_logger.debug(
-                "UnifiedLLMGuardrails: Post-call streaming scanning disabled for %s",
-                guardrail_to_apply.guardrail_name,
-            )
-            async for item in response:
-                yield item
-            return
-
-        mappings: Final = load_guardrail_translation_mappings()
-
         # Streaming text transformation (incremental_diff) diverges enough from the
         # block_only path that it runs as its own iterator. It requires a route we
         # can resolve up front to an OpenAI-chat handler (the only supported v1
         # surface); anything else falls back to the block_only behavior below.
         if streaming_transform_mode == "incremental_diff":
-            transform_call_type: Final = self._resolve_transform_call_type(
-                user_api_key_dict=user_api_key_dict,
-                mappings=mappings,
-            )
             if transform_call_type is not None:
                 async with contextlib.aclosing(
                     self._run_incremental_transform_stream(

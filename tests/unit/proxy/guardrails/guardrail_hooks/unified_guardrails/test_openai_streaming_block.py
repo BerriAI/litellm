@@ -224,6 +224,24 @@ async def test_apply_guardrail_holds_chat_content_by_default(
 
 
 @pytest.mark.asyncio
+async def test_responses_incremental_diff_fallback_holds_content_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    guardrail: Final = _BlockingGuardrail(guardrail_name="test-blocking-guardrail", event_hook="post_call")
+    guardrail.streaming_transform_mode = "incremental_diff"
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    stream: Final = logger.async_post_call_streaming_iterator_hook(
+        response=_responses_stream(end=True),
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+        request_data={"metadata": {"guardrails": [guardrail.guardrail_name]}},
+    )
+    collected: Final[Tuple[StreamChunk, ...]] = tuple([chunk async for chunk in stream])
+
+    assert not any(isinstance(chunk, dict) for chunk in collected), "original Responses events leaked before the block"
+    terminal: Final = _sse_payloads(collected)[-1]
+    assert terminal["type"] == "response.incomplete"
+
+
+@pytest.mark.asyncio
 async def test_chat_pre_stream_block_emits_standalone_completion():
     """Block on the first chunk: a standalone completion opens with a role delta
     and ends with finish_reason content_filter."""
