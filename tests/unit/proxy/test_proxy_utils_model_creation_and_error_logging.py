@@ -1573,6 +1573,23 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         logging_obj.model_call_details = model_call_details
         return logging_obj
 
+    async def _failed_responses_prompt_tokens(self, request_input, request_route, dispatched_call_type):
+        from datetime import datetime
+
+        request_data = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": FAILURE_USAGE_MODEL,
+                    "messages": request_input,
+                    "call_type": "aresponses",
+                }
+            ),
+            "metadata": {},
+        }
+        await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
+        return request_data["combined_usage_object"].prompt_tokens
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "request_route, dispatched_call_type",
@@ -1581,22 +1598,8 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
     async def test_a_failed_responses_request_counts_its_input_from_the_newest_compaction_item(
         self, request_route, dispatched_call_type
     ):
-        from datetime import datetime
-
         async def prompt_tokens(request_input):
-            request_data = {
-                "litellm_logging_obj": self._logging_obj(
-                    {
-                        "first_api_call_start_time": datetime.now(),
-                        "model": FAILURE_USAGE_MODEL,
-                        "messages": request_input,
-                        "call_type": "aresponses",
-                    }
-                ),
-                "metadata": {},
-            }
-            await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
-            return request_data["combined_usage_object"].prompt_tokens
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
 
         resent = await prompt_tokens(
             [COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, COMPACTION_ITEM, TURN_AFTER_COMPACTION]
@@ -1604,6 +1607,25 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
 
         assert resent == await prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
         assert resent < await prompt_tokens([COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, TURN_AFTER_COMPACTION])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_route, dispatched_call_type",
+        [("/v1/responses", None), ("/cursor/chat/completions", "aresponses")],
+    )
+    async def test_a_failed_responses_request_leaves_resent_gemini_web_searches_out_of_its_input(
+        self, request_route, dispatched_call_type
+    ):
+        from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+
+        searches = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["fig tree", "plum tree"])]
+
+        async def prompt_tokens(request_input):
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
+
+        assert await prompt_tokens([*COMPACTED_HISTORY, *searches, TURN_AFTER_COMPACTION]) == await prompt_tokens(
+            [*COMPACTED_HISTORY, TURN_AFTER_COMPACTION]
+        )
 
     @pytest.mark.asyncio
     async def test_timed_out_request_estimates_input_tokens_priced_at_input_rate(self):

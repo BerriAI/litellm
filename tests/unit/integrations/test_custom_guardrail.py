@@ -3980,7 +3980,7 @@ def test_responses_guardrail_messages_name_namespaced_calls_by_their_full_name()
     ]
 
 
-def test_responses_guardrail_messages_keep_a_resent_gemini_web_search_query() -> None:
+def test_responses_guardrail_messages_leave_out_a_resent_gemini_web_search() -> None:
     data: Final = {
         "input": [
             {"type": "message", "role": "user", "content": "find a fruit tree"},
@@ -3993,4 +3993,4 @@ def test_responses_guardrail_messages_keep_a_resent_gemini_web_search_query() ->
         call_type=CallTypes.aresponses, data=data
     )
 
-    assert any("persimmon tree" in str(message.get("content")) for message in messages)
+    assert [message.get("content") for message in messages] == ["find a fruit tree", "thanks"]

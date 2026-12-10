@@ -345,4 +345,8 @@ def messages_since_newest_compaction(input: object) -> object:
         items: Final = _OBJECT_LIST.validate_python(input)
     except ValidationError:
         return input
-    return [_as_summary_message(item) for item in _items_from_newest_compaction(items)]
+    return [
+        _as_summary_message(item)
+        for item in _items_from_newest_compaction(items)
+        if not is_gemini_web_search_call(item)
+    ]

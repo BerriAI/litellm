@@ -2126,7 +2126,6 @@ def _estimate_usage_from_text(
         input=request_input,  # pyright: ignore[reportArgumentType]  # the raw Responses API input is a str or ResponseInputParam list, matching the helper's declared union
         responses_api_request=dict(responses_api_request),
         only_since_compaction=True,
-        drop_gemini_searches=True,
     )
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count

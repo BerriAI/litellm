@@ -207,7 +207,6 @@ def _responses_messages(text_input: object, request_kwargs: Mapping[str, object]
         input=text_input,  # pyright: ignore[reportArgumentType]  # str | list, as the request carries it
         responses_api_request={"instructions": instructions, "tools": extras.get("tools")},
         only_since_compaction=True,
-        drop_gemini_searches=True,
     )
 
 

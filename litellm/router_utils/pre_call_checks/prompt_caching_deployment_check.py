@@ -122,7 +122,6 @@ def _responses_prompt(request_data: Mapping[str, object]) -> _ResponsesPrompt | 
             responses_api_request={"instructions": request_data.get("instructions"), "tools": request_tools},
             item_cache_control=True,
             only_since_compaction=True,
-            drop_gemini_searches=True,
         )
         forms: Final = LiteLLMCompletionResponsesConfig.responses_tools_to_chat_forms(convertible_tools)
     except Exception as error:  # noqa: BLE001  # the provider judges the input, a routing preference never does

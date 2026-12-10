@@ -3849,6 +3849,26 @@ class TestStructuredMessagesWriteBack:
         assert "instructions" not in result
 
     @pytest.mark.asyncio
+    async def test_a_rewrite_never_turns_a_resent_gemini_web_search_into_text(self):
+        searches: Final = [
+            search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree", "fig tree"])
+        ]
+        data = {
+            "model": "gemini/gemini-3.8-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                *searches,
+                {"role": "assistant", "content": "A fig grows nearby."},
+                {"role": "user", "content": "Which fruit?"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, StructuredRewriteGuardrail())
+
+        assert _texts(next(item for item in result["input"] if item.get("role") == "user")) == [COMPRESSED_MARKER]
+        assert [item for item in result["input"] if "tree" in str(item) and item not in searches] == []
+
+    @pytest.mark.asyncio
     async def test_rows_the_guardrail_left_alone_keep_their_cache_control_past_the_provider_cap(self):
         handler = OpenAIResponsesHandler()
         ephemeral = {"type": "ephemeral"}

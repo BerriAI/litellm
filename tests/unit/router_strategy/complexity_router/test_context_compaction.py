@@ -11,6 +11,7 @@ import respx
 
 import litellm
 from litellm.llms import compaction as native
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.router_api import RoutingContext
 from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
@@ -360,6 +361,22 @@ async def test_unsafe_responses_reject_only_when_compaction_needed(
         await invoke(make_router(20000), "responses", request)
         compactor, answer = wire
         assert compactor.call_count == 0 and answer.call_count == 1
+
+
+async def test_resent_gemini_web_searches_never_block_responses_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["maple registry"])]
+    request: Final = {**payload, "input": [*payload["input"][:3], *searches, *payload["input"][3:], *searches]}
+
+    response: Final = await invoke(make_router(), "responses", request)
+
+    compactor, answer = wire
+    assert compactor.call_count == answer.call_count == 1
+    assert "maple registry" not in compactor.calls[0].request.content.decode()
+    assert "maple registry" not in answer.calls[0].request.content.decode()
+    assert "MAPLE-47" in str(response)
 
 
 @pytest.mark.parametrize("owned", [
