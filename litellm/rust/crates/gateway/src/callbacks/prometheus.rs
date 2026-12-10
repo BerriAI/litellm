@@ -131,6 +131,7 @@ impl Metrics {
         Ok(Arc::new(Self::over(
             store,
             exposition::is_created_written(environment.get(DISABLE_CREATED).as_deref()),
+            emit_stream_label,
         )))
     }
 
@@ -140,9 +141,7 @@ impl Metrics {
         Services::register(self.logger.store().clone())
     }
 
-    /// Reads the body at the pre-call and failure hooks so `service_tier` (and `stream` when
-    /// enabled) are captured even for calls refused before a provider attempt.
-    fn over(store: Store, is_created_written: bool) -> Self {
+    fn over(store: Store, is_created_written: bool, emit_stream_label: bool) -> Self {
         let reads: Vec<Field> = READS
             .into_iter()
             .chain([Field::StandardLoggingPayload])
@@ -164,16 +163,17 @@ impl Metrics {
                             Field::StandardLoggingPayload,
                             Field::Error,
                             Field::Model,
-                            Field::RequestBody,
                         ]),
                         ..Subscription::on(Hook::PostCallFailure)
                     },
-                    Subscription {
-                        reads: FieldSet::of(&[Field::RequestBody]),
-                        ..Subscription::on(Hook::PreCall)
-                    },
-                ],
-                has_request_state: true,
+                ]
+                .into_iter()
+                .chain(emit_stream_label.then(|| Subscription {
+                    reads: FieldSet::of(&[Field::RequestBody]),
+                    ..Subscription::on(Hook::PreCall)
+                }))
+                .collect(),
+                has_request_state: emit_stream_label,
             },
             is_created_written,
         }
@@ -338,7 +338,7 @@ impl Metrics {
         &self,
         input: &HookInput,
         configured: &Configured,
-        sent: Option<&SentRequest>,
+        sent: Option<&SentStream>,
     ) -> HookOutput {
         let Some(payload) = input.fields.raw(Field::StandardLoggingPayload)? else {
             return Ok(None);
@@ -363,17 +363,13 @@ impl Metrics {
             .raw(Field::Model)?
             .cloned()
             .unwrap_or_else(|| Value::from(""));
-        let service_tier = input
-            .fields
-            .raw(Field::RequestBody)?
-            .and_then(|body| {
-                super::logged_fields::normalize_requested_service_tier(&body["service_tier"])
+        let service_tier = litellm_gateway_inference::record::try_read(|entries| {
+            entries.service_tier().and_then(|tier| {
+                super::logged_fields::normalize_requested_service_tier(&Value::from(tier))
             })
-            .or_else(|| {
-                sent.and_then(|sent| sent.service_tier.get().cloned())
-                    .flatten()
-            })
-            .or_else(|| super::logged_fields::requested_service_tier(payload));
+        })
+        .flatten()
+        .or_else(|| super::logged_fields::requested_service_tier(payload));
         let values = json!({
             "end_user": metadata["user_api_key_end_user_id"],
             "user": metadata["user_api_key_user_id"],
@@ -399,7 +395,7 @@ impl Metrics {
             "service_tier": service_tier,
             "stream": match configured.settings.emit_stream_label {
                 true => Value::from(
-                    sent.and_then(|sent| sent.stream.get().cloned())
+                    sent.and_then(|sent| sent.0.get().cloned())
                         .unwrap_or_else(|| loaded_str(&payload["model_parameters"]["stream"])),
                 ),
                 false => Value::Null,
@@ -547,12 +543,9 @@ fn settings(config: &Config) -> Settings {
     }
 }
 
-/// The `stream` and normalized `service_tier` one request's body sent, once its pre-call hook ran.
+/// The `stream` one request's body sent, as `str()` writes it, once its pre-call hook ran.
 #[derive(Default)]
-struct SentRequest {
-    stream: OnceLock<String>,
-    service_tier: OnceLock<Option<String>>,
-}
+struct SentStream(OnceLock<String>);
 
 /// What one config decides of how the logger labels a call: its settings, and whether its router
 /// recognizes a model the client named, which is then labelled with its own name.
@@ -568,20 +561,23 @@ struct Recording {
 }
 
 impl Callback for Recording {
-    type State = SentRequest;
+    type State = SentStream;
 
     fn manifest(&self) -> &Manifest {
         &self.metrics.manifest
     }
 
-    fn request_state(&self) -> Option<SentRequest> {
-        Some(SentRequest::default())
+    fn request_state(&self) -> Option<SentStream> {
+        self.configured
+            .settings
+            .emit_stream_label
+            .then(SentStream::default)
     }
 
     fn handle<'a>(
         &'a self,
         input: &'a HookInput,
-        state: Option<&'a SentRequest>,
+        state: Option<&'a SentStream>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
             match input.hook {
@@ -597,17 +593,11 @@ impl Callback for Recording {
     }
 }
 
-/// Keeps the `stream` and normalized `service_tier` the body sends for the proxy failure hook.
-fn pre_call(input: &HookInput, sent: Option<&SentRequest>) -> HookOutput {
+fn pre_call(input: &HookInput, sent: Option<&SentStream>) -> HookOutput {
     let (Some(sent), Some(body)) = (sent, input.fields.raw(Field::RequestBody)?) else {
         return Ok(None);
     };
-    let _ = sent.stream.set(loaded_str(&body["stream"]));
-    let _ = sent
-        .service_tier
-        .set(super::logged_fields::normalize_requested_service_tier(
-            &body["service_tier"],
-        ));
+    let _ = sent.0.set(loaded_str(&body["stream"]));
     Ok(None)
 }
 
@@ -741,7 +731,7 @@ mod tests {
             emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        Metrics::over(store, false)
+        Metrics::over(store, false, emit_stream_label)
     }
 
     /// The payload document of a call the master key made, as the gateway builds it.
