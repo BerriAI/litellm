@@ -6685,10 +6685,14 @@ def completion(
         )
         streams: Final = stream is True
 
-        def timeout_for_optional_params(attempt_params: Mapping[str, object]) -> float | httpx.Timeout:
+        def timeout_for_optional_params(
+            attempt_params: Mapping[str, object], *, transport: bool = False
+        ) -> float | httpx.Timeout:
             if not streams:
-                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED)
-            return resolve_timeout(stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE)
+                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED, transport=transport)
+            return resolve_timeout(
+                stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE, transport=transport
+            )
 
         timeout = timeout_for_optional_params(optional_params)
         logging.record_applied_timeout(timeout)
@@ -6948,7 +6952,9 @@ def completion(
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
             )
-            reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
+            reasoning_drop_warnings.log_unless_effort_sent(
+                responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
+            )
             bridged: Final = responses_api_bridge.completion(
                 model=model,
                 messages=messages,
@@ -7023,7 +7029,7 @@ def completion(
             stream=dispatch_stream,
             temperature=temperature,
             text_completion=text_completion,
-            timeout=timeout,
+            timeout=timeout_for_optional_params(optional_params, transport=True),
             timeout_for_optional_params=timeout_for_optional_params,
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,

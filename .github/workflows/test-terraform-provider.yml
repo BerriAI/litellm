@@ -13,6 +13,7 @@ on:
     paths:
       - "litellm/deploy/terraform/provider/**"
       - "litellm/proxy/**"
+      - "litellm/chat/adapters/vercel_ai.py"
       - "litellm/integrations/lens/proxy/**"
       - "litellm/enterprise/**"
       - ".github/actions/cache-go-build/**"

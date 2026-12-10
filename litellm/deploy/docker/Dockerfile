@@ -224,6 +224,8 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 
 RUN export PYTHONDONTWRITEBYTECODE=1 && \
     find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
+    python -m compileall -q -j0 --invalidation-mode checked-hash \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
     PRISMA_PATH="$(python -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
     PROXY_EXTRAS_PATH="$(python -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))')" && \
     chmod -R g=u,g+w "$PRISMA_PATH" "$PROXY_EXTRAS_PATH" /var/lib/litellm && \
@@ -319,6 +321,7 @@ RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _rust" && \
+    python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
 USER 65532:65532

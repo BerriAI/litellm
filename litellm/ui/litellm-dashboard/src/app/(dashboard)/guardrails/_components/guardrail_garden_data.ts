@@ -739,6 +739,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "Reco",
   },
   {
+    id: "crowdstrike_aidr",
+    name: "CrowdStrike AIDR",
+    description:
+      "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike.",
+    descriptionKey: "guardrails.gardenCatalog.partner.crowdstrikeAidr.description",
+    category: "partner",
+    logo: guardrailLogoMap["CrowdStrike AIDR Guardrail"],
+    tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
+    providerKey: "CrowdstrikeAidr",
+  },
+  {
     id: "trendai",
     name: "TrendAI",
     description:
