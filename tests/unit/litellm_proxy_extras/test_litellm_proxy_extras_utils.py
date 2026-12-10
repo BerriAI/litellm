@@ -2036,14 +2036,55 @@ class TestStripPrismaQueryParamsClientIdentity:
             for record in caplog.records
         )
 
-    @pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="this OS has no writable /dev/shm")
-    def test_the_converted_key_stays_in_memory_where_the_os_has_a_memory_folder(self, tmp_path: Path) -> None:
+    @pytest.mark.skipif(sys.platform != "linux", reason="only Linux has in-memory files libpq can open by path")
+    def test_on_linux_the_converted_files_live_in_memory_and_no_folder_holds_them(self, tmp_path: Path) -> None:
         identity: Final = _client_identity(tmp_path, "p12-pass")
-        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}&sslpassword=p12-pass"
+        folder: Final = tmp_path / "folder"
+        folder.mkdir()
 
-        query: Final = self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))
+        pairs: Final = dict(
+            with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12)), ("sslpassword", "p12-pass")),
+                (("sslmode", "require"),),
+                folders=(str(folder),),
+            )
+        )
 
-        assert Path(query["sslkey"]).parent.parent == Path("/dev/shm")
+        assert x509.load_pem_x509_certificates(Path(pairs["sslcert"]).read_bytes())[0] == identity.client_cert
+        key_file: Final = Path(pairs["sslkey"])
+        assert key_file.stat().st_mode & 0o777 == 0o600
+        key: Final = load_pem_private_key(key_file.read_bytes(), pairs["sslpassword"].encode())
+        assert key.public_key() == identity.client_public_key
+        assert list(folder.iterdir()) == []
+
+    @pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="this OS has no writable /dev/shm")
+    def test_without_in_memory_files_the_key_goes_to_the_memory_folder_first(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+
+        pairs: Final = dict(
+            with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12)), ("sslpassword", "p12-pass")),
+                (("sslmode", "require"),),
+                in_memory=False,
+            )
+        )
+
+        assert Path(pairs["sslkey"]).parent.parent == Path("/dev/shm")
+
+    def test_files_written_to_a_folder_are_removed_when_the_process_exits(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, None)
+        folder: Final = tmp_path / "folder"
+        folder.mkdir()
+        script: Final = (
+            "import sys\n"
+            "from litellm_proxy_extras.client_identity import with_client_identity\n"
+            "pairs = dict(with_client_identity((('sslidentity', sys.argv[1]),), (), in_memory=False, folders=(sys.argv[2],)))\n"
+            "assert pairs['sslkey'].startswith(sys.argv[2])\n"
+        )
+
+        subprocess.run([sys.executable, "-I", "-c", script, str(identity.p12), str(folder)], check=True)
+
+        assert list(folder.iterdir()) == []
 
     def test_a_folder_that_cannot_be_written_falls_through_to_the_next(self, tmp_path: Path) -> None:
         identity: Final = _client_identity(tmp_path, None)
@@ -2054,7 +2095,8 @@ class TestStripPrismaQueryParamsClientIdentity:
             with_client_identity(
                 (("sslmode", "require"), ("sslidentity", str(identity.p12))),
                 (("sslmode", "require"),),
-                (str(tmp_path / "read-only"), str(writable)),
+                in_memory=False,
+                folders=(str(tmp_path / "read-only"), str(writable)),
             )
         )
 
@@ -2073,12 +2115,13 @@ class TestStripPrismaQueryParamsClientIdentity:
             pairs: Final = with_client_identity(
                 (("sslmode", "require"), ("sslidentity", str(identity.p12))),
                 libpq_pairs,
-                (str(tmp_path / "read-only"),),
+                in_memory=False,
+                folders=(str(tmp_path / "read-only"),),
             )
 
         assert pairs == libpq_pairs
         assert any(
-            str(identity.p12) in record.getMessage() and "temp directory could be written" in record.getMessage()
+            str(identity.p12) in record.getMessage() and "temp directory could hold it" in record.getMessage()
             for record in caplog.records
         )
 
