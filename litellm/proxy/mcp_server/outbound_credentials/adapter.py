@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Final, Literal, NoReturn
 
 from fastapi import HTTPException
@@ -78,7 +78,7 @@ def to_subject(user_api_key_auth: UserAPIKeyAuth | None, subject_token: str | No
     )
 
 
-def to_server_spec(server: MCPServer) -> ServerSpec | None:
+def to_server_spec(server: MCPServer, *, profile_is_current: Callable[[], bool] | None = None) -> ServerSpec | None:
     """Map a v1 server onto a ServerSpec for a migrated mode, or None to defer to v1.
 
     BYOK is the per-user source of the ``api_key`` mode; its scheme rides on ``auth_type`` just
@@ -114,7 +114,7 @@ def to_server_spec(server: MCPServer) -> ServerSpec | None:
         case MCPAuth.basic:
             return _shared_key_spec(server, resource, "Authorization", "Basic", encode=True)
         case MCPAuth.oauth2:
-            return _oauth2_spec(server, resource)
+            return _oauth2_spec(server, resource, profile_is_current)
         case MCPAuth.oauth2_id_jag:
             return _id_jag_spec(server, resource)
         case MCPAuth.true_passthrough | MCPAuth.oauth_delegate:
@@ -126,7 +126,7 @@ def to_server_spec(server: MCPServer) -> ServerSpec | None:
     assert_never(auth_type)
 
 
-def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
+def _oauth2_spec(server: MCPServer, resource: str, profile_is_current: Callable[[], bool] | None) -> ServerSpec | None:
     """Dispatch the oauth2 auth_type across its sub-modes: M2M, gateway-managed interactive, or v1.
 
     ``client_credentials`` (the explicit ``oauth2_flow`` opt-in) builds the M2M spec, per-user
@@ -134,7 +134,7 @@ def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
     delegate/passthrough shapes defer to v1 (None).
     """
     if server.has_client_credentials:
-        return _client_credentials_spec(server, resource)
+        return _client_credentials_spec(server, resource, profile_is_current)
     if server.needs_user_oauth_token and not server.delegate_auth_to_upstream:
         return ServerSpec(
             server_id=server.server_id,
@@ -144,7 +144,9 @@ def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
     return None
 
 
-def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
+def _client_credentials_spec(
+    server: MCPServer, resource: str, profile_is_current: Callable[[], bool] | None
+) -> ServerSpec:
     """Build a client_credentials (M2M) spec; the explicit ``oauth2_flow`` opt-in owns the server.
 
     Missing grant fields (``client_id``/``client_secret``/``token_url``) are NOT a reason to defer:
@@ -158,6 +160,7 @@ def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
         resource=resource,
         config=ClientCredentialsConfig(
             profile_id=server.auth_profile_id,
+            profile_is_current=profile_is_current,
             header_name=token_header(server),
             client_id=server.client_id,
             client_secret=SecretStr(server.client_secret) if server.client_secret else None,

@@ -93,6 +93,58 @@ async def test_refetch_replaces_only_the_named_profiles_token_when_credentials_m
 
 
 @pytest.mark.asyncio
+async def test_waiting_resolver_discards_a_cached_token_after_profile_rotation() -> None:
+    started: Final = asyncio.Event()
+    waiting: Final = asyncio.Event()
+    rotated: Final = asyncio.Event()
+
+    class ObserveWaiter(InMemoryTokenCacheBackend):
+        async def get(self, identity_key: str, server_id: str) -> OAuthToken | None:
+            if started.is_set():
+                waiting.set()
+            return await super().get(identity_key, server_id)
+
+    async def post(url: str, form: dict[str, str], headers: dict[str, str]) -> TokenEndpointOutcome:
+        started.set()
+        await rotated.wait()
+        return _success("old-token")
+
+    source: Final = ClientCredentialsTokenSource(post, backend=ObserveWaiter())
+    writer: Final = _config(profile_id="bot")
+    waiter: Final = _config(profile_id="bot", profile_is_current=lambda: not rotated.is_set())
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first: Final = tasks.create_task(source.get("server", writer))
+        await started.wait()
+        second: Final = tasks.create_task(source.get("server", waiter))
+        await waiting.wait()
+        rotated.set()
+    assert isinstance(first.result(), Ok)
+    result: Final = second.result()
+    assert isinstance(result, Error) and result.error.tag == "upstream_unavailable"
+    cached: Final = await source.get("server", waiter)
+    assert isinstance(cached, Error) and cached.error.tag == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_refresh_discards_issuer_response_returned_after_profile_rotation() -> None:
+    started: Final = asyncio.Event()
+    rotated: Final = asyncio.Event()
+
+    async def post(url: str, form: dict[str, str], headers: dict[str, str]) -> TokenEndpointOutcome:
+        started.set()
+        await rotated.wait()
+        return _success("obsolete-token")
+
+    source: Final = ClientCredentialsTokenSource(post)
+    config: Final = _config(profile_id="bot", profile_is_current=lambda: not rotated.is_set())
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        refresh: Final = tasks.create_task(source.refetch("server", config, "failed-token"))
+        await started.wait()
+        rotated.set()
+    assert refresh.result() is None
+
+
+@pytest.mark.asyncio
 async def test_slow_grant_does_not_block_a_different_profile_with_identical_credentials() -> None:
     started: Final = asyncio.Event()
     release: Final = asyncio.Event()

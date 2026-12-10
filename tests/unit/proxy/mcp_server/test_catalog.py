@@ -71,7 +71,7 @@ async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_sna
     snapshots._applied_revision = 1
     snapshots._shared_snapshot = initial
 
-    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=()))
+    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=db.RuntimeMCPServerRows((), {})))
     monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(server, "_SESSION_MANAGERS_INITIALIZED", True)
     monkeypatch.setattr(server, "_preflight_streamable_http_upstream_auth", AsyncMock())
