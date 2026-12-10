@@ -1,4 +1,5 @@
 import atexit
+import contextlib
 import secrets
 import signal
 import threading
@@ -155,6 +156,11 @@ def start(port: int) -> None:
 
     master_key: Final = _ensure_master_key()
     base_url: Final = f"http://127.0.0.1:{port}"
+    stop_event: Final = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
+        stop_event.set()
+
     _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
 
@@ -178,19 +184,22 @@ def start(port: int) -> None:
         )
         CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
+        _on_stop_signals(_handle_signal)
     except (ProcessLaunchError, ClaudeSettingsError) as e:
         terminate(process.pid)
         clear_pid_record()
         raise click.ClickException(str(e))
     except KeyboardInterrupt:
+        _on_stop_signals(_handle_signal)
         terminate(process.pid)
         clear_pid_record()
+        with contextlib.suppress(ClaudeSettingsError):
+            restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
         raise
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")
 
-    stop_event: Final = threading.Event()
     restored: Final = threading.Lock()
 
     def _teardown() -> None:
@@ -213,10 +222,6 @@ def start(port: int) -> None:
             f"shared or multi-tenant host."
         )
 
-    def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
-        stop_event.set()
-
-    _on_stop_signals(_handle_signal)
     atexit.register(_teardown)
 
     log_thread: Final = threading.Thread(target=stream_log, args=(LOG_PATH, stop_event), daemon=True)

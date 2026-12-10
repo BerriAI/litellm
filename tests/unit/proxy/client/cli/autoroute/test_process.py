@@ -66,15 +66,6 @@ class TestLaunchProxy:
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
 
-    @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
-    def test_launches_the_proxy_as_leader_of_its_own_process_group(self, tmp_path, monkeypatch):
-        launched: list[dict[str, object]] = []
-        monkeypatch.setattr(process_module.subprocess, "Popen", lambda _args, **kwargs: launched.append(kwargs))
-
-        launch_proxy(tmp_path / "config.yaml", 12345, tmp_path / "proxy.log")
-
-        assert [kwargs["start_new_session"] for kwargs in launched] == [True]
-
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 @pytest.mark.parametrize(

@@ -242,18 +242,29 @@ class TestStartCommand:
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == original_settings
 
-    def test_interrupting_startup_stops_the_proxy_that_no_longer_shares_the_terminal(self, monkeypatch, tmp_path):
-        config_path, _log_path, _settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+    @pytest.mark.parametrize("interrupted_step", ["poll_liveliness", "write_claude_settings"])
+    def test_interrupting_startup_stops_the_proxy_and_leaves_claude_settings_as_they_were(
+        self, monkeypatch, tmp_path, interrupted_step
+    ):
+        config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
         config_path.write_text(yaml.safe_dump({"model_list": []}))
+        original_settings = {"theme": "dark"}
+        claude_settings_path.write_text(json.dumps(original_settings))
         terminate_calls = []
+        step_itself = getattr(commands_module, interrupted_step)
 
-        def _hang_up_while_waiting(*args, **kwargs):
+        def _hang_up_after_the_step(*args, **kwargs):
+            if interrupted_step != "poll_liveliness":
+                step_itself(*args, **kwargs)
             signal.raise_signal(signal.SIGHUP if hasattr(signal, "SIGHUP") else signal.SIGINT)
 
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
-        monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_while_waiting)
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, interrupted_step, _hang_up_after_the_step)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
         monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stream_log", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module.atexit, "register", lambda *a, **k: None)
 
         result = self.runner.invoke(start)
 
@@ -261,6 +272,7 @@ class TestStartCommand:
         assert terminate_calls == [555]
         assert not pid_record_path.exists()
         assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == original_settings
 
     def test_terminates_ephemeral_proxy_when_claude_settings_is_corrupt(self, monkeypatch, tmp_path):
         """The health check can pass and the proxy can come up fine, but if
