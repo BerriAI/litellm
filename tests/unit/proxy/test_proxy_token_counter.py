@@ -10233,3 +10233,54 @@ async def test_responses_input_tokens_estimates_the_deployment_instructions_resp
         expected["input_tokens"],
         generated is not None,
     )
+
+
+async def _chat_bridge_generated_instructions(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> object:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        generation: Final = respx.post(url__regex=rf"^{_AZURE_BASE}/openai/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=_AZURE_CHAT_GENERATED)
+        )
+        await Router(model_list=[deployment], num_retries=0).aresponses(
+            model=str(deployment["model_name"]), input="hi", **requested
+        )
+    first: Final = json.loads(generation.calls.last.request.content)["messages"][0]
+    return first["content"] if first["role"] == "system" else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        ({"instructions": _AZURE_RULES}, {}),
+        ({"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, {}),
+        ({}, {"instructions": _AZURE_RULES}),
+        ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}}),
+    ],
+    ids=["deployment", "deployment_dropped", "caller", "caller_dropped", "caller_nested"],
+)
+async def test_responses_input_tokens_estimates_the_instructions_the_chat_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], requested: Mapping[str, JsonValue]
+) -> None:
+    bridged: Final = {"use_chat_completions_api": True}
+    deployment: Final = _azure_deployment("azure/gpt-6.1-sol", {}, {**bridged, **configured})
+    bare: Final = _azure_deployment("azure/gpt-6.1-sol", {}, bridged)
+
+    generated: Final = await _chat_bridge_generated_instructions(monkeypatch, deployment, requested)
+    counted, _ = await _responses_count(monkeypatch, deployment, {"model": "azure-rules", "input": "hi", **requested})
+    plain, _ = await _responses_count(monkeypatch, bare, {"model": "azure-rules", "input": "hi"})
+    expected, _ = await _responses_count(
+        monkeypatch,
+        bare,
+        {"model": "azure-rules", "input": "hi", **({} if generated is None else {"instructions": generated})},
+    )
+
+    assert isinstance(counted, dict) and isinstance(plain, dict) and isinstance(expected, dict)
+    assert counted["litellm_count_source"] == "local_estimate"
+    assert (counted["input_tokens"], counted["input_tokens"] > plain["input_tokens"]) == (
+        expected["input_tokens"],
+        generated is not None,
+    )

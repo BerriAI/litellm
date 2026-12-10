@@ -16736,12 +16736,12 @@ def _responses_sent_instructions(
     )
 
     params: Final = _inference_params(deployment.get("litellm_params", {}), responses_request)
+    if _serves_native_responses(deployment, request_model, responses_request):
+        return caller_instructions(params) if instructions_survive_drop(params) else None
     top_level: Final = params.get("instructions")
-    return (
-        (caller_instructions(params) if instructions_survive_drop(params) else None)
-        if _serves_native_responses(deployment, request_model, responses_request)
-        else (top_level if isinstance(top_level, str) else None)
-    )
+    if not isinstance(top_level, str) or "instructions" in drop_policy(params).additional_drop_params:
+        return None
+    return top_level
 
 
 def _without_caller_instructions_message(
