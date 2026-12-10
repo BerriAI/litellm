@@ -194,6 +194,10 @@ def _slots_of(
     return ((model_name, tagged.tags) for model_name, tagged in registrations)
 
 
+def _registered_strategies(registry: StrategyRegistry) -> frozenset[tuple[str, tuple[str, ...], int]]:
+    return frozenset((model_name, tagged.tags, id(tagged.strategy)) for model_name, tagged in _registrations(registry))
+
+
 def _first_per_slot(
     markers: tuple[Deployment, ...], claimed: frozenset[tuple[str, tuple[str, ...]]]
 ) -> tuple[Deployment, ...]:
@@ -315,7 +319,8 @@ class PreRoutingStrategies:
                 pass
 
     def release(self, deployment: Deployment, *, replaced: bool = False) -> None:
-        """``_unregister_pre_routing_strategy_for_deployment``."""
+        """``_unregister_pre_routing_strategy_for_deployment``. ``upserted`` settles the adaptive routers of a
+        replaced deployment."""
         if not deployment.litellm_params.model.startswith("auto_router/"):
             return
         model_name: Final = deployment.model_name
@@ -323,7 +328,7 @@ class PreRoutingStrategies:
         previous: Final = deployment if replaced else None
         for registry in (self.auto, self.complexity, self.quality, self.switchyard):
             _ = _unregister(registry, model_name, tags, previous)
-        if _unregister(self.adaptive, model_name, tags, previous):
+        if not replaced and _unregister(self.adaptive, model_name, tags):
             self._sync_adaptive_router_hooks()
 
     def release_entry(self, entry: Mapping[str, object]) -> None:
@@ -338,21 +343,23 @@ class PreRoutingStrategies:
             )
 
     def upserted(self, deployment: Deployment, previous: Deployment | None) -> None:
-        """After an upsert's re-add: register the adaptive routers it left without one. ``release``
-        already dropped the replaced router, and every other router keeps serving with what it learned."""
+        """After an upsert's re-add: settle the adaptive routers the replaced deployment registered, then
+        register the ones the upsert left without one. Every other router keeps serving with what it learned."""
         if not _participates_in_adaptive_routing(deployment.litellm_params) and (
             previous is None or not _participates_in_adaptive_routing(previous.litellm_params)
         ):
             return
-        slots_before: Final = frozenset(_slots_of(_registrations(self.adaptive)))
+        registered_before: Final = _registered_strategies(self.adaptive)
         try:
+            if previous is not None:
+                self._settle_replaced_adaptive_routers(previous)
             for marker in self._adaptive_markers():
                 if not _has_registered_strategy(self.adaptive, marker.model_name, _deployment_tags(marker)):
                     self._register_new_adaptive_router(marker)
             for model_name, companion in self._adaptive_companions(frozenset(_slots_of(_registrations(self.adaptive)))):
                 self.adaptive[model_name] = [*self.adaptive.get(model_name, []), companion]
         finally:
-            if frozenset(_slots_of(_registrations(self.adaptive))) != slots_before:
+            if _registered_strategies(self.adaptive) != registered_before:
                 self._sync_adaptive_router_hooks()
 
     def finalize(self) -> None:
@@ -597,6 +604,33 @@ class PreRoutingStrategies:
         router: Final = self._new_adaptive_router(marker)
         self._register(self.adaptive, marker, router, "Adaptive-router")
         _log_new_adaptive_router(router)
+
+    def _settle_replaced_adaptive_routers(self, previous: Deployment) -> None:
+        markers: Final = MappingProxyType(
+            {(marker.model_name, _deployment_tags(marker)): marker for marker in reversed(self._adaptive_markers())}
+        )
+        replaced: Final = tuple(
+            (model_name, tagged)
+            for model_name, tagged in _registrations(self.adaptive)
+            if tagged.deployment == previous
+        )
+        for model_name, tagged in replaced:
+            self._settle_replaced_adaptive_router(model_name, tagged, markers.get((model_name, tagged.tags)))
+
+    def _settle_replaced_adaptive_router(
+        self, model_name: str, replaced: TaggedPreRoutingStrategy[Any], marker: Deployment | None
+    ) -> None:
+        """Keep the replaced router in its place while the marker now in its slot would build it the same
+        way, else build a new one there, and drop it once no adaptive marker holds its slot."""
+        if marker is None:
+            _ = _unregister(self.adaptive, model_name, replaced.tags, replaced.deployment)
+            return
+        try:
+            successor: Final = self._adaptive_registration_for(marker)
+        except Exception:
+            _ = _unregister(self.adaptive, model_name, replaced.tags, replaced.deployment)
+            raise
+        self.adaptive[model_name] = [successor if entry is replaced else entry for entry in self.adaptive[model_name]]
 
     def _is_standalone(self, tagged: TaggedPreRoutingStrategy[Any]) -> bool:
         return any(tagged.strategy is router for router in self._standalone_adaptive)

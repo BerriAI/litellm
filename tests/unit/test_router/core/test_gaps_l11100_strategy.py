@@ -453,6 +453,48 @@ def test_editing_an_adaptive_router_rebuilds_it(make_core: MakeCore, top_level: 
 
 
 @TOP_LEVEL_DEPLOYMENT_FIELDS
+@pytest.mark.parametrize(
+    "resent", [MappingProxyType({}), MappingProxyType({"rpm": 20})], ids=["same-deployment", "new-rpm"]
+)
+def test_an_upsert_that_leaves_the_adaptive_config_alone_keeps_the_router_and_what_it_learned(
+    make_core: MakeCore, host: ScriptedHost, top_level: Mapping[str, object], resent: Mapping[str, object]
+) -> None:
+    from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+
+    core: Final = make_core(model_list=_adaptive_list(top_level))
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+
+    core.apply(ChangeSet(upsert=[Deployment(**_adaptive_list({**top_level, **resent})[0])]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+    learners: Final = [
+        callback.adaptive_router
+        for callback in host.lists["callbacks"]
+        if isinstance(callback, AdaptiveRouterPostCallHook)
+    ]
+    assert len(learners) == 1
+    assert learners[0] is learning
+
+
+@pytest.mark.asyncio
+async def test_an_upsert_edit_keeps_a_tagged_adaptive_router_serving_untagged_requests(make_core: MakeCore) -> None:
+    candidates: Final = _adaptive_list()[1:]
+    core: Final = make_core(
+        model_list=[
+            adaptive_marker("ar", "ar-a", ["x", "y"], tags=["team-a"]),
+            adaptive_marker("ar", "ar-b", ["y"], tags=["team-b"]),
+            *candidates,
+        ]
+    )
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar-a", ["x"], tags=["team-a"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "x"
+
+
+@TOP_LEVEL_DEPLOYMENT_FIELDS
 @pytest.mark.asyncio
 async def test_renaming_an_adaptive_router_stops_serving_its_old_name(
     make_core: MakeCore, top_level: Mapping[str, object]
