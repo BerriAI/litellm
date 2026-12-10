@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import exists, select
+from sqlalchemy import Text, exists, literal_column, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.postgres import PostgresTransaction
@@ -51,7 +51,7 @@ _SELECT: Final = select(
     mappings.c.last_error,
     mappings.c.unreachable,
 ).select_from(_JOIN)
-_PENDING: Final = teams.c.desired.is_not(None) & mappings.c.applied_revision.is_distinct_from(teams.c.revision)
+_MANAGED: Final = teams.c.desired.is_not(None)
 
 
 async def linked_mappings(connection: AsyncConnection, fleet_team_id: str) -> tuple[MappedTeam, ...]:
@@ -142,13 +142,17 @@ class FleetTeamStore:
             rows: Final = await connection.execute(
                 select(mappings.c.fleet_team_id, mappings.c.dataplane_id)
                 .select_from(_JOIN)
-                .where(_PENDING)
-                .order_by(mappings.c.fleet_team_id, mappings.c.dataplane_id)
+                .where(_MANAGED)
+                .order_by(
+                    mappings.c.applied_revision.is_distinct_from(teams.c.revision).desc(),
+                    mappings.c.fleet_team_id,
+                    mappings.c.dataplane_id,
+                )
             )
             return tuple(MappingKey.model_validate(row) for row in rows.mappings())
 
     @asynccontextmanager
-    async def claim(self, key: MappingKey) -> AsyncGenerator[tuple[PostgresTransaction, MappedTeam] | None]:
+    async def claim(self, key: MappingKey) -> AsyncGenerator[tuple[PostgresTransaction, MappedTeam, str] | None]:
         async with self.engine.begin() as connection:
             # Pin the desired revision before claiming the mapping, while allowing sibling mappings to reconcile.
             parent: Final = await connection.scalar(
@@ -160,12 +164,16 @@ class FleetTeamStore:
             row: Final = (
                 (
                     await connection.execute(
-                        _SELECT.where(
-                            _PENDING, teams.c.id == key.fleet_team_id, mappings.c.dataplane_id == key.dataplane_id
-                        ).with_for_update(of=mappings, skip_locked=True)
+                        _SELECT.add_columns(literal_column(f"{mappings.name}.xmin::text", Text()).label("row_version"))
+                        .where(_MANAGED, teams.c.id == key.fleet_team_id, mappings.c.dataplane_id == key.dataplane_id)
+                        .with_for_update(of=mappings, skip_locked=True)
                     )
                 )
                 .mappings()
                 .one_or_none()
             )
-            yield (PostgresTransaction(connection), MappedTeam.model_validate(row)) if row is not None else None
+            yield (
+                (PostgresTransaction(connection), MappedTeam.model_validate(row), str(row["row_version"]))
+                if row is not None
+                else None
+            )

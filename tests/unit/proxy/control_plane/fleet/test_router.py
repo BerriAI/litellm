@@ -12,10 +12,14 @@ from litellm.proxy.control_plane.auth.rbac import (
     default_policy,
 )
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
-from litellm.proxy.control_plane.dataplanes.credentials import Caller, OidcTokenExchange
+from litellm.proxy.control_plane.dataplanes.credentials import Caller, OidcTokenExchange, ServiceTokenImpersonation
 from litellm.proxy.control_plane.dataplanes.identity import USER_INFO_PATH
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
+from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare
+from litellm.proxy.control_plane.fleet.models import _status
 from litellm.proxy.control_plane.fleet.service import fetch_teams
+from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
+from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison
 from tests.unit.proxy.control_plane.support import MASTER_KEY, RoutedTransport, response, rig
 
 EU_MODELS: Final = "https://eu.test/model/info"
@@ -23,6 +27,79 @@ US_MODELS: Final = "https://us.test/model/info"
 EU_TEAMS: Final = "https://eu.test/team/list"
 US_TEAMS: Final = "https://us.test/team/list"
 EU_USER_INFO: Final = f"https://eu.test{USER_INFO_PATH}"
+
+
+@pytest.mark.parametrize(("exists", "state"), [(True, "applied"), (False, "drifted")])
+def test_live_model_comparison_supersedes_stale_reconcile_error(exists: bool, state: str) -> None:
+    target: Final = MappedModel(
+        fleet_model_id="example",
+        dataplane_id="eu",
+        dataplane_url="https://eu.test",
+        model_id="example",
+        model_name="example",
+        revision="revision",
+        desired=FleetModelConfig(model_name="example", litellm_params={"model": "openai/gpt-4.1"}),
+        updated_by="operator",
+        managed=True,
+        applied_revision="revision",
+        attempted_revision="revision",
+        last_error="Dataplane could not be reached.",
+        unreachable=True,
+    )
+    observed: Final = _status(target, ModelComparison(exists=exists))
+    assert (observed.state, observed.last_error) == (state, None)
+
+
+@pytest.mark.asyncio
+async def test_fleet_team_model_rename_sends_team_id_with_public_name() -> None:
+    compare_url: Final = "https://eu.test/model/team-deployment/fleet/compare"
+    patch_url: Final = "https://eu.test/model/team-deployment/update"
+    stored_info: Final = {"id": "team-deployment", "db_model": True, "member_auto_router": True}
+    transport: Final = RoutedTransport(
+        {
+            compare_url: iter(
+                [
+                    response(
+                        200, {"exists": True, "name_differs": True, "team_id": "team-a", "team_model_info": stored_info}
+                    )
+                ]
+            ),
+            patch_url: iter([response(200, {})]),
+        }
+    )
+    client: Final = DataplaneClient(transport=transport, timeout_seconds=1, retry=RetryPolicy(attempts=1))
+    dataplane: Final = Dataplane(
+        id="eu",
+        name="EU",
+        url="https://eu.test",
+        credential=ServiceTokenImpersonation("regional-fixture"),
+        credential_kinds=("service_token",),
+    )
+    target: Final = ModelTarget(
+        dataplane_id="eu", dataplane_url=dataplane.url, model_id="team-deployment", adopted=True
+    )
+    desired: Final = FleetModelConfig(model_name="renamed-chat", litellm_params={"model": "openai/example"})
+
+    actual: Final = await compare(client, dataplane, target.model_id, desired)
+    assert isinstance(actual, ModelComparison)
+    assert await apply_model(client, dataplane, target, desired, actual) is None
+    assert transport.writes[-1] == (
+        "PATCH",
+        patch_url,
+        {
+            "model_name": "renamed-chat",
+            "model_info": {"team_id": "team-a", **stored_info},
+            "litellm_params_to_remove": (),
+        },
+    )
+
+
+@pytest.mark.parametrize("suffix", ["managed", "example/desired"])
+def test_managed_model_reads_require_fleet_read(suffix: str) -> None:
+    client, transport, minter = rig({})
+    result: Final = client.get(f"/api/v1/fleet/models/{suffix}", headers=minter.headers(role=USAGE_VIEWER_ROLE))
+    assert result.status_code == 403, result.text
+    assert transport.calls == []
 
 
 def test_managed_team_routes_have_typed_openapi_contracts() -> None:
@@ -78,6 +155,49 @@ def test_managed_team_budget_rejects_json_boolean() -> None:
         json={"max_budget": True},
     )
     assert response.status_code == 422, response.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    (
+        {"api_key": "literal-forbidden-credential"},
+        {"aws_secret_access_key": "literal-forbidden-credential"},
+        {"extra_headers": {"Authorization": "literal-forbidden-credential"}},
+        {"extras": [{"privateKey": "literal-forbidden-credential"}]},
+    ),
+)
+def test_fleet_model_rejects_raw_credentials_without_echoing_them(params: dict[str, object]) -> None:
+    client, transport, _ = rig({})
+    response: Final = client.put(
+        "/api/v1/fleet/models/example",
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        json={"model_name": "example", "litellm_params": {"model": "openai/example", **params}, "dataplanes": ["eu"]},
+    )
+    assert response.status_code == 422, response.text
+    assert "literal-forbidden-credential" not in response.text
+    assert transport.calls == []
+
+
+def test_fleet_model_allows_credential_references_but_requires_runtime_storage() -> None:
+    client, transport, minter = rig({})
+    path: Final = "/api/v1/fleet/models/example"
+    body: Final = {
+        "model_name": "example",
+        "litellm_params": {
+            "model": "openai/example",
+            "api_key": "os.environ/EXAMPLE_API_KEY",
+            "litellm_credential_name": "regional-credential",
+            "oauth_client_credentials": True,
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+        },
+        "dataplanes": ["eu"],
+    }
+    denied: Final = client.put(path, headers=minter.headers("eu", role=EDITOR_ROLE), json=body)
+    unavailable: Final = client.put(path, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=body)
+    assert denied.status_code == 403, denied.text
+    assert unavailable.status_code == 503, unavailable.text
     assert transport.calls == []
 
 
