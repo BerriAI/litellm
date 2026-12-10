@@ -597,8 +597,10 @@ async def test_cisco_output_block_keeps_the_approved_revision(prisma, monkeypatc
 
 @pytest.mark.asyncio
 async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+
     async def at_limit(key, server):
-        assert (key, server.name) == (OWNER_KEY, "litellm_artifacts")
+        assert (key, server.name, server.server_id) == (OWNER_KEY, ARTIFACTS_MCP_NAME, ARTIFACTS_MCP_ID)
         raise HTTPException(status_code=429, detail="rate limit reached")
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "enforce_mcp_server_rate_limits", at_limit)
@@ -606,3 +608,310 @@ async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeyp
         await _publish()
 
     assert stored_pages(prisma) == []
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_disabled(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACTS_MCP_ID,
+        ARTIFACTS_MCP_NAME,
+        BuiltinArtifactsServer,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    registered = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert isinstance(registered, BuiltinArtifactsServer)
+    assert registered.name == ARTIFACTS_MCP_NAME
+    assert registered.allow_all_keys is True
+    assert registered.url is None
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+
+    scoped_tools = await artifact_tool_definitions(OWNER_KEY, scoped_to=[ARTIFACTS_MCP_NAME])
+    assert [tool.name for tool in scoped_tools] == [
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+    ]
+    assert await artifact_tool_definitions(OWNER_KEY, scoped_to=["github"]) == ()
+
+    session_scoped_to_artifacts = UserAPIKeyAuth(
+        user_id="owner",
+        mcp_session_resource_server_ids=(ARTIFACTS_MCP_ID,),
+    )
+    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 3
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_in_process_listing_and_health(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    preview_page = await global_mcp_server_manager.get_tools_page(server=server, user_api_key_auth=None)
+    assert [tool.name for tool in preview_page.tools] == [
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+    ]
+
+    no_user_page = await global_mcp_server_manager.get_tools_page(
+        server=server, user_api_key_auth=UserAPIKeyAuth(team_id="team-a")
+    )
+    assert no_user_page.tools == []
+
+    assert await global_mcp_server_manager.get_prompts_from_server(server, OWNER_KEY) == []
+    assert await global_mcp_server_manager.list_resources_from_server(server, OWNER_KEY) == ()
+    assert await global_mcp_server_manager.get_resource_templates_from_server(server, OWNER_KEY) == []
+
+    tables = await global_mcp_server_manager.get_all_mcp_servers_with_health_and_teams(
+        user_api_key_auth=OWNER_KEY,
+        server_ids=[ARTIFACTS_MCP_ID],
+    )
+    assert len(tables) == 1
+    assert tables[0].server_id == ARTIFACTS_MCP_ID
+    assert tables[0].status == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_does_not_shadow_user_server_named_artifacts(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    custom = MCPServer(
+        server_id="custom-artifacts-id",
+        name=ARTIFACTS_MCP_NAME,
+        server_name=ARTIFACTS_MCP_NAME,
+        url="https://custom.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {"custom-artifacts-id": custom})
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+    assert global_mcp_server_manager.get_mcp_server_by_id("custom-artifacts-id") is custom
+    assert await dispatch_artifact_tool(f"{ARTIFACTS_MCP_NAME}-litellm_list_artifacts", {}, OWNER_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_cannot_be_deleted_or_edited_via_management_api(prisma):
+    from litellm.proxy._types import UpdateMCPServerRequest
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server, remove_mcp_server
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    admin_key = UserAPIKeyAuth(user_id="root", user_role="proxy_admin")
+
+    with pytest.raises(HTTPException) as delete_exc:
+        await remove_mcp_server(server_id=ARTIFACTS_MCP_ID, user_api_key_dict=admin_key)
+    assert delete_exc.value.status_code == 400
+    assert "artifacts_enabled" in str(delete_exc.value.detail)
+
+    with pytest.raises(HTTPException) as edit_exc:
+        await edit_mcp_server(
+            payload=UpdateMCPServerRequest(server_id=ARTIFACTS_MCP_ID, server_name="artifacts"),
+            user_api_key_dict=admin_key,
+        )
+    assert edit_exc.value.status_code == 400
+    assert "artifacts_enabled" in str(edit_exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_excluded_from_allowed_servers_without_user_id(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    anonymous_key = UserAPIKeyAuth(user_id=None, api_key="k-team-only")
+    user_key = UserAPIKeyAuth(user_id="alice", api_key="k-alice")
+
+    assert ARTIFACTS_MCP_ID not in await global_mcp_server_manager.get_allowed_mcp_servers(anonymous_key)
+    assert ARTIFACTS_MCP_ID in await global_mcp_server_manager.get_allowed_mcp_servers(user_key)
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_toolset(prisma, monkeypatch):
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACT_SERVER_NAME,
+        ARTIFACTS_MCP_ID,
+        ARTIFACTS_MCP_NAME,
+        DELETE_ARTIFACT_TOOL_NAME,
+        LIST_ARTIFACTS_TOOL_NAME,
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        builtin_artifact_tools_for_caller,
+        dispatch_artifact_tool,
+    )
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    list_only_key = UserAPIKeyAuth(
+        user_id="owner",
+        api_key="k-list-only",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-list-only",
+            mcp_servers=[ARTIFACTS_MCP_ID],
+            mcp_tool_permissions={ARTIFACTS_MCP_ID: [LIST_ARTIFACTS_TOOL_NAME]},
+        ),
+    )
+
+    listed = await builtin_artifact_tools_for_caller(list_only_key)
+    assert [tool.name for tool in listed] == [LIST_ARTIFACTS_TOOL_NAME]
+
+    scoped_out_key = UserAPIKeyAuth(user_id="owner", api_key="k-other-resource")
+    scoped_out_key.mcp_session_resource_server_ids = ("other-server-id",)
+    assert await builtin_artifact_tools_for_caller(scoped_out_key) == ()
+
+    list_result = await dispatch_artifact_tool(
+        LIST_ARTIFACTS_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        list_only_key,
+    )
+    assert list_result is not None
+    assert not list_result.is_error
+
+    publish_result = await dispatch_artifact_tool(
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME, "title": "blocked", "html": "<h1>nope</h1>"},
+        list_only_key,
+    )
+    assert publish_result is not None
+    assert publish_result.is_error is True
+
+    delete_result = await dispatch_artifact_tool(
+        DELETE_ARTIFACT_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME, "artifact_id": "any-id"},
+        list_only_key,
+    )
+    assert delete_result is not None
+    assert delete_result.is_error is True
+
+    untargeted_denied = await dispatch_artifact_tool(
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        {"title": "blocked", "html": "<h1>nope</h1>"},
+        list_only_key,
+    )
+    assert untargeted_denied is not None
+    assert untargeted_denied.is_error is True
+
+    prefixed_list = f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
+    prefixed_result = await dispatch_artifact_tool(
+        prefixed_list,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        list_only_key,
+    )
+    assert prefixed_result is not None
+    assert not prefixed_result.is_error
+
+    async def fake_prefixed_allowed_tools(server_id, user_api_key_auth):
+        if server_id == ARTIFACTS_MCP_ID and user_api_key_auth.api_key == "k-list-only":
+            return [prefixed_list]
+        return None
+
+    monkeypatch.setattr(MCPRequestHandler, "get_allowed_tools_for_server", staticmethod(fake_prefixed_allowed_tools))
+    listed_from_prefixed = await builtin_artifact_tools_for_caller(list_only_key)
+    assert [tool.name for tool in listed_from_prefixed] == [LIST_ARTIFACTS_TOOL_NAME]
+
+    partially_loaded_opt_out = UserAPIKeyAuth(
+        user_id="owner",
+        api_key="k-opt-out-partial",
+        object_permission_id="op-no-mcp",
+        object_permission=None,
+    )
+
+    async def fake_hydrated(user_api_key_auth):
+        if user_api_key_auth.object_permission_id == "op-no-mcp":
+            return LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-no-mcp",
+                mcp_servers=["no-mcp-servers"],
+            )
+        return user_api_key_auth.object_permission
+
+    monkeypatch.setattr(MCPRequestHandler, "key_object_permission_hydrated", staticmethod(fake_hydrated))
+    assert await builtin_artifact_tools_for_caller(partially_loaded_opt_out) == ()
+    opt_out_result = await dispatch_artifact_tool(
+        LIST_ARTIFACTS_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        partially_loaded_opt_out,
+    )
+    assert opt_out_result is not None
+    assert opt_out_result.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(prisma, monkeypatch):
+    from mcp.types import (
+        ListPromptsRequest,
+        ListPromptsResult,
+        ListResourcesRequest,
+        ListResourcesResult,
+        ListResourceTemplatesRequest,
+        ListResourceTemplatesResult,
+    )
+
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACT_SERVER_NAME,
+        ARTIFACTS_MCP_ID,
+        ARTIFACTS_MCP_NAME,
+        LIST_ARTIFACTS_TOOL_NAME,
+        PUBLISH_ARTIFACT_TOOL_NAME,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_ID, LIST_ARTIFACTS_TOOL_NAME) == ()
+    assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_NAME, LIST_ARTIFACTS_TOOL_NAME) == ()
+    assert global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}") is True
+
+    caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
+    page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
+    assert len(page.tools) == 3
+    resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}")
+    assert resolved is not None
+    assert resolved.server_id == ARTIFACTS_MCP_ID
+
+    upstream = MCPServer(
+        server_id="upstream-id",
+        name="upstream",
+        server_name="upstream",
+        url="https://upstream.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {"upstream-id": upstream})
+    monkeypatch.setitem(
+        global_mcp_server_manager.tool_name_to_mcp_server_name_mapping,
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        "upstream",
+    )
+    assert global_mcp_server_manager.get_mcp_server_from_tool_name(PUBLISH_ARTIFACT_TOOL_NAME) is upstream
+
+    scoped_out = await global_mcp_server_manager.call_tool(
+        ARTIFACTS_MCP_NAME,
+        LIST_ARTIFACTS_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        user_api_key_auth=caller,
+        raw_headers={"x-mcp-servers": "upstream"},
+    )
+    assert scoped_out.is_error is True
+
+    prompts = await global_mcp_server_manager.get_optional_catalog_page(server, ListPromptsRequest(), caller)
+    resources = await global_mcp_server_manager.get_optional_catalog_page(server, ListResourcesRequest(), caller)
+    templates = await global_mcp_server_manager.get_optional_catalog_page(
+        server, ListResourceTemplatesRequest(), caller
+    )
+    assert prompts == ListPromptsResult(prompts=[])
+    assert resources == ListResourcesResult(resources=[])
+    assert templates == ListResourceTemplatesResult(resource_templates=[])
