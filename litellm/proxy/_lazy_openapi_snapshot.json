@@ -21566,6 +21566,12 @@
       }
     }
   },
+  "gnani_websocket_tts": {
+    "components": {
+      "schemas": {}
+    },
+    "paths": {}
+  },
   "guardrails": {
     "components": {
       "schemas": {
