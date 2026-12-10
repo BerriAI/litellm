@@ -102,14 +102,14 @@ export const buildGuardrailUpdatePayload = ({
     const edits = Object.fromEntries(scopeEdits);
     const retained = [...new Set([...toModeArray(storedMode), ...modes])];
     const hasPerModeScope = storedScope !== null && typeof storedScope === "object" && !Array.isArray(storedScope);
+    const storedScopes = {
+      ...(hasPerModeScope ? storedScope : {}),
+      ...streamScopeByModeFromConfig(storedScope, retained),
+    };
     updateData.litellm_params.stream_scope =
       changedModes && hasPerModeScope
         ? { ...storedScope, ...edits }
-        : streamScopeForUpdate(
-            retained,
-            { ...streamScopeByModeFromConfig(storedScope, retained), ...edits },
-            storedScope,
-          );
+        : streamScopeForUpdate(retained, { ...storedScopes, ...edits }, storedScopes);
   }
 
   const prevSkipChoice = skipSystemMessageToChoice(guardrailData.litellm_params?.skip_system_message_in_guardrail);

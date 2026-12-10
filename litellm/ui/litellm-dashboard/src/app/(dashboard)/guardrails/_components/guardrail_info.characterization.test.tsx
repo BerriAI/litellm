@@ -187,8 +187,11 @@ describe("GuardrailInfoView update payload characterization", () => {
     await waitFor(() => expect(lastPayload()).toEqual({ guardrail_name: "Test Guardrail updated" }));
   });
 
-  it.each([false, true])("preserves stream scope semantics when the mode selection changes: %s", async (changeMode) => {
-    const streamScope = { pre_call: "streaming", post_call: "non_streaming" };
+  it.each([
+    { changeMode: false, streamScope: { pre_call: "streaming", post_call: "non_streaming" } },
+    { changeMode: false, streamScope: { pre_call: "streaming" } },
+    { changeMode: true, streamScope: { pre_call: "streaming", post_call: "non_streaming" } },
+  ])("updates the stored scope $streamScope with changeMode=$changeMode", async ({ changeMode, streamScope }) => {
     const mode = changeMode ? "pre_call" : ["pre_call", "post_call"];
     vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
       guardrail({ mode, stream_scope: streamScope, guardrailIdentifier: "rule" }),
