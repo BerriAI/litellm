@@ -39,6 +39,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
     bedrock_chat_completions_takes_reasoning_effort,
+    bedrock_model_is_openai_daybreak,
     bedrock_model_is_openai_gpt,
     bedrock_reasoning_effort_disabled,
     bedrock_refuses_logit_bias,
@@ -97,12 +98,19 @@ def chat_completions_fixed_sampling_refused(model: str, params: Mapping[str, obj
     """The sampling params of this request that leave the fixed values, when the price-map row refuses sampling params.
 
     AWS's native endpoint takes Amazon Ergo's ``temperature`` only at 1 and its ``top_p`` only at 0.99, the value its
-    model card recommends (checked live on 2026-12-04), so those values go through and every other is refused.
+    model card recommends (checked live on 2026-12-04), so those values go through and every other is refused. A row
+    that also sets ``supports_none_reasoning_effort`` takes every value under ``reasoning_effort: "none"``, as GPT does.
     """
     moved: Final = frozenset(
         param for param, fixed in FIXED_SAMPLING_VALUES.items() if param in params and params[param] != fixed
     )
-    return moved if moved and bedrock_row_rejects_sampling_params(model) else frozenset()
+    if not moved or not bedrock_row_rejects_sampling_params(model):
+        return frozenset()
+    if params.get("reasoning_effort") == "none" and litellm.utils.supports_none_reasoning_effort(
+        model=split_bedrock_region_path(model)[1], custom_llm_provider=None
+    ):
+        return frozenset()
+    return moved
 
 
 def chat_completions_disabled_reasoning_effort(model: str, params: Mapping[str, object]) -> frozenset[str]:
@@ -130,14 +138,24 @@ def chat_completions_unknown_reasoning_effort(model: str, params: Mapping[str, o
 
 
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
-    """The params of this request that AWS ties to ``reasoning_effort: "none"`` on the GPT-5.x and GPT-6.x families.
+    """The params of this request that AWS ties to ``reasoning_effort: "none"``.
 
-    AWS answers ``temperature``, ``top_p``, the penalties, and logprobs with a 400 while the model reasons, which
-    is every effort but ``"none"`` and the default when none is set, and accepts all of them under ``"none"``.
+    On the GPT-5.x and GPT-6.x families, and the Daybreak Blue models built on them, AWS answers a ``temperature``
+    other than 1, ``top_p``, the penalties, and logprobs with a 400 while the model reasons, which is every effort but
+    ``"none"`` and the default when none is set, and accepts all of them under ``"none"``. Any other model whose row
+    sets ``supports_sampling_params: false`` goes through ``chat_completions_fixed_sampling_refused`` instead.
     """
-    if params.get("reasoning_effort") == "none" or not bedrock_model_is_openai_gpt(model):
+    if not (bedrock_model_is_openai_gpt(model) or bedrock_model_is_openai_daybreak(model)):
         return frozenset()
-    return GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
+    return frozenset() if params.get("reasoning_effort") == "none" else _gpt_params_refused_while_reasoning(params)
+
+
+def _gpt_params_refused_while_reasoning(params: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        param
+        for param in GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
+        if not (param == "temperature" and params[param] == 1)
+    )
 
 
 def _without_params(params: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
@@ -522,11 +540,16 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
             )
         if refused_sampling and not (litellm.drop_params or drop_params):
             fixed: Final = " and ".join(f"{param} only at {value}" for param, value in FIXED_SAMPLING_VALUES.items())
+            effort_none_hint: Final = (
+                ""
+                if chat_completions_fixed_sampling_refused(model, {**raw_params, "reasoning_effort": "none"})
+                else "set reasoning_effort to 'none' to send them, "
+            )
             raise litellm.utils.UnsupportedParamsError(
                 message=(
                     f"{model} takes {fixed} on Bedrock's Chat Completions endpoint, so it can't take "
-                    f"{sorted(refused_sampling)} as sent. Send those values or leave them out, or set "
-                    "`litellm.drop_params = True` to drop them"
+                    f"{sorted(refused_sampling)} as sent. Send those values or leave them out, {effort_none_hint}or "
+                    "set `litellm.drop_params = True` to drop them"
                 ),
                 status_code=400,
             )
