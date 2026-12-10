@@ -332,9 +332,7 @@ function RoutingTimelineView({
           <div className="flex min-w-0 items-center gap-2">
             <span className="size-2.5 shrink-0 rounded-[2px] bg-slate-400 dark:bg-slate-500" aria-hidden />
             <span className="truncate text-muted-foreground">
-              <span className="font-medium text-foreground">
-                {t("logs.detail.routing.timeline.decisionSegment")}
-              </span>
+              <span className="font-medium text-foreground">{t("logs.detail.routing.timeline.decisionSegment")}</span>
               {classifierModel ? ` · ${classifierModel}` : ""}
             </span>
           </div>
@@ -344,9 +342,7 @@ function RoutingTimelineView({
           <div className="flex min-w-0 items-center gap-2">
             <span className="size-2.5 shrink-0 rounded-[2px] bg-primary" aria-hidden />
             <span className="truncate text-muted-foreground">
-              <span className="font-medium text-foreground">
-                {t("logs.detail.routing.timeline.responseSegment")}
-              </span>
+              <span className="font-medium text-foreground">{t("logs.detail.routing.timeline.responseSegment")}</span>
               {routedModel ? ` · ${routedModel}` : ""}
             </span>
           </div>
@@ -519,7 +515,7 @@ export function RoutingDecisionCard({
     fallbackClassifierDurationMs,
   });
   const hasTimeline = timing.totalDurationMs !== null;
-  const activeView: RoutingCardView = hasTimeline ? (view ?? internalView) : "details";
+  const activeView: RoutingCardView = hasTimeline ? view ?? internalView : "details";
   const classifierModel = decision.classifier_model ?? fallbackClassifierModel;
 
   const handleViewChange = (nextValue: unknown) => {
@@ -550,11 +546,7 @@ export function RoutingDecisionCard({
       </div>
       <div className="px-4 py-3.5">
         {activeView === "timeline" ? (
-          <RoutingTimelineView
-            timing={timing}
-            classifierModel={classifierModel}
-            routedModel={decision.routed_model}
-          />
+          <RoutingTimelineView timing={timing} classifierModel={classifierModel} routedModel={decision.routed_model} />
         ) : (
           <RoutingDetailsView
             decision={decision}

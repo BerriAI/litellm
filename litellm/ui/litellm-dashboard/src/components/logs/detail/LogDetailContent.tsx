@@ -81,8 +81,7 @@ export function LogDetailContent({
   });
   const routingView: RoutingCardView =
     routingViewState.requestId === logEntry.request_id ? routingViewState.view : "details";
-  const setRoutingView = (view: RoutingCardView) =>
-    setRoutingViewState({ requestId: logEntry.request_id, view });
+  const setRoutingView = (view: RoutingCardView) => setRoutingViewState({ requestId: logEntry.request_id, view });
 
   const metadata = logEntry.metadata || {};
   const routingDecision = metadata?.routing_decision as RoutingDecision | undefined;

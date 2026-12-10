@@ -266,7 +266,7 @@ export function LogDetailsDrawer({
 
   const siblingClassifier = useMemo(() => {
     if (!enrichedLog) return null;
-    const candidates = sessionLogs.length > 0 ? sessionLogs : (allLogs ?? []);
+    const candidates = sessionLogs.length > 0 ? sessionLogs : allLogs ?? [];
     return findSiblingClassifierLog(enrichedLog, candidates);
   }, [enrichedLog, sessionLogs, allLogs]);
 
