@@ -168,6 +168,7 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
 )
 @pytest.mark.parametrize(
     ("seconds", "expected_duration"),
+    # 5 is the default in each endpoint's schema, https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
     [(None, 5), ("5", 5), ("8", 8), ("auto", 5)],
 )
 async def test_integer_duration_models_send_integer_and_bill_the_sent_duration(
@@ -201,6 +202,7 @@ async def test_integer_duration_models_send_integer_and_bill_the_sent_duration(
     assert video._hidden_params["response_cost"] == pytest.approx(rate * expected_duration)
 
 
+# Field names and the default of 5 are from https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
 @pytest.mark.parametrize(
     ("model", "reference_key"),
     [
@@ -215,6 +217,18 @@ def test_integer_duration_models_send_input_reference_in_the_field_the_endpoint_
         {"input_reference": "https://example.com/frame.png"}, model, drop_params=False
     )
     assert params == {reference_key: "https://example.com/frame.png", "duration": 5}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "alibaba/happy-wan/edit-video",
+        "alibaba/happy-wan/us/prime/extend-video",
+        "alibaba/happy-wan/prime/reference-to-video",
+    ],
+)
+def test_happy_wan_endpoints_with_other_input_schemas_get_no_assumed_duration(model: str) -> None:
+    assert FalAIVideoConfig().map_openai_params({}, model, drop_params=False) == {}
 
 
 @pytest.mark.parametrize("drop_params", [False, True])

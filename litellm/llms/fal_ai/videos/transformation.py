@@ -152,7 +152,7 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _LUMA_RAY_PROFILE
     if model.startswith("blackforestlabs/flux-3-max/"):
         return _FLUX_3_MAX_PROFILE
-    if model.startswith("alibaba/happy-wan/"):
+    if model.startswith("alibaba/happy-wan/") and model.endswith(("/text-to-video", "/image-to-video")):
         return _HAPPY_WAN_PROFILE
     is_seedance_reference: Final = model.startswith("bytedance/seedance-") and model.endswith("/reference-to-video")
     return _SEEDANCE_REFERENCE_PROFILE if is_seedance_reference else _SEEDANCE_PROFILE
