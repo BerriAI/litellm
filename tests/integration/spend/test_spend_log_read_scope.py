@@ -574,6 +574,17 @@ def test_spend_log_project_id_matches_project_keys_includes_deleted_keys_and_pre
                     assert scoped.status_code == 200, scoped.text
                     assert [row["request_id"] for row in scoped.json()["data"]] == [request_ids[0]], scoped.text
 
+                grouped: Final = gateway.request(
+                    "GET",
+                    "/spend/logs/ui",
+                    params={**date_filters, "group_by_session": "true", "project_id": project},
+                )
+                assert grouped.status_code == 200, grouped.text
+                assert grouped.json()["total"] == 2, grouped.text
+                assert {row["request_id"] for row in grouped.json()["data"]} == {request_ids[0], request_ids[2]}, (
+                    grouped.text
+                )
+
 
 def _legacy_spend_rows(gateway: Gateway, key: str, params: dict[str, str]) -> list[dict[str, object]]:
     response: Final = gateway.request("GET", "/spend/logs", key=key, params=params)
