@@ -319,6 +319,20 @@ def _deployment_day_rows_filter(deployment_day: _DeploymentDay) -> "Mapping[str,
     }
 
 
+def _sentinel_row(charge: _PTUCharge, date_str: str) -> "Mapping[str, object]":
+    return {
+        "team_id": charge.team_id,
+        "date": date_str,
+        "api_key": PTU_SENTINEL_API_KEY,
+        "model": charge.model_id,
+        "model_group": charge.model_name,
+        "custom_llm_provider": "",
+        "mcp_namespaced_tool_name": "",
+        "endpoint": "",
+        "ptu_flat_cost": charge.flat_cost,
+    }
+
+
 def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _DeploymentDay) -> None:
     """Queue the replacement of one deployment day's sentinel-api_key rows on LiteLLM_DailyTeamSpend:
     the day's rows go, then one row per charged team is upserted. While an older release's
@@ -338,19 +352,8 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
     table.delete_many(where=_deployment_day_rows_filter(deployment_day))
     wide_key: Final = bool(destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend"))
     for charge in deployment_day.charges:
-        row: Final = {
-            "team_id": charge.team_id,
-            "date": deployment_day.date_str,
-            "api_key": PTU_SENTINEL_API_KEY,
-            "model": charge.model_id,
-            "model_group": charge.model_name,
-            "custom_llm_provider": "",
-            "mcp_namespaced_tool_name": "",
-            "endpoint": "",
-            "ptu_flat_cost": charge.flat_cost,
-        }
         if wide_key:
-            table.create(data=row)
+            table.create(data=_sentinel_row(charge, deployment_day.date_str))
         else:
             table.upsert(
                 where={
@@ -365,7 +368,7 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
                     }
                 },
                 data={
-                    "create": row,
+                    "create": _sentinel_row(charge, deployment_day.date_str),
                     "update": {
                         "model_group": charge.model_name,
                         "ptu_flat_cost": charge.flat_cost,
