@@ -14,7 +14,7 @@
           "2023-06-01"
         ],
         "content-length": [
-          "671"
+          "705"
         ],
         "content-type": [
           "application/json"
@@ -36,6 +36,10 @@
           {
             "role": "assistant",
             "content": [
+              {
+                "type": "thinking",
+                "thinking": ""
+              },
               {
                 "type": "tool_use",
                 "id": "toolu_01",

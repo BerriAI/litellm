@@ -19,7 +19,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import is_known_non_reasoning_model
 
-_TOOL_LIST: Final = TypeAdapter(list[object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 _FIELDS: Final = TypeAdapter(dict[str, object])
 _TOOL_FIELDS: Final = TypeAdapter(dict[object, object])
 DEEPSEEK_EFFORT_LEVELS: Final = ("none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max")
@@ -91,6 +91,67 @@ def _sanitized_tool(tool: object) -> object:
 
 def sanitize_tools_for_deepseek(tools: Sequence[object]) -> Sequence[object]:
     return [_sanitized_tool(tool) for tool in tools]
+
+
+def _block_type(block: object) -> object:
+    return _FIELDS.validate_python(block).get("type") if isinstance(block, dict) else None
+
+
+def _content_blocks(content: object) -> Sequence[object]:
+    return _OBJECT_LIST.validate_python(content) if isinstance(content, list) else ()
+
+
+def _message_fields(message: object) -> Mapping[str, object]:
+    return _FIELDS.validate_python(message) if isinstance(message, dict) else {}
+
+
+def _continues_tool_loop(message: object) -> bool:
+    fields: Final = _message_fields(message)
+    if fields.get("role") == "assistant":
+        return True
+    blocks: Final = _content_blocks(fields.get("content"))
+    return (
+        fields.get("role") == "user" and bool(blocks) and all(_block_type(block) == "tool_result" for block in blocks)
+    )
+
+
+def _empty_thinking_block() -> Mapping[str, object]:
+    return {"type": "thinking", "thinking": ""}
+
+
+def _with_thinking_block(message: object) -> object:
+    fields: Final = _message_fields(message)
+    if fields.get("role") != "assistant":
+        return message
+    content: Final = fields.get("content")
+    if isinstance(content, str):
+        return {**fields, "content": [_empty_thinking_block(), {"type": "text", "text": content}]}
+    if not isinstance(content, list):
+        return message
+    blocks: Final = _OBJECT_LIST.validate_python(content)
+    if any(_block_type(block) == "thinking" for block in blocks):
+        return message
+    return {**fields, "content": [_empty_thinking_block(), *blocks]}
+
+
+def _thinking_disabled(thinking: object) -> bool:
+    return isinstance(thinking, dict) and _FIELDS.validate_python(thinking).get("type") == "disabled"
+
+
+def _open_tool_loop_start(messages: Sequence[object]) -> int:
+    real_turn_ends: Final = (
+        len(messages) - offset for offset, message in enumerate(reversed(messages)) if not _continues_tool_loop(message)
+    )
+    return next(real_turn_ends, 0)
+
+
+def _with_open_tool_loop_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = request.get("messages")
+    if _thinking_disabled(request.get("thinking")) or not isinstance(messages, list):
+        return request
+    turns: Final = _OBJECT_LIST.validate_python(messages)
+    loop_start: Final = _open_tool_loop_start(turns)
+    return {**request, "messages": [*turns[:loop_start], *map(_with_thinking_block, turns[loop_start:])]}
 
 
 def deepseek_anthropic_base(api_base: str | None) -> str:
@@ -231,12 +292,14 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
                 status_code=400,
             )
         anthropic_messages_request: Final = _FIELDS.validate_python(
-            super().transform_anthropic_messages_request(
-                model=model,
-                messages=messages,
-                anthropic_messages_optional_request_params=dict(effort_params),
-                litellm_params=litellm_params,
-                headers=headers,
+            _with_open_tool_loop_thinking(
+                super().transform_anthropic_messages_request(
+                    model=model,
+                    messages=messages,
+                    anthropic_messages_optional_request_params=dict(effort_params),
+                    litellm_params=litellm_params,
+                    headers=headers,
+                )
             )
         )
         tools: Final = anthropic_messages_request.get("tools")
@@ -244,6 +307,6 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
             return anthropic_messages_request
         sanitized: Final = {
             **anthropic_messages_request,
-            "tools": sanitize_tools_for_deepseek(_TOOL_LIST.validate_python(tools)),
+            "tools": sanitize_tools_for_deepseek(_OBJECT_LIST.validate_python(tools)),
         }
         return sanitized
