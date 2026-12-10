@@ -895,8 +895,12 @@ def _encoded(text: str, encoding: str) -> bytes | None:
         return None
 
 
+def _body_response(content: bytes, content_type: str | None) -> httpx.Response:
+    return httpx.Response(200, content=content, headers={} if content_type is None else {"content-type": content_type})
+
+
 def _reads_back(content: bytes, content_type: str, text: str) -> bool:
-    return _text_httpx_reads(httpx.Response(200, content=content, headers={"content-type": content_type})) == text
+    return _text_httpx_reads(_body_response(content, content_type)) == text
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,28 +909,24 @@ class _RebuiltBody:
     content_type: str | None
 
 
-def _rebuilt_body(masked_text: str | None, response: httpx.Response) -> _RebuiltBody | None:
-    httpx_text: Final = _text_httpx_reads(response)
-    if masked_text is None or masked_text == httpx_text:
+def _rebuilt_body(masked_text: str | None, content: bytes, content_type: str | None) -> _RebuiltBody | None:
+    if masked_text is None:
         return None
-    if httpx_text is not None and masked_text == decode_error_body(response.content, response):
+    upstream: Final = _body_response(content, content_type)
+    httpx_text: Final = _text_httpx_reads(upstream)
+    if masked_text == httpx_text:
         return None
     utf8: Final = masked_text.encode("utf-8")
-    if "content-type" not in response.headers:
+    if content_type is None:
         return _RebuiltBody(utf8, None)
-    content_type: Final = response.headers["content-type"]
-    declared: Final = _encoded(masked_text, response.charset_encoding or "utf-8")
-    readable: Final = next(
-        (
-            content
-            for content in (declared, utf8)
-            if content is not None and _reads_back(content, content_type, masked_text)
-        ),
-        None,
-    )
-    if readable is None:
-        return _RebuiltBody(utf8, _with_utf8_charset(content_type))
-    return _RebuiltBody(readable, content_type)
+    declared: Final = _encoded(masked_text, upstream.charset_encoding or "utf-8")
+    if declared is not None and _reads_back(declared, content_type, masked_text):
+        return _RebuiltBody(declared, content_type)
+    if httpx_text is not None and masked_text == decode_error_body(content, upstream):
+        return None
+    if _reads_back(utf8, content_type, masked_text):
+        return _RebuiltBody(utf8, content_type)
+    return _RebuiltBody(utf8, _with_utf8_charset(content_type))
 
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
@@ -953,7 +953,9 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
-        rebuilt: Final = _rebuilt_body(masked_text, original_error.response)
+        rebuilt: Final = _rebuilt_body(
+            masked_text, response_content, header_value(original_error.response.headers, "content-type")
+        )
         content_type: Final = None if rebuilt is None else rebuilt.content_type
         response_headers: Final = (
             *(
