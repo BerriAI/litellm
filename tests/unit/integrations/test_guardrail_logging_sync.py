@@ -8,7 +8,11 @@ logging_obj.litellm_params["metadata"] so merge_litellm_metadata surfaces it in
 spend logs.
 """
 
-import pytest
+import copy
+import itertools
+from collections.abc import Callable
+from dataclasses import dataclass
+
 from litellm.integrations.custom_guardrail import _sync_guardrail_info_to_logging_obj
 
 
@@ -143,3 +147,51 @@ def test_writes_to_model_call_details_too():
         "standard_logging_guardrail_information"
     ) == [entry]
     assert old_lp["metadata"].get("standard_logging_guardrail_information") == [entry]
+
+
+@dataclass(frozen=True, eq=False)
+class _CountedEntry:
+    scan: int
+    on_compare: Callable[[], None]
+
+    def __eq__(self, other: object) -> bool:
+        self.on_compare()
+        return isinstance(other, _CountedEntry) and other.scan == self.scan
+
+
+def test_long_stream_sync_compares_only_the_new_entry():
+    """A guardrail that scans every streamed event syncs its growing log once per
+    scan. Each sync compares only the newly logged entry, so a long stream costs
+    the same per event instead of pinning a CPU core."""
+    scans = 400
+    comparisons = itertools.count(1)
+
+    def on_compare() -> None:
+        assert next(comparisons) <= scans * scans, "guardrail log sync re-compares old entries"
+
+    logged = []
+    request_data = {"litellm_metadata": {"standard_logging_guardrail_information": logged}}
+    logging_obj = _FakeLogging()
+
+    for scan in range(scans):
+        logged.append(_CountedEntry(scan, on_compare))
+        _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
+        _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
+
+    assert logging_obj.litellm_params["metadata"]["standard_logging_guardrail_information"] == logged
+
+
+def test_sync_skips_an_equal_copy_of_a_logged_entry():
+    """A request copied after a guardrail logged keeps one entry per guardrail run."""
+    entry = _make_slg_entry()
+    logging_obj = _FakeLogging()
+
+    _sync_guardrail_info_to_logging_obj(
+        {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}, logging_obj
+    )
+    _sync_guardrail_info_to_logging_obj(
+        {"litellm_metadata": {"standard_logging_guardrail_information": [copy.deepcopy(entry)]}},
+        logging_obj,
+    )
+
+    assert logging_obj.litellm_params["metadata"]["standard_logging_guardrail_information"] == [entry]

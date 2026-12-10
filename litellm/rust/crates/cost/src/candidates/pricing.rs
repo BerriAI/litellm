@@ -23,7 +23,7 @@ pub trait PricingTable: CandidateTable {
     type Row: LoweredRow;
 
     /// The row under exactly `key`, lowered for billing as `provider`. `None` when the table has no such key
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<Self::Row>>;
+    fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<Self::Row>>;
     /// The row under exactly `key`, billed as the provider it names
     fn row_at(&self, key: &str) -> Option<RowRef>;
     fn config(&self) -> &Arc<CostConfig>;
@@ -37,7 +37,7 @@ pub struct PricingRows<R> {
     config: Arc<CostConfig>,
 }
 
-/// The rows `named` resolved to, under the candidate main priced each with, plus `rows` read by key alone. A key the
+/// The rows `named` resolved to, under the candidate Python priced each with, plus `rows` read by key alone. A key the
 /// table no longer holds is left out, so a query on it answers as if the catalog had no row
 pub fn pricing_rows<T: PricingTable + ?Sized>(
     table: &T,
@@ -50,7 +50,7 @@ pub fn pricing_rows<T: PricingTable + ?Sized>(
         .map(|(_, row)| row.clone())
         .chain(rows)
         .filter_map(|row_ref| {
-            let row = table.lowered(&row_ref.key, &row_ref.provider)?;
+            let row = table.find_lowered_row(&row_ref.key, &row_ref.provider)?;
             Some((priced_ref(&row_ref), row))
         });
     PricingRows {
@@ -116,7 +116,7 @@ pub fn priced_ref(row: &RowRef) -> PricedRef {
     }
 }
 
-/// The rows to try: the candidates main's `completion_cost` loop walks for a finished call, or the one model a
+/// The rows to try: the candidates Python's `completion_cost` loop walks for a finished call, or the one model a
 /// caller of `cost_per_token` names
 #[derive(Clone, Debug)]
 #[cfg_attr(
@@ -149,7 +149,7 @@ pub struct TokenCall {
     #[cfg_attr(feature = "serde", serde(default))]
     pub vertex_location: Option<Box<str>>,
     pub at: jiff::Timestamp,
-    /// The discount and margin key, absent where main applies neither (`cost_per_token`)
+    /// The discount and margin key, absent where Python applies neither (`cost_per_token`)
     #[cfg_attr(feature = "serde", serde(default))]
     pub adjust: Option<AdjustFacts>,
 }
@@ -167,7 +167,7 @@ pub struct AdjustFacts {
 
 /// The receipt of a token call, `None` when the core leaves it to the host. `per_call` lowers a row the caller passed
 /// for this call alone, for the provider the call is billed as
-pub fn priced<T: PricingTable + ?Sized>(
+pub fn price_token_call<T: PricingTable + ?Sized>(
     table: &T,
     call: TokenCall,
     per_call: Option<impl FnOnce(&str) -> T::Row>,
@@ -216,10 +216,10 @@ pub fn priced<T: PricingTable + ?Sized>(
     }
 }
 
-/// The candidates in main's order, and each one the catalog resolved beside its row
+/// The candidates in Python's order, and each one the catalog resolved beside its row
 type CallCandidates = (Vec<Candidate>, Vec<(Candidate, RowRef)>);
 
-/// The candidates in main's order and the rows the catalog resolved them to. `None` when main prices the call by a
+/// The candidates in Python's order and the rows the catalog resolved them to. `None` when Python prices the call by a
 /// path the catalog does not resolve, no row comes before it and the caller passed no row of its own
 fn named_candidates<T: CandidateTable + ?Sized>(
     table: &T,
@@ -271,7 +271,7 @@ fn named_candidates<T: CandidateTable + ?Sized>(
     }
 }
 
-/// The service tier main priced a call at, from the tier name the call carried
+/// The service tier Python priced a call at, from the tier name the call carried
 pub fn service_tier_named(name: Option<&str>) -> ServiceTier {
     match name.map(str::to_lowercase).as_deref() {
         Some("flex") => ServiceTier::Flex,

@@ -1,4 +1,4 @@
-//! The native app boots on the bundled cost map and reads the remote one once a refresh installs
+//! The Rust app boots on the bundled cost map and reads the remote one once a refresh installs
 //! it.
 
 use std::sync::Arc;
@@ -19,14 +19,14 @@ const REMOTE_COST_MAP: &str = r#"{
     "claude-refresh-test-latest": {"alias_of": "claude-refresh-test-9"}
 }"#;
 
-struct Native {
+struct Rust {
     config: Config,
     state: AppState,
     admit: Arc<Admit>,
     provider: MockServer,
 }
 
-impl Native {
+impl Rust {
     /// Serves two deployments and fetches its remote cost map from `registry`, named by
     /// `LITELLM_MODEL_COST_MAP_URL` as Python's import reads it.
     async fn start(registry: &MockServer) -> Self {
@@ -68,7 +68,12 @@ general_settings:
         let state = AppState::over(&config, &Environment::default(), &resources)
             .await
             .unwrap();
-        let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+        let admit = Arc::new(Admit::new(
+            &config,
+            &state,
+            StoredConfig::Unused,
+            litellm_gateway::Companion::Python,
+        ));
         Self {
             config,
             state,
@@ -118,42 +123,42 @@ general_settings:
 
 #[rstest]
 #[tokio::test]
-async fn the_native_app_reads_the_remote_cost_map_once_a_refresh_installs_it() {
+async fn the_rust_app_reads_the_remote_cost_map_once_a_refresh_installs_it() {
     let registry = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/model_prices.json"))
         .respond_with(ResponseTemplate::new(200).set_body_string(REMOTE_COST_MAP))
         .mount(&registry)
         .await;
-    let native = Native::start(&registry).await;
+    let rust = Rust::start(&registry).await;
     let environment = Environment {
         model_cost_map_min_model_count: Some(0),
         model_cost_map_max_shrink_ratio: Some(0.0),
         ..Environment::default()
     };
     let bundled = (
-        native.admitted("aliased").await,
-        native.sent_temperature("sampled").await,
+        rust.admitted("aliased").await,
+        rust.sent_temperature("sampled").await,
     );
 
-    CostMapRefresh::new(&native.config, &environment, &native.state)
+    CostMapRefresh::new(&rust.config, &environment, &rust.state)
         .unwrap()
         .unwrap()
-        .run(native.state.clone())
+        .run(rust.state.clone())
         .await;
 
     assert_eq!(bundled, (Ok(()), Some(json!(0.5))));
     assert_eq!(
         (
-            native.admitted("aliased").await,
-            native.sent_temperature("sampled").await,
+            rust.admitted("aliased").await,
+            rust.sent_temperature("sampled").await,
         ),
         (
             Err("model_list.litellm_params.model alias claude-refresh-test-latest".to_owned()),
             None
         )
     );
-    native.state.close().await;
+    rust.state.close().await;
 }
 
 #[rstest]
@@ -165,23 +170,23 @@ async fn a_refused_remote_cost_map_leaves_the_bundled_one_in_use() {
         .respond_with(ResponseTemplate::new(200).set_body_string(REMOTE_COST_MAP))
         .mount(&registry)
         .await;
-    let native = Native::start(&registry).await;
+    let rust = Rust::start(&registry).await;
     let environment = Environment::default();
 
-    CostMapRefresh::new(&native.config, &environment, &native.state)
+    CostMapRefresh::new(&rust.config, &environment, &rust.state)
         .unwrap()
         .unwrap()
-        .run(native.state.clone())
+        .run(rust.state.clone())
         .await;
 
     assert_eq!(
         (
-            native.admitted("aliased").await,
-            native.sent_temperature("sampled").await,
+            rust.admitted("aliased").await,
+            rust.sent_temperature("sampled").await,
         ),
         (Ok(()), Some(json!(0.5)))
     );
-    native.state.close().await;
+    rust.state.close().await;
 }
 
 #[rstest]
@@ -189,11 +194,11 @@ async fn a_refused_remote_cost_map_leaves_the_bundled_one_in_use() {
 #[case::offline(Environment { litellm_offline_mode: Flag(true), ..Environment::default() })]
 #[tokio::test]
 async fn a_bundled_only_setting_starts_no_refresh(#[case] environment: Environment) {
-    let native = Native::start(&MockServer::start().await).await;
+    let rust = Rust::start(&MockServer::start().await).await;
 
     assert!(matches!(
-        CostMapRefresh::new(&native.config, &environment, &native.state),
+        CostMapRefresh::new(&rust.config, &environment, &rust.state),
         Ok(None)
     ));
-    native.state.close().await;
+    rust.state.close().await;
 }

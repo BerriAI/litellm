@@ -17,7 +17,11 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     inherit_message_logging_privacy,
     initialize_standard_callback_dynamic_params,
 )
-from litellm.litellm_core_utils.internal_call_metadata import parent_session_kwargs, sanitized_forwardable_call_metadata
+from litellm.litellm_core_utils.internal_call_metadata import (
+    minted_session_marker,
+    parent_session_kwargs,
+    sanitized_forwardable_call_metadata,
+)
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -459,10 +463,13 @@ async def _compact_to_fit(
     if await _count(ctx, retained) >= budget:
         _unavailable(model, "Retained instructions, tools and the latest turn leave no room for a summary")
     older: Final = _compactor_input(payload, surface, instructions, prefix, config.max_tokens)
-    metadata: Final = sanitized_forwardable_call_metadata(
-        _MAPPING.validate_python(payload.get("litellm_metadata") or payload.get("metadata") or _EMPTY),
-        "autorouter_compaction",
+    parent_metadata: Final = _MAPPING.validate_python(
+        payload.get("litellm_metadata") or payload.get("metadata") or _EMPTY
     )
+    metadata: Final = {
+        **sanitized_forwardable_call_metadata(parent_metadata, "autorouter_compaction"),
+        **minted_session_marker(parent_metadata),
+    }
     protocol: Final[CompactionProtocol] = "messages" if surface == "messages" else "chat"
     request: Final = MappingProxyType(
         {
