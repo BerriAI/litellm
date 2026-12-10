@@ -2455,6 +2455,40 @@ def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is
 
 
 @pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_token_and_per_image_prices_bills_per_image_when_only_total_tokens_is_set(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage_with_only_a_total: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage_with_only_a_total),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_token": 3e-5,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
 def test_image_deployment_with_zero_token_rates_bills_its_per_image_price(
     _local_model_cost_map: None, provider: str
 ) -> None:
@@ -2513,6 +2547,7 @@ def test_image_deployment_per_token_prices_bill_chat_shaped_usage(_local_model_c
     )
 
     assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
 
 def test_completion_cost_image_generation_ignores_deployment_model_info_without_custom_pricing(
     _local_model_cost_map: None,
