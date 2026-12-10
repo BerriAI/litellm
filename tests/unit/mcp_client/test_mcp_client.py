@@ -4102,3 +4102,238 @@ async def test_stdio_session_that_cancels_itself_keeps_its_cancellation_message(
         await _await_stdio_session(session_whose_cleanup_times_out())
 
     assert cancellation.value.args == (SESSION_CLEANUP_TIMEOUT_MESSAGE,)
+
+
+class _FakeTimerHandle:
+    def __init__(
+        self,
+        when: float,
+        callback: Callable[..., object],
+        args: tuple[object, ...],
+    ) -> None:
+        self._when: Final = when
+        self._callback: Final = callback
+        self._args: Final = args
+        self._cancelled = False
+
+    def when(self) -> float:
+        return self._when
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def fire(self) -> None:
+        if not self._cancelled:
+            self._cancelled = True
+            self._callback(*self._args)
+
+
+class _ControlledTimerLoop(asyncio.AbstractEventLoop):
+    def __init__(self, real_loop: asyncio.AbstractEventLoop) -> None:
+        self._real_loop: Final = real_loop
+        self._now = 0.0
+        self._handles: Final[list[_FakeTimerHandle]] = []
+        self._tasks: Final[list[asyncio.Task[object]]] = []
+
+    def is_closed(self) -> bool:
+        return False
+
+    def time(self) -> float:
+        return self._now
+
+    def call_later(
+        self,
+        delay: float,
+        callback: Callable[..., object],
+        *args: object,
+    ) -> _FakeTimerHandle:
+        handle: Final = _FakeTimerHandle(self._now + delay, callback, args)
+        self._handles.append(handle)
+        return handle
+
+    def create_task(self, coro: object, **kwargs: object) -> asyncio.Task[object]:
+        task: Final[asyncio.Task[object]] = self._real_loop.create_task(coro)
+        self._tasks.append(task)
+        return task
+
+    async def advance(self, seconds: float) -> None:
+        self._now += seconds
+        due: Final = [handle for handle in self._handles if not handle.cancelled() and handle.when() <= self._now]
+        for handle in sorted(due, key=lambda h: h.when()):
+            handle.fire()
+        if self._tasks:
+            await asyncio.gather(*self._tasks)
+            self._tasks.clear()
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_enforces_owner_and_total_caps() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = _ToolListingSessionTracker(clock, max_per_owner=1, max_total=2)
+    terminated: Final[list[str]] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    assert tracker.try_retain(("https://s", "sid-1"), ("owner-a", "https://s"), 600.0, partial(terminate, "sid-1"))
+    assert not tracker.try_retain(("https://s", "sid-2"), ("owner-a", "https://s"), 600.0, partial(terminate, "sid-2"))
+    assert tracker.eviction_candidates(("owner-a", "https://s")) == (("https://s", "sid-1"),)
+    tracker.pause_expiration(("https://s", "sid-1"))
+    assert tracker.eviction_candidates(("owner-a", "https://s")) == ()
+    tracker.release_active(("https://s", "sid-1"))
+    assert tracker.try_retain(("https://s", "sid-3"), ("owner-b", "https://s"), 600.0, partial(terminate, "sid-3"))
+    assert not tracker.try_retain(("https://s", "sid-3"), ("owner-a", "https://s"), 600.0, partial(terminate, "sid-3"))
+    assert tracker.is_retained_or_active(("https://s", "sid-3"))
+    assert not tracker.try_retain(("https://s", "sid-4"), ("owner-c", "https://s"), 600.0, partial(terminate, "sid-4"))
+    assert tracker.eviction_candidates(("owner-c", "https://s")) == (("https://s", "sid-1"), ("https://s", "sid-3"))
+
+    tracker.defer_if_absent(
+        ("https://s", "sid-deferred"), ("owner-c", "https://s"), 5.0, partial(terminate, "sid-deferred")
+    )
+    tracker.defer_if_absent(
+        ("https://s", "sid-deferred"), ("owner-c", "https://s"), 5.0, partial(terminate, "sid-deferred")
+    )
+    assert not tracker.is_retained_or_active(("https://s", "sid-deferred"))
+    await clock.advance(5.0)
+    assert terminated == ["sid-deferred"]
+
+    tracker.defer_if_absent(
+        ("https://s", "sid-cancelled"), ("owner-c", "https://s"), 5.0, partial(terminate, "sid-cancelled")
+    )
+    tracker.discard(("https://s", "sid-cancelled"))
+    await clock.advance(5.0)
+    assert terminated == ["sid-deferred"]
+
+    tracker.pause_expiration(("https://s", "sid-overcap-active"))
+    tracker.defer_if_absent(
+        ("https://s", "sid-overcap-active"), ("owner-c", "https://s"), 4.0, partial(terminate, "sid-overcap-active")
+    )
+    await clock.advance(10.0)
+    assert terminated == ["sid-deferred"]
+    tracker.release_active(("https://s", "sid-overcap-active"))
+    await clock.advance(4.0)
+    assert terminated == ["sid-deferred", "sid-overcap-active"]
+
+    tracker.defer_if_absent(
+        ("https://s", "sid-promoted"), ("owner-c", "https://s"), 3.0, partial(terminate, "sid-promoted")
+    )
+    tracker.pause_expiration(("https://s", "sid-promoted"))
+    tracker.discard(("https://s", "sid-1"))
+    assert tracker.try_retain(
+        ("https://s", "sid-promoted"),
+        ("owner-c", "https://s"),
+        600.0,
+        partial(terminate, "sid-promoted"),
+        preserve_delay=True,
+    )
+    tracker.release_active(("https://s", "sid-promoted"))
+    await clock.advance(3.0)
+    assert terminated == ["sid-deferred", "sid-overcap-active", "sid-promoted"]
+
+    tracker.discard(("https://s", "sid-3"))
+    await clock.advance(600.0)
+    assert terminated == ["sid-deferred", "sid-overcap-active", "sid-promoted"]
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_expire_in_never_extends_earlier_deadline() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = _ToolListingSessionTracker(clock, max_per_owner=4, max_total=4)
+    terminated: Final[list[str]] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    key_keep: Final = ("https://s", "sid-keep")
+    key_shorten: Final = ("https://s", "sid-shorten")
+    owner: Final = ("owner-a", "https://s")
+    assert tracker.try_retain(key_keep, owner, 5.0, partial(terminate, "sid-keep"))
+    assert tracker.try_retain(key_shorten, owner, 5.0, partial(terminate, "sid-shorten"))
+
+    tracker.expire_in(key_keep, 60.0)
+    tracker.expire_in(key_shorten, 1.0)
+
+    await clock.advance(1.0)
+    assert terminated == ["sid-shorten"]
+    assert not tracker.is_retained_or_active(key_shorten)
+    assert tracker.is_retained_or_active(key_keep)
+
+    await clock.advance(4.0)
+    assert terminated == ["sid-shorten", "sid-keep"]
+    assert not tracker.is_retained_or_active(key_keep)
+
+    key_idle: Final = ("https://s", "sid-idle-preserve")
+    assert tracker.try_retain(key_idle, owner, 10.0, partial(terminate, "sid-idle-preserve"))
+    await clock.advance(4.0)
+    assert tracker.try_retain(key_idle, owner, 600.0, partial(terminate, "sid-idle-preserve"), preserve_delay=True)
+    await clock.advance(5.0)
+    assert terminated == ["sid-shorten", "sid-keep"]
+    await clock.advance(1.0)
+    assert terminated == ["sid-shorten", "sid-keep", "sid-idle-preserve"]
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_pauses_expiration_while_active() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = _ToolListingSessionTracker(clock, max_per_owner=4, max_total=4)
+    terminated: Final[list[str]] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    key: Final = ("https://s", "sid-active")
+    owner: Final = ("owner-a", "https://s")
+    assert tracker.try_retain(key, owner, 30.0, partial(terminate, "sid-active"))
+    tracker.pause_expiration(key)
+    assert tracker.is_active(key)
+    await clock.advance(60.0)
+    assert terminated == []
+
+    assert tracker.try_retain(key, owner, 600.0, partial(terminate, "sid-active"), preserve_delay=True)
+    tracker.expire_in(key, 10.0)
+    tracker.release_active(key)
+    assert not tracker.is_active(key)
+    await clock.advance(9.0)
+    assert terminated == []
+
+    await clock.advance(1.0)
+    assert terminated == ["sid-active"]
+    assert not tracker.is_retained_or_active(key)
+
+    fresh_key: Final = ("https://s", "sid-active-retain")
+    tracker.pause_expiration(fresh_key)
+    assert tracker.try_retain(fresh_key, owner, 7.0, partial(terminate, "sid-active-retain"))
+    tracker.release_active(fresh_key)
+    await clock.advance(7.0)
+    assert terminated == ["sid-active", "sid-active-retain"]
+
+    defer_key: Final = ("https://s", "sid-active-defer")
+    tracker.pause_expiration(defer_key)
+    tracker.defer_if_absent(defer_key, owner, 6.0, partial(terminate, "sid-active-defer"))
+    tracker.expire_in(defer_key, 2.0)
+    tracker.release_active(defer_key)
+    await clock.advance(1.5)
+    assert terminated == ["sid-active", "sid-active-retain"]
+    await clock.advance(0.5)
+    assert terminated == ["sid-active", "sid-active-retain", "sid-active-defer"]
+
+    defer_now: Final = ("https://s", "sid-defer-now")
+    tracker.defer_if_absent(defer_now, owner, 60.0, partial(terminate, "sid-defer-now"))
+    tracker.expire_in(defer_now, 0.0)
+    await asyncio.sleep(0)
+    assert terminated == ["sid-active", "sid-active-retain", "sid-active-defer", "sid-defer-now"]
