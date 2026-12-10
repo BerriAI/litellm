@@ -6119,7 +6119,9 @@ _CHAT_MARKED_BLOCK_CASES: Final[tuple[tuple[str, dict[str, object], ChatCompleti
     ("assistant", {"type": "grounding_source", "text": "four"}, _DEFAULT_TTL),
     ("assistant", {"type": "refusal", "refusal": "four"}, _DEFAULT_TTL),
     ("assistant", {"type": "thinking", "thinking": "four", "signature": "signed"}, _DEFAULT_TTL),
-    ("system", {"type": "guarded_text", "text": "four"}, _ONE_HOUR),
+    ("system", {"type": "guarded_text", "text": "four"}, _DEFAULT_TTL),
+    ("system", _IMAGE_URL_BLOCK, _DEFAULT_TTL),
+    ("developer", {"type": "refusal", "refusal": "four"}, _DEFAULT_TTL),
 )
 _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
@@ -6471,6 +6473,28 @@ def test_injected_point_is_raised_only_by_a_client_one_hour_mark_the_provider_re
     )
 
     assert messages[0] == {"role": "user", "content": "one", "cache_control": placed}
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4-6", _INVOKE_SONNET])
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_injected_point_is_raised_by_a_one_hour_mark_on_a_leading_system_block(model: str, role: str) -> None:
+    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model=model,
+        messages=[
+            {"role": "system", "content": "one"},
+            {
+                "role": role,
+                "content": [{"type": "text", "text": "two"}, {**_IMAGE_URL_BLOCK, "cache_control": _ONE_HOUR}],
+            },
+            {"role": "user", "content": "three"},
+        ],
+        non_default_params={"cache_control_injection_points": [{"location": "message", "index": 0}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert messages[0] == {"role": "system", "content": "one", "cache_control": _ONE_HOUR}
 
 
 @pytest.mark.parametrize(

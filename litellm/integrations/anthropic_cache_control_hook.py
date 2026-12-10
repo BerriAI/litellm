@@ -949,15 +949,15 @@ _CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
 }
 
 
-def _chat_blocks(block: object, role: str | None, responses: bool) -> tuple[object, ...]:
+def _chat_blocks(block: object, role: str | None, responses: bool, leading: bool) -> tuple[object, ...]:
     """The non-text block whose mark the Anthropic chat transformation is known to send.
 
-    A system message sends every block. A user turn sends an image, file or document, a tool
+    A system message in the leading run sends every block and a later one none. A user turn sends an image, file or document, a tool
     result an image or file, and an assistant turn a server tool use or its result. A Responses
     input image or file is sent only when the Responses bridge rebuilds it as a chat one.
     """
     if role in ("system", "developer"):
-        return (block,)
+        return (block,) if leading else ()
     block_type: Final = _attribute_or_key(block, "type")
     if not isinstance(block_type, str):
         return ()
@@ -968,13 +968,25 @@ def _chat_blocks(block: object, role: str | None, responses: bool) -> tuple[obje
     return (block,) if block_type in _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", ()) else ()
 
 
-def _non_text_blocks(block: object, role: str | None, route: MarkRoute) -> tuple[object, ...]:
+def _non_text_blocks(block: object, role: str | None, route: MarkRoute, leading: bool) -> tuple[object, ...]:
     if route == "converse":
         return _converse_blocks(block, role in ("system", "developer"))
-    return (block,) if route == "messages" else _chat_blocks(block, role, route == "responses")
+    return (block,) if route == "messages" else _chat_blocks(block, role, route == "responses", leading)
 
 
-def _client_marked_blocks(message: AllMessageValues, route: MarkRoute) -> Iterator[object]:
+def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:
+    """How many messages open the request as system or developer ones."""
+    return next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if string_field(message, "role") not in ("system", "developer")
+        ),
+        len(messages),
+    )
+
+
+def _client_marked_blocks(message: AllMessageValues, route: MarkRoute, leading: bool = True) -> Iterator[object]:
     """The message and its content blocks whose client mark is known to reach the provider.
 
     Only these order an injected point's TTL. Counting a mark the provider never receives
@@ -991,15 +1003,18 @@ def _client_marked_blocks(message: AllMessageValues, route: MarkRoute) -> Iterat
         yield message
     for block in _as_object_list(content) or ():
         if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
-            yield from _non_text_blocks(block, role, route)
+            yield from _non_text_blocks(block, role, route, leading)
         elif _text_mark_reaches_provider(message, _attribute_or_key(block, "text"), True, converse):
             yield block
 
 
 def _message_has_one_hour_cache_control(
-    message: AllMessageValues, answered_tool_ids: Container[str], route: MarkRoute = "messages"
+    message: AllMessageValues,
+    answered_tool_ids: Container[str],
+    route: MarkRoute = "messages",
+    leading: bool = True,
 ) -> bool:
-    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, route))):
+    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, route, leading))):
         return True
     return any(
         _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -1021,9 +1036,12 @@ def _block_has_short_cache_control(block: object) -> bool:
 
 
 def _message_has_short_cache_control(
-    message: AllMessageValues, answered_tool_ids: Container[str], route: MarkRoute = "messages"
+    message: AllMessageValues,
+    answered_tool_ids: Container[str],
+    route: MarkRoute = "messages",
+    leading: bool = True,
 ) -> bool:
-    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, route))):
+    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, route, leading))):
         return True
     return any(
         _block_has_short_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -1034,6 +1052,7 @@ def _message_has_short_cache_control(
 def _ids_after_first_short_cache_control(
     ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool, route: MarkRoute
 ) -> frozenset[int]:
+    leading_count: Final = _leading_system_count(ordered)
     first_short: Final = (
         -1
         if leading_short
@@ -1041,7 +1060,7 @@ def _ids_after_first_short_cache_control(
             (
                 index
                 for index, message in enumerate(ordered)
-                if _message_has_short_cache_control(message, answered_tool_ids, route)
+                if _message_has_short_cache_control(message, answered_tool_ids, route, index < leading_count)
             ),
             len(ordered),
         )
@@ -1058,11 +1077,12 @@ def _control_without_ttl(control: ChatCompletionCachedContent) -> ChatCompletion
 def _last_one_hour_cache_control_index(
     messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset(), route: MarkRoute = "messages"
 ) -> int:
+    leading_count: Final = _leading_system_count(messages)
     return next(
         (
             index
             for index in reversed(range(len(messages)))
-            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, route)
+            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, route, index < leading_count)
         ),
         -1,
     )
