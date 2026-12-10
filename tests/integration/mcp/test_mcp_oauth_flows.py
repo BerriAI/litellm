@@ -2842,10 +2842,17 @@ _AWAITING_RESPONSE_HEADERS_CALLBACK: Final = """\
 import asyncio
 
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 class AwaitingResponseHeaders(CustomLogger):
-    async def async_post_call_response_headers_hook(self, data, user_api_key_dict, response, request_headers=None):
+    async def async_post_call_response_headers_hook(
+        self,
+        data: dict[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         await asyncio.sleep(0.2)
         return {"x-custom-header": "custom-value"}
 

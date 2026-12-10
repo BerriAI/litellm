@@ -43,6 +43,7 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import JsonValue
+from sse_starlette.sse import EventSourceResponse
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -1166,7 +1167,7 @@ def test_native_tool_call_headers_wait_for_the_tool_result_and_carry_the_callbac
 
 
 def test_native_tool_call_slower_than_the_stream_ping_loses_the_callback_response_headers(hooks_rig: HooksRig) -> None:
-    tool_seconds: Final = 17
+    tool_seconds: Final = EventSourceResponse.DEFAULT_PING_INTERVAL + 2
     trace: Final = "ping-" + uuid.uuid4().hex
     with scripted_peer(_streamed_slow_lookup(tool_seconds)) as peer, hooks_rig.sibling.scenario() as scenario:
         server: Final = _lookup_server(scenario, peer)
