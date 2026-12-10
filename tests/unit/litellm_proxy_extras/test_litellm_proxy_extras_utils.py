@@ -1938,7 +1938,7 @@ class TestStripPrismaQueryParamsClientIdentity:
     ) -> None:
         identity: Final = _client_identity(tmp_path, password)
         password_param: Final = "" if password is None else f"&sslpassword={quote(password, safe='')}"
-        url: Final = f"postgresql://u:p@writer/db?sslmode=require&sslidentity={identity.p12}{password_param}"
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}{password_param}"
 
         query: Final = self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))
 
@@ -2009,12 +2009,12 @@ class TestStripPrismaQueryParamsClientIdentity:
         unusable_identity: Callable[[Path], tuple[Path, str]],
     ) -> None:
         p12, password = unusable_identity(tmp_path)
-        url: Final = f"postgresql://u:p@writer/db?sslmode=require&sslidentity={p12}&sslpassword={password}"
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={p12}&sslpassword={password}"
 
         with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
             cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
-        assert cleaned == f"postgresql://u:p@writer/db?sslmode=require&sslpassword={password}"
+        assert cleaned == f"postgresql://writer/db?sslmode=require&sslpassword={password}"
         warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
         assert any(str(p12) in message for message in warnings)
         assert not any(password in message for message in warnings)
