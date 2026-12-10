@@ -4685,6 +4685,7 @@ _READ_AND_LS_OUT_OF_BLOCK_ORDER: Final = {
 }
 _HOSTS: Final = {"file_path": "/etc/hosts"}
 _HOSTNAME: Final = {"file_path": "/etc/hostname"}
+_RESOLV_CONF: Final = {"file_path": "/etc/resolv.conf"}
 _READ_HOSTS_AT_BLOCK_0: Final = _call_frames(0, "Read", _HOSTS, "tu_hosts")
 _RM_RF_AT_BLOCK_0: Final = _call_frames(0, "Bash", _RM_RF, "tu_rm")
 
@@ -4730,6 +4731,23 @@ _ALLOWED_CALLS_AT_A_RESTARTED_INDEX: Final = {
     "one-after-the-other": (
         (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"), *_CLOSING),
         [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+    "last-input-at-its-list-position": (
+        (
+            _OPENING[0],
+            *_READ_HOSTS_AT_BLOCK_0,
+            *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"),
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(0, "Read", tool_id="tu_resolv_conf"),
+                    _input_delta(2, json.dumps(_RESOLV_CONF)),
+                    _block_stop(2),
+                )
+            ),
+            *_CLOSING,
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME), ("tu_resolv_conf", _RESOLV_CONF)],
     ),
     "both-started-before-either-input": (
         (
@@ -5132,6 +5150,34 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
         assert calls == [("tu_hosts", _HOSTS)]
         assert _blocks_left_open(_client_events(out)) == frozenset()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("on_disallowed_action", "cut_off_call", "partial_input"),
+        [("block", "Read", '{"file_path": "/etc/ho'), ("rewrite", "Bash", '{"command": "rm -')],
+        ids=["allowed-call", "denied-call"],
+    )
+    async def test_a_call_an_upstream_error_cut_off_at_a_restarted_block_index_never_reaches_the_client(
+        self, on_disallowed_action: Literal["block", "rewrite"], cut_off_call: str, partial_input: str
+    ):
+        cut_off: Final = (
+            _sse_frame(_tool_start(0, cut_off_call, tool_id="tu_cut_off")),
+            _sse_frame(_input_delta(0, partial_input)),
+        )
+
+        out: Final = await self._drain(
+            self._bash_ls_only(on_disallowed_action), (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *cut_off, _OVERLOADED_FRAME)
+        )
+
+        events: Final = _client_events(out)
+        assert [(event["type"], event.get("index")) for event in events] == [
+            ("message_start", None),
+            ("content_block_start", 0),
+            ("content_block_delta", 0),
+            ("content_block_stop", 0),
+            ("error", None),
+        ]
+        assert _tool_inputs_of(events) == [_HOSTS]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

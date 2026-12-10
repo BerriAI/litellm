@@ -794,7 +794,7 @@ def anthropic_sse_unfinished_blocks(all_chunks: Sequence[object]) -> Mapping[int
 def _content_events_before_upstream_error(
     sse_stream: str, events: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
-    """The stream's events minus its upstream ``error`` and every cut-off block assembly cannot read.
+    """The stream's events in block order minus its upstream ``error`` and every cut-off block assembly cannot read.
 
     A cut-off text block is still text the client was sent, so it stays. A cut-off tool call's
     input is a JSON prefix, and a cut-off thinking block has no signature, so neither is a block the
@@ -802,8 +802,9 @@ def _content_events_before_upstream_error(
     """
     if not _error_events(sse_stream):
         return events
-    cut_off: Final = _cut_off_blocks(events)
-    return tuple(event for event in events if _is_read_before_upstream_error(event, cut_off))
+    in_block_order: Final = tuple(item for item in _items_in_block_order(events) if isinstance(item, Mapping))
+    cut_off: Final = _cut_off_blocks(in_block_order)
+    return tuple(event for event in in_block_order if _is_read_before_upstream_error(event, cut_off))
 
 
 def _cut_off_blocks(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
@@ -815,9 +816,12 @@ def _is_read_before_upstream_error(event: Mapping[str, object], cut_off: frozens
 
 
 def _content_items_before_upstream_error(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
-    cut_off: Final = _cut_off_blocks(tuple(item for item in items if isinstance(item, Mapping)))
+    in_block_order: Final = _items_in_block_order(items)
+    cut_off: Final = _cut_off_blocks(tuple(item for item in in_block_order if isinstance(item, Mapping)))
     return tuple(
-        item for item in items if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
+        item
+        for item in in_block_order
+        if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
     )
 
 
@@ -948,24 +952,35 @@ def _numbered(item: _StreamItem, number: int | None) -> _StreamItem:
     return {**item, "index": number}
 
 
+def _is_read_by_start(
+    items: Sequence[_StreamItem],
+    starts_by_index: Mapping[int, tuple[int, ...]],
+    stops_by_index: Mapping[int, tuple[int, ...]],
+) -> bool:
+    deltas_by_index: Final = _positions_by_block(items, "content_block_delta")
+    every_index_started: Final = (deltas_by_index.keys() | stops_by_index.keys()) <= starts_by_index.keys()
+    return every_index_started or any(
+        any(delta > index_stops[0] for delta in deltas_by_index.get(index, ()))
+        for index, index_stops in stops_by_index.items()
+    )
+
+
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
     """The items with each delta and stop right after the start of its block, each beside the position of its block.
 
     A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. In a
-    stream that starts an index twice, a delta is of the block that last started at its ``index`` before it and the
-    n-th stop at an ``index`` stops the n-th block started there, unless the stream sends an event at an index no
-    block started at, which shows it numbers blocks by list position. When every delta and stop is of a block started
-    before it, the blocks are numbered in the order they start. Otherwise every item keeps its ``index``, and the
-    block beside it is the first one started at that ``index``.
+    stream that starts an index twice, a delta is of the block that last started at its ``index`` before it, the n-th
+    stop at an ``index`` stops the n-th block started there, and an event at an index no block started at is of the
+    block at that list position. The stream numbers its blocks by list position instead when it sends an event at an
+    index no block started at and reading it by list position sends no block a delta after that block stops. When
+    every delta and stop is of a block started before it, the blocks are numbered in the order they start. Otherwise
+    every item keeps its ``index``, and the block beside it is the first one started at that ``index``.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
     stops_by_index: Final = _positions_by_block(items, "content_block_stop")
     restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
-    names_blocks_by_start: Final = (
-        restarts_an_index
-        and (_positions_by_block(items, "content_block_delta").keys() | stops_by_index.keys()) <= starts_by_index.keys()
-    )
+    names_blocks_by_start: Final = restarts_an_index and _is_read_by_start(items, starts_by_index, stops_by_index)
 
     def started_at_its_index(position: int, item: _StreamItem) -> int:
         index: Final = (
@@ -993,6 +1008,10 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
     if all(block in block_numbers for (block, _, _), item in ordered if _event_type(item) in _BLOCK_EVENT_TYPES):
         return tuple((block, _numbered(item, block_numbers.get(block))) for (block, _, _), item in ordered)
     return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
+
+
+def _items_in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+    return tuple(item for _, item in _in_block_order(items))
 
 
 def _block_indexes(events: Sequence[Mapping[str, object]], event_type: str) -> Iterator[int]:
