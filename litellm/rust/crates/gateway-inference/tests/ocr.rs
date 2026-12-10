@@ -197,32 +197,28 @@ const KEY_PARSE: &str = "failed to parse PKCS#8 RSA key pair";
 
 #[rstest]
 #[case::caller_authority_with_gateway_identity(
-    "azure_ai/test-ocr", json!({"azure_authority_host": "https://127.0.0.1:7"}), &GATEWAY_IDENTITY, true, 400, MIXED, 0
+    "azure_ai/test-ocr", json!({"azure_authority_host": "https://127.0.0.1:7"}), &GATEWAY_IDENTITY, 400, MIXED, 0
 )]
 #[case::caller_tenant_with_gateway_secret(
-    "azure_ai/test-ocr", json!({"tenant_id": "t", "client_id": "c"}), &GATEWAY_IDENTITY, true, 400, MIXED, 0
+    "azure_ai/test-ocr", json!({"tenant_id": "t", "client_id": "c"}), &GATEWAY_IDENTITY, 400, MIXED, 0
 )]
 #[case::caller_vertex_credentials_with_other_token_endpoint(
-    "vertex_ai/test-ocr", json!({"vertex_credentials": OTHER_TOKEN_ENDPOINT}), &GATEWAY_PROJECT, true, 400, TOKEN_URI, 0
-)]
-#[case::caller_vertex_credentials_with_opt_out(
-    "vertex_ai/test-ocr", json!({"vertex_credentials": OTHER_TOKEN_ENDPOINT}), &GATEWAY_PROJECT, false, 500, KEY_PARSE, 0
+    "vertex_ai/test-ocr", json!({"vertex_credentials": OTHER_TOKEN_ENDPOINT}), &GATEWAY_PROJECT, 400, TOKEN_URI, 0
 )]
 #[case::caller_vertex_credentials_with_google_token_endpoint(
     "vertex_ai/test-ocr",
     json!({"vertex_credentials": r#"{"client_email": "c@example.invalid", "private_key": "k", "token_uri": "https://oauth2.googleapis.com/token"}"#}),
-    &GATEWAY_PROJECT, true, 500, KEY_PARSE, 0
+    &GATEWAY_PROJECT, 500, KEY_PARSE, 0
 )]
 #[case::api_base_body_field_is_ignored(
-    "azure_ai/test-ocr", json!({"api_base": "https://ignored.example"}), &[("AZURE_AI_API_KEY", "test-key")], true, 200, "", 1
+    "azure_ai/test-ocr", json!({"api_base": "https://ignored.example"}), &[("AZURE_AI_API_KEY", "test-key")], 200, "", 1
 )]
-#[case::mistral_extra_field_unchanged("mistral/test-ocr", json!({"pages": [0]}), &[], true, 200, "", 1)]
+#[case::mistral_extra_field_unchanged("mistral/test-ocr", json!({"pages": [0]}), &[], 200, "", 1)]
 #[tokio::test]
 async fn request_sourced_fields_on_ocr(
     #[case] model: &str,
     #[case] fields: Value,
     #[case] secrets: &[(&str, &str)],
-    #[case] body_fields_as_request: bool,
     #[case] status: u16,
     #[case] message: &str,
     #[case] upstream_hits: usize,
@@ -238,7 +234,7 @@ async fn request_sourced_fields_on_ocr(
     let app = if secrets.is_empty() {
         support::app(model, &upstream.uri())
     } else {
-        support::app_with_secrets(model, &upstream.uri(), secrets, body_fields_as_request)
+        support::app_with_secrets(model, &upstream.uri(), secrets)
     };
     let base = json!({"model": "public/model", "document": {"type": "document_url", "document_url": DOCUMENT}});
     let body = Value::Object(

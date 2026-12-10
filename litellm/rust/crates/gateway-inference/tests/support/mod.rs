@@ -58,12 +58,7 @@ pub fn app(model: &str, api_base: &str) -> Router {
     configured_app(model, api_base, None)
 }
 
-pub fn app_with_secrets(
-    model: &str,
-    api_base: &str,
-    secrets: &[(&str, &str)],
-    ocr_body_fields_as_request: bool,
-) -> Router {
+pub fn app_with_secrets(model: &str, api_base: &str, secrets: &[(&str, &str)]) -> Router {
     let pool = Arc::new(HttpClientPool::new(Arc::new(PublicDnsResolver)));
     let http = Resolution::from(&HttpSettings::default()).config;
     let secrets: Arc<dyn SecretSource> = Arc::new(MapSecrets(
@@ -101,8 +96,7 @@ pub fn app_with_secrets(
         RustHost::default(),
     )
     .unwrap()
-    .with_body_check(litellm_gateway_inference::BodyCheck::new(&general_settings))
-    .with_ocr_body_fields_as_request(ocr_body_fields_as_request);
+    .with_body_check(litellm_gateway_inference::BodyCheck::new(&general_settings));
     mounted(Arc::new(gateway))
 }
 

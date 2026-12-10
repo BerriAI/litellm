@@ -224,7 +224,6 @@ pub struct GeneralSettings {
     #[serde(default, with = "serde_with::rust::double_option")]
     pub maximum_spend_logs_size: Option<Option<StorageSize>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
-    pub ocr_body_fields_as_request: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
     pub return_raw_model_name: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
@@ -317,7 +316,6 @@ impl Default for GeneralSettings {
             maximum_daily_tag_spend_retention_period: None,
             maximum_spend_logs_size: None,
             forward_client_headers_to_llm_api: None,
-            ocr_body_fields_as_request: None,
             cancel_on_disconnect: None,
             return_raw_model_name: None,
             infer_model_from_keys: None,
@@ -730,17 +728,5 @@ mod tests {
         #[case] written: serde_json::Value,
     ) {
         assert!(serde_json::from_value::<GeneralSettings>(written).is_err());
-    }
-
-    #[rstest]
-    #[case::unset(serde_json::json!({}), None)]
-    #[case::bool_false(serde_json::json!({"ocr_body_fields_as_request": false}), Some(false))]
-    #[case::bool_true(serde_json::json!({"ocr_body_fields_as_request": true}), Some(true))]
-    fn ocr_body_fields_as_request_reads_bool(
-        #[case] written: serde_json::Value,
-        #[case] expected: Option<bool>,
-    ) {
-        let settings: GeneralSettings = serde_json::from_value(written).unwrap();
-        assert_eq!(settings.ocr_body_fields_as_request, expected);
     }
 }

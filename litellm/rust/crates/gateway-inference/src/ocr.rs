@@ -37,7 +37,6 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
             &call.headers,
             upload,
             body,
-            call.gateway.ocr_body_fields_as_request,
         ))
     })
     .await
@@ -48,7 +47,6 @@ struct OcrAttempt<'a> {
     upload: Option<Upload>,
     document: Value,
     options: Map<String, Value>,
-    body_fields_as_request: bool,
 }
 
 impl<'a> OcrAttempt<'a> {
@@ -57,7 +55,6 @@ impl<'a> OcrAttempt<'a> {
         headers: &HeaderMap,
         upload: Option<Upload>,
         body: Map<String, Value>,
-        body_fields_as_request: bool,
     ) -> Self {
         let header_format = headers
             .get("x-req-format")
@@ -83,7 +80,6 @@ impl<'a> OcrAttempt<'a> {
             upload,
             document,
             options,
-            body_fields_as_request,
         }
     }
 }
@@ -130,11 +126,7 @@ impl RouteAttempt for OcrAttempt<'_> {
             },
             None => decode_request_value::<OcrDocument>(self.document.clone(), "document")?.into(),
         };
-        let input_sources = request_input_sources(
-            &self.options,
-            attempt.params.as_deref(),
-            self.body_fields_as_request,
-        );
+        let input_sources = request_input_sources(&self.options, attempt.params.as_deref());
         let call = LiteLLMOcrRequest::from_inputs(
             deployment.params.model.clone(),
             document,
@@ -169,13 +161,11 @@ impl RouteAttempt for OcrAttempt<'_> {
 fn request_input_sources(
     options: &Map<String, Value>,
     attempt_params: Option<&Map<String, Value>>,
-    body_fields_as_request: bool,
 ) -> BTreeMap<String, InputSource> {
     options
         .keys()
         .filter(|name| {
-            body_fields_as_request
-                && !matches!(name.as_str(), "api_key" | "api_base" | "extra_headers")
+            !matches!(name.as_str(), "api_key" | "api_base" | "extra_headers")
                 && !attempt_params.is_some_and(|params| params.contains_key(name.as_str()))
         })
         .map(|name| (name.clone(), InputSource::Request))
@@ -201,32 +191,22 @@ mod tests {
     #[case::caller_field_tagged(
         json!({"vertex_credentials": "/etc/passwd", "api_key": "k"}),
         None,
-        true,
         &["vertex_credentials"],
     )]
     #[case::fallback_override_untagged(
         json!({"vertex_credentials": null, "vertex_project": "caller-proj"}),
         Some(json!({"vertex_credentials": "/var/secrets/gcp.json"})),
-        true,
         &["vertex_project"],
-    )]
-    #[case::opt_out_tags_nothing(
-        json!({"vertex_credentials": "/etc/passwd"}),
-        None,
-        false,
-        &[],
     )]
     fn request_input_sources_tracks_caller_fields_except_fallback_overrides(
         #[case] options: Value,
         #[case] attempt_params: Option<Value>,
-        #[case] body_fields_as_request: bool,
         #[case] expected_keys: &[&str],
     ) {
         let options: Map<String, Value> = serde_json::from_value(options).unwrap();
         let attempt_params: Option<Map<String, Value>> =
             attempt_params.map(|v| serde_json::from_value(v).unwrap());
-        let sources =
-            request_input_sources(&options, attempt_params.as_ref(), body_fields_as_request);
+        let sources = request_input_sources(&options, attempt_params.as_ref());
         let expected: BTreeMap<String, InputSource> = expected_keys
             .iter()
             .map(|k| ((*k).to_string(), InputSource::Request))
