@@ -12,6 +12,7 @@ import contextvars
 import copy
 import datetime
 import hashlib
+import importlib.util
 import inspect
 import io
 import itertools
@@ -2571,6 +2572,12 @@ def clamp_max_tokens(
             print_verbose(f"Error while checking max token limit: {e}")
 
 
+_SYNC_RETRIES_NEED_TENACITY: Final = (
+    "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
+    "Run `pip install tenacity` to enable them."
+)
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
@@ -2827,15 +2834,9 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        try:
+                        if importlib.util.find_spec("tenacity") is not None:
                             return litellm.completion_with_retries(*args, **kwargs)
-                        except ImportError as retry_import_error:
-                            if retry_import_error.name != "tenacity":
-                                raise
-                            verbose_logger.warning(
-                                "num_retries was not applied because tenacity is not installed. "
-                                "Run `pip install tenacity` to retry sync calls."
-                            )
+                        verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
@@ -2874,15 +2875,9 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        try:
+                        if importlib.util.find_spec("tenacity") is not None:
                             return litellm.responses_with_retries(*args, **kwargs)
-                        except ImportError as retry_import_error:
-                            if retry_import_error.name != "tenacity":
-                                raise
-                            verbose_logger.warning(
-                                "num_retries was not applied because tenacity is not installed. "
-                                "Run `pip install tenacity` to retry sync calls."
-                            )
+                        verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()
 

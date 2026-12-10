@@ -13125,8 +13125,8 @@ def test_sync_retries_without_tenacity_raise_the_provider_error(
             call(**arguments)
     assert caught.value.status_code == 500
     assert [r.getMessage() for r in caplog.records if "pip install tenacity" in r.getMessage()] == [
-        "num_retries was not applied because tenacity is not installed. "
-        "Run `pip install tenacity` to retry sync calls."
+        "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
+        "Run `pip install tenacity` to enable them."
     ]
 
 
