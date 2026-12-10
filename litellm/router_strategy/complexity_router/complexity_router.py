@@ -70,7 +70,7 @@ from litellm.litellm_core_utils.harness_context import (
     message_text as _message_text,
 )
 from litellm.litellm_core_utils.harness_context import (
-    reminder_markers_for_request as _reminder_markers_for_request,
+    reminder_markers_for_request,
 )
 from litellm.litellm_core_utils.harness_context import (
     strip_marked_blocks as _strip_reminder_blocks,
@@ -4364,7 +4364,7 @@ class ComplexityRouter(CustomLogger):
     def _reminder_markers_for_request(self, request_kwargs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
         if self.config.reminder_markers is not None:
             return self._reminder_markers
-        return _reminder_markers_for_request(request_kwargs)
+        return reminder_markers_for_request(request_kwargs)
 
     @staticmethod
     def _is_codex_request(request_kwargs: Mapping[str, object]) -> bool:
