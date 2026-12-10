@@ -386,7 +386,8 @@ lives in [`plumbing/`](./plumbing):
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
   label sets that carry listed values, each counted with the metric's other labels;
   later requests are recorded without the listed keys, so the setting adds at most 100
-  label sets per metric. Values over 128 characters are dropped.
+  series per metric, 200 on token usage, which records input and output apart. Values
+  over 128 characters are dropped.
   Header paths and identity names are refused there. The
   `hidden_params` label carries only `model_id`, the deployment identity a
   per-deployment panel joins on. `api_base` is excluded despite naming the same
