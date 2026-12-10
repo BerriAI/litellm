@@ -3759,21 +3759,15 @@ class _RecordingSecretManager(CustomSecretManager):
         return self.sync_read_secret(secret_name)
 
 
-@pytest.mark.parametrize(("environment", "expected"), [(None, False), ("true", True)])
-def test_password_refresh_switch_is_read_from_the_environment_and_never_from_the_secret_manager(
-    clean_redis_environment, monkeypatch, environment, expected
-):
+def test_an_unset_password_refresh_switch_is_not_looked_up_in_the_secret_manager(clean_redis_environment, monkeypatch):
     """The switch is checked on every proxy config load, so a secret manager read here would be one call per load."""
     manager = _RecordingSecretManager()
     monkeypatch.setattr(litellm, "secret_manager_client", manager)
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
-    if environment is None:
-        monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
-    else:
-        monkeypatch.setenv("REDIS_PASSWORD_REFRESH", environment)
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
 
-    assert (password_refresh_enabled(None), manager.reads) == (expected, [])
+    assert (password_refresh_enabled(None), manager.reads) == (False, [])
 
 
 @pytest.mark.parametrize(

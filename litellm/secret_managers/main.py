@@ -3,7 +3,7 @@ import base64
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
@@ -21,7 +21,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
 )
 from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -361,11 +361,15 @@ def configured_key_management_system() -> KeyManagementSystem | None:
     return litellm._key_management_system
 
 
+def _configured_key_management_settings() -> KeyManagementSettings | None:
+    return litellm._key_management_settings
+
+
 def read_secret_from_manager(secret_name: str) -> str | None:
     """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
     falling back to the environment the way `get_secret` does."""
     key_management_system: Final = configured_key_management_system()
-    key_management_settings: Final = litellm._key_management_settings
+    key_management_settings: Final = _configured_key_management_settings()
     is_hosted: Final = secret_manager_would_be_consulted(secret_name)
     return get_secret_from_manager(
         client=_SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client),
@@ -379,8 +383,8 @@ def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
 ) -> str | bool | None:
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = _configured_key_management_settings()
     secret = None
 
     if secret_name.startswith("os.environ/"):
@@ -486,9 +490,9 @@ def get_secret(
                     key_manager = key_management_system.value
 
                 if key_management_settings is not None:
+                    hosted_keys: Final[Sequence[str] | None] = key_management_settings.hosted_keys
                     if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
+                        hosted_keys is not None and secret_name not in hosted_keys
                     ):  # allow user to specify which keys to check in hosted key manager
                         key_manager = "local"
 
