@@ -86,6 +86,15 @@ impl ForwardedFor {
             .collect(),
         )
     }
+
+    /// Whether `use_x_forwarded_for` is on with no proxy named to read the header from, so every
+    /// request is judged by its peer. Python warns about this at startup.
+    pub fn names_no_proxy(general: &GeneralSettings) -> bool {
+        general.use_x_forwarded_for
+            && !general.x_forwarded_for_from_any_peer
+            && general.trusted_proxy_ranges.is_none()
+            && general.mcp_trusted_proxy_ranges.is_none()
+    }
 }
 
 /// `ipaddress.ip_network(range, strict=False)`: a CIDR range or a single address. Anything else is
@@ -284,6 +293,19 @@ mod tests {
         };
 
         assert_eq!(origin.address(&ForwardedFor::new(&general)), client);
+    }
+
+    #[rstest]
+    #[case::no_ranges(general(true, None, None), true)]
+    #[case::use_x_forwarded_for_off(general(false, None, None), false)]
+    #[case::empty_ranges(general(true, Some(&[]), None), false)]
+    #[case::mcp_ranges(general(true, None, Some(&["10.0.0.0/8"])), false)]
+    #[case::any_peer(GeneralSettings { x_forwarded_for_from_any_peer: true, ..general(true, None, None) }, false)]
+    fn only_forwarding_with_no_proxy_ranges_names_no_proxy(
+        #[case] general: GeneralSettings,
+        #[case] names_no_proxy: bool,
+    ) {
+        assert_eq!(ForwardedFor::names_no_proxy(&general), names_no_proxy);
     }
 
     #[rstest]

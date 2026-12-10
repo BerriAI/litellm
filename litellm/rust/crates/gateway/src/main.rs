@@ -20,6 +20,7 @@ use litellm_gateway::{
     Admit, AppState, Companion, CostMapRefresh, Live, Loaded, Poller, PythonEnforced, Refused,
     Resources, Served, Source, StoredConfig, middleware::InFlight,
 };
+use litellm_gateway_auth_core::client_address::ForwardedFor;
 use litellm_tracing::{KeyLength, Level, Logger, Metadata, Record, Scrubbed, Sink};
 use serde_json::json;
 use tower::{Layer, Service};
@@ -144,6 +145,11 @@ async fn alone_state(
     PythonEnforced::refuse_alone(config).inspect_err(|error| {
         tracing::error!(error = %litellm_error::Report::new(error), "the gateway cannot start");
     })?;
+    if ForwardedFor::names_no_proxy(&config.general_settings) {
+        tracing::warn!(
+            "use_x_forwarded_for is on but neither trusted_proxy_ranges nor mcp_trusted_proxy_ranges is set, so X-Forwarded-For is ignored and each request's peer address is used. Set trusted_proxy_ranges to your load balancer's address ranges, or x_forwarded_for_from_any_peer: true to read the header from any peer as before"
+        );
+    }
     let state = AppState::build(config, environment).await?;
     let admit = Admit::new(config, &state, stored, Companion::Alone);
     Ok((state, admit))
