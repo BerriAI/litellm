@@ -224,15 +224,6 @@
         "supports_web_search": true,
         "vector_store_cost_per_gb_per_day": 0.0
     },
-    "1024-x-1024/50-steps/bedrock/amazon.nova-canvas-v1:0": {
-        "successor_model": "amazon.titan-image-generator-v1",
-        "deprecation_date": "2026-09-30",
-        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
-        "litellm_provider": "bedrock",
-        "max_input_tokens": 2600,
-        "mode": "image_generation",
-        "output_cost_per_image": 0.06
-    },
     "1024-x-1024/50-steps/stability.stable-diffusion-xl-v1": {
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
@@ -556,26 +547,6 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
-    },
-    "amazon.nova-canvas-v1:0": {
-        "successor_model": "amazon.titan-image-generator-v1",
-        "deprecation_date": "2026-09-30",
-        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
-        "litellm_provider": "bedrock",
-        "max_input_tokens": 2600,
-        "mode": "image_generation",
-        "output_cost_per_image": 0.06,
-        "supports_nova_canvas_image_edit": true
-    },
-    "us.amazon.nova-canvas-v1:0": {
-        "successor_model": "amazon.titan-image-generator-v1",
-        "deprecation_date": "2026-09-30",
-        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
-        "litellm_provider": "bedrock",
-        "max_input_tokens": 2600,
-        "mode": "image_generation",
-        "output_cost_per_image": 0.06,
-        "supports_nova_canvas_image_edit": true
     },
     "us.writer.palmyra-x4-v1:0": {
         "successor_model": "us.writer.palmyra-x5-v1:0",
@@ -1032,7 +1003,6 @@
         "mode": "image_generation"
     },
     "amazon.titan-image-generator-v2": {
-        "successor_model": "amazon.nova-canvas-v1:0",
         "deprecation_date": "2026-06-30",
         "input_cost_per_image": 0.0,
         "output_cost_per_image": 0.008,
@@ -1041,7 +1011,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-titan-image-generator-g1-v2.html"
     },
     "amazon.titan-image-generator-v2:0": {
-        "successor_model": "amazon.nova-canvas-v1:0",
         "deprecation_date": "2026-06-30",
         "input_cost_per_image": 0.0,
         "output_cost_per_image": 0.008,
