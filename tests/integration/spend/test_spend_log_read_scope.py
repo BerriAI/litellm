@@ -308,6 +308,11 @@ def _delete_session(session_id: str, database_url: str | None = None) -> None:
         connection.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE session_id = %s', (session_id,))
 
 
+def _delete_daily_team_spend(api_key: str, database_url: str) -> None:
+    with psycopg.connect(database_url) as connection:
+        connection.execute('DELETE FROM "LiteLLM_DailyTeamSpend" WHERE api_key = %s', (api_key,))
+
+
 @pytest.mark.parametrize(
     ("member_role", "permissions", "team_access"),
     [
@@ -584,6 +589,32 @@ def test_spend_log_project_id_matches_project_keys_includes_deleted_keys_and_pre
                 assert {row["request_id"] for row in grouped.json()["data"]} == {request_ids[0], request_ids[2]}, (
                     grouped.text
                 )
+
+                deleted_token: Final = sha256(deleted_key.encode()).hexdigest()
+                scenario.cleanups.callback(_delete_daily_team_spend, deleted_token, database_url)
+                with psycopg.connect(database_url) as connection:
+                    connection.execute(
+                        'UPDATE "LiteLLM_SpendLogs" SET team_id = %s WHERE session_id = %s', (team, session_id)
+                    )
+                    connection.execute(
+                        'INSERT INTO "LiteLLM_DailyTeamSpend" (id, team_id, date, api_key, updated_at) '
+                        "VALUES (gen_random_uuid()::text, %s, %s, %s, now())",
+                        (team, f"{started.astimezone(timezone.utc):%Y-%m-%d}", deleted_token),
+                    )
+                team_admin_key: Final = scenario.key(user_id=scenario.member(team, role="admin"))
+                for team_project, expected in (
+                    (project, {request_ids[0], request_ids[2]}),
+                    (other_project, {request_ids[1]}),
+                ):
+                    team_view: Final = gateway.request(
+                        "GET",
+                        "/spend/logs/v2",
+                        params={**date_filters, "team_id": team, "project_id": team_project},
+                        key=team_admin_key,
+                    )
+                    assert team_view.status_code == 200, team_view.text
+                    assert team_view.json()["total"] == len(expected), team_view.text
+                    assert {row["request_id"] for row in team_view.json()["data"]} == expected, team_view.text
 
 
 def _legacy_spend_rows(gateway: Gateway, key: str, params: dict[str, str]) -> list[dict[str, object]]:
