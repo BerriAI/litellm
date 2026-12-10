@@ -217,6 +217,8 @@ class Entity:
             raise HTTPException(400, "Autorouter assignment requires default model access for the user")
         team_id: Final = row.team_id if self.type in ("team", "key") else None
         _validate_autorouter(router, model, team_id)
+        if self.type == "key" and alias_map(row.aliases).get(model, model) != model:
+            raise HTTPException(403, "A key alias redirects the requested Autorouter model")
         if self.type == "key" and team_id is None and row.user_id is not None:
             owner: Final = await Entity("user", row.user_id).load(db)
             try:

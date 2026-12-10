@@ -262,6 +262,9 @@ def test_member_requests_use_one_canonical_id_for_locking_and_storage() -> None:
     assert http.get(REQUESTS, params={"entity_type": "team_member", "entity_id": "team:user"}).json()["data"] == [
         first.json()
     ]
+    spaced: Final = http.get(REQUESTS, params={"entity_type": "team_member", "entity_id": "team : user"})
+    assert spaced.status_code == 200, spaced.text
+    assert spaced.json()["data"] == [first.json()]
 
 
 @pytest.mark.parametrize("field", ("current_max_budget", "current_spend", "requested_budget_id"))
@@ -536,17 +539,19 @@ def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: s
 
 
 @pytest.mark.parametrize(
-    ("entity_type", "owner_models", "alias_target", "status"),
+    ("entity_type", "team_id", "owner_models", "alias_target", "status"),
     (
-        ("user", ("no-default-models",), None, 400),
-        ("key", ("ordinary",), None, 403),
-        ("key", ("no-default-models", "efficient"), None, 403),
-        ("key", ("efficient",), "ordinary", 403),
-        ("key", ("efficient",), None, 200),
+        ("user", None, ("no-default-models",), None, 400),
+        ("key", None, ("ordinary",), None, 403),
+        ("key", None, ("no-default-models", "efficient"), None, 403),
+        ("key", None, ("efficient",), "ordinary", 403),
+        ("key", None, ("efficient",), None, 200),
+        ("key", "team", ("efficient",), "ordinary", 403),
+        ("key", "team", ("efficient",), "efficient", 200),
     ),
 )
 def test_autorouter_assignment_respects_the_user_model_policy(
-    entity_type: str, owner_models: tuple[str, ...], alias_target: str | None, status: int
+    entity_type: str, team_id: str | None, owner_models: tuple[str, ...], alias_target: str | None, status: int
 ) -> None:
     database: Final = BudgetRequestDatabase()
     router: Final = Router(
@@ -563,12 +568,18 @@ def test_autorouter_assignment_respects_the_user_model_policy(
     )
     http, _ = _endpoint_client(database, autorouter=router)
     _entity(database, "user", "owner", models=owner_models)
+    if team_id is not None:
+        _entity(database, "team", team_id, models=("efficient", "ordinary"))
     if entity_type == "key":
         _entity(database, "key", "personal-key")
         asyncio.run(
             database.litellm_verificationtoken.update(
                 where={"token": "personal-key"},
-                data={"user_id": "owner", "aliases": {"efficient": alias_target} if alias_target else {}},
+                data={
+                    "user_id": "owner",
+                    "team_id": team_id,
+                    "aliases": {"efficient": alias_target} if alias_target else {},
+                },
             )
         )
     entity_id: Final = "personal-key" if entity_type == "key" else "owner"

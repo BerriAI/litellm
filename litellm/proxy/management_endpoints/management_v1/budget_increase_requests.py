@@ -361,8 +361,15 @@ async def list_budget_increase_requests(
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ListResponse[SmartBudgetIncreaseRequest]:
     """List the admin review queue, optionally filtered by entity type, ID, and status."""
+    canonical_id: Final = (
+        ":".join(parse_team_member_id(entity_id))
+        if entity_type == "team_member" and entity_id is not None
+        else entity_id
+    )
     where: Final = {
-        k: v for k, v in (("entity_type", entity_type), ("status", status), ("entity_id", entity_id)) if v is not None
+        k: v
+        for k, v in (("entity_type", entity_type), ("status", status), ("entity_id", canonical_id))
+        if v is not None
     }
     return list_response(
         await _transaction(hierarchy, lambda store: _list(store, where, page, page_size)), request, page, page_size
