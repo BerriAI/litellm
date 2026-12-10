@@ -220,7 +220,9 @@ from litellm.proxy.mcp_server.utils import (
     add_server_prefix_to_name,
     build_env_var_setup_url,
     collect_env_var_references,
+    compute_exposed_tool_names,
     compute_short_server_prefix,
+    get_effective_tool_name_prefix_mode,
     get_server_prefix,
     interpolate_headers,
     is_short_mcp_tool_prefix_enabled,
@@ -469,6 +471,7 @@ class MCPServerConfig(TypedDict, total=False):
     disallowed_tools: _StringList
     tool_name_to_display_name: ReadOnly[_StringMap]
     tool_name_to_description: ReadOnly[_StringMap]
+    tool_name_prefix_mode: ReadOnly[object]
     allowed_params: _ToolParamMap
     guardrails: ReadOnly[_StringList]
     access_groups: _StringList
@@ -673,16 +676,29 @@ def _config_tool_text_map(server_name: str, field: str, value: object) -> _Strin
         return None
 
 
+def _build_config_mcp_info(server_name: str, server_config: MCPServerConfig) -> MCPInfo:
+    mcp_info: Final[MCPInfo] = (server_config.get("mcp_info", None) or {}).copy()
+    if "server_name" not in mcp_info:
+        mcp_info["server_name"] = server_name
+    if "description" not in mcp_info and server_config.get("description"):
+        mcp_info["description"] = server_config.get("description")
+    if "tool_name_prefix_mode" not in mcp_info and server_config.get("tool_name_prefix_mode") is not None:
+        mcp_info["tool_name_prefix_mode"] = server_config.get("tool_name_prefix_mode")
+    _normalize_mcp_server_cost_info(mcp_info)
+    return mcp_info
+
+
 def _config_tool_display_names(server_name: str, value: object) -> _StringMap | None:
     display_names: Final = _config_tool_text_map(server_name, "tool_name_to_display_name", value)
     if display_names is None:
         return None
-    accepted: Final = {
-        tool_name: display_name
+    valid_entries: Final = tuple(
+        (tool_name, display_name)
         for tool_name, display_name in display_names.items()
         if TOOL_DISPLAY_NAME_PATTERN.match(display_name)
-    }
-    for tool_name in display_names.keys() - accepted.keys():
+    )
+    valid_keys: Final = frozenset(tool_name for tool_name, _ in valid_entries)
+    for tool_name in display_names.keys() - valid_keys:
         verbose_logger.warning(
             "MCP server %s: ignoring display name %r for tool %r, it must match %s",
             server_name,
@@ -690,7 +706,24 @@ def _config_tool_display_names(server_name: str, value: object) -> _StringMap | 
             tool_name,
             TOOL_DISPLAY_NAME_PATTERN.pattern,
         )
-    return accepted
+    first_owner_by_display: Final = {
+        display_name: next(name for name, mapped in valid_entries if mapped == display_name)
+        for _, display_name in valid_entries
+    }
+    for tool_name, display_name in valid_entries:
+        if first_owner_by_display[display_name] != tool_name:
+            verbose_logger.warning(
+                "MCP server %s: ignoring duplicate display name %r for tool %r (already assigned to %r)",
+                server_name,
+                display_name,
+                tool_name,
+                first_owner_by_display[display_name],
+            )
+    return {
+        tool_name: display_name
+        for tool_name, display_name in valid_entries
+        if first_owner_by_display[display_name] == tool_name
+    }
 
 
 def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConfig]) -> None:
@@ -2342,6 +2375,7 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._exposed_to_bare_tool_name_by_server_id: dict[str, Mapping[str, str]] = {}  # mutable-ok: per tools/list
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
@@ -2879,15 +2913,7 @@ class MCPServerManager:
 
         for server_name, raw_server_config in mcp_servers_config.items():
             server_config: MCPServerConfig = raw_server_config
-            _mcp_info: MCPInfo = server_config.get("mcp_info", None) or {}
-            # Preserve all custom fields from config while setting defaults for core fields
-            mcp_info: MCPInfo = _mcp_info.copy()
-            # Set default values for core fields if not present
-            if "server_name" not in mcp_info:
-                mcp_info["server_name"] = server_name
-            if "description" not in mcp_info and server_config.get("description"):
-                mcp_info["description"] = server_config.get("description")
-            _normalize_mcp_server_cost_info(mcp_info)
+            mcp_info: MCPInfo = _build_config_mcp_info(server_name, server_config)
 
             # Use alias for name if present, else server_name
             alias = server_config.get("alias", None)
@@ -3395,6 +3421,7 @@ class MCPServerManager:
 
         for key in stale_mapping_keys:
             del self.tool_name_to_mcp_server_name_mapping[key]
+        self._exposed_to_bare_tool_name_by_server_id.pop(server.server_id, None)
 
     def owned_mapping_values(self, server: MCPServer) -> frozenset[str]:
         return frozenset(
@@ -6368,6 +6395,11 @@ class MCPServerManager:
         verbose_logger.info("Successfully fetched %s tools from server %s", len(prefixed_tools), server.name)
         return prefixed_tools
 
+    def resolve_exposed_tool_name(self, server: MCPServer, exposed_name: str) -> str | None:
+        return self._exposed_to_bare_tool_name_by_server_id.get(server.server_id, MappingProxyType({})).get(
+            exposed_name
+        )
+
     def _register_tool_spellings(
         self, tools: Sequence[MCPTool], server: MCPServer, *, register_bare_names: bool
     ) -> None:
@@ -6379,13 +6411,29 @@ class MCPServerManager:
             self._known_prefix_to_server() if tools else MappingProxyType({})
         )
         longest_prefix: Final = max(map(len, prefix_to_server), default=0)
+        exposed_map: Final[Mapping[str, str]] = (
+            compute_exposed_tool_names([tool.name for tool in tools], server) if tools else MappingProxyType({})
+        )
+        effective_mode: Final = get_effective_tool_name_prefix_mode(server)
+        allow_bare: Final = register_bare_names or effective_mode == "none"
+
+        if exposed_map:
+            existing_reverse: Final = self._exposed_to_bare_tool_name_by_server_id.get(
+                server.server_id, MappingProxyType({})
+            )
+            self._exposed_to_bare_tool_name_by_server_id[server.server_id] = MappingProxyType(
+                {**existing_reverse, **{exposed_name: bare_name for bare_name, exposed_name in exposed_map.items()}}
+            )
 
         for tool in tools:
-            # Register every known prefix form (alias, server_name, server_id,
-            # short ID) so call_tool can resolve regardless of which form a
-            # caller / cached client is using.
-            for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
-                if not register_bare_names and spelling == tool.name:
+            exposed_name = exposed_map.get(tool.name)
+            spellings = (
+                tool.name,
+                *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes),
+                *((exposed_name,) if exposed_name else ()),
+            )
+            for spelling in dict.fromkeys(spellings):
+                if not allow_bare and spelling == tool.name and spelling != exposed_name:
                     continue
                 if (namespace_owner := self._prefix_owner(spelling, prefix_to_server, longest_prefix)) is not None and (
                     namespace_owner.server_id != server.server_id

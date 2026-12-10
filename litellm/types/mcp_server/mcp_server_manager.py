@@ -37,6 +37,8 @@ _TOOLS_LIST_CACHE_TTL_SECONDS: Final = TypeAdapter[int](
 
 
 MCPResourceURIMatch: TypeAlias = Literal["strict", "path_only"]
+MCPToolNamePrefixMode: TypeAlias = Literal["always", "deduplicate", "none"]
+_TOOL_NAME_PREFIX_MODE: Final = TypeAdapter[MCPToolNamePrefixMode](MCPToolNamePrefixMode)
 
 
 # MCPInfo now allows arbitrary additional fields for custom metadata
@@ -49,6 +51,8 @@ def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, objec
         TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
     if "tools_list_cache_ttl_seconds" in value:
         _TOOLS_LIST_CACHE_TTL_SECONDS.validate_python(value["tools_list_cache_ttl_seconds"], strict=True)
+    if "tool_name_prefix_mode" in value and value["tool_name_prefix_mode"] is not None:
+        _TOOL_NAME_PREFIX_MODE.validate_python(value["tool_name_prefix_mode"])
     return value
 
 
@@ -431,6 +435,13 @@ class MCPServer(LiteLLMBaseModel):
     def tools_list_cache_ttl_seconds(self) -> int | None:
         configured: Final[object] = (self.mcp_info or {}).get("tools_list_cache_ttl_seconds")
         return configured if isinstance(configured, int) else None
+
+    @property
+    def tool_name_prefix_mode(self) -> MCPToolNamePrefixMode | None:
+        configured: Final[object] = (self.mcp_info or {}).get("tool_name_prefix_mode")
+        if configured in ("always", "deduplicate", "none"):
+            return configured
+        return None
 
     @model_validator(mode="after")
     def resolve_protocol_version(self) -> Self:

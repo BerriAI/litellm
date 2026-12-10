@@ -8,8 +8,10 @@ import json
 import os
 import re
 import typing
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from collections.abc import Set as AbstractSet
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, overload
 from urllib.parse import quote
 
@@ -18,7 +20,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import MCPServer, MCPToolNamePrefixMode
 
 if typing.TYPE_CHECKING:
     from fastapi import Request
@@ -117,6 +119,110 @@ def is_short_mcp_tool_prefix_enabled() -> bool:
     """
     raw: Final = os.environ.get("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "")
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+_VALID_TOOL_NAME_PREFIX_MODES: Final[frozenset[str]] = frozenset({"always", "deduplicate", "none"})
+_PRODUCT_PREFIX_SPLIT_RE: Final = re.compile(r"[_-]+")
+_REDUNDANT_PREFIX_SEPARATORS: Final[tuple[str, ...]] = ("_", "-", ".")
+
+
+def get_default_mcp_tool_name_prefix_mode() -> MCPToolNamePrefixMode:
+    """Return the gateway-wide default MCP tool prefix mode from LITELLM_MCP_TOOL_NAME_PREFIX_MODE."""
+    raw: Final = os.environ.get("LITELLM_MCP_TOOL_NAME_PREFIX_MODE", "").strip().lower()
+    if not raw or raw == "always":
+        return "always"
+    if raw == "deduplicate":
+        return "deduplicate"
+    if raw == "none":
+        return "none"
+    verbose_logger.warning(
+        "Ignoring invalid LITELLM_MCP_TOOL_NAME_PREFIX_MODE=%r; expected one of %s",
+        raw,
+        sorted(_VALID_TOOL_NAME_PREFIX_MODES),
+    )
+    return "always"
+
+
+def get_effective_tool_name_prefix_mode(server: object) -> MCPToolNamePrefixMode:
+    """Resolve the active prefix mode for ``server`` (per-server setting, else gateway default)."""
+    configured: Final[object] = getattr(server, "tool_name_prefix_mode", None)
+    if configured == "always":
+        return "always"
+    if configured == "deduplicate":
+        return "deduplicate"
+    if configured == "none":
+        return "none"
+    return get_default_mcp_tool_name_prefix_mode()
+
+
+def strip_redundant_server_prefix(tool_name: str, server_prefix: str) -> str:
+    """Strip a leading server/product prefix from ``tool_name`` when ``server_prefix`` already carries it."""
+    if not tool_name or not server_prefix:
+        return tool_name
+
+    normalized_prefix: Final = normalize_server_name(server_prefix)
+    tokens: Final = tuple(token for token in _PRODUCT_PREFIX_SPLIT_RE.split(normalized_prefix) if token)
+    candidates: Final = (
+        (normalized_prefix, tokens[0])
+        if len(tokens) > 1 and len(tokens[0]) >= 2 and tokens[0].lower() != normalized_prefix.lower()
+        else (normalized_prefix,)
+    )
+
+    separators: Final = tuple(
+        dict.fromkeys(sep for sep in (*_REDUNDANT_PREFIX_SEPARATORS, MCP_TOOL_PREFIX_SEPARATOR) if sep)
+    )
+    lowered_tool: Final = tool_name.lower()
+    for candidate in candidates:
+        candidate_len = len(candidate)
+        if len(tool_name) <= candidate_len or lowered_tool[:candidate_len] != candidate.lower():
+            continue
+        tail = tool_name[candidate_len:]
+        for separator in separators:
+            if tail.startswith(separator) and len(tail) > len(separator):
+                return tail[len(separator) :]
+    return tool_name
+
+
+def _provisional_exposed_tool_name(
+    bare_name: str,
+    display_name_map: Mapping[str, str],
+    mode: MCPToolNamePrefixMode,
+    server_prefix: str,
+) -> tuple[str, str, bool]:
+    override: Final = display_name_map.get(bare_name)
+    if override:
+        return bare_name, override, False
+    if mode == "none":
+        return bare_name, bare_name, False
+    if mode == "deduplicate":
+        deduped: Final = strip_redundant_server_prefix(bare_name, server_prefix)
+        return bare_name, add_server_prefix_to_name(deduped, server_prefix), deduped != bare_name
+    return bare_name, add_server_prefix_to_name(bare_name, server_prefix), False
+
+
+def compute_exposed_tool_names(bare_names: Sequence[str], server: object) -> Mapping[str, str]:
+    """Compute the client-visible tool name for each upstream bare tool name on ``server``."""
+    raw_display_map: Final = as_str_mapping(getattr(server, "tool_name_to_display_name", None))
+    display_name_map: Final[Mapping[str, str]] = (
+        {key: value for key, value in raw_display_map.items() if isinstance(value, str)}
+        if raw_display_map is not None
+        else MappingProxyType({})
+    )
+    mode: Final = get_effective_tool_name_prefix_mode(server)
+    server_prefix: Final = get_server_prefix(server)
+
+    provisional: Final = tuple(
+        _provisional_exposed_tool_name(bare_name, display_name_map, mode, server_prefix) for bare_name in bare_names
+    )
+    counts: Final = Counter(exposed for _, exposed, _ in provisional)
+    return MappingProxyType(
+        {
+            bare_name: add_server_prefix_to_name(bare_name, server_prefix)
+            if was_deduped and counts[exposed] > 1
+            else exposed
+            for bare_name, exposed, was_deduped in provisional
+        }
+    )
 
 
 def compute_short_server_prefix(server_id: str, attempt: int = 0) -> str:
@@ -668,8 +774,13 @@ def validate_tool_display_names(tool_name_to_display_name: Mapping[str, str] | N
     if not tool_name_to_display_name:
         return
 
-    for original_name, display_name in tool_name_to_display_name.items():
-        if display_name and not TOOL_DISPLAY_NAME_PATTERN.match(display_name):
+    non_empty_entries: Final = tuple(
+        (original_name, display_name)
+        for original_name, display_name in tool_name_to_display_name.items()
+        if display_name
+    )
+    for original_name, display_name in non_empty_entries:
+        if not TOOL_DISPLAY_NAME_PATTERN.match(display_name):
             from fastapi import HTTPException
             from starlette import status
 
@@ -681,6 +792,25 @@ def validate_tool_display_names(tool_name_to_display_name: Mapping[str, str] | N
                         "Display names may only contain letters, digits, underscores, and "
                         "hyphens (no spaces or other special characters), since they replace "
                         "the tool name sent to the LLM provider."
+                    )
+                },
+            )
+    display_counts: Final = Counter(display_name for _, display_name in non_empty_entries)
+    for display_name, count in display_counts.items():
+        if count > 1:
+            from fastapi import HTTPException
+            from starlette import status
+
+            colliding = tuple(
+                original_name for original_name, mapped in non_empty_entries if mapped == display_name
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": (
+                        f"Duplicate display name '{display_name}' configured for tools "
+                        f"'{colliding[0]}' and '{colliding[1]}'. "
+                        "Each tool display name must be unique within a server."
                     )
                 },
             )

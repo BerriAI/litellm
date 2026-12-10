@@ -169,7 +169,9 @@ from litellm.proxy.mcp_server.utils import (
     MCPMissingUserEnvVarsError,
     add_server_prefix_to_name,
     build_synthetic_mcp_request,
+    compute_exposed_tool_names,
     extract_mcp_tool_result_error_message,
+    get_effective_tool_name_prefix_mode,
     get_server_prefix,
     is_tool_name_prefixed,
     iter_known_server_prefixes,
@@ -234,6 +236,7 @@ __all__ = (
     "_server_answers_to",
     "_tool_name_matches",
     "apply_display_name_overrides",
+    "apply_tool_naming_controls",
     "call_mcp_tool",
     "execute_mcp_tool",
     "filter_tools_by_allowed_tools",
@@ -946,20 +949,38 @@ def filter_tools_by_allowed_tools(
 
 
 def apply_display_name_overrides(
-    tools: list[MCPTool],
+    tools: Sequence[MCPTool],
     mcp_server: MCPServer,
-) -> list[MCPTool]:
+) -> list[MCPTool]:  # mutable-ok: preserves public list return contract for existing callers
     """Apply admin-configured display name overrides, keyed by the unprefixed tool name like allowed_tools."""
     display_name_map: Final = mcp_server.tool_name_to_display_name or {}
     if not display_name_map:
-        return tools
+        return list(tools)
 
-    for tool in tools:
-        unprefixed = strip_known_server_prefix(tool.name, mcp_server)
-        lookup_key = unprefixed or tool.name
-        if lookup_key in display_name_map:
-            tool.name = display_name_map[lookup_key]
-    return tools
+    return [
+        tool.model_copy(update={"name": display_name_map[lookup_key]})
+        if (lookup_key := strip_known_server_prefix(tool.name, mcp_server) or tool.name) in display_name_map
+        else tool
+        for tool in tools
+    ]
+
+
+def apply_tool_naming_controls(
+    tools: Sequence[MCPTool],
+    mcp_server: MCPServer,
+) -> tuple[MCPTool, ...]:
+    """Apply display name overrides and server prefix mode (always, deduplicate, none) to listed tools."""
+    if not tools:
+        return ()
+    mode: Final = get_effective_tool_name_prefix_mode(mcp_server)
+    if mode == "always":
+        return tuple(apply_display_name_overrides(tools, mcp_server))
+    bare_names: Final = tuple(strip_known_server_prefix(tool.name, mcp_server) or tool.name for tool in tools)
+    exposed_names: Final = compute_exposed_tool_names(bare_names, mcp_server)
+    return tuple(
+        tool.model_copy(update={"name": exposed_names[bare_name]}) if exposed_names[bare_name] != tool.name else tool
+        for tool, bare_name in zip(tools, bare_names, strict=True)
+    )
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
@@ -2062,18 +2083,18 @@ def _resolve_display_name_to_original(
     name: str,
     allowed_mcp_servers: Sequence[MCPServer],
 ) -> str:
-    """Translate a display-name override back to the original prefixed tool name.
-
-    When a client received a customised display name from tools/list (e.g.
-    "Get Pet") it will call tools/call with that same string.  We need to
-    reverse-map it to the original prefixed name (e.g.
-    "petstore_mcp-getPetById") before any routing or permission logic runs.
-    """
+    """Translate a display-name override or naming-controlled tool name back to the canonical prefixed tool name."""
     for server in allowed_mcp_servers:
         display_map = server.tool_name_to_display_name or {}
         for unprefixed_name, display_name in display_map.items():
             if display_name == name:
                 return add_server_prefix_to_name(unprefixed_name, get_server_prefix(server))
+    for server in allowed_mcp_servers:
+        bare_name = global_mcp_server_manager.resolve_exposed_tool_name(server, name)
+        if bare_name is not None:
+            canonical = add_server_prefix_to_name(bare_name, get_server_prefix(server))
+            if canonical != name:
+                return canonical
     return name
 
 
@@ -2433,6 +2454,32 @@ async def _execute_mcp_tool(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
+    if (
+        first_call_target is None
+        and requested_server is None
+        and global_mcp_server_manager.get_mcp_server_from_tool_name(name) is None
+    ):
+        for unprefixed_server in allowed_mcp_servers:
+            if get_effective_tool_name_prefix_mode(unprefixed_server) != "none":
+                continue
+            await _list_tools_before_first_call(
+                server=unprefixed_server,
+                tool_name=name,
+                allowed_mcp_servers=allowed_mcp_servers,
+                user_api_key_auth=user_api_key_auth,
+                mcp_auth_header=mcp_auth_header,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                oauth2_headers=oauth2_headers,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+            )
+            if global_mcp_server_manager.resolve_exposed_tool_name(unprefixed_server, name) is not None:
+                break
+
+    post_list_resolved: Final = _resolve_display_name_to_original(name, allowed_mcp_servers)
+    if post_list_resolved != name:
+        name = post_list_resolved  # rebind-ok: resolves exposed tool name after cold-start catalog warmup
+        original_tool_name, server_name = split_server_prefix_from_name(name)  # rebind-ok: matches resolved name
 
     if requested_server is not None and not name_is_prefixed:
         # REST callers may pass server_id with the upstream tool name (no

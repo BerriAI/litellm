@@ -946,7 +946,7 @@ async def get_filtered_server_tools(
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
-        apply_display_name_overrides,
+        apply_tool_naming_controls,
         filter_tools_by_allowed_tools,
         filter_tools_by_key_team_permissions,
         global_mcp_server_manager,
@@ -1039,17 +1039,23 @@ async def get_filtered_server_tools(
         if mcp_proxy_mode:
             from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
 
-            filtered_tools = [with_mcp_proxy_identity(tool, server.server_id) for tool in filtered_tools]
-        else:
-            filtered_tools = apply_display_name_overrides(filtered_tools, server)
+            named_tools: Final = apply_tool_naming_controls(
+                tuple(with_mcp_proxy_identity(tool, server.server_id) for tool in filtered_tools),
+                server,
+            )
+            return page.model_copy(update={"tools": list(named_tools)}), ServerListOk(tool_count=len(named_tools))
+
+        named_tools_plain: Final = apply_tool_naming_controls(filtered_tools, server)
 
         verbose_logger.debug(
             "Successfully fetched %s tools from server %s, %s after filtering",
             len(tools),
             server.name,
-            len(filtered_tools),
+            len(named_tools_plain),
         )
-        return page.model_copy(update={"tools": filtered_tools}), ServerListOk(tool_count=len(filtered_tools))
+        return page.model_copy(update={"tools": list(named_tools_plain)}), ServerListOk(
+            tool_count=len(named_tools_plain)
+        )
     except MCPUpstreamAuthError as e:
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)
