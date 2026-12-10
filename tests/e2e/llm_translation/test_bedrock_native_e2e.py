@@ -22,7 +22,7 @@ from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, met
 from lifecycle import ResourceManager
 from models import LiteLLMParamsBody
 from proxy_client import ProxyClient
-from sdk_clients import SdkClients
+from sdk_clients import NO_PROXY_CACHE, SdkClients
 
 pytestmark = pytest.mark.e2e
 
@@ -230,7 +230,7 @@ class TestBedrockNative:
                     model=model,
                     messages=[{"role": "user", "content": WAREHOUSE_PROMPT}],
                     response_format=WAREHOUSE_RESPONSE_FORMAT,
-                    extra_body={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+                    extra_body={**NO_PROXY_CACHE, "thinking": {"type": "enabled", "budget_tokens": 1024}},
                     max_tokens=2048,
                 )
                 .choices[0]

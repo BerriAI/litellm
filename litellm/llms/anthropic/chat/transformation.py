@@ -3660,6 +3660,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(_name, str) and _name in tool_name_reverse_map:
                     fn["name"] = tool_name_reverse_map[_name]
 
+        model_text_content: Final = text_content
         if (
             prefix_prompt is not None
             and not text_content.startswith(prefix_prompt)
@@ -3709,7 +3710,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             json_mode_fields: Final = {
                 **stop_reason_fields,
                 **({} if input_transformations is None else {"input_transformations": input_transformations}),
-                **({JSON_MODE_PREAMBLE_TEXT_KEY: text_content} if text_content and text_content.strip() else {}),
+                **(
+                    {JSON_MODE_PREAMBLE_TEXT_KEY: model_text_content}
+                    if model_text_content and model_text_content.strip()
+                    else {}
+                ),
             }
             if json_mode_fields:
                 json_mode_message.provider_specific_fields = json_mode_fields

@@ -11203,6 +11203,34 @@ def test_json_mode_preserves_nonblank_text_before_json_tool_call():
     assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
 
 
+def test_json_mode_does_not_store_prefix_prompt_as_preamble():
+    body: Final = _json_mode_message_body("tool_use", None)
+    result_without_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response=body,
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_without_model_text: Final = result_without_model_text.choices[0].message
+    assert message_without_model_text.content == '{"answer": "Hello"}'
+    assert "json_mode_preamble_text" not in (message_without_model_text.provider_specific_fields or {})
+
+    model_preamble: Final = "Let me calculate the usable items. "
+    result_with_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={**body, "content": [{"type": "text", "text": model_preamble}, *body["content"]]},
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_with_model_text: Final = result_with_model_text.choices[0].message
+    assert message_with_model_text.content == '{"answer": "Hello"}'
+    assert message_with_model_text.provider_specific_fields["json_mode_preamble_text"] == model_preamble
+
+
 def test_json_mode_preamble_preserves_refusal_provider_fields():
     preamble: Final = "Let me explain the result. "
     stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
