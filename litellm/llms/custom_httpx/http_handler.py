@@ -656,12 +656,17 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
 
 
 _KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&\s\"'\\<>#]*")
+_URL_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&#]*")
 
 
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     if not isinstance(error_message, str):
         return error_message
     return _KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", error_message)
+
+
+def _mask_url(url: str) -> str:
+    return _URL_KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", url)
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
@@ -808,11 +813,8 @@ class HTTPResponseLimitError(ValueError):
     pass
 
 
-def _encode_as_declared(text: str, response: httpx.Response) -> bytes:
-    try:
-        return text.encode(response.charset_encoding or "utf-8", errors="replace")
-    except (LookupError, TypeError):
-        return text.encode("utf-8")
+def _with_utf8_charset(content_type: str) -> str:
+    return f"{content_type.split(';', 1)[0].strip()}; charset=utf-8"
 
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
@@ -820,9 +822,10 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         self, original_error: httpx.HTTPStatusError, message: str | None = None, text: str | None = None
     ) -> None:
         # Create a new error with the masked URL
-        masked_url: Final = mask_sensitive_info(str(original_error.request.url))
+        original_url: Final = str(original_error.request.url)
+        masked_url: Final = _mask_url(original_url)
         # Mask the original exception message too (it contains the full URL)
-        masked_original_message: Final = mask_sensitive_info(str(original_error))
+        masked_original_message: Final = mask_sensitive_info(str(original_error).replace(original_url, masked_url))
 
         # Safely access response content — decompression can fail (e.g. zlib error).
         # `.content` returns already-decoded bytes, so we must strip transport
@@ -834,7 +837,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             response_content = b""
 
         response_headers: Final = {
-            k: v
+            k: _with_utf8_charset(v) if text is not None and k.lower() == "content-type" else v
             for k, v in original_error.response.headers.items()
             if k.lower() not in ("content-encoding", "content-length")
         }
@@ -859,7 +862,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content if text is None else _encode_as_declared(text, original_error.response),
+                content=response_content if text is None else text.encode("utf-8"),
                 headers=response_headers,
                 request=masked_request,
             ),

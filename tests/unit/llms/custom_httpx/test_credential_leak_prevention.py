@@ -313,6 +313,12 @@ class TestHTTPHandlerErrorPaths:
             assert "SECRET" not in str(exc_info.value.request.url)
 
 
+async def _raise_masked(error: httpx.HTTPStatusError, stream: bool, is_async: bool) -> None:
+    if is_async:
+        await _raise_masked_async_error(error, stream=stream)
+    _raise_masked_sync_error(error, stream=stream)
+
+
 class TestStreamErrorBodyIsText:
     """Streaming error bodies must reach exception mapping as text, not a bytes repr."""
 
@@ -344,10 +350,7 @@ class TestStreamErrorBodyIsText:
     async def test_attached_response_body_key_is_masked(self, stream: bool, is_async: bool):
         orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
-            if is_async:
-                await _raise_masked_async_error(orig, stream=stream)
-            else:
-                _raise_masked_sync_error(orig, stream=stream)
+            await _raise_masked(orig, stream=stream, is_async=is_async)
 
         assert "LEAKED_KEY" not in exc_info.value.response.text
         assert exc_info.value.response.text == exc_info.value.text
@@ -369,3 +372,41 @@ class TestStreamErrorBodyIsText:
             _raise_masked_sync_error(orig, stream=True)
 
         assert "LEAKED_KEY" not in exc_info.value.message
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(self, stream: bool):
+        request = httpx.Request("POST", "https://example.com/v1/models")
+        response = httpx.Response(
+            503,
+            request=request,
+            content=self.body.encode(),
+            headers={"content-type": "application/json; charset=punycode"},
+        )
+        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err = exc_info.value
+        assert err.response.headers["content-type"] == "application/json; charset=utf-8"
+        assert err.response.text == err.text
+        if stream:
+            assert json.loads(err.response.content) == json.loads(self.body)
+
+
+class TestRequestUrlKeyMasking:
+    url = "https://example.com/v1/models/m:streamGenerateContent?alt=sse&key=AIza'TAIL_SECRET"
+
+    def test_key_value_with_a_quote_is_fully_masked_in_url_and_message(self):
+        request = httpx.Request("POST", self.url)
+        orig = httpx.HTTPStatusError(
+            message=f"Client error '400 Bad Request' for url '{request.url}'",
+            request=request,
+            response=httpx.Response(400, request=request, content=b"bad"),
+        )
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=False)
+
+        err = exc_info.value
+        assert "TAIL_SECRET" not in str(err.request.url)
+        assert "TAIL_SECRET" not in str(err)
+        assert err.request.url.params["alt"] == "sse"

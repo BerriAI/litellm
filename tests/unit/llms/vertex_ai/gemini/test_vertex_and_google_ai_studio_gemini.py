@@ -15025,6 +15025,15 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     )
 
 
+async def _drain_stream(kwargs: Mapping[str, object], sync: bool) -> None:
+    if sync:
+        for _ in litellm.completion(**kwargs):
+            pass
+        return
+    async for _ in await litellm.acompletion(**kwargs):
+        pass
+
+
 @pytest.mark.usefixtures("_gemini_httpx_transport")
 @pytest.mark.parametrize("sync", [True, False])
 async def test_gemini_stream_error_names_gemini_as_the_provider(respx_mock: respx.MockRouter, sync: bool) -> None:
@@ -15049,12 +15058,7 @@ async def test_gemini_stream_error_names_gemini_as_the_provider(respx_mock: resp
     }
 
     with pytest.raises(litellm.PaymentRequiredError) as excinfo:
-        if sync:
-            for _ in litellm.completion(**kwargs):
-                pass
-        else:
-            async for _ in await litellm.acompletion(**kwargs):
-                pass
+        await _drain_stream(kwargs, sync=sync)
 
     assert excinfo.value.llm_provider == "gemini"
     assert "Vertex_ai_beta" not in str(excinfo.value)

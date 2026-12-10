@@ -1181,7 +1181,6 @@ def test_gemini_upstream_error_body_code_429_maps_to_rate_limit(
     assert isinstance(excinfo.value, expected_exception), description
 
 
-
 def test_gemini_5xx_envelope_with_body_code_429_maps_to_rate_limit_when_body_arrives_as_bytes():
     """Streaming handlers hand the raw response body (bytes) to the provider error.
     The body must still parse as JSON, or a rate limit is reported as a 503 outage."""
@@ -1197,6 +1196,7 @@ def test_gemini_5xx_envelope_with_body_code_429_maps_to_rate_limit_when_body_arr
 
     assert excinfo.value.status_code == 429
     assert "b'" not in str(excinfo.value)
+
 
 class TestExtractAndRaiseLitellmException:
     """Tests for extract_and_raise_litellm_exception function"""
