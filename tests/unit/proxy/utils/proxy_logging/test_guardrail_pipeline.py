@@ -4756,3 +4756,305 @@ async def test_guardrail_action_metric_records_streaming_redaction_and_ignores_u
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_classifies_bedrock_masking_without_masked_entity_count(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "prometheus_guardrail_action_include_labels",
+        ["pattern_name", "api_key_alias"],
+    )
+    prom_logger = _fresh_prometheus_logger()
+
+    class BedrockAnonymizingGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            data["metadata"]["standard_logging_guardrail_information"] = [
+                {
+                    "guardrail_name": "bedrock-pii",
+                    "guardrail_status": "success",
+                    "guardrail_response": {
+                        "action": "GUARDRAIL_INTERVENED",
+                        "assessments": [
+                            {
+                                "sensitiveInformationPolicy": {
+                                    "piiEntities": [{"type": "EMAIL", "action": "ANONYMIZED"}],
+                                    "regexes": [{"name": "corp_token", "action": "ANONYMIZED"}],
+                                }
+                            }
+                        ],
+                    },
+                }
+            ]
+            return data
+
+    cb = BedrockAnonymizingGuardrail(
+        guardrail_name="bedrock-pii",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(team_alias="sec-team", key_alias="sec-key"),
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "metadata": {}},
+        call_type="completion",
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="bedrock-pii",
+            action="masked",
+            pattern_name="EMAIL",
+            team_alias="sec-team",
+            api_key_alias="sec-key",
+            hook_type="pre_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="bedrock-pii",
+            action="masked",
+            pattern_name="corp_token",
+            team_alias="sec-team",
+            api_key_alias="sec-key",
+            hook_type="pre_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="bedrock-pii",
+            action="passed",
+            pattern_name="",
+            team_alias="sec-team",
+            api_key_alias="sec-key",
+            hook_type="pre_call",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 408, 429])
+async def test_guardrail_action_metric_counts_provider_http_errors_as_error_not_blocked(
+    proxy_logging, make_user_api_key_auth, monkeypatch, status_code: int
+):
+    prom_logger = _fresh_prometheus_logger()
+
+    class FailingServiceGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            raise HTTPException(status_code=status_code, detail="upstream provider error")
+
+    cb = FailingServiceGuardrail(
+        guardrail_name=f"svc-err-{status_code}",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    with pytest.raises(HTTPException):
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(team_alias="ops-team"),
+            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "metadata": {}},
+            call_type="completion",
+        )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name=f"svc-err-{status_code}",
+            action="error",
+            team_alias="ops-team",
+            hook_type="pre_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name=f"svc-err-{status_code}",
+            action="blocked",
+            team_alias="ops-team",
+            hook_type="pre_call",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_counts_string_rejection_on_completion_as_blocked(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.exceptions import RejectedRequestError
+
+    prom_logger = _fresh_prometheus_logger()
+
+    class StringRejectingGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            return "blocked by policy"
+
+    cb = StringRejectingGuardrail(
+        guardrail_name="str-reject",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    with pytest.raises(RejectedRequestError):
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(team_alias="policy-team"),
+            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "metadata": {}},
+            call_type="completion",
+        )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="str-reject",
+            action="blocked",
+            team_alias="policy-team",
+            hook_type="pre_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="str-reject",
+            action="error",
+            team_alias="policy-team",
+            hook_type="pre_call",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_counts_fail_open_failure_status_as_error(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    prom_logger = _fresh_prometheus_logger()
+
+    class FailOpenGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            data["metadata"]["standard_logging_guardrail_information"] = [
+                {
+                    "guardrail_name": "fail-open-gr",
+                    "guardrail_status": "guardrail_failed_to_respond",
+                    "guardrail_response": [],
+                }
+            ]
+            return data
+
+    cb = FailOpenGuardrail(
+        guardrail_name="fail-open-gr",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(team_alias="resilient-team"),
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "metadata": {}},
+        call_type="completion",
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="fail-open-gr",
+            action="error",
+            team_alias="resilient-team",
+            hook_type="pre_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="fail-open-gr",
+            action="passed",
+            team_alias="resilient-team",
+            hook_type="pre_call",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_skips_cancelled_runs(proxy_logging, make_user_api_key_auth, monkeypatch):
+    prom_logger = _fresh_prometheus_logger()
+
+    class CancelledGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            raise asyncio.CancelledError
+
+    cb = CancelledGuardrail(
+        guardrail_name="cancelled-gr",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(team_alias="cancel-team"),
+            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "metadata": {}},
+            call_type="completion",
+        )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="cancelled-gr",
+            action="passed",
+            team_alias="cancel-team",
+            hook_type="pre_call",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_emits_for_policy_pipeline_steps(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    prom_logger = _fresh_prometheus_logger()
+
+    class PipelineMaskingGuardrail(CustomGuardrail):
+        async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+            data["metadata"]["standard_logging_guardrail_information"] = [
+                {
+                    "guardrail_name": "gr-post",
+                    "guardrail_status": "success",
+                    "masked_entity_count": {"api_key": 1},
+                    "guardrail_response": [],
+                }
+            ]
+            return None
+
+    cb = PipelineMaskingGuardrail(
+        guardrail_name="gr-post",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=False,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    await proxy_logging.post_call_success_hook(
+        data=_post_call_pipeline_data(),
+        response=litellm.ModelResponse(),
+        user_api_key_dict=make_user_api_key_auth(team_alias="pipeline-team"),
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="gr-post",
+            action="masked",
+            team_alias="pipeline-team",
+            hook_type="post_call",
+        )
+        == 1.0
+    )

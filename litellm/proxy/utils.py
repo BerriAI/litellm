@@ -176,6 +176,7 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
+    is_guardrail_intervention,
     merged_guardrail_entries,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
@@ -3589,6 +3590,7 @@ class ProxyLogging:
         status = "success"
         error_type = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
 
         try:
             # Check if load balancing should be used
@@ -3615,6 +3617,7 @@ class ProxyLogging:
                 data = await self.process_pre_call_hook_response(response=response, data=data, call_type=call_type)
 
             callback.mark_pre_call_hook_ran(data)
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
 
         except SensitiveDataRouteException as e:
             status = "intervened"
@@ -3644,15 +3647,16 @@ class ProxyLogging:
                 error_type=error_type,
                 hook_type="pre_call",
             )
-            self._emit_guardrail_action_metrics(
-                guardrail_name=metrics_guardrail_name,
-                hook_type="pre_call",
-                request_data=data,  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict in _process_guardrail_callback
-                recorded_before=recorded_before,
-                status=status,
-                exc=caught_exc,
-                user_api_key_dict=user_api_key_dict,
-            )
+            if completed or caught_exc is not None:
+                self.emit_guardrail_action_metrics(
+                    guardrail_name=metrics_guardrail_name,
+                    hook_type="pre_call",
+                    request_data=data,  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict in _process_guardrail_callback
+                    recorded_before=recorded_before,
+                    status=status,
+                    exc=caught_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
 
         return data
 
@@ -4464,33 +4468,88 @@ class ProxyLogging:
         return (team_alias, api_key_alias)
 
     @staticmethod
-    def _extract_masked_patterns(entries: Sequence[object]) -> tuple[str, ...]:
-        seen: Final[list[str]] = []  # mutable-ok: order-preserving dedup
-        for entry in entries:
-            masked_counts = object_mapping(ProxyLogging._read_mapping_value(entry, "masked_entity_count"))
-            if masked_counts is None:
-                continue
-            for entity_name, count in masked_counts.items():
-                if not entity_name:
-                    continue
-                if isinstance(count, (int, float)) and count > 0 and entity_name not in seen:
-                    seen.append(entity_name)
-        return tuple(seen)
+    def _bedrock_assessment_anonymized_patterns(assessment: object) -> tuple[str, ...]:
+        policy: Final = ProxyLogging._read_mapping_value(assessment, "sensitiveInformationPolicy")
+        pii_entities: Final = object_items(ProxyLogging._read_mapping_value(policy, "piiEntities"))
+        regexes: Final = object_items(ProxyLogging._read_mapping_value(policy, "regexes"))
+        pii_patterns: Final = (
+            pii_type
+            for entity in pii_entities
+            if ProxyLogging._read_mapping_str(entity, "action") == "ANONYMIZED"
+            and (pii_type := ProxyLogging._read_mapping_str(entity, "type"))
+        )
+        regex_patterns: Final = (
+            regex_name
+            for regex in regexes
+            if ProxyLogging._read_mapping_str(regex, "action") == "ANONYMIZED"
+            and (regex_name := ProxyLogging._read_mapping_str(regex, "name"))
+        )
+        return tuple(dict.fromkeys((*pii_patterns, *regex_patterns)))
 
     @staticmethod
-    def _extract_detected_patterns(entries: Sequence[object]) -> tuple[str, ...]:
-        seen: Final[list[str]] = []  # mutable-ok: order-preserving dedup
-        for entry in entries:
-            guardrail_response = ProxyLogging._read_mapping_value(entry, "guardrail_response")
-            for item in object_items(guardrail_response):
-                raw_pattern = (
+    def _extract_bedrock_anonymized_patterns(guardrail_response: object) -> tuple[str, ...]:
+        response_map: Final = object_mapping(guardrail_response)
+        if response_map is None or response_map.get("action") != "GUARDRAIL_INTERVENED":
+            return ()
+        assessments: Final = object_items(response_map.get("assessments"))
+        return tuple(
+            dict.fromkeys(
+                chain.from_iterable(
+                    ProxyLogging._bedrock_assessment_anonymized_patterns(assessment) for assessment in assessments
+                )
+            )
+        )
+
+    @staticmethod
+    def _has_bedrock_masking_intervention(entries: Sequence[object]) -> bool:
+        return any(
+            ProxyLogging._read_mapping_str(
+                ProxyLogging._read_mapping_value(entry, "guardrail_response"),
+                "action",
+            )
+            == "GUARDRAIL_INTERVENED"
+            for entry in entries
+        )
+
+    @staticmethod
+    def _entry_masked_patterns(entry: object) -> tuple[str, ...]:
+        masked_counts: Final = object_mapping(ProxyLogging._read_mapping_value(entry, "masked_entity_count")) or {}
+        counted: Final = (
+            entity_name
+            for entity_name, count in masked_counts.items()
+            if entity_name and isinstance(count, (int, float)) and count > 0
+        )
+        bedrock: Final = ProxyLogging._extract_bedrock_anonymized_patterns(
+            ProxyLogging._read_mapping_value(entry, "guardrail_response")
+        )
+        return tuple(dict.fromkeys((*counted, *bedrock)))
+
+    @staticmethod
+    def _extract_masked_patterns(entries: Sequence[object]) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(chain.from_iterable(ProxyLogging._entry_masked_patterns(entry) for entry in entries))
+        )
+
+    @staticmethod
+    def _entry_detected_patterns(entry: object) -> tuple[str, ...]:
+        items: Final = object_items(ProxyLogging._read_mapping_value(entry, "guardrail_response"))
+        return tuple(
+            raw_pattern
+            for item in items
+            if (
+                raw_pattern := (
                     ProxyLogging._read_mapping_str(item, "pattern_name")
                     or ProxyLogging._read_mapping_str(item, "entity_type")
                     or ProxyLogging._read_mapping_str(item, "category")
                 )
-                if raw_pattern and raw_pattern not in seen:
-                    seen.append(raw_pattern)
-        return tuple(seen)
+            )
+        )
+
+    @staticmethod
+    def _extract_detected_patterns(entries: Sequence[object]) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(chain.from_iterable(ProxyLogging._entry_detected_patterns(entry) for entry in entries))
+        )
 
     @staticmethod
     def _extract_guardrail_action_and_patterns(
@@ -4525,8 +4584,8 @@ class ProxyLogging:
 
         if exc is not None:
             is_block: Final = (
-                isinstance(exc, GuardrailRaisedException)
-                or (isinstance(exc, HTTPException) and 400 <= exc.status_code < 500)
+                isinstance(exc, RejectedRequestError)
+                or (isinstance(exc, Exception) and is_guardrail_intervention(exc))
                 or "guardrail_intervened" in statuses
             )
             if is_block:
@@ -4535,14 +4594,18 @@ class ProxyLogging:
 
         if masked_patterns:
             return ("masked", masked_patterns)
+        if ProxyLogging._has_bedrock_masking_intervention(matched_entries):
+            return ("masked", ("",))
         if "guardrail_intervened" in statuses:
             return ("blocked", detected_patterns or ("",))
         if "guardrail_flagged" in statuses:
             return ("flagged", detected_patterns or ("",))
+        if "guardrail_failed_to_respond" in statuses or "failure" in statuses:
+            return ("error", ("",))
         return ("passed", ("",))
 
     @staticmethod
-    def _emit_guardrail_action_metrics(
+    def emit_guardrail_action_metrics(
         guardrail_name: str,
         hook_type: str,
         request_data: object,
@@ -4596,8 +4659,9 @@ class ProxyLogging:
         status = "success"
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         try:
-            return await coro
+            result: Final = await coro
         except SensitiveDataRouteException as e:
             status = "intervened"
             caught_exc = e  # rebind-ok: captured across try/except for finally metrics
@@ -4609,6 +4673,9 @@ class ProxyLogging:
             enrich_http_exception_with_guardrail_context(e, callback)
             _record_raising_guardrail(request_data, callback)
             raise
+        else:
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+            return result
         finally:
             ProxyLogging._emit_guardrail_metrics(
                 guardrail_name=guardrail_name,
@@ -4617,15 +4684,16 @@ class ProxyLogging:
                 error_type=error_type,
                 hook_type=hook_type,
             )
-            ProxyLogging._emit_guardrail_action_metrics(
-                guardrail_name=guardrail_name,
-                hook_type=hook_type,
-                request_data=request_data,
-                recorded_before=recorded_before,
-                status=status,
-                exc=caught_exc,
-                user_api_key_dict=user_api_key_dict,
-            )
+            if completed or caught_exc is not None:
+                ProxyLogging.emit_guardrail_action_metrics(
+                    guardrail_name=guardrail_name,
+                    hook_type=hook_type,
+                    request_data=request_data,
+                    recorded_before=recorded_before,
+                    status=status,
+                    exc=caught_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
 
     @staticmethod
     async def _wrap_streaming_iterator_with_enrichment(
@@ -4639,6 +4707,7 @@ class ProxyLogging:
         recorded_before: Final = len(recorded_guardrail_information(request_data))
         guardrail_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         upstream_failed = False  # rebind-ok: tracks whether upstream raised vs guardrail
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         try:
             guarded: Final = hook(response=upstream)
             try:
@@ -4656,6 +4725,7 @@ class ProxyLogging:
                             getattr(callback, "guardrail_name", None) or type(callback).__name__,
                             type(e).__name__,
                         )
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         except Exception as e:
             if e is upstream.failure:
                 upstream_failed = True  # rebind-ok: tracks whether upstream raised vs guardrail
@@ -4665,9 +4735,10 @@ class ProxyLogging:
                 _record_raising_guardrail(request_data, callback)
             raise
         finally:
-            if not upstream_failed and isinstance(callback, CustomGuardrail):
+            should_emit: Final = not upstream_failed and (completed or guardrail_exc is not None)
+            if should_emit and isinstance(callback, CustomGuardrail):
                 guardrail_name: Final = getattr(callback, "guardrail_name", None) or type(callback).__name__
-                ProxyLogging._emit_guardrail_action_metrics(
+                ProxyLogging.emit_guardrail_action_metrics(
                     guardrail_name=guardrail_name,
                     hook_type="post_call",
                     request_data=request_data,
