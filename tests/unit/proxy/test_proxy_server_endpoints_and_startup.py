@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import types
@@ -1905,6 +1906,62 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         from litellm.proxy.proxy_server import master_key
 
         assert master_key == test_resolved_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_config", [None, "s3"])
+async def test_proxy_startup_loads_models_from_config_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_config: str | None
+) -> None:
+    shutil.copy(
+        Path(proxy_server_module.__file__).parent / "example_config_yaml" / "custom_guardrail.py",
+        tmp_path / "bucket_only_guardrail.py",
+    )
+    monkeypatch.chdir(tmp_path)
+    s3_client: Final = MagicMock()
+    s3_client.get_object.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=yaml.safe_dump(
+                    {
+                        "model_list": [
+                            {"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}
+                        ],
+                        "guardrails": [
+                            {
+                                "guardrail_name": "bucket-only-guardrail",
+                                "litellm_params": {
+                                    "guardrail": "bucket_only_guardrail.myCustomGuardrail",
+                                    "mode": "pre_call",
+                                },
+                            }
+                        ],
+                    }
+                ).encode()
+            )
+        )
+    }
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    if worker_config is None:
+        monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_CONFIG", worker_config)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    with patch("boto3.client", return_value=s3_client):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert list(router.registry().names()) == ["bucket-only-model"]
+
+    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="prod/config.yaml")
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
@@ -8323,6 +8380,61 @@ async def test_async_data_generator_google_genai_stream_omits_openai_done():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks_before_the_client_left", "reported_statuses"),
+    [
+        pytest.param(0, [499], id="the provider had sent nothing"),
+        pytest.param(1, [], id="the provider had streamed a chunk"),
+    ],
+)
+async def test_client_leaving_before_the_first_provider_chunk_reports_a_499_failure(
+    chunks_before_the_client_left: int, reported_statuses: list[int]
+):
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.proxy_server import async_data_generator
+    from litellm.proxy.utils import ProxyLogging
+
+    reported: Final[list[int]] = []
+
+    async def record_failure(*, original_exception: HTTPException, **_kwargs: object) -> None:
+        reported.append(original_exception.status_code)
+
+    async def provider_stream() -> AsyncIterator[dict[str, object]]:
+        for _ in range(chunks_before_the_client_left):
+            yield {"choices": [{"delta": {"content": "Hello"}}]}
+        await asyncio.Event().wait()
+
+    ProxyLogging._callback_capabilities_cache.clear()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=MagicMock())
+    proxy_logging.post_call_failure_hook = record_failure
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 12, 7, 12, 0, 0),
+        litellm_call_id="left-before-the-first-chunk",
+        function_id="left-before-the-first-chunk",
+    )
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging):
+        gen: Final = async_data_generator(
+            provider_stream(), UserAPIKeyAuth(api_key="hashed"), {"model": "m", "litellm_logging_obj": logging_obj}
+        )
+        for _ in range(chunks_before_the_client_left):
+            await gen.__anext__()
+        waiting_on_the_provider: Final = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await gen.aclose()
+
+    assert reported == reported_statuses
+
+
+@pytest.mark.asyncio
 async def test_async_data_generator_does_not_mark_completed_stream_as_disconnect():
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.proxy_server import async_data_generator
@@ -10791,8 +10903,8 @@ class TestLazyFeatureMiddleware:
         [
             # SERVER_ROOT_PATH set: incoming path includes prefix → strip and match.
             ("/api/v1", "/api/v1/dummy/x", True, "root_path strip + match"),
-            # Trailing-slash env var must be normalized.
-            ("/api/v1/", "/api/v1/dummy/x", True, "trailing-slash env normalization"),
+            # Starlette takes a trailing-slash root_path off only as written, so neither does the middleware.
+            ("/api/v1/", "/api/v1/dummy/x", False, "trailing-slash root_path is not normalized"),
             # Reverse proxy already stripped the prefix → original path still matches.
             ("/api/v1", "/dummy/x", True, "pre-stripped path still loads"),
             # No SERVER_ROOT_PATH set → unchanged behavior.
