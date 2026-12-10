@@ -133114,6 +133114,38 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "vuto/vuto-2": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "vuto",
+        "max_input_tokens": 524288,
+        "max_output_tokens": 16384,
+        "max_tokens": 16384,
+        "mode": "chat",
+        "output_cost_per_token": 4e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "max"
+        ],
+        "source": "https://vuto.ai/developers",
+        "supported_modalities": [
+            "text",
+            "image",
+            "pdf"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "lyceum/z-ai/glm-5.3": {
         "cache_read_input_token_cost": 2.6e-07,
         "input_cost_per_token": 1.4e-06,

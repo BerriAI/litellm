@@ -405,6 +405,19 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "vuto": {
+    "base_url": "https://vuto.ai/v2",
+    "api_key_env": "VUTO_API_KEY",
+    "api_base_env": "VUTO_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true,
+      "supports_vision": true,
+      "supports_prompt_caching": true,
+      "supports_response_schema": true
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
