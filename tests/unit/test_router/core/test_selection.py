@@ -281,6 +281,38 @@ async def test_completion_by_deployment_id_calls_that_deployment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "team_id", "expected_upstream"),
+    [
+        (deployment("openai/*", "openai/myid", model="openai/az-*"), None, "openai/az-myid"),
+        (deployment("openai/*", "gpt-4o-mini", model="openai/*"), None, "openai/gpt-4o-mini"),
+        (
+            deployment(
+                "model_name_T_1",
+                "team-a/x*y",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "team-a/*"},
+            ),
+            "T",
+            "azure/x*y",
+        ),
+    ],
+)
+async def test_a_wildcard_deployment_named_by_its_id_is_filled_from_its_own_pattern(
+    make_core: MakeCore, host: ScriptedHost, entry: dict[str, object], team_id: str | None, expected_upstream: str
+) -> None:
+    core: Final = make_core(model_list=[entry])
+    requested: Final = str(entry["model_info"]["id"])  # pyright: ignore[reportIndexIssue]  # a model_list entry
+    metadata: Final = {"user_api_key_team_id": team_id}
+    chosen: Final = await core.select(requested, {"metadata": metadata})
+    assert isinstance(chosen, Mapping)
+    assert chosen["litellm_params"]["model"] == expected_upstream  # pyright: ignore[reportIndexIssue]  # Deployment params
+    for op in ("acompletion", "completion"):
+        await core.call(op, {"model": requested, "messages": MESSAGES, "metadata": metadata})
+        assert host.calls[-1].model == expected_upstream
+
+
+@pytest.mark.asyncio
 async def test_select_by_litellm_model_name_finds_the_deployment(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")])
     assert await _picked_ids(core, "openai/b") == {"b"}

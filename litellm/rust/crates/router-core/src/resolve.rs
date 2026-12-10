@@ -254,15 +254,49 @@ fn wildcard_route(
     route(model).or_else(|| route(wildcard_request?))
 }
 
+fn own_patterns(deployment: &Deployment) -> impl Iterator<Item = &str> {
+    [
+        deployment.model_info.team_public_model_name.as_deref(),
+        Some(deployment.model_name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|pattern| pattern.contains('*'))
+}
+
+fn filled_from_own_pattern(deployment: &Arc<Deployment>, spellings: &[&str]) -> Arc<Deployment> {
+    own_patterns(deployment)
+        .find_map(|pattern| {
+            let regex = pattern_to_regex(pattern);
+            spellings.iter().find_map(|request| {
+                regex_match(&regex, request)
+                    .map(|groups| routed_deployment(deployment, &groups, request))
+            })
+        })
+        .unwrap_or_else(|| deployment.clone())
+}
+
 /// The name resolution would look for under its provider (`get_pattern`'s second spelling), which
 /// only the host can infer: one that reaches the pattern routers and that no pattern matches as
-/// spelled.
+/// spelled, or the id of a wildcard deployment none of its own patterns match as spelled.
 pub(crate) fn wildcard_name<'a>(
     registry: &'a Registry,
     name: &'a str,
     specific_deployment: bool,
     team_id: Option<&str>,
 ) -> Option<&'a str> {
+    if !specific_deployment
+        && !registry.has_name(name)
+        && let Some(deployment) = registry.deployment(name)
+    {
+        let patterns: Vec<&str> = own_patterns(&deployment).collect();
+        return (deployment.params.model.contains('*')
+            && !patterns.is_empty()
+            && patterns
+                .iter()
+                .all(|pattern| regex_match(&pattern_to_regex(pattern), name).is_none()))
+        .then_some(name);
+    }
     let model = registry.alias_of(name).unwrap_or(name);
     let lookup = crate::lookup::Lookup::new(registry);
     let team_patterns = team_id.is_some_and(|team| lookup.has_team_wildcards(team));
@@ -271,7 +305,6 @@ pub(crate) fn wildcard_name<'a>(
     ((team_patterns || registry.has_wildcards())
         && !specific_deployment
         && !registry.has_name(model)
-        && (registry.has_name(name) || registry.deployment(name).is_none())
         && registry.routing_group_named(model).is_none()
         && team_misses()
         && (team_patterns || global_misses()))
@@ -381,7 +414,15 @@ pub fn resolve_request(
             return Ok(None);
         }
         let kept = filter_reserved_deployments(&litellm_model, accessible, caller, now)?;
-        return resolved(ResolveKind::Id, &group, kept);
+        let spellings: Vec<&str> = [Some(name), caller.wildcard_request]
+            .into_iter()
+            .flatten()
+            .collect();
+        let served = kept
+            .iter()
+            .map(|deployment| filled_from_own_pattern(deployment, &spellings))
+            .collect();
+        return resolved(ResolveKind::Id, &group, served);
     }
     let aliased = registry.alias_of(name);
     let model = aliased.unwrap_or(name);
@@ -675,6 +716,59 @@ mod tests {
         let resolution = resolved.unwrap().unwrap();
         assert_eq!(resolution.group, "openai/*");
         assert_eq!(resolution.deployments[0].params.model, "openai/gpt-4o");
+    }
+
+    fn ids_of_wildcards() -> Registry {
+        registry(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/az-*"},
+             "model_info": {"id": "openai/myid"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "gpt-4o"}},
+            {"model_name": "g", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "plain"}},
+        ]))
+    }
+
+    #[rstest]
+    #[case::matched_as_spelled("openai/myid", None)]
+    #[case::missed_as_spelled("gpt-4o", Some("gpt-4o"))]
+    #[case::not_a_wildcard("plain", None)]
+    fn a_wildcard_deployments_id_is_tried_under_its_provider_when_its_pattern_misses(
+        #[case] id: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            wildcard_name(&ids_of_wildcards(), id, false, None),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::as_spelled("openai/myid", None, "openai/az-myid")]
+    #[case::under_its_provider("gpt-4o", Some("openai/gpt-4o"), "openai/gpt-4o")]
+    #[case::unmatched("gpt-4o", None, "openai/*")]
+    #[case::not_a_wildcard("plain", None, "openai/g")]
+    fn a_deployment_named_by_id_is_filled_from_its_own_pattern(
+        #[case] id: &str,
+        #[case] wildcard_request: Option<&str>,
+        #[case] expected_model: &str,
+    ) {
+        let caller = Caller {
+            wildcard_request,
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &ids_of_wildcards(),
+            id,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolution.kind, ResolveKind::Id);
+        assert_eq!(resolution.deployments[0].params.model, expected_model);
     }
 
     #[rstest]
