@@ -3,9 +3,9 @@ Vertex AI forwards request ``labels`` to Cloud Billing, so proxy identity become
 ``litellm.vertex_request_label_fields``. Identity resolves first and the ``user_api_key_`` prefix is reserved, so a
 caller can neither evict nor forge it. Identity and ``spend_logs_metadata`` text is lowercased, every character Google's
 label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills
-under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim, while Claude gets
-``requester_metadata`` labels rewritten the same way, cut to 128 UTF-8 bytes, placed after the operator's labels and
-capped at 32.
+under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim. Claude also gets the
+``requester_metadata`` keys the setting names, rewritten the same way, cut to 128 UTF-8 bytes, placed after the
+operator's labels and capped at 32.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import base64
 import json
 import unicodedata
 from collections.abc import Iterable, Mapping
-from itertools import chain, islice
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
@@ -38,7 +38,6 @@ VERTEX_REQUEST_LABEL_IDENTITY_PREFIX: Final = "user_api_key_"
 VERTEX_REQUEST_LABEL_CLIENT_FIELD: Final = "spend_logs_metadata"
 VERTEX_LABELS_HEADER: Final = "X-Vertex-AI-Labels"
 
-_PARTNER_METADATA_CANDIDATES_MAX: Final = 256
 _PARTNER_METADATA_TEXT_MAX_CHARS: Final = 256
 
 _METADATA_PARAM_NAMES: Final = ("metadata", "litellm_metadata")
@@ -96,11 +95,10 @@ def vertex_metadata_sources(litellm_params: Mapping[str, object]) -> tuple[Mappi
     return tuple(source for source in candidates if _is_mapping(source))
 
 
-def string_labels(source: object, max_pairs: int | None = None) -> tuple[Label, ...]:
+def string_labels(source: object) -> tuple[Label, ...]:
     if not _is_mapping(source):
         return ()
-    pairs: Final = islice(source.items(), max_pairs)
-    return tuple((key, value) for key, value in pairs if isinstance(key, str) and isinstance(value, str))
+    return tuple((key, value) for key, value in source.items() if isinstance(key, str) and isinstance(value, str))
 
 
 def _within_partner_bytes(text: str) -> str:
@@ -114,19 +112,35 @@ def _partner_label(key: str, value: str) -> Label | None:
     return _within_partner_bytes(label[0]), _within_partner_bytes(label[1])
 
 
-def vertex_partner_metadata_labels(litellm_params: Mapping[str, object]) -> Mapping[str, str]:
-    """
-    ``requester_metadata`` labels for a partner model, from ``metadata`` before ``litellm_metadata`` as Gemini picks
-    them, minus the trace, agent and logging ids and the end user's IP that LiteLLM reads or writes there and the
-    reserved ``user_api_key_`` keys, rewritten like identity text and cut to the 128 UTF-8 bytes rawPredict accepts.
-    rawPredict rejects the whole request with a 400 for one label that breaks Google's rules, where Gemini's
-    generateContent accepts it. Only the first 256 pairs and the first 256 characters of each key and value are read,
-    so a huge ``metadata`` costs no more than a normal one.
-    """
-    sources: Final = vertex_metadata_sources(litellm_params)
-    candidates: Final = (
-        string_labels(source.get("requester_metadata"), _PARTNER_METADATA_CANDIDATES_MAX) for source in sources
+def _metadata_label_keys(allowed_fields: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        field
+        for field in dict.fromkeys(allowed_fields)
+        if field != VERTEX_REQUEST_LABEL_CLIENT_FIELD and not _is_reserved(field)
     )
+
+
+def _named_string_pairs(source: object, keys: tuple[str, ...]) -> tuple[Label, ...]:
+    if not _is_mapping(source):
+        return ()
+    pairs: Final = ((key, source.get(key)) for key in keys)
+    return tuple((key, value) for key, value in pairs if isinstance(value, str))
+
+
+def vertex_partner_metadata_labels(
+    litellm_params: Mapping[str, object], allowed_fields: tuple[str, ...]
+) -> Mapping[str, str]:
+    """
+    ``requester_metadata`` labels for a partner model, opt-in per key. Only the keys ``allowed_fields`` names besides
+    the ``user_api_key_`` identity fields and ``spend_logs_metadata`` are read, matched exactly before any rewrite,
+    from ``metadata`` before ``litellm_metadata``. LiteLLM's trace, agent and logging ids, the end user's IP and
+    reserved ``user_api_key_`` keys stay out even when named. Each label is rewritten like identity text and cut to the
+    128 UTF-8 bytes rawPredict accepts, since rawPredict rejects the whole request with a 400 for one label that breaks
+    Google's rules, where Gemini's generateContent accepts it.
+    """
+    keys: Final = _metadata_label_keys(allowed_fields)
+    sources: Final = vertex_metadata_sources(litellm_params) if keys else ()
+    candidates: Final = (_named_string_pairs(source.get("requester_metadata"), keys) for source in sources)
     pairs: Final = next((labels for labels in candidates if labels), ())
     rewritten: Final = (_partner_label(key, value) for key, value in pairs)
     kept: Final = tuple(label for label in rewritten if label is not None)

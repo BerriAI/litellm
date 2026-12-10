@@ -12,6 +12,7 @@ import litellm
 from litellm.anthropic_beta_headers_manager import get_header_only_betas
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, inline_remote_image_urls
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
@@ -152,10 +153,12 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         outbound_headers: Final = _NON_DEFAULT_PARAMS.validate_python(headers)
         typed_litellm_params: Final = _NON_DEFAULT_PARAMS.validate_python(litellm_params)
         explicit_labels: Final = dict(string_labels(params.get("labels")))
-        metadata_labels: Final[Mapping[str, str]] = (
-            {} if explicit_labels else vertex_partner_metadata_labels(typed_litellm_params)
-        )
         allowed_fields: Final = vertex_request_label_fields()
+        metadata_labels: Final[Mapping[str, str]] = (
+            {}
+            if explicit_labels or "labels" in drop_policy(typed_litellm_params).additional_drop_params
+            else vertex_partner_metadata_labels(typed_litellm_params, allowed_fields)
+        )
         labels_header, replaced_headers = (
             (
                 vertex_partner_labels_header(
@@ -164,7 +167,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
                 tuple(filter(is_vertex_labels_header, outbound_headers)),
             )
             if allowed_fields
-            else (_vertex_labels_header(explicit_labels or metadata_labels, outbound_headers), ())
+            else (_vertex_labels_header(explicit_labels, outbound_headers), ())
         )
         if "labels" in params:
             del optional_params["labels"]  # rebind-ok: labels travel in the X-Vertex-AI-Labels header, not the body

@@ -4305,13 +4305,18 @@ def _complete_vertex_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     model_route: Final = get_vertex_ai_model_route(model=model, litellm_params=litellm_params)
 
     if model_route == VertexAIModelRoute.PARTNER_MODELS:
+        additional_drop_params: Final = _requested_additional_drop_params(ctx)
         model_response = vertex_partner_models_chat_completion.completion(
             model=model,
             messages=messages,
             model_response=model_response,
             print_verbose=print_verbose,
             optional_params=new_params,
-            litellm_params=litellm_params,
+            litellm_params=(
+                litellm_params
+                if additional_drop_params is None
+                else {**litellm_params, "additional_drop_params": additional_drop_params}
+            ),
             logger_fn=logger_fn,
             encoding=_get_encoding(),
             api_base=api_base,
@@ -4686,6 +4691,12 @@ def _complete_sagemaker(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 _ADDITIONAL_DROP_PARAMS_ADAPTER: Final = TypeAdapter(list[str])
+
+
+def _requested_additional_drop_params(ctx: CompletionDispatchContext) -> object:
+    return _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs).get("additional_drop_params")
+
+
 _OPTIONAL_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OLLAMA_EMBEDDING_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, str])
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -4824,9 +4835,10 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    requested_drop_params: Final = _requested_additional_drop_params(ctx)
     additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(requested_drop_params)
+        if requested_drop_params is not None
         else None
     )
     bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)

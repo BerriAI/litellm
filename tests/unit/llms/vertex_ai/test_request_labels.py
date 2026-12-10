@@ -407,58 +407,81 @@ def test_metadata_wins_over_litellm_metadata_for_the_same_identity_field(monkeyp
     }
 
 
+@pytest.mark.parametrize("setting", [None, [], FIELDS], ids=["setting_unset", "setting_empty", "identity_only"])
+def test_claude_sends_no_requester_metadata_labels_unless_the_setting_names_the_key(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    params: Final = metadata(requester_metadata={"team": "triage", "customer_email": "jane@example.com"}, **IDENTITY)
+
+    assert claude_labels(params, {}) == (IDENTITY if setting else None)
+
+
 @pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
-@pytest.mark.parametrize(("setting", "identity"), [(None, {}), (FIELDS, IDENTITY)], ids=["setting_off", "setting_on"])
-def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_google_accepts(
+@pytest.mark.parametrize(("identity_fields", "identity"), [([], {}), (FIELDS, IDENTITY)], ids=["keys_only", "identity"])
+def test_claude_labels_only_the_requester_metadata_keys_the_setting_names(
     metadata_key: str,
-    setting: object,
+    identity_fields: list[str],
     identity: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ):
     """rawPredict answers 400 for one key, value, or count past these rules, or a key or value over 128 UTF-8 bytes,
     checked live 2026-12-08:
     https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls"""
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    long_key: Final = "部署" * 40
+    multibyte_key: Final = "ab" + "営" * 42
+    monkeypatch.setattr(
+        litellm,
+        "vertex_request_label_fields",
+        [*identity_fields, "price", "team", "Owner", "trace", long_key, multibyte_key, "1st", "cost", "absent"],
+    )
     requester_metadata: Final = {
-        "team": "triage",
+        "owner": "unlisted-lowercase-twin",
         "Owner": "Platform Team",
+        "team": "triage",
         "trace": "t" * 80,
         "price": "€" * 60,
         "1st": "dropped",
         "cost": 3,
-        "session_id": "generated-per-request",
-        "trace_id": "0af7651916cd43dd8448eb211c80319c",
-        "trace_user_id": "jane@example.com",
-        "agent_id": "agent-1",
-        "billing_agent_id": "agent-1",
-        "部署" * 40: "営業" * 40,
-        "ab" + "営" * 42: "ab" + "営" * 42,
-        **{f"extra-{index:02d}": "v" for index in range(40)},
+        "customer_email": "jane@example.com",
+        long_key: "営業" * 40,
+        multibyte_key: multibyte_key,
     }
 
     labels: Final = claude_labels(metadata(metadata_key, requester_metadata=requester_metadata, **IDENTITY), {})
 
     assert isinstance(labels, dict)
-    assert len(labels) == 32
-    assert labels.keys().isdisjoint({"1st", "session_id", "trace_id", "trace_user_id", "agent_id", "billing_agent_id"})
-    assert {
-        key: labels[key] for key in (*identity, "team", "owner", "trace", "price", "部署" * 21, "ab" + "営" * 42)
-    } == {
-        **identity,
-        "team": "triage",
-        "owner": "platform_team",
-        "trace": "t" * 63,
-        "price": "_" * 60,
-        "部署" * 21: "営業" * 21,
-        "ab" + "営" * 42: "ab" + "営" * 42,
-    }
+    assert list(labels.items()) == [
+        *identity.items(),
+        ("price", "_" * 60),
+        ("team", "triage"),
+        ("owner", "platform_team"),
+        ("trace", "t" * 63),
+        ("部署" * 21, "営業" * 21),
+        (multibyte_key, multibyte_key),
+    ]
 
 
-@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
-def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
-    setting: object, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+def test_claude_caps_requester_metadata_labels_at_32_after_the_operators_labels(monkeypatch: pytest.MonkeyPatch):
+    extra_keys: Final = [f"x{index:02d}" for index in range(40)]
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", [*FIELDS, "env", *extra_keys])
+    requester_metadata: Final = {"env": "dev", "user_api_key_alias": "forged", **dict.fromkeys(extra_keys, "v")}
+    params: Final = metadata(
+        requester_metadata=requester_metadata, spend_logs_metadata={"env": "prod", "cost_center": "cc-1"}, **IDENTITY
+    )
+
+    labels: Final = claude_labels(params, {})
+
+    assert isinstance(labels, dict)
+    assert list(labels.items()) == [
+        *IDENTITY.items(),
+        ("env", "prod"),
+        ("cost_center", "cc-1"),
+        *((key, "v") for key in extra_keys[:28]),
+    ]
+
+
+def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_even_when_named(monkeypatch: pytest.MonkeyPatch):
     logging_ids: Final = dict.fromkeys(
         (
             "Session_ID",
@@ -482,56 +505,46 @@ def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
         ),
         "6f1c2a90-per-call",
     )
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", ["team", *logging_ids])
 
     assert claude_labels(metadata(requester_metadata={"team": "triage", **logging_ids}), {}) == {"team": "triage"}
 
 
-@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
-def test_claude_leaves_the_end_user_ip_out_of_requester_metadata_labels(
-    setting: object, monkeypatch: pytest.MonkeyPatch
+def test_claude_leaves_the_end_user_ip_out_of_requester_metadata_labels_even_when_named(
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
     end_user_ip: Final = {"User_IP": "203.0.113.9", "requester_ip_address": "203.0.113.9"}
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", ["team", *end_user_ip])
 
     assert claude_labels(metadata(requester_metadata={"team": "triage", **end_user_ip}), {}) == {"team": "triage"}
 
 
-@pytest.mark.parametrize("surface", [gemini_labels, claude_labels])
-def test_requester_metadata_labels_come_from_metadata_before_litellm_metadata(surface: LabelSource):
+def test_claude_drops_reserved_keys_from_requester_metadata_without_losing_a_label_slot(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    forged: Final = {"User_API_Key_User_ID": "forged", "User API Key Alias": "forged"}
+    legit: Final = {f"k{index:02d}": "v" for index in range(32)}
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", [*forged, *legit])
+
+    assert claude_labels(metadata(requester_metadata={**forged, **legit}), {}) == legit
+
+
+@pytest.mark.parametrize(("surface", "setting"), [(gemini_labels, None), (claude_labels, ["team"])])
+def test_requester_metadata_labels_come_from_metadata_before_litellm_metadata(
+    surface: LabelSource, setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
     from_both: Final[dict[str, JsonValue]] = {
         "metadata": {"requester_metadata": {"team": "from-metadata"}},
         "litellm_metadata": {"requester_metadata": {"team": "from-litellm-metadata"}},
     }
-    no_text_in_metadata: Final[dict[str, JsonValue]] = {**from_both, "metadata": {"requester_metadata": {"count": 3}}}
+    no_text_in_metadata: Final[dict[str, JsonValue]] = {**from_both, "metadata": {"requester_metadata": {"team": 3}}}
 
     assert surface(from_both, {}) == {"team": "from-metadata"}
     assert surface(no_text_in_metadata, {}) == {"team": "from-litellm-metadata"}
 
 
-def test_claude_requester_metadata_cannot_replace_or_crowd_out_operator_labels(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
-    requester_metadata: Final = {
-        "env": "dev",
-        "user_api_key_alias": "forged",
-        **{f"x{index:02d}": "v" for index in range(40)},
-    }
-    params: Final = metadata(
-        requester_metadata=requester_metadata, spend_logs_metadata={"env": "prod", "cost_center": "cc-1"}, **IDENTITY
-    )
-
-    labels: Final = claude_labels(params, {})
-
-    assert isinstance(labels, dict)
-    assert len(labels) == 32
-    assert {key: labels[key] for key in (*IDENTITY, "env", "cost_center", "x00")} == {
-        **IDENTITY,
-        "env": "prod",
-        "cost_center": "cc-1",
-        "x00": "v",
-    }
-
-
-@pytest.mark.parametrize("setting", [None, FIELDS])
+@pytest.mark.parametrize("setting", [["team", "env"], [*FIELDS, "team", "env"]], ids=["keys_only", "identity"])
 def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
     setting: object, monkeypatch: pytest.MonkeyPatch
 ):
@@ -546,16 +559,12 @@ def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
     }
 
 
-@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
-def test_claude_drops_reserved_keys_from_requester_metadata_without_losing_a_label_slot(
-    setting: object, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
-    legit: Final = {f"k{index:02d}": "v" for index in range(32)}
+def test_claude_sends_no_requester_metadata_labels_when_the_deployment_drops_labels(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", [*FIELDS, "team"])
+    params: Final = metadata(requester_metadata={"team": "triage"}, **IDENTITY)
 
-    forged: Final = {"User_API_Key_User_ID": "forged", "User API Key Alias": "forged"}
-
-    assert claude_labels(metadata(requester_metadata={**forged, **legit}), {}) == legit
+    assert claude_labels(params, {}) == {**IDENTITY, "team": "triage"}
+    assert claude_labels({**params, "additional_drop_params": ["labels"]}, {}) == IDENTITY
 
 
 @pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
@@ -569,9 +578,8 @@ def test_claude_caller_labels_and_header_pass_through_verbatim_past_128_bytes(
     assert decoded_labels(claude_headers(metadata(), {}, {"X-Vertex-AI-Labels": encoded(long_label)})) == long_label
 
 
-@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
-def test_claude_metadata_labels_cost_the_same_for_huge_metadata(setting: object, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+def test_claude_metadata_labels_cost_the_same_for_huge_metadata(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", ["team", "env"])
     huge_metadata: Final = {
         "team": "Ж" * 3_000_000,
         **{f"user_api_key_{index}": "forged" for index in range(100_000)},
@@ -584,5 +592,5 @@ def test_claude_metadata_labels_cost_the_same_for_huge_metadata(setting: object,
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
-    assert labels == {"team": "ж" * 63}
+    assert labels == {"team": "ж" * 63, "env": "prod"}
     assert peak_bytes < 1_000_000
