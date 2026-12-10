@@ -256,13 +256,16 @@ class BaseAnthropicMessagesConfig(ABC):
         lost_leading_thinking_to_the_strip: Final = (
             is_anthropic_missing_leading_thinking_error(error_text)
             and body is not None
+            and "thinking" in body
             and stripped_the_unsigned_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
         )
-        return (
-            not caller_asked_for_this_error
-            and (is_anthropic_invalid_thinking_block_error(error_text) or lost_leading_thinking_to_the_strip)
+        strips_an_invalid_thinking_block: Final = (
+            is_anthropic_invalid_thinking_block_error(error_text)
             and body is not None
             and strips_thinking_from_anthropic_messages_request(body)
+        )
+        return not caller_asked_for_this_error and (
+            strips_an_invalid_thinking_block or lost_leading_thinking_to_the_strip
         )
 
     def transform_anthropic_messages_request_on_http_error(
@@ -272,6 +275,7 @@ class BaseAnthropicMessagesConfig(ABC):
         Mutates request_data in place when retrying after a recoverable HTTP error.
         """
         from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
             is_anthropic_invalid_thinking_block_error,
             is_anthropic_missing_leading_thinking_error,
             is_anthropic_tool_use_id_pattern_error,
@@ -282,9 +286,13 @@ class BaseAnthropicMessagesConfig(ABC):
             warn_claude_strict_tools_dropped,
         )
 
-        if e.response.status_code == 400 and (
-            is_anthropic_invalid_thinking_block_error(e.response.text)
-            or is_anthropic_missing_leading_thinking_error(e.response.text)
+        lost_leading_thinking: Final = e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(
+            e.response.text
+        )
+        if lost_leading_thinking:
+            drop_clear_thinking_edits(request_data)
+        if lost_leading_thinking or (
+            e.response.status_code == 400 and is_anthropic_invalid_thinking_block_error(e.response.text)
         ):
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
         renamed_messages: Final = (

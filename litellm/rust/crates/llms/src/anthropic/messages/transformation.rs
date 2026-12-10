@@ -47,7 +47,7 @@ use crate::{
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
-        tools_without_strict,
+        tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
@@ -312,13 +312,14 @@ pub fn should_retry_anthropic_messages_on_http_error(
             && is_anthropic_thinking_binding_mismatch_error(error_text);
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
+            && request_body.get("thinking").is_some()
             && context.caller_final_turn_opens_with_unsigned_thinking
             && !raw_final_turn_opens_with_unsigned_thinking(request_body.get("messages"));
-    !caller_requested_this_error
-        && (is_anthropic_invalid_thinking_block_error(error_text)
-            || lost_leading_thinking_to_the_strip)
+    let strips_an_invalid_thinking_block = is_anthropic_invalid_thinking_block_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
-            != *request_body
+            != *request_body;
+    !caller_requested_this_error
+        && (strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip)
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
@@ -327,10 +328,12 @@ pub fn transform_anthropic_messages_request_on_http_error(
     request_body: Value,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
-    let mut body = if status == 400
-        && (is_anthropic_invalid_thinking_block_error(error_text)
-            || is_anthropic_missing_leading_thinking_error(error_text))
-    {
+    let mut body = if status == 400 && is_anthropic_missing_leading_thinking_error(error_text) {
+        reasons.push(RetryReason::ThinkingSignature);
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
+            request_body,
+        ))
+    } else if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(request_body)
     } else {
@@ -2634,6 +2637,13 @@ mod tests {
                 sent["messages"] = case["messages"].clone();
                 let mut body = sent.clone();
                 body["thinking"] = table["thinking"].clone();
+                if let Some(context_management) = case.get("context_management") {
+                    body["context_management"] = context_management.clone();
+                }
+                let mut retried_body = sent;
+                if let Some(kept) = case.get("retried_context_management") {
+                    retried_body["context_management"] = kept.clone();
+                }
                 let caller_messages = serde_json::from_value::<Vec<Recognized<Message>>>(
                     case["caller_messages"].clone(),
                 )
@@ -2650,7 +2660,7 @@ mod tests {
                     &context,
                 ) != case["retried"].as_bool().unwrap().then(|| RetriedRequest {
                     reasons: vec![RetryReason::ThinkingSignature],
-                    body: sent,
+                    body: retried_body,
                 })
             })
             .map(|case| case["name"].as_str().unwrap())

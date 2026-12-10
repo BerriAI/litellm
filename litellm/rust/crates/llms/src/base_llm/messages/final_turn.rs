@@ -1,3 +1,7 @@
+//! The final turn of a Messages conversation is every message after the last user message that
+//! holds no `tool_result` block. These helpers tell whether its first assistant message opens with
+//! unsigned thinking, read from typed messages or from a raw request body.
+
 use litellm_llms_types::{
     formats::messages::{ContentBlock, ContentBlockType, Message},
     recognized::Recognized,

@@ -6,7 +6,7 @@ from typing import Final
 import httpx
 import pytest
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.llms.anthropic.common_utils import (
@@ -57,6 +57,8 @@ class _LeadingThinkingRetryCase(TypedDict):
     error_text: ReadOnly[str]
     caller_messages: ReadOnly[tuple[Mapping[str, object], ...]]
     messages: ReadOnly[tuple[Mapping[str, object], ...]]
+    context_management: NotRequired[ReadOnly[Mapping[str, object]]]
+    retried_context_management: NotRequired[ReadOnly[Mapping[str, object]]]
     retried: ReadOnly[bool]
 
 
@@ -232,7 +234,11 @@ def test_a_final_turn_without_leading_thinking_is_retried_only_when_the_strip_re
 ) -> None:
     rejection: Final = _rejection({"status": LEADING_THINKING_RETRY["status"], "error_text": case["error_text"]})
     request: Final = {**LEADING_THINKING_RETRY["request"], "messages": list(case["messages"])}
-    body: Final = {**copy.deepcopy(request), "thinking": LEADING_THINKING_RETRY["thinking"]}
+    edits: Final = {"context_management": case["context_management"]} if "context_management" in case else {}
+    kept_edits: Final = (
+        {"context_management": case["retried_context_management"]} if "retried_context_management" in case else {}
+    )
+    body: Final = {**copy.deepcopy(request), **copy.deepcopy(edits), "thinking": LEADING_THINKING_RETRY["thinking"]}
 
     retried: Final = config.should_retry_anthropic_messages_on_http_error(
         e=rejection, litellm_params={}, request_body=body, caller_messages=case["caller_messages"]
@@ -243,7 +249,7 @@ def test_a_final_turn_without_leading_thinking_is_retried_only_when_the_strip_re
         else None
     )
 
-    assert retried_body == (request if case["retried"] else None)
+    assert retried_body == ({**request, **kept_edits} if case["retried"] else None)
 
 
 @pytest.mark.parametrize(

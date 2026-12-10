@@ -736,6 +736,36 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
 
 
 @pytest.mark.asyncio
+async def test_the_leading_thinking_retry_drops_a_clear_thinking_edit_so_thinking_can_go_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    clear_thinking: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_weather_round({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}),
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="sk-test",
+            thinking=_THINKING_ON,
+            context_management=clear_thinking,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking"), body.get("context_management")) for body in sent] == [
+        (_weather_round(), _THINKING_ON, clear_thinking),
+        (_weather_round(), None, None),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "messages",
     [

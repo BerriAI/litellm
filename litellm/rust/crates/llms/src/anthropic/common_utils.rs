@@ -1513,17 +1513,43 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
     Value::Object(body)
 }
 
+fn is_clear_thinking_edit(edit: &Value) -> bool {
+    edit.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
+}
+
 fn has_clear_thinking_edit(body: &serde_json::Map<String, Value>) -> bool {
     body.get("context_management")
         .and_then(|context_management| context_management.get("edits"))
         .and_then(Value::as_array)
-        .is_some_and(|edits| {
-            edits.iter().any(|edit| {
-                edit.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
-            })
-        })
+        .is_some_and(|edits| edits.iter().any(is_clear_thinking_edit))
+}
+
+pub fn without_clear_thinking_edits(request_body: Value) -> Value {
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if !has_clear_thinking_edit(&body) {
+        return Value::Object(body);
+    }
+    let left_nothing_to_manage = match body.get_mut("context_management") {
+        Some(Value::Object(context_management)) => {
+            if let Some(Value::Array(edits)) = context_management.get_mut("edits") {
+                edits.retain(|edit| !is_clear_thinking_edit(edit));
+            }
+            context_management.len() == 1
+                && context_management
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    };
+    if left_nothing_to_manage {
+        body.shift_remove("context_management");
+    }
+    Value::Object(body)
 }
 
 static CLAUDE_STRICT_TOOLS_REJECTION: LazyLock<Regex> = LazyLock::new(|| {
