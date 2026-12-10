@@ -265,3 +265,18 @@ def test_pushed_only_gauges_expire_by_default(monkeypatch, pushing_logger, mode,
     assert logger.otlp_metrics_pusher is not None
 
     assert logger.otlp_metrics_pusher._store.gauge_ttl_seconds == gauge_ttl
+
+
+@pytest.mark.parametrize(
+    ("mode", "max_series", "slot_ttl"), [("otlp", 2, 3600.0), ("otlp", None, None), ("both", 2, None)]
+)
+def test_a_gauge_expired_by_the_default_ttl_frees_its_series_slot(
+    monkeypatch, pushing_logger, mode, max_series, slot_ttl
+) -> None:
+    """The series cap counts a gauge until its TTL passes, so the default TTL has to reach the cap as well, or the
+    gauges that left the push would keep new keys out."""
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", max_series)
+    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", None)
+    logger, _ = pushing_logger(mode)
+
+    assert logger._series_limits.ttl_seconds == slot_ttl

@@ -772,7 +772,15 @@ class PrometheusLogger(CustomLogger):
                 if _multiproc_dir is None
                 else SharedPrometheusSeriesAdmissions(directory=_multiproc_dir)
             )
-            self._series_limits = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            _configured_limits: Final = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            # A pushed-only gauge idle past the default TTL leaves the push, so it gives up its series slot too
+            self._series_limits = (
+                replace(_configured_limits, ttl_seconds=DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS)
+                if _export_mode == "otlp"
+                and _configured_limits.max_series is not None
+                and _configured_limits.ttl_seconds is None
+                else _configured_limits
+            )
 
             if _export_mode == "prometheus":
                 self._counter_factory = self._create_metric_factory(Counter)
