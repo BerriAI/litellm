@@ -22,7 +22,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 import anyio
 import httpx
@@ -177,41 +177,69 @@ def _reader_in_thread(
 
 _NO_CHUNK: Final = object()
 _DELTA_PAYLOAD_FIELDS: Final = ("content", "reasoning_content", "tool_calls", "function_call")
+_FinishChunk: TypeAlias = Mapping[str, object] | ChatCompletionChunk | ModelResponseStream
 
 
-def _lone_choice(chunk: object) -> object:
+@dataclass(frozen=True, slots=True)
+class _FinishView:
+    chunk: _FinishChunk
+    index: object
+    finishes: bool
+    carries_output: bool
+    carries_usage: bool
+
+    @property
+    def carries_only_usage(self) -> bool:
+        return self.carries_usage and not self.carries_output and not self.finishes
+
+    @property
+    def is_bare_finish(self) -> bool:
+        return self.finishes and not self.carries_output and not self.carries_usage
+
+
+def _generic_chunk(chunk: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(chunk)
+    return fields if type(chunk) is dict and fields is not None and "is_finished" in fields else None
+
+
+def _finish_view(chunk: object) -> _FinishView | None:
+    generic: Final = _generic_chunk(chunk)
+    if generic is not None:
+        return _FinishView(
+            chunk=generic,
+            index=generic.get("index", 0),
+            finishes=bool(generic.get("is_finished")) and not _has_null_finish_reason(generic),
+            carries_output=bool(generic.get("text")) or generic.get("tool_use") is not None,
+            carries_usage=generic.get("usage") is not None,
+        )
     if not isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)) or len(chunk.choices or ()) != 1:
         return None
-    return chunk.choices[0]
-
-
-def _carries_delta_payload(choice: object) -> bool:
+    choice: Final = chunk.choices[0]
     delta: Final = stored_attribute(choice, "delta")
-    return any(stored_attribute(delta, field) for field in _DELTA_PAYLOAD_FIELDS)
-
-
-def _is_bare_finish(chunk: object) -> bool:
-    choice: Final = _lone_choice(chunk)
-    return (
-        choice is not None
-        and bool(stored_attribute(choice, "finish_reason"))
-        and not _carries_delta_payload(choice)
-        and stored_attribute(chunk, "usage") is None
+    return _FinishView(
+        chunk=chunk,
+        index=stored_attribute(choice, "index"),
+        finishes=bool(stored_attribute(choice, "finish_reason")),
+        carries_output=any(stored_attribute(delta, field) for field in _DELTA_PAYLOAD_FIELDS),
+        carries_usage=stored_attribute(chunk, "usage") is not None,
     )
 
 
-def _passes_held_finish(chunk: object, held: object) -> bool:
-    choice: Final = _lone_choice(chunk)
-    return (
-        choice is not None
-        and _carries_delta_payload(choice)
-        and stored_attribute(choice, "index") == stored_attribute(_lone_choice(held), "index")
-    )
+def _without_finish(chunk: _FinishChunk) -> _FinishChunk:
+    if isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)):
+        return chunk.model_copy(update={"choices": [chunk.choices[0].model_copy(update={"finish_reason": None})]})
+    return {**chunk, "is_finished": False, "finish_reason": ""}
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldFinish:
+    view: _FinishView
+    overtaken: bool = False
 
 
 @dataclass(slots=True)
-class _BareFinishHolder:
-    held: object = _NO_CHUNK
+class _FinishHolder:
+    held: _HeldFinish | None = None
     ready: tuple[object, ...] = ()
     deferred_end: Exception | None = None
 
@@ -245,25 +273,40 @@ class _BareFinishHolder:
         raise end
 
     def _receive(self, chunk: object) -> None:
-        if self.held is _NO_CHUNK:
-            if _is_bare_finish(chunk):
-                self.held = chunk
-            else:
-                self.ready = (chunk,)
+        view: Final = _finish_view(chunk)
+        if view is None or view.carries_only_usage:
+            self.ready = (*self._release(), chunk)
             return
-        if _passes_held_finish(chunk, self.held):
-            if stored_attribute(_lone_choice(chunk), "finish_reason"):
-                self.held = _NO_CHUNK
+        prior: Final = self.held if self.held is not None and self.held.view.index == view.index else None
+        if prior is None:
+            self.ready = (*self._release(), *self._hold_or_pass(view))
+            return
+        if not view.finishes:
             self.ready = (chunk,)
+            if view.carries_output:
+                self.held = _HeldFinish(prior.view, overtaken=True)
             return
-        self.ready = (self.held, chunk)
-        self.held = _NO_CHUNK
+        if not view.carries_output and not prior.overtaken:
+            self.ready = (*self._release(), chunk)
+            return
+        self.held = None
+        self.ready = (_without_finish(prior.view.chunk), *self._hold_or_pass(view))
+
+    def _hold_or_pass(self, view: _FinishView) -> tuple[object, ...]:
+        if not view.is_bare_finish:
+            return (view.chunk,)
+        self.held = _HeldFinish(view)
+        return ()
+
+    def _release(self) -> tuple[object, ...]:
+        held: Final = self.held
+        self.held = None
+        return () if held is None else (held.view.chunk,)
 
     def _defer(self, end: Exception) -> bool:
-        if self.held is _NO_CHUNK:
+        if self.held is None:
             return False
-        self.ready = (self.held,)
-        self.held = _NO_CHUNK
+        self.ready = self._release()
         self.deferred_end = end
         return True
 
@@ -764,7 +807,7 @@ class CustomStreamWrapper:
         self.uses_openai_chat_stream = False
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
-        self._bare_finish_holder: Final = _BareFinishHolder()
+        self._finish_holder: Final = _FinishHolder()
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
@@ -2942,7 +2985,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = self._bare_finish_holder.read(self._next_sync_upstream_chunk)
+                    chunk = self._finish_holder.read(self._next_sync_upstream_chunk)
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
@@ -3156,7 +3199,7 @@ class CustomStreamWrapper:
 
             if is_async_iterable(self.completion_stream):
                 while True:
-                    chunk = await self._bare_finish_holder.aread(self._anext_upstream_chunk)
+                    chunk = await self._finish_holder.aread(self._anext_upstream_chunk)
                     if chunk == "None" or chunk is None:
                         continue  # skip None chunks
 
@@ -3208,7 +3251,7 @@ class CustomStreamWrapper:
                     if isinstance(self.completion_stream, str) or isinstance(self.completion_stream, bytes):
                         chunk = self.completion_stream
                     else:
-                        chunk = await self._bare_finish_holder.aread(
+                        chunk = await self._finish_holder.aread(
                             _reader_in_thread(_next_sync_or_exhausted, self.completion_stream)
                         )
                     if chunk is not None and chunk != b"":
