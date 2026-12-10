@@ -12169,6 +12169,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         "litellm_publish_artifact",
         "litellm_list_artifacts",
         "litellm_delete_artifact",
+        "litellm_find_artifacts",
         "eng_server-list_repos",
     ]
     assert rust_auth_stores.user.sign_ins
