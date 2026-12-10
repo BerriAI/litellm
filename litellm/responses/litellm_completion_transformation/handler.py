@@ -30,6 +30,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     holds_an_earlier_reply,
     previous_response_not_found,
     previous_response_refusal,
+    with_unpaired_tool_outputs_after_answered_ones,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -40,6 +41,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -66,6 +68,11 @@ def _with_the_tool_choice_sent(
     ):
         return responses_api_request
     return {**responses_api_request, "tool_choice": None}
+
+
+def _with_unpaired_tool_outputs_after_answered_ones(chat_request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = _OBJECT_LIST_ADAPTER.validate_python(chat_request.get("messages") or [])
+    return {**chat_request, "messages": list(with_unpaired_tool_outputs_after_answered_ones(messages))}
 
 
 def _proxy_database_connected() -> bool:
@@ -244,7 +251,11 @@ class LiteLLMCompletionTransformationHandler:
             )
         completion_args: Final = {}
         completion_args.update(request_kwargs)
-        completion_args.update(litellm_completion_request)
+        completion_args.update(
+            _with_unpaired_tool_outputs_after_answered_ones(litellm_completion_request)
+            if previous_response_id
+            else litellm_completion_request
+        )
         completion_args["_skip_responses_api_bridge"] = True
 
         _log_full_tool_names(request_kwargs, echoed_request)
