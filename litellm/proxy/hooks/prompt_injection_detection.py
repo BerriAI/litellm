@@ -217,6 +217,11 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             verbose_proxy_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+            if self.prompt_injection_params is not None and self.prompt_injection_params.fail_closed:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"error": "Prompt injection detection failed."},
+                ) from e
 
     async def async_moderation_hook(
         self,
