@@ -91,7 +91,7 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS
+from ..utils import RESPONSES_API_PROVIDERS, messages_with_valid_roles
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -351,6 +351,16 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
+def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
+    match model_info:
+        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
+            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
+        case {"thinking_always_on": True}:
+            return frozenset({"thinking_always_on"})
+        case _:
+            return frozenset()
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -361,7 +371,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        thinking_capabilities=_deployment_thinking_capabilities(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
@@ -942,7 +955,12 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             native_stop_sequences_refusal(deferred_tools, stop_sequences, request_tools), drops_deferred_tools_setting
         )
-        request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
+        request_messages: Final = messages_with_valid_roles(
+            cast("list[dict[str, object]]", messages),  # cast-ok: the handler takes untyped dicts
+            original_model,
+            custom_llm_provider,
+            litellm_params.drop_params,
+        )
         from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
 
         emulation: Final = deferred_tool_emulation(
