@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing, prices_tokens
+from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing, prices_tokens_above_zero
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -31,9 +31,9 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     usage: Final = image_response.usage
     return (
         pricing is not None
-        and prices_tokens(pricing)
+        and prices_tokens_above_zero(pricing)
         and usage is not None
-        and any((usage.input_tokens, usage.output_tokens, usage.total_tokens))
+        and any(getattr(usage, count, None) for count in ("input_tokens", "output_tokens", "total_tokens"))
     )
 
 

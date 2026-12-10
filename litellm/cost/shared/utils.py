@@ -418,6 +418,11 @@ def prices_tokens(model_info: ModelInfo) -> bool:
     return any(model_info.get(key) is not None for key in _IMAGE_TOKEN_RATE_KEYS)
 
 
+def prices_tokens_above_zero(model_info: ModelInfo) -> bool:
+    """Whether the price table carries a positive token rate, so billing from usage can come to more than $0."""
+    return any((get_cost_per_unit(model_info, key, default_value=None) or 0.0) > 0 for key in _IMAGE_TOKEN_RATE_KEYS)
+
+
 def flat_image_cost(model_info: ModelInfo | None, image_response: ImageResponse) -> float:
     """The per-image price times the images returned; 0.0 when the table sets no per-image price."""
     if model_info is None:
