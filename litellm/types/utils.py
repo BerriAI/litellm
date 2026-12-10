@@ -5030,6 +5030,7 @@ class LlmProviders(str, Enum):
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
+    X_APIKEY = "x_apikey"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
