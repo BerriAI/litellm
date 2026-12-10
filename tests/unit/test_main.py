@@ -13103,7 +13103,7 @@ async def test_mantle_responses_missing_dependency_is_not_retried(monkeypatch, m
     ids=["completion", "responses"],
 )
 def test_sync_retries_without_tenacity_raise_the_provider_error(
-    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, call: Callable[..., object]
 ) -> None:
     monkeypatch.setattr(litellm, "num_retries", None)
     monkeypatch.setitem(sys.modules, "tenacity", None)
@@ -13118,9 +13118,16 @@ def test_sync_retries_without_tenacity_raise_the_provider_error(
         upstream.post(url__regex=r"https://openai-test\.invalid/v1/.*").respond(
             500, json={"error": {"message": "provider is down", "type": "server_error"}}
         )
-        with pytest.raises(litellm.InternalServerError, match="provider is down") as caught:
+        with (
+            caplog.at_level(logging.WARNING, logger="LiteLLM"),
+            pytest.raises(litellm.InternalServerError, match="provider is down") as caught,
+        ):
             call(**arguments)
     assert caught.value.status_code == 500
+    assert [r.getMessage() for r in caplog.records if "pip install tenacity" in r.getMessage()] == [
+        "num_retries was not applied because tenacity is not installed. "
+        "Run `pip install tenacity` to retry sync calls."
+    ]
 
 
 @pytest.mark.asyncio

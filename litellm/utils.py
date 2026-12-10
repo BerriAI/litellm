@@ -2832,6 +2832,10 @@ def client(original_function):
                         except ImportError as retry_import_error:
                             if retry_import_error.name != "tenacity":
                                 raise
+                            verbose_logger.warning(
+                                "num_retries was not applied because tenacity is not installed. "
+                                "Run `pip install tenacity` to retry sync calls."
+                            )
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
@@ -2875,6 +2879,10 @@ def client(original_function):
                         except ImportError as retry_import_error:
                             if retry_import_error.name != "tenacity":
                                 raise
+                            verbose_logger.warning(
+                                "num_retries was not applied because tenacity is not installed. "
+                                "Run `pip install tenacity` to retry sync calls."
+                            )
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()
 
