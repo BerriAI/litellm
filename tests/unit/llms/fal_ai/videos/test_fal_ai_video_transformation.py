@@ -6,18 +6,18 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import respx
-from litellm.exceptions import UnsupportedParamsError
 
 import litellm
 import litellm.llms.fal_ai.videos.transformation as fal_video_module
-from litellm.cost_calculator import default_video_cost_calculator
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost
+from litellm.cost.video.calculator import default_video_cost_calculator
+from litellm.cost.image.providers.fal_ai import fal_ai_passthrough_cost
+from litellm.cost.video.pricing import video_generation_cost
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.fal_ai.videos.transformation import (
     FalAIVideoConfig,
     FalAIVideoError,
     _queue_request_base_path,
 )
-from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.utils import decode_video_id_with_provider
@@ -28,7 +28,7 @@ H3_TEXT_MODEL = "minimax/h3/text-to-video"
 H3_REFERENCE_MODEL = "minimax/h3/reference-to-video"
 H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"
 H3_MAX_TURBO_IMAGE_MODEL = "minimax/h3-max-turbo/image-to-video"
-H3_MAX_RECAST_MODEL = "minimax/h3-max/recast"
+H3_MAX_MODEL = "minimax/h3-max/relight"
 
 
 @pytest.mark.asyncio
@@ -425,7 +425,7 @@ class TestFalAIVideoTransformation:
         response.json.return_value = {"request_id": "abc"}
 
         video: Final = self.config.transform_video_create_response(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             raw_response=response,
             logging_obj=self.logging_obj,
             custom_llm_provider="fal_ai",
@@ -433,9 +433,9 @@ class TestFalAIVideoTransformation:
         )
 
         assert video.usage == {"duration_seconds": 5.0}
-        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_RECAST_MODEL}"]
+        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_MODEL}"]
         assert default_video_cost_calculator(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             duration_seconds=5.0,
             custom_llm_provider="fal_ai",
             model_info=None,
@@ -974,19 +974,25 @@ class TestFalAIVideoTransformation:
             "fal-ai/pixverse/extend",
         ],
     )
-    def test_pixverse_five_second_clip_prices(self, model: str) -> None:
+    def test_pixverse_five_and_eight_second_clip_prices(self, model: str) -> None:
         info: Final = litellm.get_model_info(model=model, custom_llm_provider="fal_ai")
         prices: Final = info.get("output_cost_per_video_clip")
         assert prices is not None
-        for resolution, price in prices["5s"].items():
+        assert prices["8s"].keys() == prices["5s"].keys() - {"1080p"}
+        for resolution, price in prices["8s"].items():
             assert price > 0
-            assert default_video_cost_calculator(model, 5, "fal_ai", video_resolution=resolution) == pytest.approx(price)
-            assert video_generation_cost(
-                model, 5, "fal_ai", model_info=info, video_resolution=resolution
-            ) == pytest.approx(price)
-            assert fal_ai_passthrough_cost(
-                model, {"duration": "5", "resolution": resolution}
-            ) == pytest.approx(price)
+            assert price == pytest.approx(2 * prices["5s"][resolution])
+        for duration in (5, 8):
+            for resolution, price in prices[f"{duration}s"].items():
+                assert default_video_cost_calculator(
+                    model, duration, "fal_ai", video_resolution=resolution
+                ) == pytest.approx(price)
+                assert video_generation_cost(
+                    model, duration, "fal_ai", model_info=info, video_resolution=resolution
+                ) == pytest.approx(price)
+                assert fal_ai_passthrough_cost(
+                    model, {"duration": str(duration), "resolution": resolution}
+                ) == pytest.approx(price)
 
     def test_h3_video_cost_uses_model_info_tiers(self, local_model_cost_map):
         row = litellm.model_cost[f"fal_ai/{H3_TEXT_MODEL}"]

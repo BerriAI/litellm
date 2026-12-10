@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -6,15 +7,16 @@ if TYPE_CHECKING:
 
     from .bitbucket_prompt_manager import BitBucketPromptManager
 
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.prompts.init_prompts import SupportedPromptIntegrations
 
 from .bitbucket_prompt_manager import BitBucketPromptManager
 
 # Global instances
-global_bitbucket_config: Final[dict | None] = None
+global_bitbucket_config: Final[Mapping[str, object] | None] = None
 
 
-def set_global_bitbucket_config(config: dict) -> None:
+def set_global_bitbucket_config(config: Mapping[str, object]) -> None:
     """
     Set the global BitBucket configuration for prompt management.
 
@@ -34,7 +36,7 @@ def prompt_initializer(litellm_params: "PromptLiteLLMParams", prompt_spec: "Prom
     """
     Initialize a prompt from a BitBucket repository.
     """
-    bitbucket_config: Final = getattr(litellm_params, "bitbucket_config", None)
+    bitbucket_config: Final = attribute_or_none(litellm_params, "bitbucket_config")
     prompt_id: Final = getattr(litellm_params, "prompt_id", None)
 
     if not bitbucket_config:

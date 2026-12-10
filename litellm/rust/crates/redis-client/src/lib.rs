@@ -5,10 +5,13 @@ mod config;
 mod connection;
 mod error;
 mod events;
+#[cfg(feature = "fips")]
+mod fips;
 mod namespace;
 mod pipeline;
 mod pubsub;
 mod script;
+mod version;
 
 pub use batch::{Declared, RedisBatch};
 pub use client::{RedisClient, Ttl, WeakRedisClient};
@@ -23,8 +26,10 @@ pub use litellm_redis_types::{
 };
 pub use namespace::Namespace;
 pub use pipeline::Pipeline;
+pub use pubsub::Subscription;
 pub use redis::{
     BasicAuth, ErrorKind as RedisErrorKind, RedisError, StreamingCredentialsProvider, Value,
     cluster_routing::Slot,
 };
 pub use script::Script;
+pub use version::ServerVersion;
