@@ -12127,7 +12127,7 @@ def test_set_cost_breakdown_stores_vertex_location():
 
 
 def test_prompt_hooks_run_without_a_prompt_id_only_for_a_model_behind_the_agent_routing_prefix(
-    logging_obj, monkeypatch: pytest.MonkeyPatch
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "vector_store_registry", None)
 
