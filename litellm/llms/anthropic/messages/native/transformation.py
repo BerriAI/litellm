@@ -135,6 +135,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     def _resolved_provider(self) -> str:
         return self.custom_llm_provider or "anthropic"
 
+    @property
+    def _always_on_thinking_provider(self) -> str:
+        return self._resolved_provider
+
     def _drop_thinking(
         self,
         optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
@@ -829,7 +833,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
-            custom_llm_provider=self._resolved_provider,
+            custom_llm_provider=self._always_on_thinking_provider,
         )
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,

@@ -361,7 +361,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        deployment_provider=custom_llm_provider,
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:

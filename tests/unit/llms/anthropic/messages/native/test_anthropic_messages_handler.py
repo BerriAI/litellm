@@ -1530,6 +1530,78 @@ def test_gate_passthrough_forwards_cache_control_ttl_only_when_deployment_opts_i
     assert captured["config"].supports_cache_control_ttl() is expected_ttl_support
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info_flags", "thinking", "expected_thinking"),
+    [
+        ({"thinking_always_on": True}, {"type": "disabled"}, None),
+        ({"thinking_always_on": False}, {"type": "disabled"}, {"type": "disabled"}),
+        ({}, {"type": "disabled"}, {"type": "disabled"}),
+        (
+            {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            {"type": "disabled"},
+            {"type": "between_tools"},
+        ),
+        (
+            {"thinking_always_on": True},
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024},
+        ),
+    ],
+    ids=["always-on", "explicitly-optional", "undeclared", "between-tools", "enabled-untouched"],
+)
+async def test_messages_passthrough_reads_always_on_thinking_from_a_provider_prefixed_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    model_info_flags: dict[str, bool],
+    thinking: dict[str, object],
+    expected_thinking: dict[str, object] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "thinking-group",
+                "litellm_params": {
+                    "model": f"openai/{wire_model}",
+                    "api_base": "https://messages.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **model_info_flags},
+            },
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post("https://messages.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_prefixed_thinking",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model="thinking-group",
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking=thinking,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert sent == {
+        "model": wire_model,
+        "max_tokens": 2048,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": False,
+        **({} if expected_thinking is None else {"thinking": expected_thinking}),
+    }
+
+
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
     """Regional and provider-prefixed Claude 4.8+/5 entries carry
     ``supports_mid_conversation_system``, but the bare first-party keys
