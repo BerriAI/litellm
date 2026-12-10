@@ -49,6 +49,33 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
+def _render_png_row(
+    *,
+    y: int,
+    width: int,
+    bar_left: int,
+    bar_right: int,
+    bar_end: int,
+    threshold_x: int,
+    bar_color: bytes,
+) -> bytes:
+    in_bar_y: Final = 64 <= y <= 116
+    in_marker_y: Final = 52 <= y <= 128
+    marker: Final = b"\xf5\x9e\x0b"
+    track: Final = b"\xe2\xe8\xf0"
+    bg: Final = b"\xff\xff\xff"
+    return b"\x00" + b"".join(
+        marker
+        if in_marker_y and abs(x - threshold_x) <= 1
+        else bar_color
+        if in_bar_y and bar_left <= x < bar_end
+        else track
+        if in_bar_y and bar_left <= x < bar_right
+        else bg
+        for x in range(width)
+    )
+
+
 def render_usage_chart_png(data: UsageChartData) -> bytes:
     """Render a compact zero-dependency PNG spend-vs-cap chart on the fly (never stored in Postgres)."""
     width: Final = 560
@@ -59,29 +86,22 @@ def render_usage_chart_png(data: UsageChartData) -> bytes:
     ratio: Final = min(1.0, data.current_spend / data.current_max_budget) if data.current_max_budget > 0 else 0.0
     bar_end: Final = bar_left + int(bar_span * ratio)
     threshold_x: Final = bar_left + int(bar_span * min(1.0, data.threshold_pct / 100.0))
-    bar_color: Final = (220, 38, 38) if ratio >= (data.threshold_pct / 100.0) else (37, 99, 235)
-    raw: Final = bytearray()  # mutable-ok: PNG scanline buffer
-    for y in range(height):
-        raw.append(0)
-        in_bar_y = 64 <= y <= 116
-        in_marker_y = 52 <= y <= 128
-        for x in range(width):
-            if in_marker_y and abs(x - threshold_x) <= 1:
-                raw.extend((245, 158, 11))
-            elif in_bar_y and bar_left <= x < bar_end:
-                raw.extend(bar_color)
-            elif in_bar_y and bar_left <= x < bar_right:
-                raw.extend((226, 232, 240))
-            else:
-                raw.extend((255, 255, 255))
-    ihdr: Final = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    idat: Final = zlib.compress(bytes(raw), level=6)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
+    bar_color: Final = b"\xdc\x26\x26" if ratio >= (data.threshold_pct / 100.0) else b"\x25\x63\xeb"
+    raw: Final = b"".join(
+        _render_png_row(
+            y=y,
+            width=width,
+            bar_left=bar_left,
+            bar_right=bar_right,
+            bar_end=bar_end,
+            threshold_x=threshold_x,
+            bar_color=bar_color,
+        )
+        for y in range(height)
     )
+    ihdr: Final = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat: Final = zlib.compress(raw, level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
 def _format_usd(amount: float) -> str:
@@ -115,11 +135,7 @@ def _format_lens_insights_section(insights: JsonValue) -> str | None:
         if isinstance(model_mix, Sequence) and model_mix and isinstance(model_mix[0], Mapping)
         else "n/a"
     )
-    suggestion: Final = (
-        "Approve increase"
-        if recommendation == "approve"
-        else "Assign Autorouter before raising cap"
-    )
+    suggestion: Final = "Approve increase" if recommendation == "approve" else "Assign Autorouter before raising cap"
     score_str: Final = f"{score}/100" if isinstance(score, (int, float)) else "n/a"
     reason_line: Final = f"\n{reason}" if isinstance(reason, str) and reason.strip() else ""
     waste_usd_str: Final = f"${float(waste_usd):,.2f}" if isinstance(waste_usd, (int, float)) else "$0.00"
@@ -153,9 +169,7 @@ def build_liteadmin_card_payload(
     )
     lens_text: Final = _format_lens_insights_section(lens_insights)
     lens_blocks: Final[tuple[Mapping[str, object], ...]] = (
-        ({"type": "section", "text": {"type": "mrkdwn", "text": lens_text}},)
-        if lens_text is not None
-        else ()
+        ({"type": "section", "text": {"type": "mrkdwn", "text": lens_text}},) if lens_text is not None else ()
     )
     return {
         "text": f"Budget approval · {entity_label}: {_format_usd(current_spend)} / {_format_usd(current_max_budget)}",
@@ -226,7 +240,7 @@ async def notify_liteadmin(
     client: Final = http_client or get_async_httpx_client("liteadmin-budget-approvals").client
     try:
         resp: Final = await client.post(url, json=dict(body), headers=headers)
-        return 200 <= resp.status_code < 300
     except httpx.HTTPError as exc:
         verbose_proxy_logger.debug("budget_increase_requests: LiteAdmin notification failed: %s", exc)
         return False
+    return 200 <= resp.status_code < 300

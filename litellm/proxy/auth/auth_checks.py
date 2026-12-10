@@ -7119,17 +7119,19 @@ def _budget_exceeded_throttle_pct(valid_token: UserAPIKeyAuth) -> float | None:
     return pct if pct is not None and should_throttle_budget_exceeded(valid_token) else None
 
 
+def _has_budget_approval_meta(meta: Mapping[str, object]) -> bool:
+    return any(
+        bool(meta.get(field))
+        for field in ("budget_approval_slack_target", "team_lead_slack_id", "budget_approval_enabled")
+    )
+
+
 def _maybe_schedule_budget_approval_threshold_check(*, valid_token: UserAPIKeyAuth) -> None:
     if valid_token.max_budget is None or valid_token.max_budget <= 0 or valid_token.spend is None:
         return
     key_meta: Final = valid_token.metadata if isinstance(valid_token.metadata, dict) else {}
     team_meta: Final = valid_token.team_metadata if isinstance(valid_token.team_metadata, dict) else {}
-    has_config: Final = any(
-        bool(meta.get(field))
-        for meta in (key_meta, team_meta)
-        for field in ("budget_approval_slack_target", "team_lead_slack_id", "budget_approval_enabled")
-    )
-    if not has_config:
+    if not (_has_budget_approval_meta(key_meta) or _has_budget_approval_meta(team_meta)):
         return
     if valid_token.spend < valid_token.max_budget * 0.9:
         return

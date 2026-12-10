@@ -29,6 +29,7 @@ def parse_team_member_id(entity_id: str) -> tuple[str, str]:
         raise HTTPException(400, "team_member entity_id must be formatted as '<team_id>:<user_id>'")
     return team_id.strip(), user_id.strip()
 
+
 _BUDGET_RELATIONS: Final = (
     "scopes",
     "apps",

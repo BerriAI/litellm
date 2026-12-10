@@ -467,7 +467,9 @@ async def maybe_trigger_key_budget_threshold(
     channel: Final = _resolve_approver_channel(key_meta, team_meta)
     if channel is None and not key_meta.get("budget_approval_enabled") and not team_meta.get("budget_approval_enabled"):
         return None
-    threshold_raw: Final = key_meta.get("budget_approval_threshold_pct") or team_meta.get("budget_approval_threshold_pct")
+    threshold_raw: Final = key_meta.get("budget_approval_threshold_pct") or team_meta.get(
+        "budget_approval_threshold_pct"
+    )
     threshold_pct: Final = (
         max(1, min(100, int(threshold_raw)))
         if isinstance(threshold_raw, int) and not isinstance(threshold_raw, bool)
