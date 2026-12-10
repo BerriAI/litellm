@@ -608,7 +608,7 @@ def image_generation(
             )
 
             api_base = AzureFoundryModelInfo.get_api_base(api_base)
-            api_key = AzureFoundryModelInfo.get_api_key(api_key)
+            api_key = AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params_dict)
             if extra_headers is not None:
                 optional_params["extra_headers"] = extra_headers
 
@@ -851,6 +851,7 @@ def image_variation(
         custom_llm_provider=litellm_params.get("custom_llm_provider", None),
         api_base=litellm_params.get("api_base", None),
         api_key=litellm_params.get("api_key", None),
+        litellm_params=GenericLiteLLMParams(**litellm_params),
     )
 
     # route to the correct provider w/ the params

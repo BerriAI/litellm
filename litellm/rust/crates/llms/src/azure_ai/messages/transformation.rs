@@ -159,6 +159,10 @@ impl MessagesAuth for AzureAiMessagesConfig {
         };
         Ok(ValidatedEnvironment { headers, auth })
     }
+
+    fn skips_module_api_key(&self, litellm_params: &LitellmParams) -> bool {
+        crate::azure_ai::common_utils::has_explicit_azure_entra_credentials(litellm_params)
+    }
 }
 
 impl MessagesDialect for AzureAiMessagesConfig {
