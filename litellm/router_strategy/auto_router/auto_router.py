@@ -13,6 +13,12 @@ from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items
+from litellm.litellm_core_utils.harness_context import (
+    SYSTEM_REMINDER_MARKERS,
+    MarkerPairs,
+    iter_human_asks_newest_first,
+    reminder_markers_for_request,
+)
 from litellm.litellm_core_utils.internal_call_metadata import (
     effective_turn_off_message_logging,
     forwarded_internal_call_metadata,
@@ -180,27 +186,17 @@ class AutoRouter(CustomLogger):
         return await asyncio.shield(build_task)
 
     @staticmethod
-    def _extract_text_from_messages(messages: Sequence[Mapping[str, object]]) -> str:
+    def _extract_text_from_messages(
+        messages: Sequence[Mapping[str, object]],
+        marker_pairs: MarkerPairs = SYSTEM_REMINDER_MARKERS,
+    ) -> str:
         """
-        Extract text content from the last user message for routing.
+        Extract the newest human ask from user messages for routing.
 
-        Handles tool-call conversations (where the last message may be an
-        assistant or tool message with non-string content) and multimodal
-        messages (where content is a list of content blocks).
+        Strips complete harness reminder blocks and skips user turns that only
+        carry tool results or harness context, matching ComplexityRouter.
         """
-        for msg in reversed(messages):
-            if msg.get("role") == "user":
-                content = msg.get("content")
-                if content is None:
-                    return ""
-                if isinstance(content, list):
-                    return " ".join(
-                        block.get("text", "")
-                        for block in content
-                        if isinstance(block, dict) and block.get("type") == "text"
-                    )
-                return str(content)
-        return ""
+        return next(iter_human_asks_newest_first(messages, marker_pairs), "")
 
     async def async_pre_routing_hook(
         self,
@@ -227,10 +223,13 @@ class AutoRouter(CustomLogger):
         if resolved_messages is None:
             return None
 
-        routelayer: Final = await self._ensure_routelayer()
-
-        message_content: Final = self._extract_text_from_messages(resolved_messages)
-        outcome: Final = await self._match_route(routelayer, message_content, request_kwargs)
+        marker_pairs: Final = reminder_markers_for_request(request_kwargs)
+        message_content: Final = self._extract_text_from_messages(resolved_messages, marker_pairs=marker_pairs)
+        outcome: Final = (
+            await self._match_route(await self._ensure_routelayer(), message_content, request_kwargs)
+            if message_content
+            else _SemanticMatchOutcome()
+        )
         routed_model: Final = outcome.route_name or self.default_model
         cause: Final[RoutingDecisionCause] = (
             "semantic_error"
