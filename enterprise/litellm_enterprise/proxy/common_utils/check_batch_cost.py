@@ -157,8 +157,7 @@ class CheckBatchCost:
 
     @staticmethod
     def _is_missing_batch_processed_column_error(err: Exception) -> bool:
-        message: Final = str(err).lower()
-        return "batch_processed" in message or "unknown column" in message or "does not exist" in message
+        return "batch_processed" in str(err).lower()
 
     async def confirm_batch_processed_support(self) -> None:
         """

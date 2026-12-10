@@ -72,6 +72,7 @@ class _StoredResponse:
     api_key: str | None = None
     team_id: str | None = None
     org_id: str | None = None
+    project_id: str | None = None
     request_tags: object = None
     end_user_id: str | None = None
 
@@ -1226,6 +1227,7 @@ class TestCheckResponsesCost:
         mock_job.api_key = "hash-alice"
         mock_job.team_id = "team-alpha"
         mock_job.org_id = "org-1"
+        mock_job.project_id = None
         mock_job.request_tags = ["env:prod"]
         mock_job.file_object = {"model": "gpt-5", "id": "resp_test_attributed"}
 
@@ -1492,6 +1494,44 @@ async def test_the_billing_event_carries_the_creators_end_user():
     assert table.statuses == {"job-end-user": "completed"}
     (billed,) = billed_logger.billed
     assert billed.metadata["user_api_key_end_user_id"] == "customer-42"
+
+
+@pytest.mark.asyncio
+async def test_a_keyless_creator_is_billed_to_the_project_it_had_at_create():
+    """A JWT or custom auth creator has no key row, so the project and its alias come from the
+    project stored on the row when the response was created."""
+    from types import SimpleNamespace
+
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(
+            _StoredResponse(
+                id="job-keyless-project",
+                unified_object_id="resp_keyless_project",
+                status="queued",
+                created_by="alice",
+                api_key="hashed-jwt-alice",
+                project_id="project-1",
+            ),
+        )
+    )
+    billed_logger: Final = _RecordingBilledLogger()
+    poller: Final = _poller_over(table, billed_logger)
+    poller.prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=None)
+    poller.prisma_client.db.litellm_projecttable.find_unique = AsyncMock(
+        side_effect=lambda where: (
+            SimpleNamespace(project_alias="project-one") if where == {"project_id": "project-1"} else None
+        )
+    )
+
+    await poller.bill_if_finished(response_id="resp_keyless_project", response=_terminal_response())
+
+    (billed,) = billed_logger.billed
+    assert {
+        field: billed.metadata.get(field) for field in ("user_api_key_project_id", "user_api_key_project_alias")
+    } == {
+        "user_api_key_project_id": "project-1",
+        "user_api_key_project_alias": "project-one",
+    }
 
 
 @pytest.mark.asyncio

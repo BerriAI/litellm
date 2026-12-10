@@ -991,12 +991,15 @@ class VertexPassthroughLoggingHandler:
                 # Create a mock user API key dict for the managed object storage
                 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
-                _request_metadata: Final = (kwargs.get("litellm_params", {}) or {}).get("metadata", {}) or {}
+                _request_metadata: Final = _JSON_OBJECT.validate_python(
+                    (kwargs.get("litellm_params", {}) or {}).get("metadata", {}) or {}
+                )
 
                 user_api_key_dict: Final = UserAPIKeyAuth(
-                    user_id=_request_metadata.get("user_api_key_user_id", "default-user"),
+                    user_id=optional_str(_request_metadata.get("user_api_key_user_id", "default-user")),
                     api_key=optional_str(_request_metadata.get("user_api_key")),
-                    team_id=_request_metadata.get("user_api_key_team_id"),
+                    team_id=optional_str(_request_metadata.get("user_api_key_team_id")),
+                    project_id=optional_str(_request_metadata.get("user_api_key_project_id")),
                     team_alias=None,
                     user_role=LitellmUserRoles.CUSTOMER,  # Use proper enum value
                     user_email=None,
