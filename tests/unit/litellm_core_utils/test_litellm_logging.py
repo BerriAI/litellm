@@ -7090,6 +7090,7 @@ async def test_an_async_stream_whose_response_builder_fails_sends_a_string_callb
         raise ValueError("assembly failed")
 
     monkeypatch.setattr(litellm_logging, integration_global, integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", [callback])
     monkeypatch.setattr(thread_pool_executor, "executor", _InlineExecutor())
     monkeypatch.setattr(litellm, "stream_chunk_builder", fail_to_build)
     monkeypatch.setattr(litellm, "success_callback", [callback])
