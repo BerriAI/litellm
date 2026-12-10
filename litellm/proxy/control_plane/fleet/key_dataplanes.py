@@ -30,9 +30,9 @@ async def read_key(
 
 async def list_keys(client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure:
     found: Final[list[Inventoried]] = []  # mutable-ok: collect keys across pages
-    after: str | None = None
+    after: str | None = None  # rebind-ok: pagination cursor advances per page
     while True:
-        result: Final = await client.get(
+        result = await client.get(
             dataplane, "/key/fleet/list", SERVICE_CALLER, (() if after is None else (("after", after),))
         )
         if not isinstance(result, DataplaneReply) or result.status != 200:
