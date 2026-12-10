@@ -3661,12 +3661,14 @@ async def _tag_pool_or_nothing(
     return frozenset(deployment["model_info"]["id"] for deployment in deployments)
 
 
+def _every_subset(tags: tuple[str, ...]) -> itertools.chain[tuple[str, ...]]:
+    return itertools.chain.from_iterable(itertools.combinations(tags, size) for size in range(len(tags) + 1))
+
+
 async def _reachable_with_some_caller_tags(router: litellm.Router, inherited: list[str]) -> frozenset[str]:
-    caller_tags: Final = ("region:eu", "region:us")
     pools: Final = [
         await _tag_pool_or_nothing(router, [*inherited, *chosen], inherited)
-        for size in range(len(caller_tags) + 1)
-        for chosen in itertools.combinations(caller_tags, size)
+        for chosen in _every_subset(("region:eu", "region:us"))
     ]
     return frozenset().union(*pools)
 
