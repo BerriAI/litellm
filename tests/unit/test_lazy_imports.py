@@ -180,17 +180,19 @@ def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_
         "import litellm.integrations.datadog\n"
         "print(litellm.integrations.datadog.datadog.DataDogLogger.__name__)\n"
         "print(litellm.types.integrations.langfuse.__name__)\n"
+        "print(litellm.integrations.otel.model.db_endpoint.__name__)\n"
         "print(litellm.lago is litellm.integrations.lago, hasattr(litellm, 'no_such_integration'))\n",
         timeout=180,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-7:] == [
+    assert result.stdout.splitlines()[-8:] == [
         "OpenMeterLogger",
         "False",
         "LangFuseLogger",
         "False",
         "DataDogLogger",
         "litellm.types.integrations.langfuse",
+        "litellm.integrations.otel.model.db_endpoint",
         "True False",
     ]
 
