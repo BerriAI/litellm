@@ -63,5 +63,5 @@ def test_resolve_fireworks_resource_name(model, expected):
         (None, None),
     ],
 )
-def test_get_fireworks_served_model_handles_casing_and_blanks(hidden_params, expected):
+def test_get_fireworks_served_model_handles_casing_and_blanks(hidden_params: object, expected: str | None) -> None:
     assert get_fireworks_served_model(hidden_params) == expected

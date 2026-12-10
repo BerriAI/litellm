@@ -11619,7 +11619,9 @@ def _fireworks_responses_api_response_served_by_header() -> ResponsesAPIResponse
         (_fireworks_responses_api_response_served_by_header(), "aresponses"),
     ],
 )
-def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price(response, call_type):
+def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price(
+    response: ModelResponse | ResponsesAPIResponse, call_type: Literal["acompletion", "aresponses"]
+) -> None:
     logging_obj: Final = Logging(
         model=_FIREWORKS_ROUTER,
         messages=[{"role": "user", "content": "hi"}],
