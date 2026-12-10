@@ -946,3 +946,38 @@ async fn a_call_its_provider_fails_is_counted_by_the_stream_it_sent_when_the_con
     assert_eq!(total.len(), 1, "{text}");
     assert!(total[0].contains(expected), "{expected} in {text}");
 }
+
+#[rstest]
+#[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
+#[case::uppercase_tier(Some("Priority"), "service_tier=\"priority\"")]
+#[case::unknown_tier(Some("attacker-tier"), "service_tier=\"None\"")]
+#[case::not_sent(None, "service_tier=\"None\"")]
+#[tokio::test]
+async fn a_pre_attempt_refused_call_labels_bounded_service_tier(
+    #[case] service_tier: Option<&str>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    let app = app(&stream_labelled(&upstream, "false")).await;
+    let mut body = json!({
+        "model": "no-such-model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    if let Some(tier) = service_tier {
+        body["service_tier"] = json!(tier);
+    }
+    let request = Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {MASTER_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    assert_eq!(answered(&app, request).await, 400);
+    let (_, _, scraped_body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(scraped_body).unwrap();
+
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains(expected), "{expected} in {text}");
+}
