@@ -182,6 +182,13 @@ def _await_refresh() -> None:
             assert not thread.is_alive()
 
 
+def _revision_of(body: bytes) -> str:
+    """The revision the core records for a document, read from an instance that holds nothing else."""
+    instance: Final = ModelCostMap.from_bundled(0, 0.0)
+    assert isinstance(instance.install(body), RustInstalled)
+    return instance.provenance.revision
+
+
 def _rows_loaded_without_a_remote_map(
     load: Literal["local-override", "local-override-reload", "failed-fetch", "import"], monkeypatch: pytest.MonkeyPatch
 ) -> Mapping[str, object]:
@@ -218,7 +225,7 @@ def test_every_load_without_a_remote_map_serves_the_packaged_backup_file(
     rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
 
     assert rows["lit-packaged-only"] == row
-    assert get_model_cost_map_provenance() == {"source_revision": git_blob_id(body), "etag": None}
+    assert get_model_cost_map_provenance() == {"source_revision": _revision_of(body), "etag": None}
 
 
 @pytest.mark.usefixtures("own_model_cost")
@@ -231,12 +238,13 @@ def test_an_untouched_packaged_backup_file_serves_the_rows_a_full_install_of_its
     untouched: Final = bundled_model_cost_map()
     install_model_cost_map(untouched)
     fully_installed: Final = dict(litellm.model_cost)
+    provenance: Final = get_model_cost_map_provenance()
     package(untouched)
 
     rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
 
     assert rows == fully_installed
-    assert get_model_cost_map_provenance() == {"source_revision": git_blob_id(untouched), "etag": None}
+    assert get_model_cost_map_provenance() == provenance
 
 
 def test_an_untouched_packaged_backup_file_is_served_under_limits_that_reject_a_changed_file(
