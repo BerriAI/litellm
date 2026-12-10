@@ -5,7 +5,7 @@ import json
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
 
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
     from openai.types.beta.assistant_deleted import AssistantDeleted
 
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.types.llms.openai import (
         Assistant,
         AssistantEventHandler,
@@ -24,8 +25,6 @@ if TYPE_CHECKING:
         OpenAIMessage,
         Run,
     )
-
-    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 import openai
 from openai import AsyncOpenAI, AsyncStream, Omit, OpenAI, Stream
@@ -264,7 +263,7 @@ class OpenAIConfig(BaseConfig):
             messages, model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, model_info=model_info
         )
 
-    def config_for_openai_compatible_provider(self, model: str) -> "OpenAIConfig | OpenAIGPTConfig":
+    def config_for_openai_compatible_provider(self, model: str) -> OpenAIConfig | OpenAIGPTConfig:
         if is_chat_latest_name(model):
             return self._gpt_config_for_model(model)
         return self
@@ -377,7 +376,7 @@ class OpenAIConfig(BaseConfig):
         messages: list[AllMessageValues],
         optional_params: dict[str, object],
         litellm_params: dict[str, object],
-        encoding: "Tokenizer | None",
+        encoding: Tokenizer | None,
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
@@ -415,7 +414,7 @@ class OpenAIConfig(BaseConfig):
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
         json_mode: bool | None = False,
-    ) -> "OpenAIChatCompletionResponseIterator":
+    ) -> OpenAIChatCompletionResponseIterator:
         return OpenAIChatCompletionResponseIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
@@ -529,7 +528,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         workload_identity_config: Final = resolve_openai_workload_identity_config(
@@ -622,7 +621,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         return self._get_openai_client(
@@ -828,7 +827,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         organization: str | None = None,
         custom_llm_provider: str | None = None,
         drop_params: bool | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         super().completion(shared_session=shared_session)
         try:
@@ -1076,7 +1075,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         drop_params: bool | None = None,
         stream_options: Mapping[str, object] | None = None,
         fake_stream: bool = False,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1258,7 +1257,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         headers: dict[str, object] | None = None,
         drop_params: bool | None = None,
         stream_options: Mapping[str, object] | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1419,7 +1418,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_base: str | None = None,
         client: AsyncOpenAI | None = None,
         max_retries: int | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -1499,7 +1498,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         client=None,
         aembedding: bool | None = None,
         max_retries: int | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         super().embedding()
@@ -1788,7 +1787,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         logging_obj: LiteLLMLoggingObj,
         aspeech: bool | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:
@@ -1856,7 +1855,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:

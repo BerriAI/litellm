@@ -90,8 +90,14 @@ from .base import CachedTokensDetails
 if TYPE_CHECKING:
     from openai.lib.streaming._assistants import (
         AssistantEventHandler as AssistantEventHandler,
+    )
+    from openai.lib.streaming._assistants import (
         AssistantStreamManager as AssistantStreamManager,
+    )
+    from openai.lib.streaming._assistants import (
         AsyncAssistantEventHandler as AsyncAssistantEventHandler,
+    )
+    from openai.lib.streaming._assistants import (
         AsyncAssistantStreamManager as AsyncAssistantStreamManager,
     )
     from openai.types.beta.assistant import Assistant as Assistant
