@@ -146,7 +146,6 @@ def test_chat_to_responses_replays_unsigned_thinking_blocks_as_a_summary_reasoni
 def test_chat_to_responses_replays_unsigned_thinking_in_assistant_content_as_a_summary_reasoning_item(
     gateway: Gateway, provider: SharedProvider
 ) -> None:
-    pytest.skip("BUG: #57282 unsigned thinking in assistant content reaches the Responses API as stringified text")
     body: Final = assert_translation(GPT_6_1_SOL_UNSIGNED_SUMMARY_IN_CONTENT_TEST_CASE, gateway, provider)
     assert_completion(body)
 
