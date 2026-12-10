@@ -192,6 +192,17 @@ def raise_public(denial: GrantDenial) -> NoReturn:
             assert_never(denial)
 
 
+def _effective_user_id(lookup: UserLookup, user_object: LiteLLM_UserTable | None) -> str | None:
+    effective_user_id: Final = canonical_user_id(lookup.user_id, user_object)
+    if effective_user_id != lookup.user_id:
+        verbose_proxy_logger.debug(
+            "Auth: rebinding user_id %r -> DB user_id %r (email/sso match)",
+            lookup.user_id,
+            effective_user_id,
+        )
+    return effective_user_id
+
+
 class GrantResolver:
     """Reads the user, membership, and team rows for a credential through injected loaders.
 
@@ -225,29 +236,21 @@ class GrantResolver:
         self, lookup: UserLookup, team_id: str | None
     ) -> tuple[LiteLLM_UserTable | None, LiteLLM_TeamMembership | None, str | None]:
         user_object: Final = await self._user(lookup) if lookup.user_id else None
-        effective_user_id: Final = canonical_user_id(lookup.user_id, user_object)
-        if effective_user_id != lookup.user_id:
-            verbose_proxy_logger.debug(
-                "Auth: rebinding user_id %r -> DB user_id %r (email/sso match)",
-                lookup.user_id,
-                effective_user_id,
-            )
-        membership: Final = (
-            await self._membership(user_id=effective_user_id, team_id=team_id)
-            if effective_user_id and team_id
-            else None
-        )
+        effective_user_id: Final = _effective_user_id(lookup, user_object)
+        membership: Final = await self._membership(user_id=effective_user_id, team_id=team_id)
         return user_object, membership, effective_user_id
 
     async def resolve(self, lookup: UserLookup, team_id: str | None) -> GrantOutcome:
         try:
-            user_object, membership, effective_user_id = await self.resolve_identity(lookup, team_id)
+            user_object: Final = await self._user(lookup) if lookup.user_id else None
+            if user_object is not None and deactivated(user_object):
+                return UserDeactivated(user_id=user_object.user_id)
+            effective_user_id: Final = _effective_user_id(lookup, user_object)
+            membership: Final = await self._membership(user_id=effective_user_id, team_id=team_id)
         except UserNotFoundError:
             return UserGone(user_id=lookup.user_id or "")
         except Exception as error:
             return LookupDegraded(error=error)
-        if user_object is not None and deactivated(user_object):
-            return UserDeactivated(user_id=user_object.user_id)
         if team_id is None:
             return ResolvedGrants(user_object, None, membership, effective_user_id)
         if user_object is not None and team_id not in user_object.teams:
@@ -281,7 +284,9 @@ class GrantResolver:
             email_verified=lookup.email_verified,
         )
 
-    async def _membership(self, user_id: str, team_id: str) -> LiteLLM_TeamMembership | None:
+    async def _membership(self, user_id: str | None, team_id: str | None) -> LiteLLM_TeamMembership | None:
+        if not user_id or not team_id:
+            return None
         return await self._load_membership(
             user_id=user_id,
             team_id=team_id,

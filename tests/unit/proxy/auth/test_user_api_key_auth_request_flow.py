@@ -8077,6 +8077,7 @@ async def _authenticate_session_token_against_db(
     membership_row=None,
     user_error=None,
     team_error=None,
+    membership_error: Exception | None = None,
     route="/chat/completions",
 ):
     """Drive the real builder for a session token with the DB row readers replaced by the given rows or
@@ -8087,7 +8088,9 @@ async def _authenticate_session_token_against_db(
 
     attrs = _proxy_attrs_for_db_lookup()
     memberships: Final = FakeTeamMembershipStore(
-        rows={}
+        rows={(SESSION_USER_ID, SESSION_TEAM_ID): membership_error}
+        if membership_error is not None
+        else {}
         if membership_row is None
         else {(membership_row.user_id, membership_row.team_id): membership_row.model_dump()}
     )
@@ -8224,6 +8227,26 @@ async def test_session_token_is_refused_once_the_user_is_scim_deactivated(
     assert exc_info.value.type == ProxyErrorTypes.auth_error
     assert exc_info.value.param is None
     assert is_authentication_failure(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_session_token_of_a_scim_deactivated_admin_is_refused_when_the_membership_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=LitellmUserRoles.PROXY_ADMIN)
+    deactivated_row: Final = _session_user_row(role=LitellmUserRoles.PROXY_ADMIN).model_copy(
+        update={"metadata": {"scim_active": False}}
+    )
+
+    with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=deactivated_row,
+            team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+            membership_error=httpx.ConnectError("All connection attempts failed"),
+        )
+
+    assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
 
 
 @pytest.mark.asyncio
