@@ -10847,6 +10847,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/users/me/language": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get User Language */
+        get: operations["get_user_language_management_v1_users_me_language_get"];
+        /** Update User Language */
+        put: operations["update_user_language_management_v1_users_me_language_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/mcp": {
         parameters: {
             query?: never;
@@ -55842,6 +55860,11 @@ export interface components {
             /** User Role */
             user_role?: string | null;
         };
+        /** UserLanguage */
+        UserLanguage: {
+            /** Language */
+            language?: ("en" | "pt-BR" | "zh-CN") | null;
+        };
         /**
          * UserListResponse
          * @description Response model for the user list endpoint
@@ -73511,6 +73534,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentUserResponse"];
+                };
+            };
+        };
+    };
+    get_user_language_management_v1_users_me_language_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserLanguage"];
+                };
+            };
+        };
+    };
+    update_user_language_management_v1_users_me_language_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserLanguage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserLanguage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

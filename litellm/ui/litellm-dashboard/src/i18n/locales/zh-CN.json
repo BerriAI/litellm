@@ -8859,6 +8859,7 @@
       "toggleHideAria": "切换隐藏 {{name}}",
       "language": {
         "label": "语言",
+        "saveFailed": "无法保存语言。请重试。",
         "fallbackNote": "缺少的译文会显示为英文。<githubLink>参与翻译</githubLink>"
       },
       "changePassword": "修改密码",

@@ -72,6 +72,26 @@ describe("LanguageGate", () => {
     expect(document.documentElement.lang).toBe("en");
   });
 
+  it("returns to English when the saved preference changes after a login", async () => {
+    const instance = createI18n();
+    let saved = "ja";
+    const store = { read: () => saved, write: vi.fn() };
+    const locales: Locales = new Map([["ja", async () => japanese]]);
+    const view = () => (
+      <I18nextProvider i18n={instance}>
+        <LanguageGate i18n={instance} locales={locales} store={store}>
+          <AccountMenuLabels />
+        </LanguageGate>
+      </I18nextProvider>
+    );
+    const { rerender } = render(view());
+    expect(await screen.findByTestId("logout")).toHaveTextContent(JAPANESE_LOGOUT);
+    saved = "en";
+    rerender(view());
+    expect(await screen.findByTestId("logout")).toHaveTextContent(en.shell.sidebarAccountMenu.logout);
+    expect(document.documentElement.lang).toBe("en");
+  });
+
   it("falls back to English when the translations fail to load", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     renderGate("ja", new Map([["ja", () => Promise.reject(new Error("offline"))]]));

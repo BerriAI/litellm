@@ -1,10 +1,13 @@
 import { Select as SelectPrimitive } from "@base-ui/react/select";
 import { CheckIcon } from "lucide-react";
+import { toast } from "sonner";
 import { Trans, useTranslation } from "react-i18next";
+import { useState } from "react";
 
 import BetaBadge from "@/components/BetaBadge";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { saveUserLanguage } from "@/i18n/userLanguage";
 import { DEFAULT_LANGUAGE } from "@/i18n/defaultLanguage";
 import {
   browserLanguageStore,
@@ -20,24 +23,37 @@ const TRANSLATIONS_URL = "https://github.com/BerriAI/litellm/tree/main/litellm/u
 const CONTROL_ID = "account-menu-language";
 
 type LanguageFieldProps = {
+  accessToken: string | null;
+  save?: typeof saveUserLanguage;
   locales?: Locales;
   store?: LanguageStore;
   reload?: () => void;
 };
 
 export default function LanguageField({
+  accessToken,
+  save = saveUserLanguage,
   locales = LOCALES,
   store = browserLanguageStore,
   reload = () => window.location.reload(),
 }: LanguageFieldProps) {
   const { t, i18n } = useTranslation();
+  const [saving, setSaving] = useState(false);
   const languages = supportedLanguages(locales);
   if (languages.length < 2) return null;
 
-  const choose = (language: string | null) => {
+  const choose = async (language: string | null) => {
+    if (!accessToken || saving) return;
     if (language === null || language === i18n.language) return;
-    store.write(language);
-    reload();
+    setSaving(true);
+    try {
+      await save(accessToken, language);
+      store.write(language);
+      reload();
+    } catch {
+      toast.error(t("shell.sidebarAccountMenu.language.saveFailed"));
+      setSaving(false);
+    }
   };
 
   return (
@@ -48,7 +64,8 @@ export default function LanguageField({
       <Select
         items={languages.map((language) => ({ value: language, label: nativeName(language) }))}
         value={i18n.language}
-        onValueChange={choose}
+        disabled={saving || !accessToken}
+        onValueChange={(language) => void choose(language)}
       >
         <SelectTrigger id={CONTROL_ID} size="sm" className="w-full">
           <SelectValue />

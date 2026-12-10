@@ -28,18 +28,27 @@ export function LanguageGate({ i18n, locales, store, children }: LanguageGatePro
   const [settled, setSettled] = useState(DEFAULT_LANGUAGE);
 
   useEffect(() => {
+    let cancelled = false;
     const load = locales.get(language);
-    if (!load) return;
-    load()
-      .then((messages) => {
-        i18n.addResourceBundle(language, "translation", messages);
-        return i18n.changeLanguage(language);
-      })
-      .then(() => {
-        document.documentElement.lang = language;
-      })
-      .catch((error: unknown) => console.warn(`Couldn't load the "${language}" translations`, error))
-      .finally(() => setSettled(language));
+    const apply = async () => {
+      try {
+        if (load) {
+          const messages = await load();
+          if (cancelled) return;
+          i18n.addResourceBundle(language, "translation", messages);
+        }
+        await i18n.changeLanguage(language);
+        if (!cancelled) document.documentElement.lang = language;
+      } catch (error: unknown) {
+        console.warn(`Couldn't load the "${language}" translations`, error);
+      } finally {
+        if (!cancelled) setSettled(language);
+      }
+    };
+    void apply();
+    return () => {
+      cancelled = true;
+    };
   }, [i18n, language, locales]);
 
   return language === settled ? children : <LoadingScreen />;

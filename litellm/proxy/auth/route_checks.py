@@ -1054,6 +1054,9 @@ class RouteChecks:
             return
 
         # Self-service password change; the endpoint only writes the caller's own row.
+        if route == "/management/v1/users/me/language":
+            return
+
         if route == "/user/password/change":
             return
 

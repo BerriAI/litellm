@@ -270,7 +270,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
               />
             </div>
           )}
-          <LanguageField />
+          <LanguageField accessToken={accessToken} />
         </div>
 
         <Separator />

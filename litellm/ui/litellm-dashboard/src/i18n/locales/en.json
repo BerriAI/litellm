@@ -8859,6 +8859,7 @@
       "toggleHideAria": "Toggle hide {{name}}",
       "language": {
         "label": "Language",
+        "saveFailed": "Could not save the language. Please try again.",
         "fallbackNote": "Missing translations show in English. <githubLink>Help translate</githubLink>"
       },
       "changePassword": "Change Password",

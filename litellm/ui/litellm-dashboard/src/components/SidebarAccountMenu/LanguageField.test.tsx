@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 
 import { englishName, Locales, nativeName } from "@/i18n/languages";
 
@@ -14,8 +15,11 @@ const locales: Locales = new Map([
 const renderField = (fieldLocales: Locales) => {
   const store = { read: () => null, write: vi.fn() };
   const reload = vi.fn();
-  const view = render(<LanguageField locales={fieldLocales} store={store} reload={reload} />);
-  return { ...view, store, reload };
+  const save = vi.fn().mockResolvedValue({ language: "ja" });
+  const view = render(
+    <LanguageField accessToken="token" save={save} locales={fieldLocales} store={store} reload={reload} />,
+  );
+  return { ...view, store, reload, save };
 };
 
 describe("LanguageField", () => {
@@ -47,13 +51,28 @@ describe("LanguageField", () => {
   });
 
   it("saves the chosen language and reloads the page", async () => {
-    const { store, reload } = renderField(locales);
+    const { store, reload, save } = renderField(locales);
 
     await userEvent.click(screen.getByRole("combobox", { name: /Language/ }));
     await userEvent.click(await screen.findByRole("option", { name: new RegExp(nativeName("ja")) }));
 
+    expect(save).toHaveBeenCalledWith("token", "ja");
     expect(store.write).toHaveBeenCalledWith("ja");
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the current language when saving fails", async () => {
+    const { store, reload, save } = renderField(locales);
+    const errorToast = vi.spyOn(toast, "error");
+    save.mockRejectedValueOnce(new Error("offline"));
+
+    await userEvent.click(screen.getByRole("combobox", { name: /Language/ }));
+    await userEvent.click(await screen.findByRole("option", { name: new RegExp(nativeName("ja")) }));
+
+    expect(store.write).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(errorToast).toHaveBeenCalledWith("Could not save the language. Please try again.");
+    errorToast.mockRestore();
   });
 
   it("does nothing when the current language is picked again", async () => {

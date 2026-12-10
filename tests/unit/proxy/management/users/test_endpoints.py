@@ -93,3 +93,38 @@ def test_route_is_served_but_hidden_from_the_openapi_schema(caller):
     assert client.get(USERS_ME_PATH).status_code == 200
     assert "/management/v1/users/bulk" in paths
     assert USERS_ME_PATH not in paths
+
+
+def test_language_is_read_from_the_authenticated_user(caller, mocker):
+    authenticate_as(UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER))
+    find_unique = AsyncMock(return_value=SimpleNamespace(metadata={"litellm_ui_language": "pt-BR", "other": "kept"}))
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_unique=find_unique))),
+    )
+    response = client.get(f"{USERS_ME_PATH}/language")
+    assert response.status_code == 200
+    assert response.json() == {"language": "pt-BR"}
+    find_unique.assert_awaited_once_with(where={"user_id": "u-1"})
+
+
+def test_language_update_uses_authenticated_identity_and_preserves_other_metadata(caller, mocker):
+    authenticate_as(UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER))
+    execute = AsyncMock(return_value=1)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(execute_raw=execute)))
+    response = client.put(f"{USERS_ME_PATH}/language", json={"language": "pt-BR", "user_id": "another-user"})
+    assert response.status_code == 200
+    assert response.json() == {"language": "pt-BR"}
+    sql, language, user_id = execute.await_args.args
+    assert "jsonb_set(metadata" in sql
+    assert (language, user_id) == ("pt-BR", "u-1")
+
+
+def test_language_update_rejects_unsupported_languages_and_missing_identity(caller, mocker):
+    execute = AsyncMock(return_value=1)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(execute_raw=execute)))
+    authenticate_as(UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER))
+    assert client.put(f"{USERS_ME_PATH}/language", json={"language": "unknown"}).status_code == 422
+    authenticate_as(UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER))
+    assert client.put(f"{USERS_ME_PATH}/language", json={"language": "en"}).status_code == 404
+    execute.assert_not_awaited()

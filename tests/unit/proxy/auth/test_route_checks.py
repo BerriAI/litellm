@@ -5379,3 +5379,26 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize(
+    "user_role",
+    [
+        LitellmUserRoles.INTERNAL_USER.value,
+        LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
+    ],
+)
+def test_users_can_update_their_own_language(user_role):
+    request = MagicMock(spec=Request)
+    request.method = "PUT"
+    request.query_params = {}
+    allowed = RouteChecks.non_proxy_admin_allowed_routes_check(
+        user_obj=LiteLLM_UserTable(user_id="test_user", user_role=user_role),
+        _user_role=user_role,
+        route="/management/v1/users/me/language",
+        request=request,
+        valid_token=UserAPIKeyAuth(user_id="test_user", user_role=user_role),
+        request_data={"language": "pt-BR"},
+    )
+    assert allowed is None

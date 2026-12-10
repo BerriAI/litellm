@@ -8859,6 +8859,7 @@
       "toggleHideAria": "Alternar ocultar {{name}}",
       "language": {
         "label": "Idioma",
+        "saveFailed": "Não foi possível salvar o idioma. Tente novamente.",
         "fallbackNote": "As traduções ausentes são exibidas em inglês. <githubLink>Ajude a traduzir</githubLink>"
       },
       "changePassword": "Alterar senha",

@@ -15,6 +15,7 @@ vi.mock("@/contexts/ReactQueryProvider", () => ({ default: passthrough }));
 vi.mock("@/contexts/HotkeysProvider", () => ({ default: passthrough }));
 vi.mock("@/contexts/TerminologyContext", () => ({ TerminologyProvider: passthrough }));
 vi.mock("@/i18n/I18nProvider", () => ({ default: passthrough }));
+vi.mock("@/i18n/UserLanguageGate", () => ({ default: passthrough }));
 vi.mock("@/components/ui/sonner", () => ({ Toaster: () => null }));
 
 afterEach(() => {
