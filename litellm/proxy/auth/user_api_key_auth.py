@@ -122,6 +122,7 @@ from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
+    enforce_request_key_ip_allowlist,
     fallback_target_model_name,
     get_end_user_id_from_request_body,
     get_model_from_request,
@@ -176,12 +177,14 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_rewrite_request_model,
+    get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
     read_request_body,
     read_request_path_params,
+    resolve_inference_model,
     resolve_realtime_route_model,
     rewrite_request_model,
     safe_get_request_headers,
@@ -359,6 +362,7 @@ def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm
     return routes_to_litellm(model, llm_router, team_id)
 
 
+_PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
 _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
@@ -395,7 +399,11 @@ async def budget_served_model(
     with through the caller's team, key, global and router aliases. Everywhere else it stays the requested model:
     requests built inside the proxy, a path or query `model`, a configured `completion_model` or CLI `--model`,
     and requests whose body auth has not yet passed through the router aliases."""
-    if request is None or llm_router is None or not isinstance(model, str):
+    if request is None or llm_router is None:
+        return model
+    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        return await _persistent_chat_budget_model(request_data, llm_router, valid_token)
+    if not isinstance(model, str):
         return model
     if get_request_route_template(request) not in _SERVED_MODEL_BUDGET_WAIVER_ROUTES:
         return model
@@ -416,6 +424,27 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+async def _persistent_chat_budget_model(
+    request_data: Mapping[str, object], llm_router: litellm.Router, valid_token: UserAPIKeyAuth
+) -> str | None:
+    from litellm.proxy import proxy_server as proxy
+
+    cli_model: Final[object] = proxy.user_model  # pyright: ignore[reportUnknownMemberType]  # legacy CLI global
+    body_model: Final = request_data.get("model")
+    if not isinstance(body_model, str):
+        return None
+    selected: Final = resolve_inference_model(
+        body_model, proxy.general_settings_view(), cli_model if isinstance(cli_model, str) else None
+    )
+    if not isinstance(selected, str):
+        return None
+    settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
+    )
+    alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+    return request_served_model(selected, valid_token, alias, llm_router)
 
 
 async def _resolve_router_settings_model_group_alias(
@@ -1605,6 +1634,7 @@ async def user_api_key_auth_websocket_for_model(
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
+        "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
     for key in ("root_path", "app_root_path"):
@@ -1928,9 +1958,12 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
     set_request_parent_otel_span(parent_otel_span)
 
 
+_CHAT_AUTH_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+
+
 async def _read_request_body_deferring_parse_failure(
     request: Request,
-) -> tuple[dict, ProxyException | None]:
+) -> tuple[dict[str, object], ProxyException | None]:
     """Parse the body, returning a parse failure instead of raising it.
 
     A body that fails to parse is still a request from a known caller, so auth
@@ -1947,6 +1980,11 @@ async def _read_request_body_deferring_parse_failure(
         parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
+    if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        chat_body: Final = _CHAT_AUTH_REQUEST_BODY.validate_python(parsed_body)
+        auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
+        safe_set_request_parsed_body(request, auth_body)
+        return auth_body, None
     return populate_request_with_path_params(request_data=parsed_body, request=request), None
 
 
@@ -2880,6 +2918,9 @@ async def run_centralized_common_checks(
     if not force_virtual_key_checks and is_no_auth_dev_mode(master_key, general_settings):
         return
 
+    if not sub_call:
+        enforce_request_key_ip_allowlist(user_api_key_auth_obj.allowed_ips, request)
+
     if (
         not force_virtual_key_checks
         and user_custom_auth is not None
@@ -3358,9 +3399,10 @@ async def _reserve_budget_after_common_checks(
         )
 
         reservation_path_params: Final = read_request_path_params(request)
-        user_api_key_auth_obj.budget_reservation = await reserve_budget_for_request(
-            request_body=request_data,
-            route=route,
+        deferred: Final = route == _PERSISTENT_CHAT_TURN_ROUTE and request is not None
+        reserve: Final = partial(
+            reserve_budget_for_request,
+            route="/v1/chat/completions" if deferred else route,
             llm_router=llm_router,
             valid_token=user_api_key_auth_obj,
             team_object=team_object,
@@ -3375,13 +3417,56 @@ async def _reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
             ),
-            raw_body=await read_raw_json_body(request=request),
+            raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
         )
+        if deferred and request is not None:
+            tags: Final = tuple(
+                dict.fromkeys(
+                    (
+                        *get_tags_from_request_body(request_data),
+                        *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_auth_obj),
+                    )
+                )
+            )
+
+            async def reserve_chat(
+                *, request_body: Mapping[str, object]
+            ) -> dict[str, object] | None:  # mutable-ok: native settlement tracks finalization
+                return await reserve(request_body={**request_body, "tags": list(tags)} if tags else request_body)
+
+            request.state.reserve_chat_budget = reserve_chat  # rebind-ok: the turn supplies its server-owned payload
+        else:
+            native_hold: Final = await reserve(request_body=request_data)
+            user_api_key_auth_obj.budget_reservation = native_hold  # rebind-ok: stamp the native hold on auth
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation
         request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
+
+
+class _ChatBudgetReservation(Protocol):
+    async def __call__(
+        self, *, request_body: Mapping[str, object]
+    ) -> dict[str, object] | None: ...  # mutable-ok: native settlement tracks finalization in the hold
+
+
+async def reserve_chat_turn_budget(
+    request: Request,
+    auth: UserAPIKeyAuth,
+    payload: Mapping[str, object],
+    llm_router: litellm.Router | None,
+) -> None:
+    reserve: Final = cast(  # cast-ok: set by native auth
+        "_ChatBudgetReservation | None",
+        getattr(request.state, "reserve_chat_budget", None),
+    )
+    if reserve is None:
+        return
+    model: Final = await _persistent_chat_budget_model(payload, llm_router, auth) if llm_router is not None else None
+    reservation: Final = await reserve(request_body={**payload, "model": model} if model is not None else payload)
+    auth.budget_reservation = reservation  # rebind-ok: stamp the deferred hold on auth
+    request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
 
 
 async def _should_skip_budget_checks(
@@ -3859,11 +3944,7 @@ async def user_api_key_auth(
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
-        _seed_request_user_id(
-            request_auth,
-            cast(Mapping[str, object], request_data),  # cast-ok: request bodies are dynamically typed
-            request,
-        )
+        _seed_request_user_id(request_auth, request_data, request)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -3890,7 +3971,7 @@ async def user_api_key_auth(
     # span — pre-call, LLM call, guardrail, spend write — inherits team/key/user.
     seed_request_identity(
         user_api_key_auth_obj,
-        model=request_data.get("model") if isinstance(request_data, dict) else None,
+        model=request_data.get("model"),
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
     REQUEST_AUTH.set(user_api_key_auth_obj)

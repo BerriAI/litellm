@@ -1580,6 +1580,16 @@ class TestBedrockLLMProxyRoute:
         ] == []
 
     @BEDROCK_PROXY_ROUTES
+    def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
+        self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
+    ) -> None:
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch, path_model, uses_router, {"x-pass-X-Label": "café ☕".encode()}
+        )
+
+        assert (b"x-label", "café ☕".encode()) in {(name.lower(), value) for name, value in sent.headers.raw}
+
+    @BEDROCK_PROXY_ROUTES
     @pytest.mark.parametrize("caller_trace", [None, "DISABLED", "enabled"])
     def test_invoke_sends_the_caller_guardrail_trace_exactly_as_sent(
         self,
@@ -2008,7 +2018,7 @@ class _RequestDataCaptureGuardrail(CustomGuardrail):
 
 
 def _bedrock_invoke_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str]
+    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str | bytes]
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -8936,6 +8946,36 @@ class TestRouterModelRelayUpstreamContract:
                 return httpx.Response(200, json={"ok": True})
 
         return RecordingRouter()
+
+    @pytest.mark.parametrize(
+        ("route", "endpoint", "model"),
+        [
+            pytest.param(vllm_proxy_route, "/chat/completions", "router-model", id="vllm"),
+            pytest.param(azure_proxy_route, "openai/deployments/gpt-5/chat/completions", "gpt-5", id="azure"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_relay_hands_the_router_the_header_text_the_client_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        route: Callable[..., Awaitable[object]],
+        endpoint: str,
+        model: str,
+    ) -> None:
+        router: Final = MagicMock()
+        router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+        self._install_router(monkeypatch, router, {"model": model, "messages": [{"role": "user", "content": "hi"}]})
+        request: Final = self._request("application/json")
+        request.headers = {"content-type": "application/json", "x-pass-x-label": "café ☕".encode().decode("latin-1")}
+
+        await route(
+            endpoint=endpoint,
+            request=request,
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+        assert router.allm_passthrough_route.await_args.kwargs["request_headers"]["x-pass-x-label"] == "café ☕"
 
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_the_json_body_when_the_content_type_carries_a_charset(self, monkeypatch):

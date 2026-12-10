@@ -427,6 +427,12 @@ class _ObjectPermissionRow(Protocol):
     def object_permission_id(self) -> str | None: ...
 
 
+class _MetadataOf(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
+
+
 class _TeamAliasBudgetRow(Protocol):
     @property
     def team_alias(self) -> str | None: ...
@@ -2812,7 +2818,16 @@ async def update_team(
             reads_member_defaults: Final = bool(permitted) and bool(data.model_fields_set & TEAM_MEMBER_DEFAULT_FIELDS)
             data = team_admin_request_or_raise(  # rebind-ok: resent values must not reach the derived writes below
                 team_admin_edit_verdict(
-                    data=data,
+                    data=data.model_copy(
+                        update={
+                            "metadata": keeping_lens_switch(
+                                as_str_mapping(_MetadataOf.model_validate(data).metadata),
+                                as_str_mapping(_MetadataOf.model_validate(existing_team).metadata),
+                            )
+                        }
+                    )
+                    if "metadata" in data.model_fields_set
+                    else data,
                     existing=existing_team,
                     permitted=permitted,
                     member_defaults=(
