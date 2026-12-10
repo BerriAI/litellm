@@ -4468,6 +4468,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Team does not have access to the search tool
     """
 
+    project_search_tool_access_denied = "project_search_tool_access_denied"
+    """
+    Project does not have access to the search tool
+    """
+
     user_search_tool_access_denied = "user_search_tool_access_denied"
     """
     User does not have access to the search tool
@@ -4525,11 +4530,12 @@ class ProxyErrorTypes(str, enum.Enum):
 
     @classmethod
     def get_search_tool_access_error_type_for_object(
-        cls, object_type: Literal["key", "team", "user"]
+        cls, object_type: Literal["key", "team", "project", "user"]
     ) -> "ProxyErrorTypes":
         return {
             "key": cls.key_search_tool_access_denied,
             "team": cls.team_search_tool_access_denied,
+            "project": cls.project_search_tool_access_denied,
             "user": cls.user_search_tool_access_denied,
         }[object_type]
 

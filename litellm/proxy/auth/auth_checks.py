@@ -6975,10 +6975,15 @@ def _can_object_call_search_tool(
         return True
 
     # Access denied
+    error_type: Final = (
+        ProxyErrorTypes.project_search_tool_access_denied
+        if object_type == "project"
+        else ProxyErrorTypes.key_model_access_denied
+    )
     raise ProxyException(
         message=f"{object_type.capitalize()} not allowed to access search tool: {search_tool_name}. "
         f"Allowed search tools: {allowed_search_tools}",
-        type=ProxyErrorTypes.key_model_access_denied,
+        type=error_type,
         param="search_tool_name",
         code=status.HTTP_403_FORBIDDEN,
     )
@@ -6990,12 +6995,14 @@ TeamObjectLoader: TypeAlias = Callable[[], Awaitable[LiteLLM_TeamTable | None]]
 @dataclass(frozen=True)
 class SearchToolGrants:
     """
-    The key, team and user grants that scope one caller's search tools. Every layer in `strict_layers`
+    The key, team, user, and project grants that scope one caller's search tools. Every layer in `strict_layers`
     must list the tool, and any other loaded grant only narrows when its list is nonempty
     """
 
     grants: Mapping[GrantLayer, LiteLLM_ObjectPermissionTable | None]
     strict_layers: frozenset[GrantLayer]
+    project_grant: LiteLLM_ObjectPermissionTable | None = None
+    project_error: str | None = None
 
 
 def _search_tool_deny_by_default(general_settings: Mapping[str, object]) -> bool:
@@ -7075,6 +7082,56 @@ async def _strict_user_object(
         return None
 
 
+async def _resolve_project_search_tool_grant(
+    valid_token: UserAPIKeyAuth,
+) -> tuple[LiteLLM_ObjectPermissionTable | None, str | None]:
+    if valid_token.project_id is None:
+        return None, None
+
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if prisma_client is None:
+        return None, None
+
+    try:
+        project_object: Final = await get_project_object(
+            project_id=valid_token.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception as e:  # noqa: BLE001  # fail closed if project lookup errors
+        verbose_proxy_logger.debug("Project lookup failed for search tool access check: %s", e)
+        return None, f"Project={valid_token.project_id} could not be loaded for search tool access check."
+
+    if project_object is None:
+        return None, f"Project={valid_token.project_id} could not be loaded for search tool access check."
+
+    try:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+    except Exception as e:  # noqa: BLE001  # fail closed if project permission lookup errors
+        verbose_proxy_logger.debug("Project permission lookup failed for search tool access check: %s", e)
+        return (
+            None,
+            f"Project={project_object.project_id} permission "
+            f"{project_object.object_permission_id} could not be loaded for search tool access check.",
+        )
+
+    if project_grant is None and project_object.object_permission_id is not None:
+        return (
+            None,
+            f"Project={project_object.project_id} permission "
+            f"{project_object.object_permission_id} could not be loaded for search tool access check.",
+        )
+
+    return project_grant, None
+
+
 async def resolve_search_tool_grants(
     valid_token: UserAPIKeyAuth,
     general_settings: Mapping[str, object],
@@ -7082,16 +7139,19 @@ async def resolve_search_tool_grants(
 ) -> SearchToolGrants:
     """
     Without `general_settings.search_tool_deny_by_default`, or for the master key and admin dashboard sessions,
-    the key and team lists only restrict when nonempty. With it, the identities `_strict_grant_layers` names
+    the key, team, and project lists only restrict when nonempty. With it, the identities `_strict_grant_layers` names
     must each list the tool, and a missing record, `null`, `[]`, or a team or user that fails to load grants nothing
     """
     if not is_search_tool_deny_by_default_applied(valid_token, general_settings):
         team_object: Final = await load_team_object() if not _is_dashboard_session(valid_token) else None
+        project_grant, project_error = await _resolve_project_search_tool_grant(valid_token)
         return SearchToolGrants(
             grants=MappingProxyType(
                 {"key": valid_token.object_permission, "team": team_object.object_permission if team_object else None}
             ),
             strict_layers=frozenset(),
+            project_grant=project_grant,
+            project_error=project_error,
         )
 
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
@@ -7105,6 +7165,7 @@ async def resolve_search_tool_grants(
     user_object: Final = (
         await _strict_user_object(valid_token, prisma_client, user_api_key_cache) if "user" in strict_layers else None
     )
+    strict_project_grant, strict_project_error = await _resolve_project_search_tool_grant(valid_token)
     return SearchToolGrants(
         grants=MappingProxyType(
             dict(
@@ -7112,11 +7173,13 @@ async def resolve_search_tool_grants(
             )
         ),
         strict_layers=strict_layers,
+        project_grant=strict_project_grant,
+        project_error=strict_project_error,
     )
 
 
 def check_search_tool_grants(search_tool_name: str, grants: SearchToolGrants) -> Literal[True]:
-    """Raises a 403 ProxyException naming the first key, team or user layer that does not grant the tool"""
+    """Raises a 403 ProxyException naming the first key, team, user, or project layer that does not grant the tool"""
     for layer in ("key", "team", "user"):
         grant = grants.grants.get(layer)
         if layer in grants.strict_layers:
@@ -7132,6 +7195,19 @@ def check_search_tool_grants(search_tool_name: str, grants: SearchToolGrants) ->
                 allowed_search_tools=_search_tool_names_from_object_permission(grant),
                 object_type=layer,
             )
+    if grants.project_error is not None:
+        raise ProxyException(
+            message=grants.project_error,
+            type=ProxyErrorTypes.project_search_tool_access_denied,
+            param="search_tool_name",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+    if grants.project_grant is not None:
+        _can_object_call_search_tool(
+            search_tool_name=search_tool_name,
+            allowed_search_tools=_search_tool_names_from_object_permission(grants.project_grant),
+            object_type="project",
+        )
     return True
 
 
@@ -9122,7 +9198,10 @@ async def vector_store_access_check(
             else None
         )
         project_restricts_on_unreadable: Final = (
-            project_object is None and valid_token is not None and valid_token.project_id is not None
+            prisma_client is not None
+            and project_object is None
+            and valid_token is not None
+            and valid_token.project_id is not None
         ) or (
             project_object is not None
             and (
@@ -9188,7 +9267,7 @@ async def vector_store_access_check(
                 param="vector_store",
                 code=status.HTTP_401_UNAUTHORIZED,
             )
-    elif valid_token is not None and valid_token.project_id is not None:
+    elif prisma_client is not None and valid_token is not None and valid_token.project_id is not None:
         raise ProxyException(
             message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
             type=ProxyErrorTypes.project_vector_store_access_denied,

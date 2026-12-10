@@ -113,6 +113,7 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "user_vector_store_access_denied": PERMISSION_DENIED,
         "key_search_tool_access_denied": PERMISSION_DENIED,
         "team_search_tool_access_denied": PERMISSION_DENIED,
+        "project_search_tool_access_denied": PERMISSION_DENIED,
         "user_search_tool_access_denied": PERMISSION_DENIED,
         "tool_access_denied": PERMISSION_DENIED,
         "team_member_permission_error": PERMISSION_DENIED,

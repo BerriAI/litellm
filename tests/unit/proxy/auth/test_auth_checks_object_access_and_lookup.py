@@ -2783,6 +2783,43 @@ async def test_vector_store_access_check_fails_closed_when_project_row_missing()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "lookup"}],
+            "retrieval_config": {"vector_store_id": "vs-1"},
+        },
+        {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "lookup"}], "vector_store_ids": 7},
+    ],
+    ids=["rag-vector-store", "unreadable-vector-store-ids"],
+)
+async def test_vector_store_access_check_skips_project_fail_closed_without_db(
+    request_body: dict[str, object],
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="custom-auth-token", project_id="proj-custom")
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", None
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        assert (
+            await vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=None,
+                llm_router=_gpt_4o_mini_router({}),
+            )
+            is True
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("vector_store_registry", [VectorStoreRegistry(), None], ids=["registry", "no-registry"])
 async def test_litellm_settings_drop_params_skips_a_malformed_vector_store_ids(
     vector_store_registry: VectorStoreRegistry | None,
