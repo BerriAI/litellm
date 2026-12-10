@@ -3903,7 +3903,90 @@
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
+        "approvals": "审批请求",
         "examples": "示例"
+      },
+      "approvals": {
+        "quota": {
+          "enterpriseTitle": "企业版：无限预算审批请求",
+          "enterpriseDescription": "支持所有实体级别（密钥、用户、团队、团队成员、组织），无请求上限。",
+          "ossTitle": "开源版配额：已使用 {{used}} / {{limit}} 次历史审批请求",
+          "ossRemaining": "开源版剩余 {{remaining}} 次。升级到企业版以获得无限请求。",
+          "ossExhausted": "开源版上限已达。升级到企业版以获得无限预算审批请求。"
+        },
+        "filters": {
+          "statusLabel": "按状态筛选",
+          "entityLabel": "按实体类型筛选",
+          "allStatuses": "所有状态",
+          "allEntities": "所有实体类型",
+          "refresh": "刷新"
+        },
+        "status": {
+          "pending_review": "待审核",
+          "approved": "已批准",
+          "denied": "已拒绝",
+          "autorouter_assigned": "已分配自动路由"
+        },
+        "entity": {
+          "key": "虚拟密钥",
+          "user": "用户",
+          "team": "团队",
+          "team_member": "团队成员",
+          "organization": "组织"
+        },
+        "table": {
+          "entity": "实体",
+          "requester": "申请人",
+          "spendCap": "费用 / 上限",
+          "requested": "申请上限",
+          "status": "状态",
+          "actions": "操作",
+          "review": "审核",
+          "view": "查看",
+          "loading": "正在加载审批请求…",
+          "empty": "没有符合当前筛选条件的预算审批请求。",
+          "utilization": "已使用 {{pct}}%",
+          "loadFailed": "加载预算审批请求失败"
+        },
+        "detail": {
+          "title": "审核预算请求",
+          "close": "关闭审核面板",
+          "requester": "申请人",
+          "submittedAt": "提交时间",
+          "currentSpend": "当前费用",
+          "currentCap": "当前上限",
+          "requestedCap": "申请上限",
+          "justification": "申请理由",
+          "usageChartTitle": "使用趋势图",
+          "usageChartAlt": "{{entity}} 的使用趋势图",
+          "usageChartUnavailable": "使用趋势图不可用",
+          "lensTitle": "Lens 费用洞察",
+          "lensLiveBadge": "实时 Lens",
+          "lensDemoBadge": "Lens 演示预览",
+          "lensDemoNotice": "连接 LiteLLM Lens 以将此预览替换为实时利用率和浪费指标。",
+          "lensScore": "AI 利用率评分",
+          "lensWaste": "可避免浪费",
+          "lensCache": "缓存命中率",
+          "lensSessions": "会话数",
+          "lensTopModel": "主要模型",
+          "approveSection": "批准预算提升",
+          "customCapLabel": "批准的最大预算 (USD)",
+          "approveButton": "批准",
+          "autorouterSection": "改为分配自动路由",
+          "autorouterLabel": "自动路由模型",
+          "autorouterPlaceholder": "例如 auto-router",
+          "autorouterButton": "分配自动路由",
+          "denySection": "拒绝请求",
+          "denyReasonLabel": "拒绝原因（可选）",
+          "denyReasonPlaceholder": "说明拒绝此预算提升的原因",
+          "denyButton": "拒绝",
+          "readOnlyNotice": "需要代理管理员角色才能批准、拒绝或分配自动路由。",
+          "decisionSummary": "审核人：{{actor}}",
+          "toastApproved": "已批准预算提升。",
+          "toastDenied": "已拒绝预算提升。",
+          "toastAutorouter": "已分配自动路由。",
+          "toastActionFailed": "提交审核决定失败"
+        }
       },
       "toast": {
         "deleted": "预算已删除。",

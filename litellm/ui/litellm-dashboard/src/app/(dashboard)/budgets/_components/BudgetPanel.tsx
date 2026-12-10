@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import BudgetApprovalRequestsTab from "./BudgetApprovalRequestsTab";
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
@@ -105,6 +106,7 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             }
           >
             <PageTabsTrigger value="budgets">{t("budgets.panel.tabs.budgets")}</PageTabsTrigger>
+            <PageTabsTrigger value="approvals">{t("budgets.panel.tabs.approvals")}</PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>
           </PageTabsBar>
         </PageHeaderControls>
@@ -142,6 +144,9 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             confirmLoading={deleteBudget.isPending}
           />
         </div>
+      </TabsContent>
+      <TabsContent value="approvals" className="flex min-h-0 flex-1 flex-col">
+        <BudgetApprovalRequestsTab accessToken={accessToken} canModify={canModify} />
       </TabsContent>
       <TabsContent value="examples" className="min-h-0 flex-1 overflow-y-auto" keepMounted>
         <div className="pt-6">
