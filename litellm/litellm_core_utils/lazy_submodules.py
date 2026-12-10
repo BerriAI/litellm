@@ -1,6 +1,7 @@
 import importlib
 from types import ModuleType
-from typing import override
+
+from typing_extensions import override
 
 
 class _PackageWithSubmodulesLoadedOnAccess(ModuleType):
