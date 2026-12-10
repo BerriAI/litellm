@@ -59,6 +59,12 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             assert "50%" in half.subject and "Organization" in half.subject
             assert all(value in half.html for value in ("Research &amp; Design", "$0.12", "$0.24"))
 
+            updated: Final = proxy.request(
+                "PATCH",
+                f"/v2/organization/{org}",
+                {"metadata": {"max_budget_alert_emails": {"50": ["late@example.com"], "100": ["cap@example.com"]}}},
+            )
+            assert updated.status_code == 200, updated.text
             proxy.chat(model, key=first, text="Third Research charge")
             org_spend_query: Final = 'SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id=%s'
             eventually(

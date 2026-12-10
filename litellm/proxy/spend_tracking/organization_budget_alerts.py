@@ -3,7 +3,6 @@ from math import inf
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
-from litellm.integrations.SlackAlerting.budget_delivery import BudgetDelivery
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.common_utils.budget_alerts import (
     MAX_BUDGET_ALERT_EMAILS,
@@ -25,14 +24,14 @@ def _recipients(org: "LiteLLM_OrganizationTable") -> Mapping[str, Sequence[str]]
     return parse_threshold_emails(metadata.get(MAX_BUDGET_ALERT_EMAILS))
 
 
-def _crossings(org: "LiteLLM_OrganizationTable") -> Iterator[OrganizationThresholdEmail]:
+def _crossings(org: "LiteLLM_OrganizationTable") -> Iterator[tuple[OrganizationThresholdEmail, ...]]:
     budget: Final = org.litellm_budget_table
     if budget is None or budget.max_budget is None or not 0 < budget.max_budget < inf:
         return
     for pct, emails in _recipients(org).items():
         if organization_reached_threshold(org.spend, budget.max_budget * (int(pct) / 100.0)):
-            for email in emails:
-                yield OrganizationThresholdEmail(
+            yield tuple(
+                OrganizationThresholdEmail(
                     organization_id=org.organization_id,
                     budget_reset_at=budget.budget_reset_at,
                     spend=org.spend,
@@ -40,6 +39,8 @@ def _crossings(org: "LiteLLM_OrganizationTable") -> Iterator[OrganizationThresho
                     percentage=pct,
                     recipient_hash=recipient_digest(email),
                 )
+                for email in emails
+            )
 
 
 async def email_organization_budget_alerts(
@@ -52,11 +53,10 @@ async def email_organization_budget_alerts(
         return
     try:
         orgs: Final = await OrganizationRepository(database).charged_with_budgets(charged)
-        receipts: Final = BudgetDelivery(logging.internal_usage_cache.dual_cache)
         for org in orgs:
             try:
-                pending = [event for event in _crossings(org) if not await receipts.already_sent(event.key)]
-                await logging.organization_alert_retries.enqueue(pending)
+                for crossing in _crossings(org):
+                    await logging.organization_alert_retries.enqueue(crossing)
             except Exception:  # noqa: BLE001  # isolate independent organization configurations
                 verbose_proxy_logger.exception("Could not queue budget email for organization %s", org.organization_id)
     except Exception:  # noqa: BLE001  # alert failures must not replay committed spend
@@ -71,12 +71,11 @@ async def retry_organization_budget_alerts(database: "PrismaClient", logging: "P
     deadline, events = await queue.reserve()
     if not events:
         return
-    ids: Final = tuple(dict.fromkeys(event.organization_id for event in events))
-    rows: Final = await OrganizationRepository(database).charged_with_budgets(ids)
-    orgs: Final = {org.organization_id: org for org in rows}
+    orgs: Final = OrganizationRepository(database)
     for event in events:
         try:
-            info = _pending_email(event, orgs.get(event.organization_id))
+            org = await orgs.for_email_delivery(event.organization_id)
+            info = _pending_email(event, org)
             if info is None or await emailer.budget_alerts(type="max_budget_alert", user_info=info) is not False:
                 await queue.acknowledge(deadline, (event.key,))
         except Exception:  # noqa: BLE001  # leave this recipient queued until the lease expires

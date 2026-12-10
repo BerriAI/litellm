@@ -11,12 +11,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm.caching.dual_cache import DualCache
+from litellm.constants import EMAIL_BUDGET_ALERT_TTL
 
 _QUEUE: Final = "{organization_budget_emails}:due"
 _EVENTS: Final = "{organization_budget_emails}:events"
 _BATCH: Final = 32
 _ENQUEUE: Final = """
-for i = 2, #ARGV, 2 do
+if not redis.call('SET', KEYS[3], '1', 'NX', 'EX', ARGV[2]) then return end
+for i = 3, #ARGV, 2 do
     if redis.call('HSETNX', KEYS[2], ARGV[i], ARGV[i + 1]) == 1 then
         redis.call('ZADD', KEYS[1], ARGV[1], ARGV[i])
     end
@@ -41,6 +43,12 @@ _PAYLOADS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 def recipient_digest(recipient: str) -> str:
     return hashlib.sha256(recipient.encode()).hexdigest()
+
+
+def organization_threshold_ttl(reset_at: datetime | None) -> int:
+    if reset_at is None:
+        return 100 * 365 * 24 * 60 * 60
+    return max(0, int(reset_at.timestamp() - time.time())) + EMAIL_BUDGET_ALERT_TTL
 
 
 def organization_email_key(organization_id: str | None, reset_at: datetime | None, percentage: str, digest: str) -> str:
@@ -69,14 +77,25 @@ class OrganizationAlertRetries:
 
     @with_service_target("budget_alert_delivery")
     async def enqueue(self, events: Sequence[OrganizationThresholdEmail]) -> None:
+        """Freeze one threshold's recipients with its first observed crossing."""
+        if not events:
+            return
+        first: Final = events[0]
+        crossing: Final = "{organization_budget_emails}:" + organization_email_key(
+            first.organization_id, first.budget_reset_at, first.percentage, "crossed"
+        )
+        ttl: Final = organization_threshold_ttl(first.budget_reset_at)
         now: Final = time.time()
         redis: Final = self._cache.redis_cache
         if redis is None:
+            if self._cache.in_memory_cache.get_cache(crossing) is not None:
+                return
+            self._cache.in_memory_cache.set_cache(crossing, 1, ttl=ttl)
             for event in events:
                 self._local.setdefault(event.key, (now, event))
-        elif events:
+        else:
             args: Final = chain.from_iterable((event.key, event.model_dump_json()) for event in events)
-            await redis.async_register_script(_ENQUEUE)(keys=(_QUEUE, _EVENTS), args=(now, *args))
+            await redis.async_register_script(_ENQUEUE)(keys=(_QUEUE, _EVENTS, crossing), args=(now, ttl, *args))
 
     @with_service_target("budget_alert_delivery")
     async def reserve(self) -> tuple[float, tuple[OrganizationThresholdEmail, ...]]:

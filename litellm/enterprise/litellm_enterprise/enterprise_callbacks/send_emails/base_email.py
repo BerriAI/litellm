@@ -62,7 +62,11 @@ from litellm.proxy.common_utils.budget_alerts import (
     organization_reached_threshold,
     parse_budget_alert_recipients as _parse_email_list,
 )
-from litellm.proxy.spend_tracking.organization_alert_retries import organization_email_key, recipient_digest
+from litellm.proxy.spend_tracking.organization_alert_retries import (
+    organization_email_key,
+    organization_threshold_ttl,
+    recipient_digest,
+)
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
@@ -112,10 +116,7 @@ def _max_budget_alert_id(user_info: CallInfo) -> str:
 def _threshold_claim_ttl(user_info: CallInfo) -> int:
     if user_info.event_group != Litellm_EntityType.ORGANIZATION:
         return EMAIL_BUDGET_ALERT_TTL
-    if user_info.budget_reset_at is None:
-        return 100 * 365 * 24 * 60 * 60
-    remaining: Final = user_info.budget_reset_at.timestamp() - datetime.now(timezone.utc).timestamp()
-    return max(0, int(remaining)) + EMAIL_BUDGET_ALERT_TTL
+    return organization_threshold_ttl(user_info.budget_reset_at)
 
 
 def _soft_budget_alert_id(user_info: CallInfo) -> str:
