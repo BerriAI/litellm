@@ -2190,6 +2190,16 @@ def responses(
             else float(litellm_params.stream_timeout),
         )
         litellm_logging_obj.record_applied_timeout(applied_timeout)
+        provider_extra_body: Final = (
+            ResponsesAPIRequestUtils.hosted_vllm_extra_body(
+                request_kwargs,
+                checked_extra_body,
+                _RESPONSES_REQUEST_FIELDS,
+                _explicitly_dropped_fields(request_kwargs),
+            )
+            if custom_llm_provider == "hosted_vllm"
+            else checked_extra_body
+        )
         response = base_llm_http_handler.response_api_handler(
             model=model,
             input=input,
@@ -2199,7 +2209,7 @@ def responses(
             litellm_params=litellm_params,
             logging_obj=litellm_logging_obj,
             extra_headers=effective_extra_headers,
-            extra_body=checked_extra_body,
+            extra_body=provider_extra_body,
             timeout=applied_timeout,
             _is_async=_is_async,
             client=http_client_of(kwargs.get("client")),

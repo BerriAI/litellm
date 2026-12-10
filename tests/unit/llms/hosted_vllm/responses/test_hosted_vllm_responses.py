@@ -453,3 +453,139 @@ def test_hosted_vllm_responses_forwards_the_input_unchanged_unless_a_system_firs
     body: Final = _sent_body(route)
     assert body["instructions"] == "You are terse."
     assert body["input"] == input_value
+
+
+def test_hosted_vllm_responses_forwards_provider_specific_params():
+    """
+    Regression test for Issue #48362:
+    hosted_vllm Responses API must not drop provider-specific params
+    (chat_template_kwargs, top_k, repetition_penalty, presence_penalty)
+    that chat completions forwards.
+    """
+    mock_client = _make_mock_http_client(_make_mock_responses_api_response("Test output"))
+
+    with patch(
+        "litellm.llms.custom_httpx.llm_http_handler.get_httpx_client",
+        return_value=mock_client,
+    ):
+        response = litellm.responses(
+            model="hosted_vllm/Qwen/Qwen3-8B",
+            input="hi",
+            api_base="https://test-vllm.example.com/v1",
+            api_key="test-key",
+            chat_template_kwargs={"enable_thinking": False},
+            top_k=20,
+            repetition_penalty=1.0,
+            presence_penalty=1.5,
+        )
+
+    assert response is not None
+    assert mock_client.post.call_count == 1
+    call_json = mock_client.post.call_args[1]["json"]
+    assert call_json["model"] == "Qwen/Qwen3-8B"
+    assert call_json["input"] == "hi"
+    assert call_json["chat_template_kwargs"] == {"enable_thinking": False}
+    assert call_json["top_k"] == 20
+    assert call_json["repetition_penalty"] == 1.0
+    assert call_json["presence_penalty"] == 1.5
+
+
+@respx.mock
+def test_hosted_vllm_responses_preserves_extra_body_but_prefers_top_level_provider_params() -> None:
+    route = _vllm_responses_route("Test output")
+
+    litellm.responses(
+        model="hosted_vllm/Qwen/Qwen3-8B",
+        input="hi",
+        api_base="https://test-vllm.example.com/v1",
+        chat_template_kwargs={"enable_thinking": False},
+        thinking_token_budget=0,
+        top_k=20,
+        extra_body={"top_k": 5, "min_p": 0.1},
+    )
+
+    assert _sent_body(route) == {
+        "model": "Qwen/Qwen3-8B",
+        "input": "hi",
+        "chat_template_kwargs": {"enable_thinking": False},
+        "thinking_token_budget": 0,
+        "top_k": 20,
+        "min_p": 0.1,
+    }
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_hosted_vllm_async_responses_forwards_provider_params_without_transport_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = _vllm_responses_route("Test output")
+
+    await litellm.aresponses(
+        model="hosted_vllm/Qwen/Qwen3-8B",
+        input="hi",
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        timeout=10.0,
+        num_retries=0,
+        thinking_token_budget=12,
+    )
+
+    assert _sent_body(route) == {"model": "Qwen/Qwen3-8B", "input": "hi", "thinking_token_budget": 12}
+
+
+@respx.mock
+def test_hosted_vllm_responses_honors_provider_param_drops() -> None:
+    route = _vllm_responses_route("Test output")
+
+    litellm.responses(
+        model="hosted_vllm/Qwen/Qwen3-8B",
+        input="hi",
+        api_base="https://test-vllm.example.com/v1",
+        top_k=20,
+        chat_template_kwargs={"enable_thinking": False, "other_option": "keep"},
+        extra_body={"top_k": 5, "min_p": 0.1},
+        additional_drop_params=["top_k", "chat_template_kwargs.enable_thinking"],
+    )
+
+    assert _sent_body(route) == {
+        "model": "Qwen/Qwen3-8B",
+        "input": "hi",
+        "chat_template_kwargs": {"other_option": "keep"},
+        "min_p": 0.1,
+    }
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_hosted_vllm_responses_keeps_deployment_provider_params_with_request_extra_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = _vllm_responses_route("Test output")
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "local-vllm",
+                "litellm_params": {
+                    "model": "hosted_vllm/Qwen/Qwen3-8B",
+                    "api_base": "https://test-vllm.example.com/v1",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "top_k": 20,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    await router.aresponses(
+        model="local-vllm",
+        input="hi",
+        extra_body={"top_k": 5, "min_p": 0.1},
+    )
+
+    sent = _sent_body(route)
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent["top_k"] == 20
+    assert sent["min_p"] == 0.1
