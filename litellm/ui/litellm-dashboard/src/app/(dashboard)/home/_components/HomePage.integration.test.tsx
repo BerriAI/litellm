@@ -1,9 +1,10 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dailyActivityApi";
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
+import { emitLocalStorageChange, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { all_admin_roles } from "@/utils/roles";
 import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
 import { WrappedProvider } from "@/components/Wrapped/Wrapped";
@@ -44,6 +45,10 @@ const post = (title: string, date: string, tags: string[] = []) => ({
 });
 
 const blogPosts = vi.hoisted(() => ({ posts: [] as unknown[] }));
+const uiSettings = vi.hoisted(() => ({
+  respond: (): Promise<Response> => Promise.resolve(Response.json({ values: {} })),
+}));
+const BLOG_POSTS_URL = "http://proxy.test/public/litellm_blog_posts";
 
 const requestUrl = (input: RequestInfo | URL): string => {
   if (typeof input === "string") return input;
@@ -59,6 +64,9 @@ const fakeFetch = (input: RequestInfo | URL) => {
   }
   if (requestUrl(input).endsWith("/sso/get/ui_settings")) {
     return Promise.resolve(Response.json({ PROXY_BASE_URL: "http://proxy.test" }));
+  }
+  if (requestUrl(input).endsWith("/get/ui_settings")) {
+    return uiSettings.respond();
   }
   return Promise.resolve(
     new Response(JSON.stringify(blogPosts), { status: 200, headers: { "Content-Type": "application/json" } }),
@@ -106,12 +114,26 @@ const activity: DailyActivityAggregatedResponse = {
   },
 };
 
-const renderHome = () =>
+const renderHome = () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <HomePage />
     </QueryClientProvider>,
   );
+  return client;
+};
+
+const updatesFeedPost = () => within(screen.getByTestId("home-updates")).getByRole("link", { name: /post one/i });
+
+const expectNoBlogContentOnceSettled = async (client: QueryClient) => {
+  expect(await within(screen.getByTestId("home-leaderboard")).findByText("gpt-6.1-sol")).toBeInTheDocument();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(fetch).toHaveBeenCalledWith("http://proxy.test/get/ui_settings", expect.anything());
+  expect(screen.queryByTestId("home-whats-new")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("home-updates")).not.toBeInTheDocument();
+  expect(fetch).not.toHaveBeenCalledWith(BLOG_POSTS_URL);
+};
 
 describe("HomePage", () => {
   beforeEach(() => {
@@ -121,10 +143,13 @@ describe("HomePage", () => {
     network.gateway.mockReset().mockResolvedValue({ total_successful_requests: 0, total_failed_requests: 0 });
     network.userInfo.mockReset().mockResolvedValue({ user_info: { max_budget: null } });
     blogPosts.posts = [post("Post one", "2026-10-09"), post("mid", "2026-10-06", ["day 0 support"])];
+    uiSettings.respond = () => Promise.resolve(Response.json({ values: { disable_blog_posts: false } }));
+    localStorage.clear();
     vi.stubGlobal("fetch", vi.fn(fakeFetch));
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    localStorage.clear();
   });
 
   it("shows the usage totals from the daily activity API and links Create New Virtual Key to the key creation flow", async () => {
@@ -263,8 +288,61 @@ describe("HomePage", () => {
 
   it("renders the blog posts fetched from /public/litellm_blog_posts in the Updates feed", async () => {
     renderHome();
-    const updates = screen.getByTestId("home-updates");
+    const updates = await screen.findByTestId("home-updates");
     expect(await within(updates).findByRole("link", { name: /post one/i })).toHaveAttribute("href", "https://x/1");
-    expect(fetch).toHaveBeenCalledWith("http://proxy.test/public/litellm_blog_posts");
+    expect(fetch).toHaveBeenCalledWith(BLOG_POSTS_URL);
+  });
+
+  it("shows no blog content and requests no blog posts when the deployment hides blog posts", async () => {
+    uiSettings.respond = () => Promise.resolve(Response.json({ values: { disable_blog_posts: true } }));
+    await expectNoBlogContentOnceSettled(renderHome());
+  });
+
+  it("shows no blog content and requests no blog posts for a user who hid blog posts in their browser", async () => {
+    localStorage.setItem("disableBlogPosts", "true");
+    await expectNoBlogContentOnceSettled(renderHome());
+  });
+
+  it("keeps blog content and its request back until the deployment setting has loaded", async () => {
+    const settings = Promise.withResolvers<Response>();
+    uiSettings.respond = () => settings.promise;
+    renderHome();
+    const board = screen.getByTestId("home-leaderboard");
+    expect(await within(board).findByText("gpt-6.1-sol")).toBeInTheDocument();
+    expect(screen.queryByTestId("home-whats-new")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-updates")).not.toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalledWith(BLOG_POSTS_URL);
+    settings.resolve(Response.json({ values: { disable_blog_posts: false } }));
+    expect(
+      await within(await screen.findByTestId("home-updates")).findByRole("link", { name: /post one/i }),
+    ).toBeVisible();
+    expect(await within(await screen.findByTestId("home-whats-new")).findByText("mid")).toBeVisible();
+  });
+
+  it("keeps showing blog content when the deployment setting cannot be loaded, including while it is retried", async () => {
+    uiSettings.respond = () => Promise.resolve(Response.json({ detail: "Database not connected" }, { status: 500 }));
+    const client = renderHome();
+    expect(await screen.findByTestId("home-updates")).toBeVisible();
+    await waitFor(() => expect(updatesFeedPost()).toBeVisible());
+    const retried = Promise.withResolvers<Response>();
+    uiSettings.respond = () => retried.promise;
+    act(() => void client.refetchQueries());
+    await waitFor(() => expect(client.isFetching()).toBeGreaterThan(0));
+    expect(updatesFeedPost()).toBeVisible();
+    retried.resolve(Response.json({ values: { disable_blog_posts: false } }));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(updatesFeedPost()).toBeVisible();
+  });
+
+  it("removes What's new and the Updates feed once the user hides blog posts in their browser", async () => {
+    renderHome();
+    expect(await within(await screen.findByTestId("home-whats-new")).findByText("mid")).toBeVisible();
+    expect(await within(screen.getByTestId("home-updates")).findByRole("link", { name: /post one/i })).toBeVisible();
+    act(() => {
+      setLocalStorageItem("disableBlogPosts", "true");
+      emitLocalStorageChange("disableBlogPosts");
+    });
+    expect(screen.queryByTestId("home-whats-new")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-updates")).not.toBeInTheDocument();
   });
 });

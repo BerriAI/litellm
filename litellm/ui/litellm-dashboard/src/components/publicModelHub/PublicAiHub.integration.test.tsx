@@ -48,7 +48,7 @@ vi.mock("next/font/google", () => ({
 vi.mock("@/lib/telemetry/uiEvents", () => ({ recordUiEvent: vi.fn() }));
 
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: uiSettings, isLoading: false }),
+  useUISettings: () => ({ data: uiSettings, isLoading: false, isFetched: true }),
 }));
 
 vi.mock("@/components/networking", async (importOriginal) => {
@@ -381,6 +381,17 @@ describe("PublicAiHub", () => {
       "href",
       "https://www.litellm.ai/support",
     );
+  });
+
+  it("drops the blog destination from the overflow menu when the deployment hides blog posts", async () => {
+    uiSettings.values = { disable_blog_posts: true };
+    const user = userEvent.setup();
+    renderWithProviders(<PublicAiHub accessToken={null} />);
+
+    await user.click(screen.getByRole("button", { name: "More navigation" }));
+
+    expect(await screen.findByRole("menuitem", { name: "Docs" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Blog" })).not.toBeInTheDocument();
   });
 
   it("lists the admin's links and the gateway version", async () => {

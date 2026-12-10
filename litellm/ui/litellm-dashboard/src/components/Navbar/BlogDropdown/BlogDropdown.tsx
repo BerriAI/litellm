@@ -1,4 +1,4 @@
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { useBlogPosts, type BlogPost } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { NAV_PRODUCT_LINK_CLASS } from "@/components/Navbar/navProductLinkClass";
 import { Button } from "@/components/ui/button";
@@ -24,11 +24,11 @@ function formatDate(dateStr: string, language: string): string {
 
 export const BlogDropdown: React.FC = () => {
   const { t, i18n } = useTranslation();
-  const disableBlogPosts = useDisableBlogPosts();
+  const hidden = useBlogPostsHidden();
 
   const { data, isLoading, isError, refetch } = useBlogPosts();
 
-  if (disableBlogPosts) {
+  if (hidden) {
     return null;
   }
 

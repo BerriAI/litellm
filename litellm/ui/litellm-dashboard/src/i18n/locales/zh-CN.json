@@ -5970,6 +5970,11 @@
           "description": "对所有用户（包括管理员）隐藏导航栏、用量页面中的 Aria 及其工作区。已打开的仪表板每 30 秒检查一次变更。",
           "managedByConfig": "由部署配置管理。"
         },
+        "disableBlogPosts": {
+          "label": "对所有人隐藏博客文章",
+          "description": "对所有用户（包括管理员）隐藏“最新动态”卡片、“动态”信息流和导航中的博客链接。",
+          "managedByConfig": "由部署配置管理。"
+        },
         "disableModelAdd": {
           "label": "禁止内部用户添加模型"
         },

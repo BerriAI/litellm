@@ -4,7 +4,7 @@ import type { ParseKeys } from "i18next";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { BookOpen, Github, Newspaper, ScrollText, Slack } from "lucide-react";
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { useDisableShowPrompts } from "@/app/(dashboard)/hooks/useDisableShowPrompts";
 import { useBlogPosts } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -85,7 +85,7 @@ export function DashboardCommunityLinks({ className }: { className?: string }) {
 
 export function DashboardResources({ children }: { children?: ReactNode }) {
   const { t, i18n } = useTranslation();
-  const hideBlog = useDisableBlogPosts();
+  const hideBlog = useBlogPostsHidden();
   const hideCommunity = useDisableShowPrompts();
   const { data, isPending, isError, refetch } = useBlogPosts();
   const links = [

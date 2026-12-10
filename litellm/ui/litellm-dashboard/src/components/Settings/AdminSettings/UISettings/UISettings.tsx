@@ -92,6 +92,7 @@ export default function UISettings() {
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
   const ariaConfigOwned = data?.source?.disable_aria === "config";
   const ariaAccessConfigOwned = data?.source?.aria_internal_user_access === "config";
+  const blogPostsConfigOwned = data?.source?.disable_blog_posts === "config";
   const moyaiUrl = (values.moyai_url as string | undefined) ?? null;
   const isMoyaiEnabled = values.enable_moyai_ui !== false;
   const moyaiConfigOwned = data?.source?.enable_moyai_ui === "config";
@@ -471,6 +472,29 @@ export default function UISettings() {
               {ariaAccessConfigOwned && (
                 <p className="text-sm text-muted-foreground">
                   {t("adminPanel.uiSettings.settings.disableAria.managedByConfig")}
+                </p>
+              )}
+            </div>
+            <div className="space-y-2">
+              <SettingRow
+                checked={values.disable_blog_posts === true}
+                disabled={isUpdating || blogPostsConfigOwned}
+                onCheckedChange={(checked) =>
+                  updateSettings(
+                    { disable_blog_posts: checked },
+                    {
+                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
+                      onError: (error) => toast.fromError(error),
+                    },
+                  )
+                }
+                ariaLabel={t("adminPanel.uiSettings.settings.disableBlogPosts.label")}
+                label={t("adminPanel.uiSettings.settings.disableBlogPosts.label")}
+                description={t("adminPanel.uiSettings.settings.disableBlogPosts.description")}
+              />
+              {blogPostsConfigOwned && (
+                <p className="text-sm text-muted-foreground">
+                  {t("adminPanel.uiSettings.settings.disableBlogPosts.managedByConfig")}
                 </p>
               )}
             </div>

@@ -10,6 +10,7 @@ type UISettings = {
   values?: Record<string, unknown> & {
     aria_internal_user_access?: AriaInternalUserAccess;
     disable_aria?: boolean;
+    disable_blog_posts?: boolean;
     enabled_ui_pages_internal_users?: string[] | null;
     usage_default_time_range?: string;
     moyai_url?: string | null;

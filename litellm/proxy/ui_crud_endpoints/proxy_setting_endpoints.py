@@ -413,6 +413,11 @@ class UISettings(LiteLLMBaseModel):
         description="Hides Aria for everyone on this deployment.",
     )
 
+    disable_blog_posts: bool = Field(
+        default=False,
+        description="Hides LiteLLM blog posts for everyone on this deployment.",
+    )
+
     aria_internal_user_access: Literal["none", "own_usage", "own_and_team_usage"] = Field(
         default="own_usage",
         description="Aria access for internal users. Proxy admins and proxy-wide spend viewers are unaffected.",
@@ -481,6 +486,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
+    "disable_blog_posts",
     "moyai_url",
     TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
 }

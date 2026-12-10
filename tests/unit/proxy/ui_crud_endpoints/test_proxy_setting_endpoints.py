@@ -4886,6 +4886,8 @@ class TestMoyaiUrlSetting:
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),
     ("disable_aria", True, False, False),
+    ("disable_blog_posts", None, True, False),
+    ("disable_blog_posts", True, False, False),
     ("aria_internal_user_access", None, "none", "own_usage"),
     ("aria_internal_user_access", None, "own_usage", "own_usage"),
     ("aria_internal_user_access", "none", "own_and_team_usage", "own_usage"),
@@ -4927,12 +4929,15 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
         assert fetched.json()["values"]["disable_custom_api_keys"] is True
         assert fetched.json()["source"][setting] == "db"
         assert "disable_aria" not in proxy_server.general_settings
+        assert setting not in proxy_server.general_settings
     finally:
         app.dependency_overrides.clear()
 
 
 @pytest.mark.parametrize("submitted", ["invalid", None, 7])
-@pytest.mark.parametrize("setting", ("usage_default_time_range", "disable_aria", "aria_internal_user_access"))
+@pytest.mark.parametrize(
+    "setting", ("usage_default_time_range", "disable_aria", "disable_blog_posts", "aria_internal_user_access")
+)
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
@@ -4984,6 +4989,7 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
     ("usage_default_time_range", "today", "month_to_date"),
     ("disable_aria", False, True),
     ("disable_aria", True, False),
+    ("disable_blog_posts", False, True),
     ("aria_internal_user_access", "own_and_team_usage", "none"),
 ))
 def test_ui_setting_reports_config_precedence(

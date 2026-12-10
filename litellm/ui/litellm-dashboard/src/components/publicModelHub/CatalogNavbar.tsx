@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { useDisableShowPrompts } from "@/app/(dashboard)/hooks/useDisableShowPrompts";
 import { DOCS_URL } from "@/components/Navbar/DocsLink/DocsLink";
 import { useThemeToggle } from "@/components/ThemeToggle/ThemeToggle";
@@ -39,7 +39,7 @@ export function CatalogNavbar({
   const { t } = useTranslation();
   const { label: themeLabel, toggleTheme } = useThemeToggle();
   const { logoUrl, logoUrlDark } = useBranding();
-  const hideBlog = useDisableBlogPosts();
+  const hideBlog = useBlogPostsHidden();
   const hideCommunity = useDisableShowPrompts();
   const inputRef = useRef<HTMLInputElement>(null);
   const iconButton =
