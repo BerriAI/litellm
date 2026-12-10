@@ -22,5 +22,6 @@ tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 
 [dev-dependencies]
 rstest.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 url.workspace = true

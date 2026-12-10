@@ -364,6 +364,7 @@ include = [
     { path = ".github/packaging/data/**/*", format = "sdist" },
     { path = "litellm/rust/rust-toolchain.toml", format = "sdist" },
     { path = "litellm/rust/.cargo/config.toml", format = "sdist" },
+    { path = "litellm/rust/patches/**/*", format = "sdist" },
     "litellm/integrations/prometheus_helpers/grafana_dashboards/**",
     "litellm/proxy/_experimental/out/**",
     "litellm/router_strategy/complexity_router/artifacts/*.json",
@@ -421,6 +422,7 @@ cache-keys = [
     { file = "litellm/rust/Cargo.lock" },
     { file = "litellm/rust/Cargo.toml" },
     { file = "litellm/rust/crates/**/*" },
+    { file = "litellm/rust/patches/**/*" },
     { file = "model_prices_and_context_window.json" },
 ]
 constraint-dependencies = [

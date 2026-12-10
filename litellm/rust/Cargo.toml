@@ -197,3 +197,8 @@ inherits = "release"
 opt-level = 0
 lto = false
 codegen-units = 256
+
+# Temporary patch until transact-rs/sqlx#4553 lands PgConnectOptions::rustls_client_config:
+# allows verify-full to match Cloud SQL PSA certificates whose SAN DNS name ends in a single trailing dot.
+[patch.crates-io]
+sqlx-core = { path = "patches/sqlx-core" }

@@ -411,4 +411,233 @@ mod tests {
         assert!(stale.is_err());
         Ok(())
     }
+
+    struct AcceptTls;
+
+    impl sqlx_core::net::WithSocket for AcceptTls {
+        type Output = ();
+
+        async fn with_socket<S: sqlx_core::net::Socket>(self, _socket: S) -> Self::Output {}
+    }
+
+    struct ConnectAndHandshake<'a> {
+        config: sqlx_core::net::tls::TlsConfig<'a>,
+    }
+
+    impl sqlx_core::net::WithSocket for ConnectAndHandshake<'_> {
+        type Output = sqlx::Result<()>;
+
+        async fn with_socket<S: sqlx_core::net::Socket>(self, socket: S) -> Self::Output {
+            sqlx_core::net::tls::handshake(socket, self.config, AcceptTls).await
+        }
+    }
+
+    fn run_openssl(dir: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn StdError>> {
+        let output = std::process::Command::new("openssl")
+            .current_dir(dir)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    struct TestPki {
+        ca_pem: Vec<u8>,
+        other_ca_pem: Vec<u8>,
+        server_crt_pem: Vec<u8>,
+        server_key_pem: Vec<u8>,
+    }
+
+    fn generate_test_pki(dir: &std::path::Path, san: &str) -> Result<TestPki, Box<dyn StdError>> {
+        run_openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=test-ca",
+            ],
+        )?;
+        run_openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "other-ca.key",
+                "-out",
+                "other-ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=other-ca",
+            ],
+        )?;
+        run_openssl(
+            dir,
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "server.key",
+                "-out",
+                "server.csr",
+                "-subj",
+                "/CN=db.lab.test",
+            ],
+        )?;
+        std::fs::write(dir.join("ext.cnf"), format!("subjectAltName={san}\n"))?;
+        run_openssl(
+            dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                "server.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                "server.crt",
+                "-days",
+                "2",
+                "-extfile",
+                "ext.cnf",
+            ],
+        )?;
+        Ok(TestPki {
+            ca_pem: std::fs::read(dir.join("ca.pem"))?,
+            other_ca_pem: std::fs::read(dir.join("other-ca.pem"))?,
+            server_crt_pem: std::fs::read(dir.join("server.crt"))?,
+            server_key_pem: std::fs::read(dir.join("server.key"))?,
+        })
+    }
+
+    #[rstest]
+    #[case::trailing_dot_san_and_dialed_host("DNS:db.lab.test.", "db.lab.test.", true, true)]
+    #[case::trailing_dot_san_without_dialed_dot("DNS:db.lab.test.", "db.lab.test", true, true)]
+    #[case::trailing_dot_san_case_insensitive("DNS:DB.Lab.Test.", "db.lab.test.", true, true)]
+    #[case::normal_san_without_dot("DNS:db.lab.test", "db.lab.test", true, true)]
+    #[case::trailing_dot_san_host_mismatch("DNS:other.lab.test.", "db.lab.test.", true, false)]
+    #[case::wildcard_trailing_dot_san_rejected("DNS:*.lab.test.", "db.lab.test.", true, false)]
+    #[case::double_trailing_dot_san_rejected("DNS:db.lab.test..", "db.lab.test.", true, false)]
+    #[case::untrusted_ca_still_rejected("DNS:db.lab.test.", "db.lab.test.", false, false)]
+    #[tokio::test]
+    async fn verify_full_normalizes_single_trailing_dot_san(
+        #[case] san: &str,
+        #[case] dialed_host: &str,
+        #[case] trust_issuing_ca: bool,
+        #[case] should_succeed: bool,
+    ) -> Result<(), Box<dyn StdError>> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir()?;
+        let pki = generate_test_pki(dir.path(), san)?;
+
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&pki.server_crt_pem).collect::<Result<_, _>>()?;
+        let key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem)?;
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut conn) = rustls::ServerConnection::new(server_config) else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            while conn.is_handshaking() {
+                let mut out = Vec::new();
+                while conn.wants_write() {
+                    if conn.write_tls(&mut out).is_err() {
+                        return;
+                    }
+                }
+                if !out.is_empty() && stream.write_all(&out).await.is_err() {
+                    return;
+                }
+                if conn.wants_read() {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let mut slice = &buf[..n];
+                    if conn.read_tls(&mut slice).is_err() || conn.process_new_packets().is_err() {
+                        let mut err_out = Vec::new();
+                        let _ = conn.write_tls(&mut err_out);
+                        let _ = stream.write_all(&err_out).await;
+                        return;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            while conn.wants_write() {
+                if conn.write_tls(&mut out).is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(&out).await;
+        });
+
+        let root_cert = sqlx_core::net::tls::CertificateInput::Inline(if trust_issuing_ca {
+            pki.ca_pem
+        } else {
+            pki.other_ca_pem
+        });
+        let config = sqlx_core::net::tls::TlsConfig {
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            hostname: dialed_host,
+            root_cert_path: Some(&root_cert),
+            client_cert_path: None,
+            client_key_path: None,
+        };
+
+        let result =
+            sqlx_core::net::connect_tcp("127.0.0.1", port, ConnectAndHandshake { config }).await?;
+        let _ = server.await;
+
+        assert_eq!(
+            result.is_ok(),
+            should_succeed,
+            "san={san}, dialed={dialed_host}, trust_ca={trust_issuing_ca}, result={result:?}"
+        );
+        Ok(())
+    }
 }
