@@ -202,6 +202,7 @@ from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
+    recovered_provider_errors_for_logging,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
@@ -9740,7 +9741,9 @@ def get_standard_logging_object_payload(
         if logging_obj.recovered_provider_errors:
             with_recovered: Final[StandardLoggingPayload] = {
                 **payload,
-                "recovered_provider_errors": logging_obj.recovered_provider_errors,
+                "recovered_provider_errors": recovered_provider_errors_for_logging(
+                    logging_obj.recovered_provider_errors, redact=should_redact_message_logging(kwargs)
+                ),
             }
             return with_recovered
         return payload

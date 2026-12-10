@@ -41,7 +41,11 @@ from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.router import BaselineRouteStamp
-from litellm.types.utils import PROMPT_CARRYING_GUARDRAIL_FIELDS, StandardCallbackDynamicParams
+from litellm.types.utils import (
+    PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+)
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
 
 if TYPE_CHECKING:
@@ -905,6 +909,14 @@ def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> S
         {**entry_map, "error_message": redacted_str} if (entry_map := _as_mapping(item)) is not None else item
         for item in items
     ]
+
+
+def recovered_provider_errors_for_logging(
+    errors: Sequence[StandardLoggingRecoveredProviderError], *, redact: bool
+) -> Sequence[StandardLoggingRecoveredProviderError]:
+    if not redact:
+        return errors
+    return [{**error, "error_message": REDACTED_BY_LITELLM} for error in errors]
 
 
 def _request_field_redactions(params: Mapping[str, object]) -> Mapping[str, object]:
