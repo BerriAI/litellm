@@ -113,7 +113,7 @@ def test_rows_split_by_the_nine_column_key_are_merged_and_every_total_survives(
 ):
     connection.execute(_NINE_COLUMN_KEY)
     for position, (row_id, team_id, user_id, ai_tool) in enumerate(_ROWS, start=1):
-        values = tuple(position * (offset + 1) for offset in range(len(_SUMMED)))
+        values: Final = tuple(position * (offset + 1) for offset in range(len(_SUMMED)))
         connection.execute(_INSERT, (row_id, team_id, user_id, ai_tool, *values))
     totals_before: Final = connection.execute(_TOTALS).fetchone()
 
