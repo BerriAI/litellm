@@ -3091,6 +3091,36 @@ def test_replies_whose_ids_match_no_call_take_linear_work_to_pair() -> None:
     assert _traced_events_to_pair_replies_with_made_up_ids(400) < 5 * _traced_events_to_pair_replies_with_made_up_ids(100)
 
 
+def _traced_events_for_text_turns_after_unanswered_calls(turn_count: int) -> int:
+    text_turns: Final = chain.from_iterable(
+        (
+            {"role": "user", "parts": [{"text": f"question {n}"}]},
+            {"role": "model", "parts": [{"text": f"answer {n}"}]},
+        )
+        for n in range(turn_count)
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}} for _ in range(10 * turn_count)]},
+        *text_turns,
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(messages) == 2 + 2 * turn_count
+    return counter.events
+
+
+def test_text_turns_after_unanswered_calls_take_linear_work() -> None:
+    small: Final = _traced_events_for_text_turns_after_unanswered_calls(100)
+    large: Final = _traced_events_for_text_turns_after_unanswered_calls(400)
+    assert large < 5 * small
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "call_ids",

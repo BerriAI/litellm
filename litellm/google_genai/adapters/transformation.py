@@ -446,7 +446,7 @@ class _PendingToolCalls:
         self._first_call_by_function: Final = dict[str, str]()
         self._functions_called_this_turn: Final = set[str]()
         self._taken_ids: Final = set[str]()
-        self._settled: Final = set[str]()
+        self._batch_settled = False
 
     def clear(self) -> None:
         self._unmatched.clear()
@@ -455,6 +455,7 @@ class _PendingToolCalls:
         self._first_call_by_explicit_id.clear()
         self._functions_called_this_turn.clear()
         self._taken_ids.clear()
+        self._batch_settled = False
 
     def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
         self._unmatched[call_id] = name
@@ -487,10 +488,10 @@ class _PendingToolCalls:
         return call_id
 
     def settle(self) -> None:
-        self._settled.update(self._unmatched)
+        self._batch_settled = True
 
     def unanswered(self) -> tuple[tuple[str, str | None], ...]:
-        return tuple((call_id, name) for call_id, name in self._unmatched.items() if call_id not in self._settled)
+        return () if self._batch_settled else tuple(self._unmatched.items())
 
     def _pop(self, default_id: str, explicit_id: str | None) -> str | None:
         queue: Final = self._queues.get((default_id, explicit_id))
