@@ -819,8 +819,13 @@ async def test_same_name_guardrail_outside_the_router_pool_still_runs(outside_po
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("weights", ((0, 1), ("heavy", "light")))
-async def test_config_weights_steer_the_pick(weights, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("weights", "expected"),
+    (((0, 1), {"masked-west"}), (("0", "2.5"), {"masked-west"}), (("heavy", "light"), {"masked-east", "masked-west"})),
+)
+async def test_config_weights_steer_the_pick(
+    weights: tuple[object, object], expected: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     router: Final = Router(model_list=[])
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
     monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
@@ -846,7 +851,7 @@ async def test_config_weights_steer_the_pick(weights, monkeypatch: pytest.Monkey
     )
     logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     outputs: Final = frozenset([await _guarded_output(logging, streaming=False) for _ in range(40)])
-    assert outputs == ({"masked-west"} if weights == (0, 1) else {"masked-east", "masked-west"})
+    assert outputs == expected
 
 
 @pytest.mark.asyncio

@@ -52,13 +52,25 @@ def init_guardrails_v2(
     _populate_router_guardrail_list(guardrail_list=guardrail_list, router=llm_router)
 
 
+def _numeric_weight(weight: object) -> float | None:
+    if isinstance(weight, (int, float)):
+        return weight
+    if not isinstance(weight, str):
+        return None
+    try:
+        return float(weight)
+    except ValueError:
+        return None
+
+
 def _with_weight(params: GuardrailLiteLLMParams, guardrail_name: str | None, weight: object) -> GuardrailLiteLLMParams:
     if weight is None:
         return params
-    if isinstance(weight, (int, float)):
-        return {**params, "weight": weight}
-    verbose_proxy_logger.warning("Ignoring non-numeric weight %r on guardrail %s", weight, guardrail_name)
-    return params
+    numeric_weight: Final = _numeric_weight(weight)
+    if numeric_weight is None:
+        verbose_proxy_logger.warning("Ignoring non-numeric weight %r on guardrail %s", weight, guardrail_name)
+        return params
+    return {**params, "weight": numeric_weight}
 
 
 def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Router | None = None) -> None:
