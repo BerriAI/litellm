@@ -2867,11 +2867,25 @@ def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
 
 @pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
 def test_retried_request_body_is_redacted_when_message_logging_is_off(via_custom_logger: bool) -> None:
+    recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": f"provider echoed {SECRET}",
+        }
+    ]
     details: Final[dict[str, object]] = {
         "messages": [{"role": "user", "content": SECRET}],
         "retried_request_body": {
             "model": "claude-sonnet-5-5",
             "messages": [{"role": "user", "content": SECRET}],
+        },
+        "recovered_provider_errors": recovered,
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": SECRET}],
+            "recovered_provider_errors": recovered,
         },
     }
     if via_custom_logger:
@@ -2879,7 +2893,32 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(via_custom
         assert redacted["retried_request_body"] == REDACTED_BY_LITELLM
         assert SECRET not in str(redacted["retried_request_body"])
         assert SECRET in str(details["retried_request_body"])
+        assert redacted["recovered_provider_errors"] == [
+            {
+                "attempt": 1,
+                "status_code": 400,
+                "trigger": "thinking_strip",
+                "error_type": "invalid_request_error",
+                "error_message": REDACTED_BY_LITELLM,
+            }
+        ]
+        slo: Final = redacted["standard_logging_object"]
+        assert isinstance(slo, Mapping)
+        assert slo["recovered_provider_errors"] == redacted["recovered_provider_errors"]
+        assert SECRET in str(details["recovered_provider_errors"])
     else:
         perform_redaction(details, None)
         assert details["retried_request_body"] == REDACTED_BY_LITELLM
         assert SECRET not in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == [
+            {
+                "attempt": 1,
+                "status_code": 400,
+                "trigger": "thinking_strip",
+                "error_type": "invalid_request_error",
+                "error_message": REDACTED_BY_LITELLM,
+            }
+        ]
+        slo_in_place: Final = details["standard_logging_object"]
+        assert isinstance(slo_in_place, Mapping)
+        assert slo_in_place["recovered_provider_errors"] == details["recovered_provider_errors"]
