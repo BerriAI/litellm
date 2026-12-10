@@ -9697,7 +9697,7 @@ class ProxyConfig:
                 guardrails_in_db: Final[list[Guardrail]] = await GuardrailRegistry.get_all_guardrails_from_db(
                     prisma_client=prisma_client
                 )
-                verbose_proxy_logger.debug("guardrails from the DB %s", str(guardrails_in_db))
+                verbose_proxy_logger.debug("Loaded %d guardrails from the DB", len(guardrails_in_db))
                 db_guardrail_ids: Final[set[str]] = set()
                 for guardrail in guardrails_in_db:
                     guardrail_id = guardrail.get("guardrail_id")
