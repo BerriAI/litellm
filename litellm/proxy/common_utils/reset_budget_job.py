@@ -456,10 +456,20 @@ _KEY_DEFAULT_TIERS_QUERY: Final = (
 
 
 _KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
-    """SELECT daily.end_user_id AS user_id, MIN(token.metadata->>'end_user_budget_id') AS budget_id """
+    """SELECT spent.user_id, MIN(spent.budget_id) AS budget_id FROM ("""
+    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
     """FROM "LiteLLM_DailyEndUserSpend" daily JOIN "LiteLLM_VerificationToken" token ON token.token = daily.api_key """
-    """WHERE daily.end_user_id = ANY($1::text[]) AND token.metadata->>'end_user_budget_id' = ANY($2::text[]) """
-    """GROUP BY daily.end_user_id"""
+    """WHERE daily.end_user_id = ANY($1::text[]) """
+    """UNION ALL """
+    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
+    """FROM "LiteLLM_DailyEndUserSpend" daily """
+    """JOIN "LiteLLM_DeletedVerificationToken" former ON former.token = daily.api_key """
+    """JOIN "LiteLLM_VerificationToken" token ON token.key_id = former.key_id """
+    """WHERE daily.end_user_id = ANY($1::text[]) """
+    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key) """
+    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" later """
+    """WHERE later.token = former.token AND later.deleted_at > former.deleted_at)"""
+    """) spent WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
 )
 
 
