@@ -1859,7 +1859,10 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
                     }
                     ("strategy", Some(strategy))
                 }
-                Stage::Tags => ("tags", None),
+                Stage::Tags { pinned } => {
+                    dict.set_item("pinned", pinned)?;
+                    ("tags", None)
+                }
                 Stage::PreCall => ("pre_call", None),
                 Stage::TextOnly => ("text_only", None),
                 Stage::RouteIncapable { handler } => {

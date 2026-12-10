@@ -300,7 +300,7 @@ fn without_batch_only_deployments(
 }
 
 /// Only the deployment that created an upstream object (a video, a vector store file, or a realtime
-/// call) can answer a call on it, so cooldowns, health checks, and tags never drop it from `pool`.
+/// call) can answer a call on it, so cooldowns and health checks never drop it from `pool`.
 fn keeping_pinned(
     request: &RouterRequest,
     pool: &[Arc<Deployment>],
@@ -692,11 +692,7 @@ impl<H: RouterHost> Call<'_, H> {
                 StrategyScope::Default,
             );
             ctx.pool = &all;
-            let tagged = self
-                .host
-                .select(&SelectStage::Tags, &ctx, healthy.clone())
-                .await?;
-            healthy = keeping_pinned(request, &healthy, tagged);
+            healthy = self.host.select(&SelectStage::Tags, &ctx, healthy).await?;
         }
 
         if !resolution.kind.is_single() {

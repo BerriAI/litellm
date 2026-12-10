@@ -3618,6 +3618,7 @@ class RustCore(
             request_kwargs=dict(request),  # pyright: ignore[reportArgumentType]  # the request kwargs
             metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request),
             request_deployments=self._records_of(step.get("pool")),  # pyright: ignore[reportArgumentType]  # deployment dicts
+            pinned_deployment_id=pinned if isinstance(pinned := step.get("pinned"), str) else None,
         )
         return [found for record in kept if (found := picked_id(record)) is not None]
 

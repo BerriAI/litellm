@@ -43,6 +43,8 @@ class _ModelInfoLike(Protocol):
     @overload
     def get(self, key: Literal["allow_fail_open"], /) -> bool | None: ...
     @overload
+    def get(self, key: Literal["id"], /) -> object: ...
+    @overload
     def get(self, key: Literal["enable_tag_filtering"], /) -> bool | None: ...
 
 
@@ -330,6 +332,21 @@ def _trusted_only_pool(
     return _require_all_tags(_exclude_deployments(healthy_deployments, trusted_excluded), trusted_required)
 
 
+def _pinned_deployment(
+    healthy_deployments: _DeploymentPool, pinned_deployment_id: str | None
+) -> _DeploymentLike | None:
+    if pinned_deployment_id is None:
+        return None
+    return next(
+        (
+            d
+            for d in healthy_deployments
+            if (d.get("model_info") or MappingProxyType({})).get("id") == pinned_deployment_id
+        ),
+        None,
+    )
+
+
 def _resolve_or_fail_open(
     request_deployments: Iterable[_DeploymentLike | _DeploymentWithModelInfo],
     pool: Sequence[_DeploymentLike],
@@ -565,6 +582,7 @@ async def get_deployments_for_tag(
     metadata_variable_name: Literal["metadata", "litellm_metadata"] = "metadata",
     *,
     request_deployments: Iterable[_DeploymentLike | _DeploymentWithModelInfo],
+    pinned_deployment_id: str | None = None,
 ) -> _DeploymentPool:
     """
     Returns a list of deployments that match the requested model and tags in the request.
@@ -577,6 +595,10 @@ async def get_deployments_for_tag(
     group, if set on any of its deployments, overrides the router-wide default.
     A request-level False never disables either of those, so per-request settings
     cannot escape an operator's or a chain owner's tag-routing policy.
+
+    A call on an existing upstream object (a video poll) names the deployment that object lives on
+    in pinned_deployment_id. That deployment is kept whenever the key and team tag constraints
+    (`&tag`, `!tag` in metadata.inherited_tags) allow it, whatever routing tags the call carries.
     """
     if request_kwargs is None or not healthy_deployments:
         verbose_logger.debug(
@@ -593,6 +615,10 @@ async def get_deployments_for_tag(
     )
     if request_enable_tag_filtering is not True and chain_default is not True:
         return healthy_deployments
+
+    pinned: Final = _pinned_deployment(healthy_deployments, pinned_deployment_id)
+    if pinned is not None and metadata_variable_name not in request_kwargs:
+        return [pinned]
 
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
     if metadata_variable_name in request_kwargs:
@@ -623,6 +649,10 @@ async def get_deployments_for_tag(
 
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
+        if pinned is not None and _trusted_only_pool(
+            (pinned,), excluded_set, required_set, inherited_excluded_set, inherited_required_set
+        ):
+            return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
         candidates: Final = _require_all_tags(allowed_deployments, required_set)
 

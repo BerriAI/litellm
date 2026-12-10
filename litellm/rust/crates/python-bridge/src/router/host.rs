@@ -76,8 +76,9 @@ pub(crate) enum Stage {
         strategy: String,
         records: Vec<Value>,
     },
-    /// Tag routing: return the deployments that remain.
-    Tags,
+    /// Tag routing: return the deployments that remain. `pinned` is the deployment the call's
+    /// upstream object lives on, which only key and team tag policy can drop.
+    Tags { pinned: Option<String> },
     /// `enable_pre_call_checks`: return the facts the filter decides by.
     PreCall,
     /// `_deployment_declares_no_vision`: return the candidates that declare no vision support.
@@ -938,7 +939,9 @@ impl RouterHost for PythonRouterHost {
                         Vec::new()
                     },
                 },
-                SelectStage::Tags => Stage::Tags,
+                SelectStage::Tags => Stage::Tags {
+                    pinned: ctx.request.pinned_deployment_id.clone(),
+                },
                 SelectStage::TextOnly => Stage::TextOnly,
                 SelectStage::RouteIncapable { handler } => Stage::RouteIncapable {
                     handler: handler.clone(),

@@ -651,12 +651,13 @@ async def _poll_status_keys(
     deployment_id: str,
     respx_mock: respx.MockRouter,
     caller: UserAPIKeyAuth | None = None,
+    tags: dict[str, list[str]] | None = None,
 ) -> set[str]:
     route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
         200, json={"id": "video_raw", "object": "video", "status": "in_progress"}
     )
     video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id=deployment_id)
-    metadata: Final = {} if caller is None else {"user_api_key_auth": caller}
+    metadata: Final = {**({} if caller is None else {"user_api_key_auth": caller}), **(tags or {})}
     for _ in range(10):
         await router.avideo_status(model=model, video_id=video_id, litellm_metadata=dict(metadata))
     return {call.request.headers["authorization"] for call in route.calls}
@@ -742,6 +743,60 @@ async def test_video_status_without_tags_polls_the_tag_only_deployment_that_crea
     keys: Final = await _poll_status_keys(router, "sora", created_on, respx_mock)
 
     assert keys == {f"Bearer key-{created_on[-1]}"}
+
+
+def _tagged_sora_router(*deployments: tuple[str, list[str]]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": f"key-{deployment_id}", "tags": tags},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, tags in deployments
+        ],
+        enable_tag_filtering=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_status_with_an_unmatched_tag_polls_the_deployment_that_created_the_video(
+    respx_mock: respx.MockRouter,
+) -> None:
+    router: Final = _tagged_sora_router(("a", ["tokenhub"]), ("b", ["tokenhub"]))
+
+    keys: Final = await _poll_status_keys(router, "sora", "b", respx_mock, tags={"tags": ["unmatched"]})
+
+    assert keys == {"Bearer key-b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("inherited_tags", "expected_key"),
+    [(["&region:eu"], "Bearer key-eu"), ([], "Bearer key-us")],
+    ids=["key_policy_requires_eu", "caller_alone_requires_eu"],
+)
+async def test_video_status_pin_yields_only_to_the_key_tag_policy(
+    inherited_tags: list[str], expected_key: str, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]))
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": ["&region:eu"], "inherited_tags": inherited_tags}
+    )
+
+    assert keys == {expected_key}
+
+
+@pytest.mark.asyncio
+async def test_video_status_pin_yields_to_a_key_tag_exclusion(respx_mock: respx.MockRouter) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]))
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": ["!region:us"], "inherited_tags": ["!region:us"]}
+    )
+
+    assert keys == {"Bearer key-eu"}
 
 
 @pytest.mark.asyncio
