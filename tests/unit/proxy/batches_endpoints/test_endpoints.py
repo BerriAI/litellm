@@ -3634,6 +3634,32 @@ async def test_retrieve__managed_batch_defers_cost_to_the_poller_when_it_is_runn
 
 
 @pytest.mark.asyncio
+async def test_cancel__managed_batch_defers_status_retirement_to_the_poller_when_active(cancel_harness):
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_cancel(cancel_harness, _unified_batch_id())
+
+    assert cancel_harness.update_batch_in_db.await_count == 1
+    assert cancel_harness.update_batch_in_db.await_args.kwargs["poller_owns_accounting"] is True
+    hook_data = cancel_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
+async def test_retrieve__stored_terminal_managed_batch_still_defers_status_retirement_to_the_poller(retrieve_harness):
+    retrieve_harness.get_batch_from_db.return_value = (
+        MagicMock(),
+        make_batch(id="batch-from-db", status="cancelled"),
+    )
+
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_retrieve(retrieve_harness, _unified_batch_id())
+
+    retrieve_harness.router.aretrieve_batch.assert_not_called()
+    hook_data = retrieve_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
 async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(retrieve_harness):
     with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)):
         await call_retrieve(retrieve_harness, _unified_batch_id())

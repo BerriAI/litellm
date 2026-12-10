@@ -9,6 +9,7 @@ from litellm.proxy.db.destructive_migrations import (
     CENSUS_SQL,
     DEFAULT_QUIET_SECONDS,
     RECORD_SQL,
+    WIDE_TEAM_SPEND_KEY_SQL,
     DestructiveMigration,
     DestructiveMigrationRunner,
     quiet_seconds,
@@ -24,6 +25,7 @@ SETTLED = {"other_workers": 0, "unsettled_workers": 0, "same_workers": 2}
 class _Db:
     census: dict[str, int] = field(default_factory=lambda: dict(SETTLED))
     recorded: list[str] = field(default_factory=list)
+    wide_team_spend_key: bool = False
     lock_free: bool = True
     fail_statement: str | None = None
     executed: list[str] = field(default_factory=list)
@@ -35,6 +37,8 @@ class _Db:
         if sql == APPLIED_SQL:
             self.reads += 1
             return [{"migration_name": name} for name in self.recorded]
+        if sql == WIDE_TEAM_SPEND_KEY_SQL:
+            return [{"?column?": 1}] if self.wide_team_spend_key else []
         if "pg_try_advisory_xact_lock" in sql:
             return [{"locked": self.lock_free}]
         if sql == CENSUS_SQL:
@@ -173,7 +177,7 @@ async def test_worker_stops_querying_once_every_file_is_recorded():
 
 @pytest.mark.asyncio
 async def test_a_failed_read_keeps_the_last_known_answer():
-    db = _Db()
+    db = _Db(wide_team_spend_key=True)
     runner = DestructiveMigrationRunner(migrations=(FIRST,))
     await runner.refresh(_Prisma(db))
 
@@ -182,8 +186,29 @@ async def test_a_failed_read_keeps_the_last_known_answer():
 
     db.query_raw = broken  # pyright: ignore[reportAttributeAccessIssue]  # simulating an outage on the fake
     assert await runner.refresh(_Prisma(db)) == (FIRST,)
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
 
 
 def test_quiet_window_cannot_be_shorter_than_the_liveness_window(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", "5")
     assert quiet_seconds() == PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_team_spend_upserts_name_the_wide_key_only_while_that_key_is_on_the_table():
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    db = _Db(wide_team_spend_key=True)
+    await runner.refresh(_Prisma(db))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
+    assert runner.defaulted_key_columns("LiteLLM_DailyUserSpend") == ()
+
+    db.wide_team_spend_key = False
+    await runner.refresh(_Prisma(db))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+
+
+@pytest.mark.asyncio
+async def test_team_spend_upserts_name_the_narrow_key_on_a_database_that_never_had_the_wide_one():
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.refresh(_Prisma(_Db()))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
