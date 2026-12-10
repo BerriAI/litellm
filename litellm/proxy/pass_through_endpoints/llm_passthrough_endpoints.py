@@ -890,6 +890,7 @@ async def fal_ai_proxy_route(
         custom_headers={"Authorization": f"Key {fal_ai_api_key}"},
         custom_llm_provider="fal_ai",
         is_streaming_request=False,
+        never_stream=True,
     )
     return await endpoint_func(request, fastapi_response, user_api_key_dict)
 
