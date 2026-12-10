@@ -432,46 +432,39 @@ def _lookup_schema_ref(
     return None
 
 
+def _deref_schema(
+    schema: _OpenAPIJSONSchema,
+    component_schemas: Mapping[str, _OpenAPIJSONSchema],
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+    initial_seen: frozenset[str] = frozenset(),
+) -> tuple[_OpenAPIJSONSchema, frozenset[str]]:
+    current: _OpenAPIJSONSchema = schema
+    seen: frozenset[str] = initial_seen
+    while True:
+        ref = current.get("$ref")
+        if not isinstance(ref, str) or not ref or ref in seen:
+            return current, seen
+        target = _lookup_schema_ref(ref, component_schemas, definitions)
+        if target is None:
+            return current, seen
+        seen = seen | {ref}
+        current = target
+
+
 def _resolve_schema_ref(
     schema: _OpenAPIJSONSchema,
     component_schemas: Mapping[str, _OpenAPIJSONSchema],
     definitions: Mapping[str, _OpenAPIJSONSchema],
-    seen: frozenset[str] = frozenset(),
 ) -> _OpenAPIJSONSchema:
-    ref: Final = schema.get("$ref", "")
-    target: Final = (
-        _lookup_schema_ref(ref, component_schemas, definitions)
-        if isinstance(ref, str) and ref and ref not in seen
-        else None
-    )
-    next_seen: Final = seen | {ref} if target is not None and isinstance(ref, str) else seen
-    resolved: Final[_OpenAPIJSONSchema] = (
-        _resolve_schema_ref(target, component_schemas, definitions, next_seen) if target is not None else schema
-    )
-
+    resolved, seen = _deref_schema(schema, component_schemas, definitions)
     raw_props: Final = resolved.get("properties")
     if isinstance(raw_props, Mapping) and raw_props:
         resolved_props: Final = {
-            prop_name: _resolve_property_schema_ref(prop_schema, component_schemas, definitions, next_seen)
+            prop_name: _deref_schema(prop_schema, component_schemas, definitions, seen)[0]
             for prop_name, prop_schema in raw_props.items()
         }
         return {**resolved, "properties": resolved_props}
     return resolved
-
-
-def _resolve_property_schema_ref(
-    prop_schema: _OpenAPIJSONSchema,
-    component_schemas: Mapping[str, _OpenAPIJSONSchema],
-    definitions: Mapping[str, _OpenAPIJSONSchema],
-    seen: frozenset[str],
-) -> _OpenAPIJSONSchema:
-    prop_ref: Final = prop_schema.get("$ref")
-    if not isinstance(prop_ref, str) or not prop_ref or prop_ref in seen:
-        return prop_schema
-    target: Final = _lookup_schema_ref(prop_ref, component_schemas, definitions)
-    if target is None:
-        return prop_schema
-    return _resolve_schema_ref(target, component_schemas, definitions, seen | {prop_ref})
 
 
 def _resolve_request_body(
