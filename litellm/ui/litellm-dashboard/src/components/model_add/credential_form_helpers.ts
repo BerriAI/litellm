@@ -1,5 +1,6 @@
 import type { MountedFormValues } from "../common_components/MountedFormField";
-import type { CredentialItem } from "../networking";
+import type { SearchSelectOption } from "@/components/shared/SearchSelect";
+import type { CredentialItem, ProviderCreateInfo } from "../networking";
 
 interface CredentialFormAdapter {
   getFieldValue: (field: string) => unknown;
@@ -93,3 +94,15 @@ export function resetCredentialFormOnProviderChange(
   setSelectedProvider(newProvider);
   form.setFieldValue("custom_llm_provider", newProvider);
 }
+
+export const credentialProviderOptions = (
+  options: readonly SearchSelectOption[],
+  providerMetadata: readonly ProviderCreateInfo[] | undefined,
+): SearchSelectOption[] => {
+  const withoutCredentialFields = new Set(
+    (providerMetadata ?? [])
+      .filter((provider) => provider.credential_fields.length === 0)
+      .map((provider) => provider.provider_display_name),
+  );
+  return options.filter((option) => !withoutCredentialFields.has(option.label));
+};

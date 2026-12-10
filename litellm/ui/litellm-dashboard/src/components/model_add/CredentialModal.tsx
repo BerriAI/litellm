@@ -3,7 +3,7 @@ import { Input } from "@/components/ui/input";
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { FormProvider, useForm, type UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { authTypeFieldKeys } from "../add_model/provider_auth_types";
@@ -21,7 +21,9 @@ import type { FieldValidation } from "../add_model/deployment-form/schema";
 import { CredentialItem } from "../networking";
 import { getProviderLogoAndName, Providers } from "../provider_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
+import { useProviderFields } from "@/app/(dashboard)/hooks/providers/useProviderFields";
 import {
+  credentialProviderOptions,
   displayNameChange,
   initialFormValues,
   resetCredentialFormOnProviderChange,
@@ -46,11 +48,13 @@ import {
 } from "./credential_federation";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
-const providerOptions: SearchSelectOption[] = Object.entries(Providers).map(([providerEnum, providerDisplayName]) => ({
-  label: providerDisplayName,
-  value: providerEnum,
-  icon: <Logo provider={providerEnum} label={providerDisplayName} className="w-5 h-5" />,
-}));
+const allProviderOptions: SearchSelectOption[] = Object.entries(Providers).map(
+  ([providerEnum, providerDisplayName]) => ({
+    label: providerDisplayName,
+    value: providerEnum,
+    icon: <Logo provider={providerEnum} label={providerDisplayName} className="w-5 h-5" />,
+  }),
+);
 
 const AUTH_METHOD_SELECT_ID = "credential_auth_method";
 const API_KEY_FIELDS: readonly string[] = ["api_key"];
@@ -129,6 +133,11 @@ function CredentialModalForm({
   const selection = selectionFor(federatedProviderOf(selectedProvider), authMethod, identitySource);
 
   const registry = useMountRegistry();
+  const { data: providerMetadata } = useProviderFields();
+  const providerOptions = useMemo(
+    () => credentialProviderOptions(allProviderOptions, providerMetadata),
+    [providerMetadata],
+  );
 
   const formAdapterFor = (provider: string | null) => ({
     getFieldValue: (field: string) => form.getValues(field),

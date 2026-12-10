@@ -17,7 +17,7 @@ vi.mock("../networking", async () => {
   return {
     ...actual,
     getProviderCreateMetadata: vi.fn().mockResolvedValue([
-      ...metadata.filter((provider) => provider.provider === "BIGMODEL"),
+      ...metadata.filter((provider) => provider.provider === "BIGMODEL" || provider.provider === "CHATGPT"),
       {
         provider: "OpenAI",
         provider_display_name: Providers.OpenAI,
@@ -198,6 +198,46 @@ describe("CredentialModal with BigModel metadata", () => {
       },
       [],
     );
+  });
+});
+
+describe("CredentialModal provider list", () => {
+  it("does not offer a provider that has no credential fields to store", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    await screen.findByLabelText("OpenAI API Key");
+
+    const providerSelect = screen.getByRole("combobox", { name: /Provider/ });
+    await user.clear(providerSelect);
+    await user.type(providerSelect, "ChatGPT");
+
+    expect(screen.queryAllByRole("option").map((option) => option.textContent)).not.toContain(Providers.CHATGPT);
+  });
+
+  it("still offers providers that have credential fields", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    await screen.findByLabelText("OpenAI API Key");
+
+    const providerSelect = screen.getByRole("combobox", { name: /Provider/ });
+    await user.clear(providerSelect);
+    await user.type(providerSelect, "Big");
+
+    const offered = await screen.findAllByRole("option");
+    expect(offered.map((option) => option.textContent)).toContain(Providers.BIGMODEL);
+  });
+
+  it("keeps showing the provider of a stored credential that has no credential fields", async () => {
+    renderModal({
+      mode: "edit",
+      existingCredential: {
+        credential_name: "stored-chatgpt",
+        credential_values: { chatgpt_auth_file: "/data/chatgpt/auth.json" },
+        credential_info: { custom_llm_provider: "CHATGPT" },
+      },
+    });
+
+    expect(await screen.findByRole("combobox", { name: /Provider/ })).toHaveValue(Providers.CHATGPT);
   });
 });
 
