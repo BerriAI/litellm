@@ -4796,6 +4796,7 @@ async def get_org_object(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     include_budget_table: bool = False,
+    check_db_only: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
     """
     - Check if org id in proxy Org Table
@@ -4809,6 +4810,7 @@ async def get_org_object(
         parent_otel_span: Optional OpenTelemetry span
         proxy_logging_obj: Optional proxy logging object
         include_budget_table: If True, includes litellm_budget_table in the query
+        check_db_only: If True, bypasses cache and reads directly from the database
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -4819,15 +4821,15 @@ async def get_org_object(
     cache_key: Final = AuthObject.org_with_budget(org_id) if include_budget_table else AuthObject.org(org_id)
 
     # check if in cache
-    deserialized_org: Final = await user_api_key_cache.async_get_cache(
-        key=cache_key,
-        model_type=LiteLLM_OrganizationTable,
-    )
-    if deserialized_org is not None:
-        return deserialized_org
+    if not check_db_only:
+        deserialized_org: Final = await user_api_key_cache.async_get_cache(
+            key=cache_key, model_type=LiteLLM_OrganizationTable
+        )
+        if deserialized_org is not None:
+            return deserialized_org
     _org_obj: Final = await bounded_db_lookup(
         OrganizationRepository(prisma_client).find_with_optional_budget(
-            org_id, include_budget_table=include_budget_table
+            org_id, include_budget_table=include_budget_table, use_writer=check_db_only
         ),
         name="organization",
     )
@@ -4835,6 +4837,9 @@ async def get_org_object(
         raise OrganizationNotFoundError(
             f"Organization doesn't exist in db. Organization={org_id}. Create organization via `/organization/new` call."
         )
+
+    if check_db_only:
+        return _org_obj
 
     # Cache the result
     await user_api_key_cache.async_set_cache(
