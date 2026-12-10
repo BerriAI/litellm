@@ -37,6 +37,8 @@ class KeyAdoptionConflict(BaseModel, frozen=True):
 
 
 class KeyAdoptionProblem(ProblemDetail):
+    model_config = ConfigDict(frozen=True)
+
     conflicts: tuple[KeyAdoptionConflict, ...]
 
 

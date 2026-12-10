@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ControlPlaneSectionHeader, ErrorNotice, ResultsTable } from "./ControlPlaneShared";
 import { ControlPlaneAdmin } from "./ControlPlaneAdmin";
+import { FleetManagement } from "./FleetManagement";
 
 function Coverage({
   result,
@@ -39,19 +40,27 @@ function Coverage({
   );
 }
 
-function Fleet({ api, section }: { api: ControlPlaneApi; section: "fleet-models" | "fleet-teams" }) {
+function FleetInventory({ api, section }: { api: ControlPlaneApi; section: "fleet-models" | "fleet-teams" }) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
   const models = useQuery({ queryKey: ["fleet", "models"], queryFn: api.models, enabled: section === "fleet-models" });
   const teams = useQuery({ queryKey: ["fleet", "teams"], queryFn: api.teams, enabled: section === "fleet-teams" });
   const result = section === "fleet-models" ? models : teams;
   return (
     <>
-      <ControlPlaneSectionHeader section={section} />
+      {section === "fleet-teams" ? (
+        <ControlPlaneSectionHeader section={section} />
+      ) : (
+        <div>
+          <h2 className="text-lg font-semibold">{t("fleetManagement.inventory")}</h2>
+          <p className="text-sm text-muted-foreground">{t("fleetManagement.inventoryDescription")}</p>
+        </div>
+      )}
       <ErrorNotice error={result.error} />
       {result.isPending && <p role="status">{t("loadingFleet")}</p>}
       {result.data && <Coverage result={result.data} />}
       {section === "fleet-models" && models.data && (
         <ResultsTable
+          stateKey="cp-model-inventory"
           onRefresh={() => void models.refetch()}
           isFetching={models.isFetching}
           columns={[t("model"), t("dataplane"), t("provider"), t("mode")]}
@@ -183,7 +192,16 @@ export function ControlPlanePage({ section }: { section: string }) {
   return (
     <Page>
       <PageContent className="space-y-4">
-        {(section === "fleet-models" || section === "fleet-teams") && <Fleet section={section} api={api} />}
+        {(section === "fleet-models" || section === "fleet-keys") && (
+          <FleetManagement
+            key={section}
+            kind={section === "fleet-models" ? "model" : "key"}
+            api={api}
+            principal={principal}
+            planes={session.planes.data?.items ?? []}
+          />
+        )}
+        {(section === "fleet-models" || section === "fleet-teams") && <FleetInventory api={api} section={section} />}
         {section === "fleet-usage" && <Usage api={api} />}
         {isAdminSection && (
           <ControlPlaneAdmin section={section} api={api} principal={principal} planes={session.planes} />

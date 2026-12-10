@@ -108,6 +108,8 @@ class ModelAdoptionConflict(BaseModel, frozen=True):
 
 
 class ModelAdoptionProblem(ProblemDetail):
+    model_config = ConfigDict(frozen=True)
+
     conflicts: tuple[ModelAdoptionConflict, ...]
 
 
