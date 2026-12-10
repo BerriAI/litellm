@@ -3298,6 +3298,7 @@ class MCPServerManager:
             # Extract and register tools from OpenAPI paths
             paths: Final = spec.get("paths", {})
             components: Final = spec.get("components", {})
+            definitions: Final = spec.get("definitions", {})
             registered_count = 0
 
             verbose_logger.debug("Processing %s paths from OpenAPI spec", len(paths))
@@ -3309,8 +3310,7 @@ class MCPServerManager:
 
                     operation = path_item[method]
 
-                    # Resolve $ref params and merge path-level params into the operation.
-                    resolved_operation = resolve_operation_params(operation, path_item, components)
+                    resolved_operation = resolve_operation_params(operation, path_item, components, definitions)
 
                     # Generate tool name (without prefix initially)
                     operation_id = operation.get("operationId", f"{method}_{path.replace('/', '_')}")

@@ -42,7 +42,8 @@ GET_ASYNC_CLIENT_TARGET = "litellm.proxy.mcp_server.openapi_to_mcp_generator.get
 
 @pytest.mark.asyncio
 async def test_unsupported_http_method_returns_text_without_sending_request(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function("/echo", "HEAD", {}, "https://upstream.example")
@@ -56,19 +57,24 @@ async def test_unsupported_http_method_returns_text_without_sending_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body,expected", [
-    (' { "ok": true }\n', JsonResult({"ok": True}, ' { "ok": true }\n')),
-    (' [1, 2]\n', JsonResult([1, 2], ' [1, 2]\n')),
-    ('false', JsonResult(False, 'false')),
-    ('0', JsonResult(0, '0')),
-    ('""', JsonResult("", '""')),
-    ('null', TextResult('null')),
-    ('{"unfinished":', TextResult('{"unfinished":')),
-    ('', TextResult('')),
-])
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (' { "ok": true }\n', JsonResult({"ok": True}, ' { "ok": true }\n')),
+        (" [1, 2]\n", JsonResult([1, 2], " [1, 2]\n")),
+        ("false", JsonResult(False, "false")),
+        ("0", JsonResult(0, "0")),
+        ('""', JsonResult("", '""')),
+        ("null", TextResult("null")),
+        ('{"unfinished":', TextResult('{"unfinished":')),
+        ("", TextResult("")),
+    ],
+)
 async def test_http_response_preserves_body_and_classifies_json(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch,
-    body: str, expected: TextResult | JsonResult,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    expected: TextResult | JsonResult,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function("/echo", "get", {}, "https://upstream.example")
@@ -78,23 +84,42 @@ async def test_http_response_preserves_body_and_classifies_json(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auth_type,value,accepted", [
-    (MCPAuth.api_key, "Bearer Bearer", False), (MCPAuth.api_key, "ApiKey ApiKey", False),
-    (MCPAuth.api_key, "token token", False), (MCPAuth.api_key, "bEaReR   BEARER", False),
-    (MCPAuth.api_key, "aPiKeY\tAPIKEY", False), (MCPAuth.api_key, "Bearer fixture-key", True),
-    (MCPAuth.api_key, "ApiKey fixture-key", True), (MCPAuth.api_key, "token fixture-key", True),
-    (MCPAuth.authorization, "Bearer", False), (MCPAuth.authorization, "basic", False),
-    (MCPAuth.authorization, "token", False), (MCPAuth.authorization, "ApiKey", False),
-    (MCPAuth.authorization, " bEaReR ", False), (MCPAuth.authorization, "\tTOKEN\t", False),
-    (MCPAuth.authorization, "opaque-secret-value", True), (MCPAuth.authorization, "Bearer abc", True),
-    (MCPAuth.authorization, "Custom abc", True),
-])
+@pytest.mark.parametrize(
+    "auth_type,value,accepted",
+    [
+        (MCPAuth.api_key, "Bearer Bearer", False),
+        (MCPAuth.api_key, "ApiKey ApiKey", False),
+        (MCPAuth.api_key, "token token", False),
+        (MCPAuth.api_key, "bEaReR   BEARER", False),
+        (MCPAuth.api_key, "aPiKeY\tAPIKEY", False),
+        (MCPAuth.api_key, "Bearer fixture-key", True),
+        (MCPAuth.api_key, "ApiKey fixture-key", True),
+        (MCPAuth.api_key, "token fixture-key", True),
+        (MCPAuth.authorization, "Bearer", False),
+        (MCPAuth.authorization, "basic", False),
+        (MCPAuth.authorization, "token", False),
+        (MCPAuth.authorization, "ApiKey", False),
+        (MCPAuth.authorization, " bEaReR ", False),
+        (MCPAuth.authorization, "\tTOKEN\t", False),
+        (MCPAuth.authorization, "opaque-secret-value", True),
+        (MCPAuth.authorization, "Bearer abc", True),
+        (MCPAuth.authorization, "Custom abc", True),
+    ],
+)
 async def test_authorization_validates_credentials_before_http(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, auth_type: MCPAuthType, value: str, accepted: bool,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuthType,
+    value: str,
+    accepted: bool,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function(
-        "/echo", "get", {}, "https://upstream.example", auth_type=auth_type,
+        "/echo",
+        "get",
+        {},
+        "https://upstream.example",
+        auth_type=auth_type,
     )
     destination: Final = respx_mock.get("https://upstream.example/echo").respond(200, text="authenticated")
     caller_token: Final = request_auth_header.set(value)
@@ -113,20 +138,44 @@ async def test_authorization_validates_credentials_before_http(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("static,forwarded,caller,resolved,expected", [
-    ({"Authorization": "Bearer configured"}, {"authorization": "Bearer forwarded"}, None, None, "Bearer configured"),
-    ({"Authorization": "Bearer configured"}, None, "Bearer caller", None, "Bearer caller"),
-    ({"Authorization": "Bearer configured"}, None, "Bearer", None, None),
-    ({"Authorization": "Bearer configured"}, None, "Bearer caller", {"authorization": " "}, None),
-    ({"Authorization": "Bearer configured"}, None, "Bearer", {"authorization": "Bearer resolved"}, "Bearer resolved"),
-])
+@pytest.mark.parametrize(
+    "static,forwarded,caller,resolved,expected",
+    [
+        (
+            {"Authorization": "Bearer configured"},
+            {"authorization": "Bearer forwarded"},
+            None,
+            None,
+            "Bearer configured",
+        ),
+        ({"Authorization": "Bearer configured"}, None, "Bearer caller", None, "Bearer caller"),
+        ({"Authorization": "Bearer configured"}, None, "Bearer", None, None),
+        ({"Authorization": "Bearer configured"}, None, "Bearer caller", {"authorization": " "}, None),
+        (
+            {"Authorization": "Bearer configured"},
+            None,
+            "Bearer",
+            {"authorization": "Bearer resolved"},
+            "Bearer resolved",
+        ),
+    ],
+)
 async def test_static_auth_validates_headers_after_existing_precedence(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch,
-    static: dict[str, str], forwarded: dict[str, str] | None, caller: str | None,
-    resolved: dict[str, str] | None, expected: str | None,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    static: dict[str, str],
+    forwarded: dict[str, str] | None,
+    caller: str | None,
+    resolved: dict[str, str] | None,
+    expected: str | None,
 ) -> None:
     tool: Final = create_tool_function(
-        "/echo", "get", {}, "https://upstream.example", headers=static, auth_type=MCPAuth.bearer_token,
+        "/echo",
+        "get",
+        {},
+        "https://upstream.example",
+        headers=static,
+        auth_type=MCPAuth.bearer_token,
     )
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     destination: Final = respx_mock.get("https://upstream.example/echo").respond(200, text="authenticated")
@@ -152,12 +201,19 @@ async def test_static_auth_validates_headers_after_existing_precedence(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credential", ["custom-key", ""])
 async def test_static_auth_uses_configured_custom_header(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, credential: str,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function(
-        "/echo", "get", {}, "https://upstream.example", headers={"x-custom": credential},
-        auth_type=MCPAuth.api_key, upstream_token_header="X-Custom",
+        "/echo",
+        "get",
+        {},
+        "https://upstream.example",
+        headers={"x-custom": credential},
+        auth_type=MCPAuth.api_key,
+        upstream_token_header="X-Custom",
     )
     destination: Final = respx_mock.get("https://upstream.example/echo").respond(200, text="authenticated")
     if credential:
@@ -173,11 +229,18 @@ async def test_static_auth_uses_configured_custom_header(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credential", ["static-key", ""])
 async def test_static_auth_accepts_api_key_carried_by_static_header(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, credential: str,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function(
-        "/echo", "get", {}, "https://upstream.example", headers={"apikey": credential}, auth_type=MCPAuth.api_key,
+        "/echo",
+        "get",
+        {},
+        "https://upstream.example",
+        headers={"apikey": credential},
+        auth_type=MCPAuth.api_key,
     )
     destination: Final = respx_mock.get("https://upstream.example/echo").respond(200, text="authenticated")
     if credential:
@@ -191,13 +254,18 @@ async def test_static_auth_accepts_api_key_carried_by_static_header(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auth_type,resolved", [
-    (MCPAuth.none, None),
-    (MCPAuth.oauth2, {"Authorization": "Bearer user-oauth"}),
-])
+@pytest.mark.parametrize(
+    "auth_type,resolved",
+    [
+        (MCPAuth.none, None),
+        (MCPAuth.oauth2, {"Authorization": "Bearer user-oauth"}),
+    ],
+)
 async def test_static_validation_preserves_no_auth_and_resolved_oauth(
-    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch,
-    auth_type: MCPAuthType, resolved: dict[str, str] | None,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuthType,
+    resolved: dict[str, str] | None,
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     tool: Final = create_tool_function("/echo", "get", {}, "https://upstream.example", auth_type=auth_type)
@@ -261,9 +329,7 @@ class TestCreateToolFunction:
 
             # Verify URL was constructed correctly
             call_args = async_client.get.call_args
-            assert "repository-id" in str(call_args[0][0]) or "test-repo" in str(
-                call_args[0][0]
-            )
+            assert "repository-id" in str(call_args[0][0]) or "test-repo" in str(call_args[0][0])
 
     @pytest.mark.asyncio
     async def test_leading_digit_parameter(self):
@@ -608,9 +674,7 @@ class TestExtractParameters:
                 {"name": "filter", "in": "query"},
                 {"name": "data", "in": "body"},
             ],
-            "requestBody": {
-                "content": {"application/json": {"schema": {"type": "object"}}}
-            },
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
         }
 
         path_params, query_params, body_params = extract_parameters(operation)
@@ -811,7 +875,6 @@ class TestGetBaseUrl:
 
         base_url = get_base_url(spec, spec_path)
         assert base_url == "https://production.example.com"
-
 
     def test_fallback_with_nested_path(self):
         """Test fallback with deeply nested spec path."""
@@ -1040,9 +1103,7 @@ class TestResolveOperationParams:
             ],
         }
         path_item = {"parameters": path_level_params, "get": operation}
-        result = resolve_operation_params(
-            operation, path_item, {"parameters": component_params}
-        )
+        result = resolve_operation_params(operation, path_item, {"parameters": component_params})
         names = [p["name"] for p in result["parameters"]]
         assert "owner" in names
         assert "repo" in names
@@ -1145,22 +1206,16 @@ class TestRegisterToolsFromOpenAPI:
             }
         }
 
-        openapi_to_mcp_generator.register_tools_from_openapi(
-            spec, base_url="https://api.example.com"
-        )
+        openapi_to_mcp_generator.register_tools_from_openapi(spec, base_url="https://api.example.com")
 
         assert registered, "expected at least one registered tool"
         anthropic_re = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
         for name in registered:
-            assert anthropic_re.match(
-                name
-            ), f"tool name {name!r} violates ^[a-zA-Z0-9_-]+$"
+            assert anthropic_re.match(name), f"tool name {name!r} violates ^[a-zA-Z0-9_-]+$"
         assert "actions_download-job-logs-for-workflow-run" in registered
         assert "pulls_list-files" in registered
 
-    def test_missing_operation_id_uses_sanitized_method_path_fallback(
-        self, monkeypatch
-    ):
+    def test_missing_operation_id_uses_sanitized_method_path_fallback(self, monkeypatch):
         import re
 
         from litellm.proxy.mcp_server import openapi_to_mcp_generator
@@ -1183,15 +1238,11 @@ class TestRegisterToolsFromOpenAPI:
                 }
             }
         }
-        openapi_to_mcp_generator.register_tools_from_openapi(
-            spec, base_url="https://api.example.com"
-        )
+        openapi_to_mcp_generator.register_tools_from_openapi(spec, base_url="https://api.example.com")
 
         assert registered
         for name in registered:
-            assert re.match(
-                r"^[a-zA-Z0-9_-]+$", name
-            ), f"fallback tool name {name!r} not sanitized"
+            assert re.match(r"^[a-zA-Z0-9_-]+$", name), f"fallback tool name {name!r} not sanitized"
 
 
 class TestRequestExtraHeaders:
@@ -1347,9 +1398,7 @@ class TestRequestExtraHeaders:
             async_client = _create_mock_client("get", "secure-data")
             mock_client.return_value = async_client
 
-            extra_token = request_extra_headers.set(
-                {"Authorization": "Bearer extra", "X-TOKEN": "token-value"}
-            )
+            extra_token = request_extra_headers.set({"Authorization": "Bearer extra", "X-TOKEN": "token-value"})
             auth_token = request_auth_header.set("Bearer byok-credential")
             try:
                 result = await func()
@@ -1477,7 +1526,9 @@ class TestUpstreamStatusIsClassified:
 
     @pytest.mark.asyncio
     async def test_401_raises_the_reauth_signal_carrying_the_challenge(self):
-        tool, client = self._tool(401, text='{"error":"invalid_token"}', headers={"www-authenticate": 'Bearer realm="x"'})
+        tool, client = self._tool(
+            401, text='{"error":"invalid_token"}', headers={"www-authenticate": 'Bearer realm="x"'}
+        )
         with patch(GET_ASYNC_CLIENT_TARGET, return_value=client):
             with pytest.raises(MCPUpstreamAuthError) as exc:
                 await tool()
@@ -1554,6 +1605,7 @@ class TestUpstreamStatusIsClassified:
         assert exc.value.status_code == status_code
         assert secret_body not in str(exc.value)
         assert str(exc.value) == f"upstream returned HTTP {status_code}"
+
 
 class TestBoundedOpenAPISpecLoading:
     @pytest.mark.asyncio
@@ -1636,3 +1688,270 @@ class TestBoundedOpenAPISpecLoading:
         else:
             assert await load_openapi_spec_async("https://93.184.216.34/spec.json", max_bytes=100) == {"paths": {}}
             assert destination.call_count == 1
+
+
+class TestOpenAPIFlatRequestBodyArguments:
+    def test_request_body_properties_flatten_to_top_level_with_required(self):
+        operation = {
+            "parameters": [
+                {"name": "project_id", "in": "path", "required": True, "schema": {"type": "string"}},
+            ],
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["title"],
+                            "properties": {
+                                "title": {"type": "string", "description": "Issue title"},
+                                "labels": {"type": "array", "items": {"type": "string"}},
+                            },
+                        }
+                    }
+                },
+            },
+        }
+
+        assert build_input_schema(operation) == {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": ""},
+                "title": {"type": "string", "description": "Issue title"},
+                "labels": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["project_id", "title"],
+        }
+
+    def test_optional_request_body_flattens_without_marking_fields_required(self):
+        operation = {
+            "requestBody": {
+                "required": False,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["name"],
+                            "properties": {"name": {"type": "string"}},
+                        }
+                    }
+                },
+            }
+        }
+
+        assert build_input_schema(operation) == {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": [],
+        }
+
+    def test_resolve_operation_params_resolves_ref_request_body_and_schemas(self):
+        from litellm.proxy.mcp_server.openapi_to_mcp_generator import resolve_operation_params
+
+        components = {
+            "requestBodies": {
+                "CreateGateBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/CreateGateInput"},
+                        }
+                    },
+                }
+            },
+            "schemas": {
+                "CreateGateInput": {
+                    "type": "object",
+                    "required": ["gate_id"],
+                    "properties": {
+                        "gate_id": {"type": "string"},
+                        "owner": {"$ref": "#/components/schemas/OwnerRef"},
+                    },
+                },
+                "OwnerRef": {"type": "string", "description": "Owner email"},
+            },
+        }
+        operation = {"requestBody": {"$ref": "#/components/requestBodies/CreateGateBody"}}
+
+        resolved = resolve_operation_params(operation, {}, components)
+        assert build_input_schema(resolved) == {
+            "type": "object",
+            "properties": {
+                "gate_id": {"type": "string"},
+                "owner": {"type": "string", "description": "Owner email"},
+            },
+            "required": ["gate_id"],
+        }
+
+    def test_swagger2_body_parameter_with_definitions_ref_flattens(self):
+        from litellm.proxy.mcp_server.openapi_to_mcp_generator import resolve_operation_params
+
+        definitions = {
+            "Widget": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+            }
+        }
+        operation = {
+            "parameters": [
+                {"name": "payload", "in": "body", "required": True, "schema": {"$ref": "#/definitions/Widget"}},
+            ]
+        }
+
+        resolved = resolve_operation_params(operation, {}, {}, definitions=definitions)
+        assert build_input_schema(resolved) == {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "enabled": {"type": "boolean"},
+            },
+            "required": ["name"],
+        }
+
+    def test_collision_with_path_param_falls_back_to_body_wrapper(self):
+        operation = {
+            "parameters": [
+                {"name": "id", "in": "path", "required": True, "schema": {"type": "string"}},
+            ],
+            "requestBody": {
+                "required": True,
+                "description": "Updated record",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["id", "name"],
+                            "properties": {
+                                "id": {"type": "string"},
+                                "name": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            },
+        }
+
+        assert build_input_schema(operation) == {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": ""},
+                "body": {
+                    "type": "object",
+                    "description": "Updated record",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["id", "name"],
+                },
+            },
+            "required": ["id", "body"],
+        }
+
+    def test_non_object_request_body_stays_wrapped(self):
+        operation = {
+            "requestBody": {
+                "required": True,
+                "description": "List of IDs",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        }
+                    }
+                },
+            }
+        }
+
+        assert build_input_schema(operation) == {
+            "type": "object",
+            "properties": {
+                "body": {
+                    "type": "array",
+                    "description": "List of IDs",
+                }
+            },
+            "required": ["body"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_flat_arguments_and_falsy_values_sent_as_json_body(self):
+        operation = {
+            "parameters": [
+                {"name": "org", "in": "path", "required": True, "schema": {"type": "string"}},
+                {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "string"}},
+            ],
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "enabled": {"type": "boolean"},
+                                "retries": {"type": "integer"},
+                                "note": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            },
+        }
+        func = create_tool_function(
+            path="/orgs/{org}/gates",
+            method="post",
+            operation=operation,
+            base_url="https://api.example.com",
+        )
+
+        with patch(GET_ASYNC_CLIENT_TARGET) as mock_client:
+            async_client = _create_mock_client("post", '{"ok": true}')
+            mock_client.return_value = async_client
+
+            await func(org="acme", dry_run="true", name="rollout", enabled=False, retries=0, note="")
+
+            call_args = async_client.post.call_args
+            assert call_args[0][0] == "https://api.example.com/orgs/acme/gates"
+            assert call_args[1]["params"] == {"dry_run": "true"}
+            assert call_args[1]["json"] == {"name": "rollout", "enabled": False, "retries": 0, "note": ""}
+
+    @pytest.mark.asyncio
+    async def test_body_property_named_body_works_flat_and_legacy_wrapped(self):
+        operation = {
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["body"],
+                            "properties": {"body": {"type": "string"}},
+                        }
+                    }
+                },
+            }
+        }
+        func = create_tool_function(
+            path="/comments",
+            method="post",
+            operation=operation,
+            base_url="https://api.example.com",
+        )
+
+        with patch(GET_ASYNC_CLIENT_TARGET) as mock_client:
+            async_client = _create_mock_client("post", "ok")
+            mock_client.return_value = async_client
+
+            flat_result = await func(body="looks good")
+            assert flat_result == TextResult("ok")
+            assert async_client.post.call_args[1]["json"] == {"body": "looks good"}
+
+            legacy_result = await func(body={"body": "legacy wrapped"})
+            assert legacy_result == TextResult("ok")
+            assert async_client.post.call_args[1]["json"] == {"body": "legacy wrapped"}

@@ -370,6 +370,7 @@ if MCP_AVAILABLE:
             handle_mcp_tool_call,
             handle_mcp_tool_search,
             handle_skill_search,
+            validate_forwarded_tool_arguments,
         )
         from litellm.proxy.proxy_server import general_settings, proxy_config, proxy_logging_obj
 
@@ -427,9 +428,10 @@ if MCP_AVAILABLE:
                 general_settings=general_settings,
             )
             _tool_start_time: Final = datetime.now()
+            forwarded_arguments: Final = validate_forwarded_tool_arguments(tool_arguments, id_key="tool_name")
             result: Final = await handle_mcp_tool_call(
                 tool_name=tool_arguments.get("tool_name", ""),
-                arguments=tool_arguments.get("arguments") or {},
+                arguments=forwarded_arguments if forwarded_arguments is not None else {},
                 user_api_key_dict=user_api_key_dict,
                 client_ip=rest_client_ip,
                 mcp_auth_header=virtual_mcp_auth_header,
@@ -1900,6 +1902,7 @@ if MCP_AVAILABLE:
             spec: Final = await load_openapi_spec_async(spec_path)
             paths: Final = spec.get("paths", {})
             components: Final = spec.get("components", {})
+            definitions: Final = spec.get("definitions", {})
             tools: Final[list[dict[str, object]]] = []
             used_names: Final[set[str]] = set()
             for path, path_item in paths.items():
@@ -1908,7 +1911,7 @@ if MCP_AVAILABLE:
                     if operation is None:
                         continue
 
-                    resolved_op = resolve_operation_params(operation, path_item, components)
+                    resolved_op = resolve_operation_params(operation, path_item, components, definitions)
 
                     raw_op_id = operation.get("operationId", f"{method}_{path}")
                     # Match what register_tools_from_openapi does so the preview

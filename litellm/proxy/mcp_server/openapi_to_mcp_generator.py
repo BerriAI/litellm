@@ -14,6 +14,7 @@ from typing import (
     ClassVar,
     Final,
     Literal,
+    NamedTuple,
     Protocol,
     TypeAlias,
     TypedDict,
@@ -90,8 +91,10 @@ from litellm.types.mcp import MCPAuthType, credential_redirect_hook, custom_cred
 
 
 class _OpenAPIJSONSchema(TypedDict, total=False):
-    properties: Mapping[str, object]
+    properties: Mapping[str, "_OpenAPIJSONSchema"]
+    required: ReadOnly[Sequence[str]]
     type: ReadOnly[str]
+    description: ReadOnly[str]
 
 
 class _OpenAPIParameter(TypedDict, total=False):
@@ -138,6 +141,8 @@ class _OpenAPIPathItem(Protocol):
 
 class _OpenAPIComponents(TypedDict, total=False):
     parameters: Mapping[str, _OpenAPIParameter]
+    schemas: ReadOnly[Mapping[str, _OpenAPIJSONSchema]]
+    requestBodies: ReadOnly[Mapping[str, _OpenAPIRequestBody]]
 
 
 class _OpenAPIServer(TypedDict):
@@ -147,6 +152,7 @@ class _OpenAPIServer(TypedDict):
 class _OpenAPISpec(TypedDict, total=False):
     paths: ReadOnly[Mapping[str, _OpenAPIPathItem]]
     components: ReadOnly[_OpenAPIComponents]
+    definitions: ReadOnly[Mapping[str, _OpenAPIJSONSchema]]
     servers: ReadOnly[Sequence[_OpenAPIServer]]
     host: ReadOnly[str]
     schemes: ReadOnly[Sequence[str]]
@@ -414,32 +420,198 @@ def _resolve_param_list(
     return [resolved for resolved in candidates if resolved is not None and resolved.get("name")]
 
 
+def _lookup_schema_ref(
+    ref: str,
+    component_schemas: Mapping[str, _OpenAPIJSONSchema],
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+) -> _OpenAPIJSONSchema | None:
+    if ref.startswith("#/components/schemas/"):
+        return component_schemas.get(ref.split("/")[-1])
+    if ref.startswith("#/definitions/"):
+        return definitions.get(ref.split("/")[-1])
+    return None
+
+
+def _resolve_schema_ref(
+    schema: _OpenAPIJSONSchema,
+    component_schemas: Mapping[str, _OpenAPIJSONSchema],
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+    seen: frozenset[str] = frozenset(),
+) -> _OpenAPIJSONSchema:
+    ref: Final = schema.get("$ref", "")
+    target: Final = (
+        _lookup_schema_ref(ref, component_schemas, definitions)
+        if isinstance(ref, str) and ref and ref not in seen
+        else None
+    )
+    next_seen: Final = seen | {ref} if target is not None and isinstance(ref, str) else seen
+    resolved: Final[_OpenAPIJSONSchema] = (
+        _resolve_schema_ref(target, component_schemas, definitions, next_seen) if target is not None else schema
+    )
+
+    raw_props: Final = resolved.get("properties")
+    if isinstance(raw_props, Mapping) and raw_props:
+        resolved_props: Final = {
+            prop_name: _resolve_property_schema_ref(prop_schema, component_schemas, definitions, next_seen)
+            for prop_name, prop_schema in raw_props.items()
+        }
+        return {**resolved, "properties": resolved_props}
+    return resolved
+
+
+def _resolve_property_schema_ref(
+    prop_schema: _OpenAPIJSONSchema,
+    component_schemas: Mapping[str, _OpenAPIJSONSchema],
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+    seen: frozenset[str],
+) -> _OpenAPIJSONSchema:
+    prop_ref: Final = prop_schema.get("$ref")
+    if not isinstance(prop_ref, str) or not prop_ref or prop_ref in seen:
+        return prop_schema
+    target: Final = _lookup_schema_ref(prop_ref, component_schemas, definitions)
+    if target is None:
+        return prop_schema
+    return _resolve_schema_ref(target, component_schemas, definitions, seen | {prop_ref})
+
+
+def _resolve_request_body(
+    request_body: _OpenAPIRequestBody,
+    components: _OpenAPIComponents,
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+) -> _OpenAPIRequestBody:
+    component_bodies: Final = components.get("requestBodies", {})
+    ref: Final = request_body.get("$ref", "")
+    target: Final = (
+        component_bodies.get(ref.split("/")[-1])
+        if isinstance(ref, str) and ref.startswith("#/components/requestBodies/")
+        else None
+    )
+    resolved_body: Final[_OpenAPIRequestBody] = target if target is not None else request_body
+
+    content: Final = resolved_body.get("content")
+    if not isinstance(content, Mapping):
+        return resolved_body
+
+    component_schemas: Final = components.get("schemas", {})
+    updated_content: Final[Mapping[str, _OpenAPIMediaType]] = {
+        media_type_name: (
+            {**media_type, "schema": _resolve_schema_ref(media_type["schema"], component_schemas, definitions)}
+            if media_type_name.lower().split(";")[0].strip() == "application/json" and "schema" in media_type
+            else media_type
+        )
+        for media_type_name, media_type in content.items()
+    }
+    return {**resolved_body, "content": updated_content}
+
+
+def _with_resolved_param_schema(
+    param: _OpenAPIParameter,
+    component_schemas: Mapping[str, _OpenAPIJSONSchema],
+    definitions: Mapping[str, _OpenAPIJSONSchema],
+) -> _OpenAPIParameter:
+    if param.get("in") == "body" and "schema" in param:
+        return {**param, "schema": _resolve_schema_ref(param["schema"], component_schemas, definitions)}
+    return param
+
+
 def resolve_operation_params(
     operation: _OpenAPIOperation,
     path_item: _OpenAPIPathItem,
     components: _OpenAPIComponents,
+    definitions: Mapping[str, _OpenAPIJSONSchema] | None = None,
 ) -> _OpenAPIOperation:
-    """Return a copy of *operation* with fully-resolved, merged parameters.
-
-    Handles two common patterns in real-world OpenAPI specs:
-
-    1. **$ref parameters** — ``{"$ref": "#/components/parameters/per-page"}``
-       instead of inline objects.  Each ref is resolved against
-       ``components["parameters"]``; unresolvable refs are silently dropped so
-       they cannot corrupt the deduplication set with ``(None, None)`` keys.
-
-    2. **Path-level parameters** — params defined on the path item that apply
-       to every HTTP method on that path (e.g. ``owner``, ``repo``).  They are
-       merged with the operation-level params; operation-level wins when the
-       same ``name`` + ``in`` combination appears in both.
-    """
+    """Return a copy of *operation* with fully-resolved, merged parameters and requestBody."""
     component_params: Final[Mapping[str, _OpenAPIParameter]] = components.get("parameters", {})
+    component_schemas: Final[Mapping[str, _OpenAPIJSONSchema]] = components.get("schemas", {})
+    spec_definitions: Final[Mapping[str, _OpenAPIJSONSchema]] = definitions or {}
     path_level: Final = _resolve_param_list(path_item.get("parameters", []), component_params)
     op_level: Final = _resolve_param_list(operation.get("parameters", []), component_params)
     op_keys: Final = {(p["name"], p.get("in")) for p in op_level}
-    merged: Final = [p for p in path_level if (p["name"], p.get("in")) not in op_keys] + op_level
-    result: Final[_OpenAPIOperation] = {**operation, "parameters": merged}
-    return result
+    merged_raw: Final = [p for p in path_level if (p["name"], p.get("in")) not in op_keys] + op_level
+    merged: Final[tuple[_OpenAPIParameter, ...]] = tuple(
+        _with_resolved_param_schema(param, component_schemas, spec_definitions) for param in merged_raw
+    )
+    if "requestBody" in operation:
+        resolved_rb: Final = _resolve_request_body(operation["requestBody"], components, spec_definitions)
+        return {**operation, "parameters": merged, "requestBody": resolved_rb}
+    return {**operation, "parameters": merged}
+
+
+class _FlattenedBodySpec(NamedTuple):
+    wrapper_name: str
+    description: str
+    required: bool
+    schema: _OpenAPIJSONSchema
+    flat_properties: Mapping[str, _OpenAPIJSONSchema]
+    flat_required: tuple[str, ...]
+
+
+def _find_raw_body_source(
+    operation: _OpenAPIOperation,
+) -> tuple[str, str, bool, _OpenAPIJSONSchema] | None:
+    if "requestBody" in operation:
+        request_body: Final[_OpenAPIRequestBody] = operation["requestBody"]
+        content: Final[Mapping[str, _OpenAPIMediaType]] = request_body.get("content", {})
+        json_media: Final = content.get("application/json") or next(
+            (
+                media_val
+                for media_key, media_val in content.items()
+                if media_key.lower().split(";")[0].strip() == "application/json"
+            ),
+            None,
+        )
+        if json_media is not None:
+            return (
+                "body",
+                request_body.get("description", "Request body"),
+                bool(request_body.get("required", False)),
+                json_media.get("schema", {}),
+            )
+
+    for param in operation.get("parameters", ()):
+        if "name" in param and param.get("in") == "body":
+            return (
+                param["name"],
+                param.get("description", "Request body"),
+                bool(param.get("required", False)),
+                param.get("schema", {}),
+            )
+    return None
+
+
+def _extract_body_spec(operation: _OpenAPIOperation) -> _FlattenedBodySpec | None:
+    raw_source: Final = _find_raw_body_source(operation)
+    if raw_source is None:
+        return None
+    wrapper_name, description, body_required, schema = raw_source
+
+    non_body_names: Final = {
+        param["name"] for param in operation.get("parameters", ()) if "name" in param and param.get("in") != "body"
+    }
+    raw_props: Final = schema.get("properties")
+    schema_type: Final = schema.get("type")
+    should_flatten: Final = (
+        isinstance(raw_props, Mapping)
+        and len(raw_props) > 0
+        and (schema_type is None or schema_type == "object")
+        and not any(prop_name in non_body_names for prop_name in raw_props)
+    )
+    flat_properties: Final[Mapping[str, _OpenAPIJSONSchema]] = (
+        dict(raw_props) if should_flatten and isinstance(raw_props, Mapping) else {}
+    )
+    raw_req: Final = schema.get("required", ())
+    flat_required: Final[tuple[str, ...]] = (
+        tuple(r for r in raw_req if r in flat_properties) if should_flatten and body_required else ()
+    )
+
+    return _FlattenedBodySpec(
+        wrapper_name=wrapper_name,
+        description=description,
+        required=body_required,
+        schema=schema,
+        flat_properties=flat_properties,
+        flat_required=flat_required,
+    )
 
 
 def extract_parameters(operation: _OpenAPIOperation) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
@@ -461,10 +633,9 @@ def build_input_schema(operation: _OpenAPIOperation) -> dict[str, object]:
     properties: Final = {}
     required: Final[list[str]] = []
 
-    # Process parameters
     if "parameters" in operation:
         for param in operation["parameters"]:
-            if "name" not in param:
+            if "name" not in param or param.get("in") == "body":
                 continue
             param_name = param["name"]
             param_schema = param.get("schema", {})
@@ -478,21 +649,29 @@ def build_input_schema(operation: _OpenAPIOperation) -> dict[str, object]:
             if param.get("required", False):
                 required.append(param_name)
 
-    # Process requestBody (OpenAPI 3.x)
-    if "requestBody" in operation:
-        request_body: Final[_OpenAPIRequestBody] = operation["requestBody"]
-        content: Final[Mapping[str, _OpenAPIMediaType]] = request_body.get("content", {})
-
-        # Try to get JSON schema
-        if "application/json" in content:
-            schema: Final[_OpenAPIJSONSchema] = content["application/json"].get("schema", {})
-            properties["body"] = {
-                "type": "object",
-                "description": request_body.get("description", "Request body"),
-                "properties": schema.get("properties", {}),
+    body_spec: Final = _extract_body_spec(operation)
+    if body_spec is not None:
+        if body_spec.flat_properties:
+            for prop_name, prop_schema in body_spec.flat_properties.items():
+                properties[prop_name] = prop_schema
+            for req_name in body_spec.flat_required:
+                if req_name not in required:
+                    required.append(req_name)
+        else:
+            wrapper_type: Final = body_spec.schema.get("type", "object")
+            wrapper_schema: Final = {
+                "type": wrapper_type,
+                "description": body_spec.description,
+                **(
+                    {"properties": body_spec.schema["properties"]}
+                    if "properties" in body_spec.schema
+                    else ({"properties": {}} if wrapper_type == "object" else {})
+                ),
+                **({"required": list(body_spec.schema["required"])} if "required" in body_spec.schema else {}),
             }
-            if request_body.get("required", False):
-                required.append("body")
+            properties[body_spec.wrapper_name] = wrapper_schema
+            if body_spec.required:
+                required.append(body_spec.wrapper_name)
 
     return {
         "type": "object",
@@ -605,6 +784,55 @@ def _raise_for_upstream_failure(
     raise MCPOpenApiUpstreamError(response.status_code, upstream)
 
 
+def _as_json_dict(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return _OPENAPI_DOCUMENT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _build_json_body(
+    kwargs: Mapping[str, object],
+    body_params: Sequence[str],
+    flat_body_props: Mapping[str, _OpenAPIJSONSchema],
+    body_prop_is_object: bool,
+) -> Mapping[str, object] | None:
+    if not body_params:
+        return None
+    other_flat_keys: Final = {k for k in flat_body_props if k != "body" and k in kwargs}
+    raw_body: Final = kwargs.get("body")
+    raw_body_dict: Final = _as_json_dict(raw_body)
+    is_legacy_body_wrapper: Final = "body" in kwargs and (
+        "body" not in flat_body_props or (raw_body_dict is not None and not body_prop_is_object and not other_flat_keys)
+    )
+    flat_payload: Final[Mapping[str, object]] = {
+        k: kwargs[k] for k in flat_body_props if k in kwargs and not (k == "body" and is_legacy_body_wrapper)
+    }
+    if flat_payload:
+        if is_legacy_body_wrapper and raw_body_dict is not None:
+            return {**raw_body_dict, **flat_payload}
+        return flat_payload
+
+    body_value: Final[object] = raw_body or next(
+        (kwargs[param_name] for param_name in body_params if kwargs.get(param_name)),
+        None,
+    )
+    body_dict: Final = _as_json_dict(body_value)
+    if body_dict is not None:
+        return body_dict
+    if body_value:
+        try:
+            parsed: Final[object] = json.loads(body_value) if isinstance(body_value, str) else {"data": body_value}
+        except (json.JSONDecodeError, TypeError):
+            return {"data": body_value}
+        else:
+            parsed_dict: Final = _as_json_dict(parsed)
+            return parsed_dict if parsed_dict is not None else {"data": parsed}
+    return None
+
+
 def create_tool_function(
     path: str,
     method: str,
@@ -636,6 +864,12 @@ def create_tool_function(
         headers = {}
 
     path_params, query_params, body_params = extract_parameters(operation)
+    body_spec: Final = _extract_body_spec(operation)
+    flat_body_props: Final[Mapping[str, _OpenAPIJSONSchema]] = (
+        body_spec.flat_properties if body_spec is not None else {}
+    )
+    flat_body_prop_schema: Final = flat_body_props.get("body")
+    body_prop_is_object: Final = flat_body_prop_schema is not None and flat_body_prop_schema.get("type") == "object"
     original_method: Final = method.lower()
 
     async def tool_function(**kwargs: object) -> TextResult | JsonResult:
@@ -686,24 +920,7 @@ def create_tool_function(
                 params[param_name] = param_value
 
         # Build request body
-        json_body: dict[str, object] | None = None
-        if body_params:
-            # Try "body" first (most common), then check all body param names
-            body_value = kwargs.get("body", {})
-            if not body_value:
-                for param_name in body_params:
-                    body_value = kwargs.get(param_name, {})
-                    if body_value:
-                        break
-
-            if isinstance(body_value, dict):
-                json_body = body_value
-            elif body_value:
-                # If it's a string, try to parse as JSON
-                try:
-                    json_body = json.loads(body_value) if isinstance(body_value, str) else {"data": body_value}
-                except (json.JSONDecodeError, TypeError):
-                    json_body = {"data": body_value}
+        json_body: Final = _build_json_body(kwargs, body_params, flat_body_props, body_prop_is_object)
 
         client: Final = _upstream_client()
         upstream: Final = server_label or f"{original_method.upper()} {path}"
@@ -737,12 +954,14 @@ def create_tool_function(
 def register_tools_from_openapi(spec: _OpenAPISpec, base_url: str) -> None:
     """Register MCP tools from OpenAPI specification."""
     paths: Final = spec.get("paths", {})
+    components: Final = spec.get("components", {})
+    definitions: Final = spec.get("definitions", {})
     used_names: Final[set[str]] = set()
 
     for path, path_item in paths.items():
         for method in ("get", "post", "put", "delete", "patch"):
             if method in path_item:
-                operation = path_item[method]
+                operation = resolve_operation_params(path_item[method], path_item, components, definitions)
 
                 # Generate tool name. Sanitize to ^[a-zA-Z0-9_-]+$ (lowercase)
                 # so the resulting name is valid across OpenAI/Anthropic/Bedrock.

@@ -561,6 +561,7 @@ async def _dispatch_virtual_mcp_tool(
         SKILL_SEARCH_TOOL_NAME,
         VIRTUAL_TOOL_NAMES,
         coerce_top_k,
+        extract_forwarded_tool_arguments,
         handle_agent_search,
         handle_mcp_proxy_tool,
         handle_mcp_tool_call,
@@ -713,8 +714,9 @@ async def _dispatch_virtual_mcp_tool(
             top_k=coerce_top_k(args.get("top_k", DEFAULT_SKILL_SEARCH_TOP_K), default=DEFAULT_SKILL_SEARCH_TOP_K),
             user_api_key_dict=user_api_key_auth,
         )
+    forwarded_args: Final = extract_forwarded_tool_arguments(args, id_key="tool_name")
     tool_request: Final = TypeAdapter(CallToolRequestParams).validate_python(
-        {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
+        {"name": args.get("tool_name", ""), "arguments": forwarded_args or {}}
     )
     tool_guardrail_auth: Final = await MCPRequestHandler.billing_auth_for_tool_call(
         user_api_key_auth,
