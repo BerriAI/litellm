@@ -66,11 +66,12 @@ def _free_port() -> int:
 
 def _fake_pooler(tmp_path: Path) -> Path:
     script: Final = tmp_path / "fake-pgbouncer"
+    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\
             #!/bin/sh
-            '''exec' {shlex.quote(sys.executable)} "$0" "$@"
+            '''exec' {quoted_python} "$0" "$@"
             ' '''
             import configparser, select, socket, sys
             if sys.argv[1:] == ["--version"]:

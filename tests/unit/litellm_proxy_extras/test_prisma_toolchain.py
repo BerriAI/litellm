@@ -65,7 +65,7 @@ def _write_fake_prisma(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA.format(python=shlex.quote(sys.executable)))
+    script.write_text(FAKE_PRISMA.format(python=shlex.quote(sys.executable).replace("\\", "'\\\\'")))
     script.chmod(0o755)
     return bin_dir
 

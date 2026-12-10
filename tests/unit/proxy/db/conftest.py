@@ -134,7 +134,7 @@ def fake_prisma_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generato
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA_CLI.format(python=shlex.quote(sys.executable)))
+    script.write_text(FAKE_PRISMA_CLI.format(python=shlex.quote(sys.executable).replace("\\", "'\\\\'")))
     script.chmod(0o755)
     cli = FakePrismaCli(
         calls_file=tmp_path / "calls.jsonl",

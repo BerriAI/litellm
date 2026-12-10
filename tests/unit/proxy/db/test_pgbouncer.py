@@ -299,11 +299,12 @@ def _fake_pooler(
     like PgBouncer loading its credentials.
     """
     script: Final = directory / "fake-pgbouncer"
+    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\
             #!/bin/sh
-            '''exec' {shlex.quote(sys.executable)} "$0" "$@"
+            '''exec' {quoted_python} "$0" "$@"
             ' '''
             import configparser, os, pathlib, select, signal, socket, sys, time
             if sys.argv[1:] == ["--version"]:
