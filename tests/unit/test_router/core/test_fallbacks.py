@@ -35,7 +35,7 @@ from tests.unit.test_router.core.scripted_host import (
     server_error,
     timeout,
 )
-from tests.unit.test_router.core.streaming_helpers import request_logging
+from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts_sync, request_logging
 
 MakeCore = Callable[..., RouterCore]
 
@@ -1343,3 +1343,33 @@ def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
 
     assert host.deployments_called("completion") == deployments_called
     assert isinstance(outcome, outcome_type)
+
+
+def stream_failing_before_content(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", chat_stream("from b", model="b", sync=True))
+    return build(make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}])
+
+
+def test_a_sync_stream_failing_before_content_starts_no_fallback_past_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(10)
+
+    with pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a"]
+
+
+def test_a_sync_stream_failing_before_content_falls_back_within_what_is_left_of_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    assert collect_texts_sync(stream) == "from b"
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert host.calls_to("completion")[1].kwargs["timeout"] == 3

@@ -4216,6 +4216,8 @@ def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseEx
 def _total_timeout_error(driver: "_Driver") -> BaseException:
     if driver.last_error is not None:
         return driver.last_error
+    if driver.stream_failure is not None:
+        return driver.stream_failure
     model: Final = driver.requested_model
     return Timeout(
         "the request used up its total_timeout before its first attempt",
@@ -4811,6 +4813,7 @@ class _Driver:
             (stream_failure,) if stream_failure else ()
         )
         self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
+        self._stream_failure: Final = stream_failure[1] if stream_failure else None
         self._ending_error: BaseException | None = None
         self._answer_without_an_image: BaseException | None = None
         self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
@@ -5462,6 +5465,10 @@ class _Driver:
         return self._last_error
 
     @property
+    def stream_failure(self) -> BaseException | None:
+        return self._stream_failure
+
+    @property
     def requested_model(self) -> object:
         return self._request.get("model")
 
@@ -5496,6 +5503,7 @@ class _Driver:
             slot=slot,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
+            total_deadline=current_total_deadline(),
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:

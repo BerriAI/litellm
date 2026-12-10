@@ -218,14 +218,20 @@ async def total_deadline(
 
 
 @contextlib.contextmanager
-def sync_total_deadline(seconds: float, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
-    """Bound a sync block by ``seconds``. Nothing can interrupt a sync provider call, so the deadline only stops
-    the block from starting a retry or fallback that cannot finish in time."""
-    token: Final = _CURRENT.set(TotalDeadline(clock() + seconds, clock, None, 0.0, from_body=True))
+def under_total_deadline(deadline: TotalDeadline | None) -> Generator[None, None, None]:
+    token: Final = _CURRENT.set(deadline)
     try:
         yield
     finally:
         _CURRENT.reset(token)
+
+
+@contextlib.contextmanager
+def sync_total_deadline(seconds: float, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
+    """Bound a sync block by ``seconds``. Nothing can interrupt a sync provider call, so the deadline only stops
+    the block from starting a retry or fallback that cannot finish in time."""
+    with under_total_deadline(TotalDeadline(clock() + seconds, clock, None, 0.0, from_body=True)):
+        yield
 
 
 @contextlib.contextmanager
