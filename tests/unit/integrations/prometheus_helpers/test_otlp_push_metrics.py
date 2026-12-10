@@ -1,7 +1,9 @@
 import json
+from dataclasses import dataclass
 from typing import Final
 
 import pytest
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
 from prometheus_client import REGISTRY, generate_latest
 
@@ -249,12 +251,47 @@ def test_negative_counter_increment_is_refused_like_prometheus():
     [
         ({}, DEFAULT_PUSH_INTERVAL_SECONDS),
         ({"OTEL_METRIC_EXPORT_INTERVAL": "5000"}, 5.0),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "1000"}, 1.0),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "999"}, DEFAULT_PUSH_INTERVAL_SECONDS),
         ({"OTEL_METRIC_EXPORT_INTERVAL": "0"}, DEFAULT_PUSH_INTERVAL_SECONDS),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "inf"}, DEFAULT_PUSH_INTERVAL_SECONDS),
+        ({"OTEL_METRIC_EXPORT_INTERVAL": "nan"}, DEFAULT_PUSH_INTERVAL_SECONDS),
         ({"OTEL_METRIC_EXPORT_INTERVAL": "soon"}, DEFAULT_PUSH_INTERVAL_SECONDS),
     ],
 )
 def test_push_interval_reads_the_standard_variable_in_milliseconds(environ, seconds):
     assert push_interval_seconds(environ) == seconds
+
+
+def _data_point_count(request: ExportMetricsServiceRequest) -> int:
+    return sum(
+        len(getattr(metric, metric.WhichOneof("data")).data_points)
+        for resource in request.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Delivered:
+    success: bool = True
+
+
+class _RecordingTransport:
+    """Stands in for the exporter's gRPC stub (``Export``) and for its HTTP client (``export``)."""
+
+    def __init__(self) -> None:
+        self.requests: Final[list[ExportMetricsServiceRequest]] = []
+
+    def Export(self, request: ExportMetricsServiceRequest, **_: object) -> None:
+        self.requests.append(request)
+
+    def export(self, serialized_request: bytes) -> _Delivered:
+        self.requests.append(ExportMetricsServiceRequest.FromString(serialized_request))
+        return _Delivered()
+
+    def shutdown(self) -> None:
+        pass
 
 
 @pytest.mark.parametrize("protocol", ["grpc", "http/protobuf"])
@@ -265,13 +302,21 @@ def test_built_exporter_splits_a_large_push_into_bounded_requests(
 
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", protocol)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", raising=False)
-
-    exporter = otlp_push_metrics.build_otlp_metric_exporter()
+    limit: Final = otlp_push_metrics.MAX_DATA_POINTS_PER_EXPORT_REQUEST
+    store: Final = PushedSeriesStore()
+    counter: Final = PushedCounter("t_split", "s", labelnames=["key"], push_store=store, keeps_prometheus=False)
+    for index in range(2 * limit + 1):
+        counter.labels(f"key-{index}").inc()
+    exporter: Final = otlp_push_metrics.build_otlp_metric_exporter()
+    transport: Final = _RecordingTransport()
+    monkeypatch.setattr(exporter, "_client", transport)
 
     try:
-        assert exporter._max_export_batch_size == otlp_push_metrics.MAX_DATA_POINTS_PER_EXPORT_REQUEST  # pyright: ignore[reportAttributeAccessIssue]  # the SDK exposes the batch size only as a private field
+        OtlpMetricsPusher(store=store, exporter=exporter, interval_seconds=3600, instance_id="host:7").push()
     finally:
         exporter.shutdown()
+
+    assert [_data_point_count(request) for request in transport.requests] == [limit, limit, 1]
 
 
 @pytest.mark.parametrize("keeps_prometheus", [False, True])

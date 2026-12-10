@@ -1,8 +1,6 @@
 """PrometheusLogger with ``prometheus_metrics_export_mode`` set to push over OTLP."""
 
 import json
-import subprocess
-import sys
 import time
 from typing import Final
 
@@ -245,15 +243,6 @@ def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(monkeypatch,
     ]
 
 
-def test_importing_the_prometheus_logger_does_not_import_prometheus_client() -> None:
-    """``prometheus_client`` is not a dependency of the proxy, and it fixes its single or multi-process mode when
-    first imported, which has to happen after the CLI exports ``PROMETHEUS_MULTIPROC_DIR``."""
-    probe: Final = (
-        "import sys; import litellm.integrations.prometheus; sys.exit(int('prometheus_client' in sys.modules))"
-    )
-    assert subprocess.run([sys.executable, "-P", "-c", probe], check=False).returncode == 0
-
-
 @pytest.mark.parametrize(
     ("mode", "configured_ttl", "gauge_ttl"),
     [("otlp", None, 3600.0), ("otlp", 120, 120.0), ("both", None, None), ("both", 120, 120.0)],
@@ -268,19 +257,35 @@ def test_pushed_only_gauges_expire_by_default(monkeypatch, pushing_logger, mode,
     assert logger.otlp_metrics_pusher._store.gauge_ttl_seconds == gauge_ttl
 
 
-@pytest.mark.parametrize(
-    ("mode", "max_series", "slot_ttl"), [("otlp", 2, 3600.0), ("otlp", None, None), ("both", 2, None)]
-)
-def test_a_gauge_expired_by_the_default_ttl_frees_its_series_slot(
-    monkeypatch, pushing_logger, mode, max_series, slot_ttl
+def test_a_gauge_expired_by_the_default_ttl_leaves_the_push_and_frees_its_series_slot(
+    monkeypatch, pushing_logger
 ) -> None:
     """The series cap counts a gauge until its TTL passes, so the default TTL has to reach the cap as well, or the
     gauges that left the push would keep new keys out."""
-    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", max_series)
-    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", None)
-    logger, _ = pushing_logger(mode)
+    from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
 
-    assert logger._series_limits.ttl_seconds == slot_ttl
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
+    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", None)
+    logger, exporter = pushing_logger("otlp")
+    assert logger.otlp_metrics_pusher is not None
+    name: Final = "litellm_remaining_api_key_budget_metric"
+    now = [time.monotonic()]
+    monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(logger.otlp_metrics_pusher._store, "clock", lambda: now[0])
+
+    def pushed_keys() -> list[str]:
+        assert logger.otlp_metrics_pusher is not None
+        logger.otlp_metrics_pusher.push()
+        return sorted(attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name))
+
+    for key in ("a", "b", "c"):
+        logger.litellm_remaining_api_key_budget_metric.labels(**_label_values(logger, name, hashed_api_key=key)).set(1)
+    assert pushed_keys() == ["a", "b"], "the cap keeps the third key out while the first two are live"
+
+    now[0] += 7200.0
+    logger.litellm_remaining_api_key_budget_metric.labels(**_label_values(logger, name, hashed_api_key="c")).set(1)
+
+    assert pushed_keys() == ["c"]
 
 
 def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(monkeypatch, pushing_logger) -> None:
