@@ -226,14 +226,14 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
     };
   }, [accessToken, request.request_id]);
 
-  const runDecision = async (action: () => Promise<unknown>, successKey: string) => {
+  const runDecision = async (action: () => Promise<unknown>, successMessage: string) => {
     if (!accessToken) {
       return;
     }
     setSubmitting(true);
     try {
       await action();
-      toast.success(t(successKey));
+      toast.success(successMessage);
       onDecided();
       onClose();
     } catch {
@@ -248,14 +248,14 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
     const override = Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
     void runDecision(
       () => approveBudgetIncreaseRequest(accessToken ?? "", request.request_id, override),
-      "budgets.panel.approvals.detail.toastApproved",
+      t("budgets.panel.approvals.detail.toastApproved"),
     );
   };
 
   const handleDeny = () => {
     void runDecision(
       () => denyBudgetIncreaseRequest(accessToken ?? "", request.request_id, denyReason),
-      "budgets.panel.approvals.detail.toastDenied",
+      t("budgets.panel.approvals.detail.toastDenied"),
     );
   };
 

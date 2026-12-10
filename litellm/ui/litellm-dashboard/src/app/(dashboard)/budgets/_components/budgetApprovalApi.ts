@@ -7,8 +7,7 @@ export interface BudgetIncreaseRequestItem {
   request_id: string;
   entity_type: BudgetEntityType;
   entity_id: string;
-  requested_budget_id: string;
-  requested_max_budget: number | null;
+  requested_max_budget: number;
   justification: string;
   current_max_budget: number | null;
   current_spend: number | null;
