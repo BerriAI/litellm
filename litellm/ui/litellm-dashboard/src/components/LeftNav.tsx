@@ -66,6 +66,7 @@ import {
   Terminal,
   User,
   Users,
+  FileCode2,
   Wallet,
   Wrench,
   Workflow,
@@ -94,7 +95,7 @@ import {
   proxyAdminTierRoles,
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
-import { useLensService } from "@/components/lens/LensProductLink";
+import { useLensService } from "@/components/lens/useLensService";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
 export type { MenuVisibilityContext };
@@ -307,6 +308,7 @@ const menuGroups: MenuGroup[] = [
         ],
       },
       { key: "mcp-servers", page: "mcp-servers", label: "shell.nav.items.mcpServers", icon: <Server {...ICON} /> },
+      { key: "artifacts", page: "artifacts", label: "shell.nav.items.artifacts", icon: <FileCode2 {...ICON} /> },
       {
         key: "skills",
         page: "skills",

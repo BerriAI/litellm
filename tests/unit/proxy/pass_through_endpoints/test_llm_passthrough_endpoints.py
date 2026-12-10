@@ -26,7 +26,8 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
 
 
-def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
+@pytest.mark.asyncio
+async def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
     monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
     token = uuid4().hex
     request = Request(
@@ -34,7 +35,38 @@ def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_
     )
     auth = UserAPIKeyAuth(api_key=hash_token(token))
 
-    assert caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_native_passthrough_drops_a_separate_litellm_key(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = "-".join(("sk", uuid4().hex))
+    token_hash: Final = hash_token(key)
+    rust_auth_stores.key.rows[token_hash] = {"token": token_hash}
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    request: Final = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {key}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    request.state.iap_authenticated = True
+    auth: Final = UserAPIKeyAuth(user_id="iap-user")
+
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_bedrock_drops_litellm_key_from_passthrough_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _bedrock_pass_through_headers
+
+    key: Final = uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {"type": "http", "headers": [(b"x-pass-custom-provider-key", key.encode()), (b"x-pass-name", "José".encode())]}
+    )
+    request.state.iap_authenticated = True
+
+    assert await _bedrock_pass_through_headers(request) == {"x-pass-name": "José"}
 
 
 @pytest.fixture

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
@@ -1580,6 +1581,16 @@ class TestBedrockLLMProxyRoute:
         ] == []
 
     @BEDROCK_PROXY_ROUTES
+    def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
+        self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
+    ) -> None:
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch, path_model, uses_router, {"x-pass-X-Label": "café ☕".encode()}
+        )
+
+        assert (b"x-label", "café ☕".encode()) in {(name.lower(), value) for name, value in sent.headers.raw}
+
+    @BEDROCK_PROXY_ROUTES
     @pytest.mark.parametrize("caller_trace", [None, "DISABLED", "enabled"])
     def test_invoke_sends_the_caller_guardrail_trace_exactly_as_sent(
         self,
@@ -2008,7 +2019,7 @@ class _RequestDataCaptureGuardrail(CustomGuardrail):
 
 
 def _bedrock_invoke_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str]
+    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str | bytes]
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -7149,6 +7160,30 @@ class TestTranscribeProxyRoute:
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_header", [None, "Content-Type"])
+async def test_vertex_http_uses_first_repeated_header_value_and_drops_proxy_header(monkeypatch, configured_header):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_vertex_ai_allowed_incoming_headers
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"anthropic-beta", b"first"),
+                (b"content-type", b"application/json"),
+                (b"anthropic-beta", b"second"),
+                (b"content-type", b"text/plain"),
+            ],
+        }
+    )
+
+    expected = {"anthropic-beta": "first"}
+    if configured_header is None:
+        expected["content-type"] = "application/json"
+    assert await get_vertex_ai_allowed_incoming_headers(request) == expected
+
+
 class TestVertexAILiveWebsocketPassthrough:
     def _websocket(self):
         from starlette.websockets import WebSocketState
@@ -7487,12 +7522,12 @@ class TestVertexAILiveWebsocketPassthrough:
         monkeypatch.setattr(passthrough_module.passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
         self._clear_vertex_env(monkeypatch)
 
-    async def _open_live(self, query: Mapping[str, str]):
+    async def _open_live(self, query: Mapping[str, str], *, websocket=None):
         from litellm.proxy.pass_through_endpoints import (
             llm_passthrough_endpoints as passthrough_module,
         )
 
-        websocket = self._websocket()
+        websocket = self._websocket() if websocket is None else websocket
         ensure_token = AsyncMock(
             side_effect=lambda credentials, project_id, custom_llm_provider: ("token-abc", project_id or "proj-env")
         )
@@ -7507,6 +7542,34 @@ class TestVertexAILiveWebsocketPassthrough:
                 **query,
             )
         return websocket, ensure_token, ws_passthrough
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_iap", [False, True], ids=["non-iap", "iap"])
+    async def test_vertex_live_only_forwards_first_values_and_filters_iap_credentials(self, monkeypatch, with_iap):
+        self._use_default_vertex_config(monkeypatch, {}, vertex_location="europe-west4")
+        key = uuid.uuid4().hex
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+        websocket = self._websocket()
+        websocket.state.iap_authenticated = with_iap
+        websocket.headers = Headers(
+            raw=[
+                (b"x-goog-api-key", b"provider-key"),
+                (b"x-goog-request-reason", b"first"),
+                (b"x-goog-api-key", key.encode()),
+                (b"x-goog-request-reason", b"second"),
+                (b"x-goog-api-key", b"other-provider-key"),
+            ]
+        )
+
+        _, _, ws_passthrough = await self._open_live({}, websocket=websocket)
+
+        headers = ws_passthrough.await_args.kwargs["custom_headers"]
+        if with_iap:
+            assert "x-goog-api-key" not in headers
+        else:
+            assert headers["x-goog-api-key"] == "provider-key"
+        assert headers["x-goog-request-reason"] == "first"
+        assert headers["Authorization"].startswith("Bearer ")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -8711,6 +8774,36 @@ class TestRouterModelRelayUpstreamContract:
                 return httpx.Response(200, json={"ok": True})
 
         return RecordingRouter()
+
+    @pytest.mark.parametrize(
+        ("route", "endpoint", "model"),
+        [
+            pytest.param(vllm_proxy_route, "/chat/completions", "router-model", id="vllm"),
+            pytest.param(azure_proxy_route, "openai/deployments/gpt-5/chat/completions", "gpt-5", id="azure"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_relay_hands_the_router_the_header_text_the_client_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        route: Callable[..., Awaitable[object]],
+        endpoint: str,
+        model: str,
+    ) -> None:
+        router: Final = MagicMock()
+        router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+        self._install_router(monkeypatch, router, {"model": model, "messages": [{"role": "user", "content": "hi"}]})
+        request: Final = self._request("application/json")
+        request.headers = {"content-type": "application/json", "x-pass-x-label": "café ☕".encode().decode("latin-1")}
+
+        await route(
+            endpoint=endpoint,
+            request=request,
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+        assert router.allm_passthrough_route.await_args.kwargs["request_headers"]["x-pass-x-label"] == "café ☕"
 
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_the_json_body_when_the_content_type_carries_a_charset(self, monkeypatch):

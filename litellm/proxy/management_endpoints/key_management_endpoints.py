@@ -101,6 +101,7 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_and_broadcast,
 )
@@ -6388,44 +6389,6 @@ async def generate_key_helper_fn(
     return key_data
 
 
-async def _team_key_deletion_check(
-    user_api_key_dict: UserAPIKeyAuth,
-    key_info: LiteLLM_VerificationToken,
-    prisma_client: PrismaClient,
-    user_api_key_cache: UserApiKeyCache,
-):
-    is_team_key: Final = _is_team_key(data=key_info)
-
-    if is_team_key and key_info.team_id is not None:
-        team_table: Final = await get_team_object(
-            team_id=key_info.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-        if litellm.key_generation_settings is not None and "team_key_generation" in litellm.key_generation_settings:
-            _team_key_generation = litellm.key_generation_settings["team_key_generation"]
-        else:
-            _team_key_generation = TeamUIKeyGenerationConfig(
-                allowed_team_member_roles=["admin", "user"],
-            )
-        # check if user is team admin
-        if team_table is not None:
-            return _team_key_operation_team_member_check(
-                assigned_user_id=user_api_key_dict.user_id,
-                team_table=team_table,
-                user_api_key_dict=user_api_key_dict,
-                team_key_generation=_team_key_generation,
-                route=KeyManagementRoutes.KEY_DELETE,
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error": f"Team not found in db, and user not proxy admin. Team id = {key_info.team_id}"},
-            )
-    return False
-
-
 async def can_modify_verification_token(
     key_info: LiteLLM_VerificationToken,
     user_api_key_cache: UserApiKeyCache,
@@ -6610,6 +6573,9 @@ async def delete_verification_tokens(
         hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
