@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_logger
 from litellm.models.mcp_policy import PolicySubject, ReachableObjects
-from litellm.proxy.common_utils.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from litellm.proxy.common_utils.user_api_key_cache import (
     CacheAudit,
     UserApiKeyCache,
@@ -27,6 +26,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.mcp_policy_repository import MCPPolicyRepository
+from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
