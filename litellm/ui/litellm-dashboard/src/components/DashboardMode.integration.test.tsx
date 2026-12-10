@@ -1236,6 +1236,9 @@ describe("control plane dashboard mode", () => {
     expect(deletedRow.getByRole("button", { name: "Delete" })).toBeDisabled();
     expect(deletedRow.getByRole("button", { name: "Edit model" })).toBeDisabled();
     expect(deletedRow.getByRole("button", { name: "Release" })).toBeEnabled();
+    const [inventorySearch] = screen.getAllByPlaceholderText("Search");
+    fireEvent.change(inventorySearch, { target: { value: "fleet chat" } });
+    expect(screen.getByRole("row", { name: /^Fleet chat/ })).toBeInTheDocument();
   });
 
   it("releases a fleet key without deleting it and keeps the dialog open when the release fails", async () => {

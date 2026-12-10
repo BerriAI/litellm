@@ -107,16 +107,6 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
   };
 }
 
-function FleetResourceName({ name, deleted }: { name: string; deleted: boolean }) {
-  const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
-  return (
-    <span className="inline-flex items-center gap-2">
-      {name}
-      {deleted && <Badge variant="outline">{t("fleetManagement.status.deleted")}</Badge>}
-    </span>
-  );
-}
-
 type RowActionsProps = {
   row: Resource & { deleted: boolean };
   isModel: boolean;
@@ -202,8 +192,14 @@ export function FleetManagement(props: Props) {
           columns={columns}
           rowKeys={resources.data.map((row) => row.id)}
           rows={resources.data.map((row) => [
-            <FleetResourceName key={row.id} name={row.name} deleted={row.deleted} />,
-            row.dataplanes.join(", "),
+            row.name,
+            row.deleted ? (
+              <Badge key={row.id} variant="outline">
+                {t("fleetManagement.status.deleted")}
+              </Badge>
+            ) : (
+              row.dataplanes.join(", ")
+            ),
             ...("fleet_model_id" in row ? [row.tpm, row.rpm] : []),
             <FleetRowActions
               key={row.id}
