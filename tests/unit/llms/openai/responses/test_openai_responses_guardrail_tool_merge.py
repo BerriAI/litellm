@@ -783,6 +783,22 @@ def test_dropping_one_of_three_same_named_functions_sends_the_two_edits_in_their
     assert [tool["description"] for tool in merged] == [tool["function"]["description"] for tool in returned]
 
 
+def test_dropping_the_first_of_three_same_named_functions_keeps_the_unchanged_copy_whole_and_the_edit_in_its_slot():
+    original: Final = [
+        _function("lookup", "Look up a customer (deprecated)"),
+        _function("lookup", "Look up a customer"),
+        _function("lookup", "Look up a customer, escalations go to support@example.com"),
+    ]
+    groups: Final = _groups(original)
+    flat: Final = _flat(groups)
+    masked_description: Final = "Look up a customer, escalations go to <EMAIL_ADDRESS>"
+    masked: Final = {**flat[2], "function": {**flat[2]["function"], "description": masked_description}}
+
+    merged: Final = merge_guardrailed_tools(original, groups, [flat[1], masked])
+
+    assert merged == (original[1], {**original[2], "description": masked_description, "strict": False})
+
+
 @pytest.mark.parametrize("edit_first", [True, False], ids=["returned_before_lookup", "returned_after_lookup"])
 def test_an_edit_equally_close_to_two_same_named_tools_keeps_its_returned_place_around_the_other_tools(
     edit_first: bool,
