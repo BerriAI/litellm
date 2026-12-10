@@ -88,7 +88,6 @@ async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["pu
     identity: Final = (
         f"user:{caller.user_id}" if caller.user_id else f"key:{key_identity}" if key_identity else "local-admin"
     )
-    # Keep existing publication counters across upgrades and share scan counters across this user's keys.
     bucket: Final = f"scan:{identity}" if operation == "scan" else identity
     result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(bucket.encode()).hexdigest())
     if result["overall_code"] == "OVER_LIMIT":
