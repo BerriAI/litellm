@@ -1,5 +1,7 @@
 import asyncio, importlib
+import binascii
 import json
+import struct
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
@@ -13,7 +15,7 @@ import respx
 from fastapi.testclient import TestClient
 
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Final, Optional
@@ -4480,6 +4482,36 @@ def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_mod
     )
 
 
+def _converse_stream_event(event_type: str, body: Mapping[str, object]) -> bytes:
+    headers: Final = b"".join(
+        bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+        for name, value in (
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+            (":message-type", "event"),
+        )
+    )
+    payload: Final = json.dumps(body).encode()
+    prelude: Final = struct.pack(">II", 16 + len(headers) + len(payload), len(headers))
+    message: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
+    return message + struct.pack(">I", binascii.crc32(message))
+
+
+def _converse_signed_stream_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        content=b"".join(
+            (
+                _converse_stream_event("messageStart", {"role": "assistant"}),
+                _converse_stream_event("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "signed"}}),
+                _converse_stream_event("contentBlockStop", {"contentBlockIndex": 0}),
+                _converse_stream_event("messageStop", {"stopReason": "end_turn"}),
+            )
+        ),
+    )
+
+
 @pytest.mark.parametrize("model", ["bedrock/eu-west-2/{id}", "bedrock/converse/eu-west-2/{id}"])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.respx(assert_all_called=True)
@@ -4490,8 +4522,15 @@ def test_a_chat_call_with_a_plain_model_id_on_a_region_path_model_calls_the_path
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     profile: Final = "eu.amazon.nova-pro-v1:0"
     route: Final = respx_mock.post(
-        re.compile(r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/eu\.amazon\.nova-pro-v1[^/]*/converse$")
-    ).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+        re.compile(
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/eu\.amazon\.nova-pro-v1[^/]*/"
+            + ("converse-stream$" if stream else "converse$")
+        )
+    ).mock(
+        return_value=_converse_signed_stream_response()
+        if stream
+        else httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
 
     response: Final = litellm.completion(
         model=model.format(id=profile),
@@ -4501,7 +4540,6 @@ def test_a_chat_call_with_a_plain_model_id_on_a_region_path_model_calls_the_path
         aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
         stream=stream,
-        fake_stream=stream,
     )
     result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
 
