@@ -1181,6 +1181,7 @@ class Logging(LiteLLMLoggingBaseClass):
     _telemetry_failure_logged_attempt: object = None
     _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
     _failure_dispatched: weakref.ref[Exception] | None = None
+    _failure_dispatched_held: Exception | None = None
     _failure_surfaced_as: "Callable[[Exception], Exception] | None" = None
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
@@ -3626,6 +3627,7 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt: Final = self.attempt_scoped_copy()
         self._failure_dispatched_attempt = attempt_marker
         self._failure_dispatched = _weak_ref_to(exception)
+        self._failure_dispatched_held = exception if self._holding_stream_failure else None
         self._failure_surfaced_as = surfaced_as
 
         def publish() -> None:
@@ -3778,6 +3780,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def release_held_stream_failure(self) -> Exception | None:
         """Stop holding, and return the failure held meanwhile for the caller to report."""
         self._holding_stream_failure = False
+        self._failure_dispatched_held = None
         held: Final = self._held_stream_failure
         self._held_stream_failure = None
         return held
@@ -3819,12 +3822,17 @@ class Logging(LiteLLMLoggingBaseClass):
 
     @property
     def failure_for_current_attempt(self) -> Exception | None:
-        if self._failure_dispatched is None or not self.failure_dispatched_for_current_attempt:
+        if not self.failure_dispatched_for_current_attempt:
             return None
-        failure: Final = self._failure_dispatched()
+        failure: Final = self._dispatched_failure()
         if failure is None or self._failure_surfaced_as is None:
             return failure
         return self._failure_surfaced_as(failure)
+
+    def _dispatched_failure(self) -> Exception | None:
+        if self._failure_dispatched_held is not None:
+            return self._failure_dispatched_held
+        return None if self._failure_dispatched is None else self._failure_dispatched()
 
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""

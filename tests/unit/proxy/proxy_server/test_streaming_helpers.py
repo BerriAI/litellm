@@ -15,10 +15,12 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
+import weakref
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -3676,6 +3678,15 @@ async def _hang_up_while_the_cut_is_counted(
     await asyncio.wait_for(serving, timeout=30)
     cleaned_up.set()
     hung_up.set()
+    return await _hang_up_outcome(proxy_logging, logged, failure_hooks, written_rows)
+
+
+async def _hang_up_outcome(
+    proxy_logging: ProxyLogging,
+    logged: _LoggedEvents,
+    failure_hooks: _FailureHooksSeen,
+    written_rows: Sequence[object],
+) -> _RefusedStreamOutcome:
     await GLOBAL_LOGGING_WORKER.flush()
     await drain_logging_tasks()
     await drain_logging_tasks()
@@ -3693,6 +3704,112 @@ async def _hang_up_while_the_cut_is_counted(
             {counter.split(":")[1]: spend for counter, spend in ps.spend_counter_store.snapshot().items()}
         ),
     )
+
+
+def _anthropic_api_overloaded_before_content() -> web.Application:
+    async def messages(request: web.Request) -> web.Response:
+        return web.Response(
+            text=_FOUR_TREES_AS_ANTHROPIC_MESSAGE_EVENTS.partition("event: content_block_start")[0]
+            + "event: error\n"
+            + f"data: {json.dumps({'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Overloaded'}})}\n\n",
+            content_type="text/event-stream",
+        )
+
+    app: Final = web.Application()
+    app.router.add_post("/v1/messages", messages)
+    return app
+
+
+async def _until_a_failure_is_logged(logged: _LoggedEvents) -> None:
+    while not logged.failures:
+        await asyncio.sleep(0.01)
+
+
+class _FailuresSeenWeakly(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[weakref.ref[Exception], ...] = ()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        failure: Final = kwargs["exception"]
+        assert isinstance(failure, Exception)
+        self.failures = (*self.failures, weakref.ref(failure))
+
+
+@pytest.mark.usefixtures("native_budgets_on")
+@pytest.mark.asyncio
+async def test_a_hang_up_while_a_messages_stream_waits_to_retry_an_overloaded_attempt_bills_its_failure_row_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    hung_up: Final = asyncio.Event()
+    logged: Final = _LoggedEvents()
+    failure_hooks: Final = _FailureHooksSeen()
+    dispatched: Final = _FailuresSeenWeakly()
+    key_cache: Final = UserApiKeyCache()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=key_cache)
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    written_rows: Final[list[object]] = []
+    monkeypatch.setattr(database, "spend_log_transactions", written_rows)
+    monkeypatch.setattr(litellm, "callbacks", [failure_hooks, ProxyDBLogger(), logged, dispatched])
+    async with TestServer(_anthropic_api_overloaded_before_content()) as anthropic_api:
+        router: Final = Router(
+            model_list=[{"model_name": "luna", "litellm_params": _claude_at(anthropic_api)}],
+            num_retries=1,
+            retry_after=60,
+        )
+        for name, value in (
+            ("proxy_logging_obj", proxy_logging),
+            ("llm_router", router),
+            ("prisma_client", database),
+            ("general_settings", {"use_spend_logs_ledger": False}),
+        ):
+            monkeypatch.setattr(ps, name, value)
+        key: Final = await _key_with_a_budget_reservation(
+            monkeypatch, key_cache, proxy_logging, router, _ROUTE_PATHS["anthropic_messages"]
+        )
+        served: Final = await ProxyBaseLLMRequestProcessing(
+            data={**_FOUR_TREES_STREAM, "max_tokens": 64}
+        ).base_process_llm_request(
+            request=Request(
+                {"type": "http", "method": "POST", "path": _ROUTE_PATHS["anthropic_messages"], "headers": []},
+                receive=partial(_receive_until_the_client_hangs_up, hung_up),
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=key,
+            route_type="anthropic_messages",
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=ps.ProxyConfig(),
+            select_data_generator=select_data_generator,
+            llm_router=router,
+        )
+        assert isinstance(served, StreamingResponse)
+        serving: Final = asyncio.ensure_future(_serve_until_the_client_hangs_up(served, hung_up))
+        await asyncio.wait_for(_until_a_failure_is_logged(logged), timeout=10)
+        await GLOBAL_LOGGING_WORKER.flush()
+        _ = gc.collect()
+        gc.disable()
+        try:
+            hung_up.set()
+            await asyncio.wait_for(serving, timeout=30)
+            outcome: Final = await _hang_up_outcome(proxy_logging, logged, failure_hooks, written_rows)
+            assert [failure() for failure in dispatched.failures] == [None]
+        finally:
+            gc.enable()
+
+    (overloaded,) = outcome.failures
+    assert overloaded["response_cost"] > 0
+    assert outcome.failure_hooks == ("InternalServerError",)
+    assert [(row.status, row.spend) for row in outcome.rows] == [
+        ("failure", pytest.approx(overloaded["response_cost"]))
+    ]
+    assert sum(outcome.key_charges) == pytest.approx(overloaded["response_cost"])
+    assert {name: round(spend / overloaded["response_cost"], 9) for name, spend in outcome.budget_counters.items()} == {
+        "key": 1.0,
+        "user": 1.0,
+    }
 
 
 @pytest.mark.parametrize("route_type", ["acompletion", "anthropic_messages"])
