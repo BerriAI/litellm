@@ -34,7 +34,7 @@ from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
-from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
+from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field, validate_budget_duration
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
@@ -726,6 +726,8 @@ async def new_project(
                 },
             )
 
+        validate_budget_duration(data.budget_duration)
+
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
             if getattr(data, field, None) is not None:
@@ -939,6 +941,8 @@ async def update_project(
                 },
             )
 
+        validate_budget_duration(data.budget_duration)
+
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
             if getattr(data, field, None) is not None:
@@ -962,9 +966,9 @@ async def update_project(
             )
 
         # Fetch existing project
-        existing_project: (
-            prisma_models.LiteLLM_ProjectTable | None
-        ) = await _project_table(prisma_client).find_unique(where={"project_id": data.project_id})
+        existing_project: prisma_models.LiteLLM_ProjectTable | None = await _project_table(prisma_client).find_unique(
+            where={"project_id": data.project_id}
+        )
 
         if existing_project is None:
             raise ProxyException(
@@ -1160,6 +1164,18 @@ async def update_project(
             project_id=data.project_id,
             user_api_key_cache=user_api_key_cache,
         )
+        if object_permission_payload is not None:
+            from litellm.proxy.management_helpers.object_permission_utils import (
+                invalidate_cached_object_permissions,
+            )
+
+            await invalidate_cached_object_permissions(
+                (
+                    existing_project.object_permission_id,
+                    updated_project.object_permission_id if updated_project is not None else None,
+                ),
+                user_api_key_cache,
+            )
 
         return updated_project
     except Exception as e:
@@ -1246,9 +1262,9 @@ async def delete_project(
                 )
 
             # Check if there are any keys associated with this project
-            associated_keys: Sequence[
-                prisma_models.LiteLLM_VerificationToken
-            ] = await _verification_token_table(prisma_client).find_many(where={"project_id": project_id})
+            associated_keys: Sequence[prisma_models.LiteLLM_VerificationToken] = await _verification_token_table(
+                prisma_client
+            ).find_many(where={"project_id": project_id})
 
             if len(associated_keys) > 0:
                 raise ProxyException(
@@ -1259,9 +1275,9 @@ async def delete_project(
                 )
 
             # Delete the project
-            deleted_project: (
-                prisma_models.LiteLLM_ProjectTable | None
-            ) = await _project_table(prisma_client).delete(where={"project_id": project_id})
+            deleted_project: prisma_models.LiteLLM_ProjectTable | None = await _project_table(prisma_client).delete(
+                where={"project_id": project_id}
+            )
 
             await delete_cached_project_object(
                 project_id=project_id,
@@ -1369,9 +1385,7 @@ async def list_projects(
 
         # If proxy admin, get all projects
         if user_api_key_has_admin_view(user_api_key_dict):
-            projects: Sequence[
-                prisma_models.LiteLLM_ProjectTable
-            ] = await _project_table(prisma_client).find_many(
+            projects: Sequence[prisma_models.LiteLLM_ProjectTable] = await _project_table(prisma_client).find_many(
                 include={"litellm_budget_table": True, "object_permission": True}
             )
         else:

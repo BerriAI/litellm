@@ -4,7 +4,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
@@ -89,6 +89,36 @@ def _config(directory: Path, flag: bool | None) -> Path:
     return path
 
 
+def _configure_lens_workers(proxy: OwnedProxy) -> None:
+    configured: Final[set[int]] = set()  # mutable-ok: accumulates successful configuration calls by worker
+
+    def configure_worker() -> frozenset[int]:
+        with httpx.Client(
+            base_url=str(proxy.gateway.client.base_url),
+            timeout=15,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=1),
+        ) as client:
+            gateway: Final = replace(proxy.gateway, client=client)
+            before: Final = gateway.request("GET", "/health/integration-readiness")
+            assert before.status_code == 200, before.text
+            response: Final = gateway.request("PUT", "/lens/collection", {"mode": "everyone"})
+            assert response.status_code == 200, response.text
+            assert _JSON_OBJECT.validate_json(response.content)["mode"] == "everyone", response.text
+            after: Final = gateway.request("GET", "/health/integration-readiness")
+            assert after.status_code == 200, after.text
+            pid: Final = before.headers["x-integration-worker-pid"]
+            if pid == after.headers["x-integration-worker-pid"]:
+                configured.add(int(pid))
+        return frozenset(configured)
+
+    def all_workers_configured(pids: frozenset[int]) -> bool:
+        active: Final = proxy.worker_pids()
+        return len(active) == proxy.gateway.workers and active <= pids
+
+    eventually(configure_worker, all_workers_configured, seconds=graceful_stop_seconds())
+
+
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("disable-end-user-cost-tracking")
@@ -104,6 +134,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             workers=2,
         ) as proxy,
     ):
+        _configure_lens_workers(proxy)
         yield _Rig(proxy, sink)
 
 

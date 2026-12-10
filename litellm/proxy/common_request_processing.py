@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -3477,6 +3478,21 @@ class ProxyBaseLLMRequestProcessing:
 
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
+        raw_recovered: Final[object] = (
+            getattr(litellm_logging_obj, "recovered_provider_errors", None)
+            or (
+                litellm_logging_obj.model_call_details.get("recovered_provider_errors")
+                if isinstance(getattr(litellm_logging_obj, "model_call_details", None), Mapping)
+                else None
+            )
+            if litellm_logging_obj is not None
+            else None
+        )
+        recovered_provider_error_count: Final = (
+            len(raw_recovered)
+            if isinstance(raw_recovered, Sized) and not isinstance(raw_recovered, (str, bytes, Mapping))
+            else 0
+        )
 
         headers: Final = {
             "x-litellm-call-id": resolved_call_id,
@@ -3490,6 +3506,9 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-region": model_region,
             **cost_headers(response_cost, litellm_logging_obj),
             "x-litellm-classifier-cost": (str(classifier_cost) if classifier_cost is not None else None),
+            "x-litellm-recovered-provider-errors": (
+                str(recovered_provider_error_count) if recovered_provider_error_count > 0 else None
+            ),
             "x-litellm-key-tpm-limit": str(user_api_key_dict.tpm_limit),
             "x-litellm-key-rpm-limit": str(user_api_key_dict.rpm_limit),
             "x-litellm-key-max-budget": str(user_api_key_dict.max_budget),
@@ -6122,6 +6141,12 @@ class ProxyBaseLLMRequestProcessing:
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
 
             await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
+            if (
+                recorded_client_disconnect
+                and not left_before_provider_output
+                and not (logging_obj is not None and logging_obj.stream_success_refused)
+            ):
+                ProxyLogging.fire_deferred_stream_logging(request_data)
 
     _finalize_streaming_generator_cleanup = finalize_streaming_generator_cleanup
 

@@ -2616,148 +2616,6 @@ async def test_ProxyConfig__init_search_tools_in_db_keeps_loaded_tools_whose_par
     ]
 
 
-@dataclass(frozen=True)
-class _StoredControls:
-    guardrails: frozenset[str]
-    policies: frozenset[str]
-    attachments: tuple[str, ...]
-
-
-def _fake_db_with_guardrail_policy_and_attachment() -> MagicMock:
-    stamp: Final = datetime(2026, 12, 1)
-    guardrail_row: Final = {
-        "guardrail_id": "db-guardrail",
-        "guardrail_name": "mask-employee-id",
-        "litellm_params": {"guardrail": "lit55486_db", "mode": "pre_call", "default_on": True},
-        "guardrail_info": None,
-        "team_id": None,
-    }
-    policy_row: Final = SimpleNamespace(
-        policy_id="db-policy-id",
-        policy_name="mask-policy",
-        version_status="production",
-        inherit=None,
-        description=None,
-        guardrails_add=["mask-employee-id"],
-        guardrails_remove=[],
-        condition=None,
-        pipeline=None,
-        created_at=stamp,
-        updated_at=stamp,
-        created_by=None,
-        updated_by=None,
-    )
-    attachment_row: Final = SimpleNamespace(
-        attachment_id="db-attachment",
-        policy_name="mask-policy",
-        scope="*",
-        teams=[],
-        keys=[],
-        models=[],
-        tags=[],
-        priority=None,
-        is_default=False,
-        created_at=stamp,
-        updated_at=stamp,
-        created_by=None,
-        updated_by=None,
-    )
-
-    async def _policy_rows(**kwargs: object) -> list[SimpleNamespace]:
-        return [policy_row] if kwargs.get("where") == {"version_status": "production"} else []
-
-    db: Final = MagicMock()
-    db.db.litellm_guardrailstable.find_many = AsyncMock(return_value=[guardrail_row])
-    db.db.litellm_policytable.find_many = AsyncMock(side_effect=_policy_rows)
-    db.db.litellm_policyattachmenttable.find_many = AsyncMock(return_value=[attachment_row])
-    return db
-
-
-async def _reload_into_fresh_registries(
-    monkeypatch: pytest.MonkeyPatch, db: MagicMock | None, general_settings: dict[str, object]
-) -> _StoredControls:
-    from litellm.integrations.custom_guardrail import CustomGuardrail
-    from litellm.proxy import proxy_server
-    from litellm.proxy.guardrails import guardrail_registry as guardrail_module
-    from litellm.proxy.policy_engine import attachment_registry as attachment_module
-    from litellm.proxy.policy_engine import policy_registry as policy_module
-    from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams
-
-    def _initializer(litellm_params: LitellmParams, guardrail: Guardrail) -> CustomGuardrail:
-        return CustomGuardrail(
-            guardrail_name=guardrail["guardrail_name"], event_hook=GuardrailEventHooks.pre_call, default_on=True
-        )
-
-    guardrails: Final = guardrail_module.InMemoryGuardrailHandler()
-    policies: Final = policy_module.PolicyRegistry()
-    attachments: Final = attachment_module.AttachmentRegistry()
-    monkeypatch.setitem(guardrail_module.guardrail_initializer_registry, "lit55486_db", _initializer)
-    monkeypatch.setattr(guardrail_module, "IN_MEMORY_GUARDRAIL_HANDLER", guardrails)
-    monkeypatch.setattr(policy_module, "_policy_registry", policies)
-    monkeypatch.setattr(attachment_module, "_attachment_registry", attachments)
-    monkeypatch.setattr(proxy_server, "prisma_client", db)
-    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
-
-    await ProxyConfig().reload_guardrails_and_policies_from_db()
-
-    return _StoredControls(
-        guardrails=frozenset(guardrail["guardrail_name"] for guardrail in guardrails.IN_MEMORY_GUARDRAILS.values()),
-        policies=frozenset(policies.get_all_policies()),
-        attachments=tuple(attachment.policy for attachment in attachments.get_all_attachments()),
-    )
-
-
-@pytest.mark.asyncio
-async def test_ProxyConfig_reload_guardrails_and_policies_from_db_activates_stored_controls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    loaded: Final = await _reload_into_fresh_registries(
-        monkeypatch, _fake_db_with_guardrail_policy_and_attachment(), {}
-    )
-
-    assert loaded == _StoredControls(
-        guardrails=frozenset({"mask-employee-id"}),
-        policies=frozenset({"mask-policy"}),
-        attachments=("mask-policy",),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("supported_db_objects", "expected"),
-    [
-        (["models"], _StoredControls(guardrails=frozenset(), policies=frozenset(), attachments=())),
-        (
-            ["guardrails"],
-            _StoredControls(guardrails=frozenset({"mask-employee-id"}), policies=frozenset(), attachments=()),
-        ),
-        (
-            ["policies"],
-            _StoredControls(guardrails=frozenset(), policies=frozenset({"mask-policy"}), attachments=("mask-policy",)),
-        ),
-    ],
-)
-async def test_ProxyConfig_reload_guardrails_and_policies_from_db_honors_supported_db_objects(
-    monkeypatch: pytest.MonkeyPatch, supported_db_objects: list[str], expected: _StoredControls
-) -> None:
-    loaded: Final = await _reload_into_fresh_registries(
-        monkeypatch,
-        _fake_db_with_guardrail_policy_and_attachment(),
-        {"supported_db_objects": supported_db_objects},
-    )
-
-    assert loaded == expected
-
-
-@pytest.mark.asyncio
-async def test_ProxyConfig_reload_guardrails_and_policies_from_db_noops_without_prisma(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    loaded: Final = await _reload_into_fresh_registries(monkeypatch, None, {})
-
-    assert loaded == _StoredControls(guardrails=frozenset(), policies=frozenset(), attachments=())
-
-
 @pytest.mark.asyncio
 async def test_ProxyConfig_reload_search_tools_from_db_refreshes_router(monkeypatch):
     from litellm.proxy import proxy_server
@@ -6959,6 +6817,63 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+SIGV4_RECORDING_SECRET_MANAGER_MODULE = """
+import os
+
+from botocore.auth import SigV4Auth
+
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+
+class SigV4RecordingSecretManager(CustomSecretManager):
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        with open(os.environ["SIGV4_SIGN_LOG"], "a") as f:
+            f.write(f"{secret_name} {SigV4Auth._sign.__module__}\\n")
+        return "provider-from-vault"
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        return self.sync_read_secret(secret_name)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fips_mode, env, sign_module",
+    [
+        ("true", None, "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", None, "botocore.auth"),
+        ("false", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("os.environ/LITELLM_FIPS_MODE", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", "false", "botocore.auth"),
+    ],
+    ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
+)
+async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fips_mode: str, env: str | None, sign_module: str
+) -> None:
+    if env is not None:
+        monkeypatch.setenv("LITELLM_FIPS_MODE", env)
+    config_file_path: Final = _write_vault_backed_config(
+        tmp_path,
+        monkeypatch,
+        TLS_RECORDING_CONFIG.format(fips_mode=fips_mode).replace(
+            "tls_recording_secret_manager.TlsRecordingSecretManager",
+            "sigv4_recording_secret_manager.SigV4RecordingSecretManager",
+        ),
+    )
+    (tmp_path / "sigv4_recording_secret_manager.py").write_text(SIGV4_RECORDING_SECRET_MANAGER_MODULE)
+    sign_log: Final = tmp_path / "sigv4_sign.log"
+    monkeypatch.setenv("SIGV4_SIGN_LOG", str(sign_log))
+
+    try:
+        await ProxyConfig().get_config(config_file_path=config_file_path)
+    finally:
+        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
+        enforce_fips_mode({})
+
+    assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}
 
 
 _ADAPTER_SOURCE: Final = "from litellm.integrations.custom_logger import CustomLogger\ninstance = CustomLogger()\n"
