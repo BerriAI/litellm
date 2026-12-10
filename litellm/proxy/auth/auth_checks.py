@@ -1512,6 +1512,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
         )
 
@@ -7708,6 +7709,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
 ):
     """
@@ -7784,16 +7786,46 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True
