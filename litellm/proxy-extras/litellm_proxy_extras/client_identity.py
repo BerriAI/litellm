@@ -12,6 +12,7 @@ from typing import Final
 from litellm_proxy_extras._logging import logger
 
 _CONVERSION_LOCK: Final = threading.Lock()
+_MEMORY_THEN_TEMP_DIR: Final[tuple[str | None, ...]] = ("/dev/shm", None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,10 +23,13 @@ class _PemIdentity:
 
 
 def with_client_identity(
-    prisma_pairs: tuple[tuple[str, str], ...], libpq_pairs: tuple[tuple[str, str], ...]
+    prisma_pairs: tuple[tuple[str, str], ...],
+    libpq_pairs: tuple[tuple[str, str], ...],
+    folders: tuple[str | None, ...] = _MEMORY_THEN_TEMP_DIR,
 ) -> tuple[tuple[str, str], ...]:
     """``libpq_pairs`` presenting the client certificate Prisma presents for ``sslidentity``.
     libpq cannot read PKCS#12, so the identity is written once per process as PEM files
+    in the first of ``folders`` that can be written, ``None`` being the temp directory,
     and replaces any libpq ``sslcert``/``sslkey`` pair. The key is encrypted with a random
     passphrase that only this process's ``sslpassword`` carries, so no copy on disk is usable alone."""
     params: Final = dict(prisma_pairs)
@@ -33,7 +37,7 @@ def with_client_identity(
     if identity_path is None or params.get("sslmode") == "disable":
         return libpq_pairs
     with _CONVERSION_LOCK:
-        pem: Final = _pem_identity(identity_path, params.get("sslpassword"))
+        pem: Final = _pem_identity(identity_path, params.get("sslpassword"), folders)
     if pem is None:
         return libpq_pairs
     rest: Final = tuple((k, v) for k, v in libpq_pairs if k not in ("sslcert", "sslkey", "sslpassword"))
@@ -41,8 +45,8 @@ def with_client_identity(
 
 
 @functools.cache
-def _pem_identity(identity_path: str, password: str | None) -> _PemIdentity | None:
-    converted: Final = _convert(identity_path, password)
+def _pem_identity(identity_path: str, password: str | None, folders: tuple[str | None, ...]) -> _PemIdentity | None:
+    converted: Final = _convert(identity_path, password, folders)
     if isinstance(converted, _PemIdentity):
         return converted
     logger.warning(
@@ -53,7 +57,7 @@ def _pem_identity(identity_path: str, password: str | None) -> _PemIdentity | No
     return None
 
 
-def _convert(identity_path: str, password: str | None) -> _PemIdentity | str:
+def _convert(identity_path: str, password: str | None, folders: tuple[str | None, ...]) -> _PemIdentity | str:
     try:
         from cryptography.exceptions import UnsupportedAlgorithm
         from cryptography.hazmat.primitives.serialization import (
@@ -70,9 +74,11 @@ def _convert(identity_path: str, password: str | None) -> _PemIdentity | str:
         )
         if key is None or cert is None:
             return "the file holds no client certificate and private key"
-        key_passphrase: Final = secrets.token_urlsafe(32)
-        directory: Final = Path(tempfile.mkdtemp(prefix="litellm-sslidentity-"))
+        directory: Final = _private_directory(folders)
+        if directory is None:
+            return "no /dev/shm or temp directory could be written to hold it as PEM files"
         atexit.register(shutil.rmtree, directory, ignore_errors=True)
+        key_passphrase: Final = secrets.token_urlsafe(32)
         cert_path: Final = _write_private(
             directory / "client.crt", b"".join(c.public_bytes(Encoding.PEM) for c in (cert, *chain))
         )
@@ -81,8 +87,17 @@ def _convert(identity_path: str, password: str | None) -> _PemIdentity | str:
             key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(key_passphrase.encode())),
         )
     except (OSError, ValueError, UnsupportedAlgorithm) as exc:
-        return type(exc).__name__
+        return f"{type(exc).__name__}: {exc}"
     return _PemIdentity(cert_path=str(cert_path), key_path=str(key_path), key_passphrase=key_passphrase)
+
+
+def _private_directory(folders: tuple[str | None, ...]) -> Path | None:
+    for folder in folders:
+        try:
+            return Path(tempfile.mkdtemp(prefix="litellm-sslidentity-", dir=folder))
+        except OSError:
+            continue
+    return None
 
 
 def _write_private(path: Path, data: bytes) -> Path:

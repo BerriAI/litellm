@@ -33,6 +33,7 @@ sys.path.insert(
     ),
 )
 
+from litellm_proxy_extras.client_identity import with_client_identity
 from litellm_proxy_extras.utils import (
     PARTITIONED_SPEND_LOGS_PUSH_ERROR,
     ProxyExtrasDBManager,
@@ -2032,6 +2033,52 @@ class TestStripPrismaQueryParamsClientIdentity:
         assert cleaned == "postgresql://writer/db?sslmode=require"
         assert any(
             str(identity.p12) in record.getMessage() and "cryptography could not be imported" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="this OS has no writable /dev/shm")
+    def test_the_converted_key_stays_in_memory_where_the_os_has_a_memory_folder(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        url: Final = f"postgresql://writer/db?sslmode=require&sslidentity={identity.p12}&sslpassword=p12-pass"
+
+        query: Final = self._query(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert Path(query["sslkey"]).parent.parent == Path("/dev/shm")
+
+    def test_a_folder_that_cannot_be_written_falls_through_to_the_next(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, None)
+        writable: Final = tmp_path / "writable"
+        writable.mkdir()
+
+        pairs: Final = dict(
+            with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12))),
+                (("sslmode", "require"),),
+                (str(tmp_path / "read-only"), str(writable)),
+            )
+        )
+
+        assert Path(pairs["sslkey"]).parent.parent == writable
+        assert x509.load_pem_x509_certificates(Path(pairs["sslcert"]).read_bytes())[0] == identity.client_cert
+        key: Final = load_pem_private_key(Path(pairs["sslkey"]).read_bytes(), pairs["sslpassword"].encode())
+        assert key.public_key() == identity.client_public_key
+
+    def test_with_no_folder_to_write_the_url_is_todays_and_a_warning_says_why(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        identity: Final = _client_identity(tmp_path, None)
+        libpq_pairs: Final = (("sslmode", "require"),)
+
+        with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+            pairs: Final = with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12))),
+                libpq_pairs,
+                (str(tmp_path / "read-only"),),
+            )
+
+        assert pairs == libpq_pairs
+        assert any(
+            str(identity.p12) in record.getMessage() and "temp directory could be written" in record.getMessage()
             for record in caplog.records
         )
 
