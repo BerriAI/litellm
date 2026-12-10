@@ -509,6 +509,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size
@@ -525,6 +526,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            optional_params=optional_params,
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -550,6 +552,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         sync_client: Final = (
@@ -570,6 +573,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            optional_params=optional_params,
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
