@@ -17,7 +17,7 @@ from litellm.mcp_client.client import MCPClient, MCPSigV4Auth, strip_auth_scheme
 from litellm.proxy._types import MCPTransport, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import proxy_settings
-from litellm.proxy.mcp_server.auth_profile_selection import strip_auth_headers
+from litellm.proxy.mcp_server.auth_profile_selection import RejectedToken, raise_unusable_profile, strip_auth_headers
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, lens_upstream_auth
@@ -357,6 +357,10 @@ async def resolve_upstream_auth(
             return None, extra_headers
         case Error(err):
             record_auth_resolution(server.server_id, AuthResolution.failed)
+            if isinstance(spec.config, ClientCredentialsConfig) and spec.config.profile_id is not None:
+                raise_unusable_profile(
+                    RejectedToken(server.server_id, spec.config.profile_id, is_outage=err.tag == "upstream_unavailable")
+                )
             if err.tag == "unauthorized" and isinstance(spec.config, AuthorizationCodeConfig):
                 # authorization_code's missing per-user token -> the per-server browser-OAuth
                 # challenge, built here where the full MCPServer is in hand.

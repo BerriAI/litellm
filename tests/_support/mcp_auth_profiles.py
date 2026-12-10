@@ -107,11 +107,14 @@ def minted_token(mint: int) -> str:
 
 
 class RecordingTokenEndpoint:
-    def __init__(self) -> None:
+    def __init__(self, outcome: TokenEndpointOutcome | None = None) -> None:
         self.requests: Final[list[TokenRequest]] = []  # mutable-ok: the fake records what it was sent
+        self.outcome = outcome
 
     async def __call__(self, url: str, form: Mapping[str, str], headers: Mapping[str, str]) -> TokenEndpointOutcome:
         self.requests.append(TokenRequest(headers.get("Authorization"), dict(form)))
+        if self.outcome is not None:
+            return self.outcome
         return TokenEndpointSuccess(body={"access_token": minted_token(len(self.requests)), "expires_in": 3600})
 
 

@@ -19,6 +19,7 @@ import anyio
 from fastapi import HTTPException
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     CallToolRequest,
     CallToolRequestParams,
@@ -4619,7 +4620,10 @@ class GatewayOperations:
                     context, params or PaginatedRequestParams(), self._host_progress_callback
                 )
             case GetPromptRequest(params=params):
-                return await _execute_get_prompt(context, params, self._host_progress_callback)
+                try:
+                    return await _execute_get_prompt(context, params, self._host_progress_callback)
+                except ProfileUnavailable as error:
+                    raise MCPError(code=INVALID_REQUEST, message=_http_detail_message(error.detail)) from error
             case ListResourcesRequest(params=params):
                 return await _execute_list_resources(
                     context, params or PaginatedRequestParams(), self._host_progress_callback
