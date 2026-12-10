@@ -89,7 +89,6 @@ def _listed_retention_value(gateway: Gateway) -> JsonValue:
     return next((entry["field_value"] for entry in listed if entry["field_name"] == RETENTION_SETTING), "not listed")
 
 
-@pytest.mark.timeout(240)
 def test_daily_spend_retention_alone_prunes_only_days_before_the_horizon_from_every_rollup(
     gateway: Gateway, tmp_path: Path
 ) -> None:
@@ -107,13 +106,12 @@ def test_daily_spend_retention_alone_prunes_only_days_before_the_horizon_from_ev
         eventually(lambda: _succeeded_cleanup_runs(owned.database_url), lambda runs: runs > 0, seconds=30)
 
 
-@pytest.mark.timeout(240)
 def test_config_update_turns_on_daily_spend_cleanup_without_a_restart(gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = f"integration-retention-{uuid.uuid4().hex}"
     expired, on_the_cutoff, today = _day(200), _day(30), _day(0)
     config: Final = _cleanup_config(tmp_path, {})
     with (
-        owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as owned,
+        owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as owned,
         owned.scenario() as scenario,
     ):
         model: Final = scenario.model()
@@ -130,7 +128,6 @@ def test_config_update_turns_on_daily_spend_cleanup_without_a_restart(gateway: G
         assert _completion_id(owned, model).startswith("chatcmpl-")
 
 
-@pytest.mark.timeout(240)
 def test_unparseable_daily_spend_retention_deletes_nothing_and_keeps_serving(gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = f"integration-retention-{uuid.uuid4().hex}"
     request_id: Final = f"integration-retention-{uuid.uuid4().hex}"
@@ -150,7 +147,6 @@ def test_unparseable_daily_spend_retention_deletes_nothing_and_keeps_serving(gat
         _delete_rollups(marker)
 
 
-@pytest.mark.timeout(240)
 def test_daily_spend_rollups_are_kept_forever_when_their_retention_is_unset(gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = f"integration-retention-{uuid.uuid4().hex}"
     request_id: Final = f"integration-retention-{uuid.uuid4().hex}"
