@@ -233,6 +233,7 @@ model LiteLLM_BudgetIncreaseRequest {
   reviewed_by String?
   reviewed_at DateTime?
   denial_reason String?
+  autorouter_model String?
 
   @@index([entity_type, entity_id])
   @@index([entity_id])

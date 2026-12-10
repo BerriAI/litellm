@@ -11,15 +11,17 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
+from litellm.proxy.auth.auth_checks import check_model_access_helper, resolve_effective_team_member_budget
 from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.router import Router
 
 EntityType: TypeAlias = Literal["user", "team", "team_member", "organization", "key"]
 _SimpleEntityType: TypeAlias = Literal["user", "team", "organization", "key"]
@@ -33,6 +35,28 @@ def parse_team_member_id(entity_id: str) -> tuple[str, str]:
     if not sep or not team_id.strip() or not user_id.strip():
         raise HTTPException(400, "team_member entity_id must be formatted as '<team_id>:<user_id>'")
     return team_id.strip(), user_id.strip()
+
+
+class _ModelOwner(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str | None = None
+    team_public_model_name: str | None = None
+    blocked: bool | None = None
+
+
+class _ModelParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+
+
+class _ModelTarget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model_name: str
+    model_info: _ModelOwner = _ModelOwner()
+    litellm_params: _ModelParams
 
 
 class EntityRow(BaseModel):
@@ -143,25 +167,18 @@ class Entity:
 
     async def approve_budget(self, db: "PrismaTransaction", row: EntityRow, maximum: float | None, actor: str) -> None:
         table, where = self.table(db)
-        linked_id: Final = _cap_budget_id(self.type, row)
-        if linked_id is not None:
-            async with db_span("get_data", "LiteLLM_BudgetTable"):
-                await db.query_first(
-                    'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', linked_id
-                )
-        caps: Final = await _load_request_caps(db, ((self, row),))
-        current, source_id = caps[self]
-        require_budget_increase(current, maximum)
-        if self.type == "organization" and linked_id is None:
+        caps: Final = await _load_request_caps(db, ((self, row),), lock=True, check_unlimited=maximum is None)
+        cap: Final = caps[self]
+        require_budget_increase(cap.current, maximum)
+        if self.type == "organization" and cap.source_id is None:
             raise HTTPException(409, "Organization does not have a linked budget")
-        copy_id: Final = linked_id if linked_id is not None else source_id
-        if copy_id is not None:
+        if cap.source_id is not None:
             budget_id: Final = await _copy_budget(
                 db,
-                copy_id,
+                cap.source_id,
                 maximum,
                 actor,
-                from_team_default=linked_id is None,
+                from_team_default=cap.from_team_default,
                 for_team_member=self.type == "team_member",
             )
             await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
@@ -184,6 +201,56 @@ class Entity:
             )
             await _update_entity(table, cap_where, {"max_budget": maximum})
 
+    async def assign_autorouter(
+        self, db: "PrismaTransaction", row: EntityRow, router: "Router | None", model: str
+    ) -> None:
+        if self.type == "team_member":
+            raise HTTPException(400, "Autorouter assignment is not supported for team_member entities")
+        team_id: Final = row.team_id if self.type in ("team", "key") else None
+        _validate_autorouter(router, model, team_id)
+        team: Final = await Entity("team", team_id).load(db) if self.type == "key" and team_id else None
+        org_id: Final = (
+            None
+            if self.type == "organization"
+            else row.organization_id or (team.organization_id if team is not None else None)
+        )
+        org: Final = await Entity("organization", org_id).load(db) if org_id else None
+        for parent in (team, org):
+            if parent is not None and not check_model_access_helper(
+                model=model, llm_router=router, models=list(parent.models), team_id=team_id
+            ):
+                raise HTTPException(403, "Autorouter is not allowed by the entity's parent")
+        if row.models and model not in row.models:
+            table, where = self.table(db)
+            await _update_entity(table, {**where, "models": {"equals": row.models}}, {"models": (*row.models, model)})
+
+
+def _validate_autorouter(router: "Router | None", model: str, team_id: str | None) -> None:
+    if router is None:
+        raise HTTPException(404, "Autorouter deployment not found")
+    registry: Final = router.registry()
+    team_owned: Final = team_id is not None and (team_id, model) in registry.index("team_model")
+    deployments: Final = (
+        registry.deployments(model, source="all", team_id=team_id)
+        if team_owned
+        else registry.deployments(model, source="named") or ()
+    )
+    targets: Final = (_ModelTarget.model_validate(item) for item in deployments)
+    available: Final = tuple(target for target in targets if _is_available(target, model, team_id))
+    if not available:
+        raise HTTPException(404, "Autorouter deployment not found for this entity")
+    if not all(classify_strategy_router_model(target.litellm_params.model) for target in available):
+        raise HTTPException(400, "The model must be an Autorouter deployment")
+
+
+def _is_available(target: _ModelTarget, model: str, team_id: str | None) -> bool:
+    info: Final = target.model_info
+    return (
+        info.team_id in (None, team_id)
+        and not info.blocked
+        and model in (target.model_name, info.team_public_model_name)
+    )
+
 
 def _cap_budget_id(entity_type: EntityType, row: EntityRow) -> str | None:
     if entity_type in ("organization", "team_member") or (entity_type == "key" and row.max_budget is None):
@@ -191,9 +258,17 @@ def _cap_budget_id(entity_type: EntityType, row: EntityRow) -> str | None:
     return None
 
 
-async def _load_budgets(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, LiteLLM_BudgetTable]:
+async def _load_budgets(
+    db: "PrismaTransaction", budget_ids: frozenset[str], *, lock: bool = False
+) -> Mapping[str, LiteLLM_BudgetTable]:
     if not budget_ids:
         return {}
+    if lock:
+        for budget_id in sorted(budget_ids):
+            async with db_span("get_data", "LiteLLM_BudgetTable"):
+                await db.query_first(
+                    'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', budget_id
+                )
     rows: Final = await db.litellm_budgettable.find_many(
         where={"budget_id": {"in": sorted(budget_ids)}}  # bounded-ok: callers bound requests to page_size <= 200
     )
@@ -239,22 +314,38 @@ async def load_current_budget_figures(
     batches: Final = tuple([await _load_entity_rows(db, entity_type, ids) for entity_type, ids in groups if ids])
     rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
     caps: Final = await _load_request_caps(db, rows)
-    return {entity: (caps[entity][0], row.spend) for entity, row in rows}
+    return {entity: (caps[entity].current, row.spend) for entity, row in rows}
+
+
+@dataclass(frozen=True)
+class _RequestCap:
+    current: float | None
+    source_id: str | None
+    from_team_default: bool = False
 
 
 async def _load_request_caps(
-    db: "PrismaTransaction", rows: tuple[tuple[Entity, EntityRow], ...]
-) -> Mapping[Entity, tuple[float | None, str | None]]:
+    db: "PrismaTransaction",
+    rows: tuple[tuple[Entity, EntityRow], ...],
+    *,
+    lock: bool = False,
+    check_unlimited: bool = False,
+) -> Mapping[Entity, _RequestCap]:
     linked_ids: Final = frozenset(
         budget_id for entity, row in rows if (budget_id := _cap_budget_id(entity.type, row)) is not None
     )
-    linked: Final = await _load_budgets(db, linked_ids)
+    linked: Final = await _load_budgets(db, linked_ids, lock=lock)
     inherited_team_ids: Final = frozenset(
         row.team_id
         for entity, row in rows
         if entity.type == "team_member"
         and row.team_id is not None
-        and (row.budget_id is None or row.budget_id not in linked or linked[row.budget_id].max_budget is None)
+        and (
+            check_unlimited
+            or row.budget_id is None
+            or row.budget_id not in linked
+            or linked[row.budget_id].max_budget is None
+        )
     )
     teams: Final = await _load_entity_rows(db, "team", inherited_team_ids) if inherited_team_ids else ()
     default_ids: Final = {
@@ -262,10 +353,11 @@ async def _load_request_caps(
         for entity, team in teams
         if isinstance(default_id := (team.metadata or {}).get("team_member_budget_id"), str)
     }
-    budgets: Final = {**linked, **await _load_budgets(db, frozenset(default_ids.values()) - linked_ids)}
+    budgets: Final = {**linked, **await _load_budgets(db, frozenset(default_ids.values()) - linked_ids, lock=lock)}
     now: Final = get_utc_datetime()
     return {
-        entity: _request_cap(entity.type, row, budgets, default_ids.get(row.team_id or ""), now) for entity, row in rows
+        entity: _request_cap(entity.type, row, budgets, default_ids.get(row.team_id or ""), now, check_unlimited)
+        for entity, row in rows
     }
 
 
@@ -275,16 +367,24 @@ def _request_cap(
     budgets: Mapping[str, LiteLLM_BudgetTable],
     default_id: str | None,
     now: datetime,
-) -> tuple[float | None, str | None]:
+    check_unlimited: bool,
+) -> _RequestCap:
     budget_id: Final = _cap_budget_id(entity_type, row)
     budget: Final = budgets.get(budget_id) if budget_id is not None else None
     if entity_type == "team_member":
         default: Final = budgets.get(default_id) if default_id is not None else None
+        if check_unlimited and default is not None:
+            raise HTTPException(
+                400,
+                "unlimited is not available for team members whose team has a default budget; approve a finite amount",
+            )
         cap: Final = _member_request_cap(row, budget, default, now)
-        return cap, budget_id if budget_id is not None else default_id if default is not None else None
+        if default is not None and (budget is None or budget.max_budget is None):
+            return _RequestCap(cap, default_id, from_team_default=True)
+        return _RequestCap(cap, budget_id)
     if entity_type == "organization" or budget_id is not None:
-        return budget.max_budget if budget is not None else None, budget_id
-    return row.max_budget, None
+        return _RequestCap(budget.max_budget if budget is not None else None, budget_id)
+    return _RequestCap(row.max_budget, None)
 
 
 def _member_request_cap(

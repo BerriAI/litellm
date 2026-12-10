@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_BudgetIncreaseRequest" (
     "reviewed_by" TEXT,
     "reviewed_at" TIMESTAMP(3),
     "denial_reason" TEXT,
+    "autorouter_model" TEXT,
     CONSTRAINT "LiteLLM_BudgetIncreaseRequest_pkey" PRIMARY KEY ("request_id")
 );
 

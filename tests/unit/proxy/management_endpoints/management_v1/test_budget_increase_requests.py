@@ -17,8 +17,10 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_endpoints.management_v1.budget_increase_requests import get_budget_request_router
 from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.router import Router
 from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record, Table
 
@@ -146,7 +148,7 @@ def _entity(
     )
 
 
-def _file(http: TestClient, entity_type: str, entity_id: str, maximum: float = 25) -> httpx.Response:
+def _file(http: TestClient, entity_type: str, entity_id: str, maximum: float | None = 25) -> httpx.Response:
     return http.post(
         REQUESTS,
         json={
@@ -166,10 +168,12 @@ def _request_path(response: httpx.Response) -> str:
 def _endpoint_client(
     database: BudgetRequestDatabase,
     *,
+    autorouter: Router | None = None,
     cache: UserApiKeyCache | None = None,
 ) -> tuple[TestClient, FastAPI]:
     http: Final = client(database=database, cache=cache)
     assert isinstance(http.app, FastAPI)
+    http.app.dependency_overrides[get_budget_request_router] = lambda: autorouter
     return http, http.app
 
 
@@ -227,6 +231,37 @@ def test_only_one_pending_request_per_entity() -> None:
     assert _file(http, "user", "shared-name").status_code == 201
     assert http.post(f"{path}/deny").status_code == 200
     assert _file(http, "team", "shared-name").status_code == 201
+
+
+def test_member_requests_use_one_canonical_id_for_locking_and_storage() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "member-budget", "max_budget": 10}))
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "user", "team_id": "team", "budget_id": "member-budget", "spend": 0}
+        )
+    )
+    locks: list[tuple[object, ...]] = []  # mutable-ok: record both request locks
+    original: Final = database.query_first
+
+    async def record_lock(query: str, *args: object) -> Mapping[str, object] | None:
+        if "pg_try_advisory_xact_lock" in query:
+            locks.append(args)
+        return await original(query, *args)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(database, "query_first", record_lock)
+        first: Final = _file(http, "team_member", "team : user")
+        duplicate: Final = _file(http, "team_member", "team:user")
+
+    assert first.status_code == 201, first.text
+    assert first.json()["entity_id"] == "team:user"
+    assert duplicate.status_code == 409, duplicate.text
+    assert locks == [("budget_increase_request:team_member:team:user",)] * 2
+    assert http.get(REQUESTS, params={"entity_type": "team_member", "entity_id": "team:user"}).json()["data"] == [
+        first.json()
+    ]
 
 
 @pytest.mark.parametrize("field", ("current_max_budget", "current_spend", "requested_budget_id"))
@@ -324,7 +359,7 @@ def test_filters_and_denials_leave_budgets_unchanged() -> None:
     assert database.litellm_teamtable.rows["shared-name"].model_dump()["max_budget"] == 10
 
 
-@pytest.mark.parametrize("action", ("approve", "deny"))
+@pytest.mark.parametrize("action", ("approve", "assign_autorouter", "deny"))
 def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
@@ -335,7 +370,9 @@ def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
     )
     assert _file(http, "user", "someone-else").status_code == 403
     path: Final = _request_path(_file(http, "user", "requester"))
-    result: Final = http.post(f"{path}/{action}")
+    result: Final = http.post(
+        f"{path}/{action}", json={"autorouter_model": "efficient"} if action == "assign_autorouter" else None
+    )
     assert result.status_code == 403, result.text
     assert http.get(REQUESTS).status_code == 403
     assert http.get(f"{path}/insights").status_code == 403
@@ -464,6 +501,71 @@ def test_amount_only_approval_preserves_existing_inline_limits(entity_type: str)
     assert approved.json()["current_max_budget"] == 25
     row: Final = table.rows["target"].model_dump()
     assert {name: row[name] for name in existing} == existing
+
+
+@pytest.mark.parametrize("entity_type", tuple(name for name, _ in ENTITY_FIELDS))
+@pytest.mark.parametrize("models", (("original-model",), (), ("efficient",)))
+def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: str, models: tuple[str, ...]) -> None:
+    database: Final = BudgetRequestDatabase()
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "efficient",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=llm_router)
+    _entity(database, entity_type, "target", models=models)
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    action: Final = f"{path}/assign_autorouter"
+    assert http.post(action, json={"autorouter_model": "missing"}).status_code == 404
+    assert http.post(action, json={"autorouter_model": "ordinary"}).status_code == 400
+    result: Final = http.post(action, json={"autorouter_model": "efficient"})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "autorouter_assigned"
+    assert result.json()["autorouter_model"] == "efficient"
+    assert http.post(action, json={"autorouter_model": "efficient"}).status_code == 409
+    target: Final = database.entity_table(entity_type).rows["target"].model_dump()
+    assert target["models"] == ((*models, "efficient") if models == ("original-model",) else models)
+    assert result.json()["current_max_budget"] == 10
+
+
+@pytest.mark.parametrize("blocked", (True, False))
+def test_assign_autorouter_resolves_team_public_name_and_honors_pause_state(blocked: bool) -> None:
+    database: Final = BudgetRequestDatabase()
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_target_internal",
+                "model_info": {
+                    "team_id": "target",
+                    "team_public_model_name": "efficient",
+                    "db_model": True,
+                    "blocked": blocked,
+                },
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=llm_router)
+    _entity(database, "team", "target")
+    path: Final = _request_path(_file(http, "team", "target"))
+
+    assigned: Final = http.post(f"{path}/assign_autorouter", json={"autorouter_model": "efficient"})
+
+    assert assigned.status_code == (404 if blocked else 200), assigned.text
+    assert database.litellm_teamtable.rows["target"].model_dump()["models"] == (
+        ("original-model",) if blocked else ("original-model", "efficient")
+    )
 
 
 def _lens_client(app: FastAPI, transport: httpx.MockTransport) -> None:
@@ -634,6 +736,36 @@ def test_member_approval_supersedes_an_active_temporary_grant(approved_cap: floa
     assert (budget.temp_budget_increase, budget.temp_budget_expiry) == (None, None)
 
 
+@pytest.mark.parametrize("default_cap", (30, 0, None), ids=("finite", "zero", "null"))
+def test_member_unlimited_approval_cannot_override_a_team_default(default_cap: float | None) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "target")
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": default_cap}))
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "member-budget", "max_budget": 10}))
+    asyncio.run(
+        database.litellm_teamtable.update(
+            where={"team_id": "target"}, data={"metadata": {"team_member_budget_id": "default"}}
+        )
+    )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member", "team_id": "target", "budget_id": "member-budget", "spend": 0}
+        )
+    )
+    assert _file(http, "team_member", "target:member", maximum=None).status_code == 422
+    path: Final = _request_path(_file(http, "team_member", "target:member"))
+
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": None})
+
+    assert approved.status_code == 400, approved.text
+    assert approved.json()["detail"] == (
+        "unlimited is not available for team members whose team has a default budget; approve a finite amount"
+    )
+    assert set(database.litellm_budgettable.rows) == {"default", "member-budget"}
+    assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
+
+
 @pytest.mark.parametrize(
     ("member_cap", "default_cap", "grant_expiry", "comparison_cap"),
     (
@@ -693,7 +825,10 @@ def test_team_member_requests_compare_against_the_applicable_cap(
         assert approved.json()["current_max_budget"] == requested
 
 
-def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("has_member_budget", (False, True))
+def test_team_member_budget_increase_approve_and_lens_insights(
+    monkeypatch: pytest.MonkeyPatch, has_member_budget: bool
+) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
     _entity(database, "team", "team-1")
@@ -718,9 +853,12 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
             where={"team_id": "team-1"}, data={"metadata": {"team_member_budget_id": "default"}}
         )
     )
+    member_budget: Final = "member-budget" if has_member_budget else None
+    if member_budget is not None:
+        asyncio.run(database.litellm_budgettable.create(data={"budget_id": member_budget, "max_budget": None}))
     asyncio.run(
         database.litellm_teammembership.create(
-            data={"user_id": "member-1", "team_id": "team-1", "spend": 90.0, "budget_id": None}
+            data={"user_id": "member-1", "team_id": "team-1", "spend": 90.0, "budget_id": member_budget}
         )
     )
     assert _file(http, "team_member", "team-1:member-1", maximum=100).status_code == 409
@@ -731,6 +869,16 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     assert created["entity_id"] == "team-1:member-1"
     assert (created["current_max_budget"], created["current_spend"]) == (100.0, 90.0)
 
+    original: Final = database.query_first
+
+    async def raise_default_at_lock(query: str, *args: object) -> Mapping[str, object] | None:
+        if "FOR UPDATE" in query and args == ("default",):
+            await database.litellm_budgettable.update(where={"budget_id": "default"}, data={"max_budget": 150.0})
+        return await original(query, *args)
+
+    monkeypatch.setattr(database, "query_first", raise_default_at_lock)
+    stale_approval: Final = http.post(f"{path}/approve")
+    assert stale_approval.status_code == 409, stale_approval.text
     approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 175.0})
     assert approved.status_code == 200, approved.text
     assert (approved.json()["current_max_budget"], approved.json()["current_spend"]) == (175.0, 90.0)
@@ -741,7 +889,7 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     assert {field: dedicated[field] for field in policy} == policy
     assert {field: dedicated[field] for field in default_grants} == dict.fromkeys(default_grants)
     default: Final = database.litellm_budgettable.rows["default"].model_dump()
-    assert default["max_budget"] == 100.0
+    assert default["max_budget"] == 150.0
     assert {field: default[field] for field in default_grants} == default_grants
 
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
