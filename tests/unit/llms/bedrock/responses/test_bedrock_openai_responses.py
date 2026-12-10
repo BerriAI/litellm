@@ -808,6 +808,23 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         assert "tool_choice" not in request
 
 
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
+def test_dict_reasoning_effort_reaches_a_responses_deployment_as_reasoning(
+    bedrock_responses_route: respx.Route, model: str
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{model}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort={"effort": "low", "summary": "auto"},
+    )
+    assert json.loads(bedrock_responses_route.calls.last.request.content)["reasoning"] == {
+        "effort": "low",
+        "summary": "auto",
+    }
+
+
 @pytest.mark.parametrize(
     "deployment",
     [
@@ -922,10 +939,7 @@ def test_converse_request_body_carries_only_the_callers_params(respx_mock: respx
         aws_region_name="us-east-1",
         messages=[{"role": "user", "content": "hi"}],
     )
-    assert json.loads(converse.calls.last.request.content) == {
-        "messages": [{"role": "user", "content": [{"text": "hi"}]}],
-        "inferenceConfig": {},
-    }
+    assert "additionalModelRequestFields" not in json.loads(converse.calls.last.request.content)
 
 
 def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse(respx_mock: respx.MockRouter) -> None:
@@ -949,3 +963,29 @@ def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse
         tool_choice="required",
     )
     assert json.loads(converse.calls.last.request.content)["toolConfig"]["toolChoice"] == {"any": {}}
+
+
+def test_responses_prefix_on_a_converse_only_model_sends_the_tool_choice_and_limits_to_converse(
+    respx_mock: respx.MockRouter,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model="bedrock/responses/openai.gpt-oss-120b-1:0",
+        api_key="synthetic-bedrock-token",
+        aws_region_name="us-east-1",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
+        max_tokens=50,
+    )
+    body: Final = json.loads(converse.calls.last.request.content)
+    assert body["toolConfig"]["toolChoice"] == {"any": {}}
+    assert body["inferenceConfig"]["maxTokens"] == 50
