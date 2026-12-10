@@ -1957,6 +1957,28 @@ class ComplexityRouter(CustomLogger):
             complex_reasoning=boundaries.get("complex_reasoning", 0.60),
         )
 
+    @staticmethod
+    def _classifier_decision_fields(
+        *,
+        classifier_model: str | None,
+        classifier_cost: float | None,
+        classifier_latency_ms: float | None,
+        classifier_failure_reason: ClassifierFailureReason | None,
+        classifier_error_type: str | None,
+    ) -> StandardLoggingRoutingDecision:
+        fields: StandardLoggingRoutingDecision = {}
+        if classifier_model is not None:
+            fields["classifier_model"] = classifier_model
+        if classifier_cost is not None:
+            fields["classifier_cost"] = classifier_cost
+        if classifier_latency_ms is not None:
+            fields["classifier_latency_ms"] = classifier_latency_ms
+        if classifier_failure_reason is not None:
+            fields["classifier_failure_reason"] = classifier_failure_reason
+        if classifier_error_type is not None:
+            fields["classifier_error_type"] = classifier_error_type
+        return fields
+
     def _build_routing_decision(
         self,
         *,
@@ -1985,21 +2007,21 @@ class ComplexityRouter(CustomLogger):
         `score` because the score is only interpretable against the boundaries that
         mapped it to a tier.
         """
-        failure: Final[StandardLoggingRoutingDecision] = (
-            {"classifier_failure_reason": classifier_failure_reason} if classifier_failure_reason is not None else {}
-        )
-        error: Final[StandardLoggingRoutingDecision] = (
-            {"classifier_error_type": classifier_error_type} if classifier_error_type is not None else {}
-        )
         decision: Final[StandardLoggingRoutingDecision] = {
             "router_model_name": self.model_name,
             "router_type": "complexity",
             "routed_model": routed_model,
             "cause": cause,
             "conversation_continuing": conversation_continuing,
-            **failure,
-            **error,
+            **self._classifier_decision_fields(
+                classifier_model=classifier_model,
+                classifier_cost=classifier_cost,
+                classifier_latency_ms=classifier_latency_ms,
+                classifier_failure_reason=classifier_failure_reason,
+                classifier_error_type=classifier_error_type,
+            ),
         }
+
         if (baseline := self.savings_baseline) is not None:
             decision["savings_baseline_model"] = baseline.model
             if baseline.deployment_id is not None:
@@ -2030,12 +2052,6 @@ class ComplexityRouter(CustomLogger):
             # that never happened. Every path reports both the same way.
             decision["escalation_keyword"] = escalation_keyword
             decision["escalated"] = escalated
-        if classifier_model is not None:
-            decision["classifier_model"] = classifier_model
-        if classifier_cost is not None:
-            decision["classifier_cost"] = classifier_cost
-        if classifier_latency_ms is not None:
-            decision["classifier_latency_ms"] = classifier_latency_ms
         if context_escalation_original_tier is not None:
             # The pair travels together: the flag says the gate moved the request off its
             # decided tier on prompt size, and the original tier names where the decision
