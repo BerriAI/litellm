@@ -551,6 +551,36 @@ def test_passthrough_does_not_price_a_submission_billed_by_reported_units(model:
     assert fal_ai_passthrough_cost(model, body) is None
 
 
+def test_passthrough_prices_a_unit_billed_submission_at_submit_when_its_app_cannot_bill_from_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fal_ai/synthetic/mixed-app/instant",
+        {"litellm_provider": "fal_ai", "output_cost_per_billable_unit": 0.03, "output_cost_per_image": 0.4},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost, "fal_ai/synthetic/mixed-app/other", {"litellm_provider": "fal_ai", "output_cost_per_image": 0.9}
+    )
+    assert fal_ai_passthrough_bills_from_result("synthetic/mixed-app/instant") is False
+    assert fal_ai_passthrough_cost("synthetic/mixed-app/instant", {"num_images": 2}) == pytest.approx(0.8)
+
+
+def test_every_unit_billed_fal_image_model_can_be_submitted_through_passthrough() -> None:
+    unit_models: Final = tuple(
+        key.removeprefix("fal_ai/")
+        for key, row in litellm.model_cost.items()
+        if key.startswith("fal_ai/") and isinstance(row, dict) and row.get("output_cost_per_billable_unit") is not None
+    )
+    assert "ideogram/v4/instant" in unit_models
+    unpriced: Final = tuple(
+        model
+        for model in unit_models
+        if not fal_ai_passthrough_bills_from_result(model) and fal_ai_passthrough_cost(model, {}) is None
+    )
+    assert unpriced == ()
+
+
 _UNIT_ROW: Final = MappingProxyType(
     {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03}
 )
