@@ -203,6 +203,9 @@ async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch
         )
 
     assert exc_info.value.status_code == 403
+    assert isinstance(exc_info.value, litellm.ModelBlockedError)
+    assert exc_info.value.code == "model_blocked"
+    assert exc_info.value.llm_provider == "litellm_proxy"
     assert "Model is blocked" in exc_info.value.message
 
 
