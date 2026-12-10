@@ -436,6 +436,7 @@ _EMPTY_THINKING: Final = {"type": "thinking", "thinking": ""}
 _QUESTION: Final = {"role": "user", "content": "What is the weather in Paris and Rome?"}
 _FOLLOW_UP: Final = {"role": "user", "content": "And in Berlin?"}
 _ANSWER: Final = {"role": "assistant", "content": "Paris and Rome are sunny."}
+_SYSTEM_REMINDER: Final = {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
 
 
 def _tool_use_turn(tool_id: str, *leading: Mapping[str, object]) -> Mapping[str, object]:
@@ -557,6 +558,11 @@ def _outbound_messages(
             [_QUESTION, {"role": "assistant", "content": '{"color": "'}],
             id="prefill_without_a_tool_result",
         ),
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), _SYSTEM_REMINDER],
+            [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1"), _SYSTEM_REMINDER],
+            id="system_turn_after_the_tool_result",
+        ),
     ],
 )
 def test_deepseek_anthropic_messages_adds_empty_thinking_to_open_tool_loop_turns(
@@ -592,6 +598,16 @@ def test_deepseek_anthropic_messages_keeps_existing_thinking_in_the_open_tool_lo
         pytest.param({"thinking": {"type": "adaptive"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="adaptive"),
         pytest.param({"output_config": {"effort": "none"}}, _tool_use_turn("toolu_1"), id="output_config_effort_none"),
         pytest.param({"reasoning_effort": "none"}, _tool_use_turn("toolu_1"), id="reasoning_effort_none"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}, "output_config": {"effort": "none"}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled_with_effort_none",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}, "output_config": {"effort": "none"}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="adaptive_with_effort_none",
+        ),
         pytest.param(
             {"output_config": {"effort": "high"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="effort_high"
         ),

@@ -252,11 +252,10 @@ fn sanitize_tool(tool: Recognized<MessagesTool>) -> Recognized<MessagesTool> {
     }
 }
 
-/// In thinking mode DeepSeek answers 400 unless every assistant turn after the last real turn (one
-/// that is neither an assistant turn nor a user turn of only tool results) carries a thinking
-/// block once a tool result follows it, so each such turn without one gets an empty block first.
-/// Earlier turns and a prefill with no tool result before it are sent as given, and nothing
-/// changes when the request disables thinking.
+/// In thinking mode DeepSeek answers 400 unless every assistant turn after the last user turn that
+/// is more than tool results carries a thinking block once a tool result follows it, so each such
+/// turn without one gets an empty block first. Earlier turns and a prefill with no tool result
+/// before it are sent as given, and nothing changes when the request disables thinking.
 fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
     if matches!(
         request.params.thinking,
@@ -293,13 +292,12 @@ fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
 }
 
 fn continues_tool_loop(message: &Recognized<Message>) -> bool {
-    is_tool_result_turn(message)
-        || match message {
-            Recognized::Known(message) => message.role == ASSISTANT_ROLE,
-            Recognized::Unrecognized(message) => {
-                message.get("role").and_then(Value::as_str) == Some(ASSISTANT_ROLE)
-            }
+    match message {
+        Recognized::Known(message) => message.role != USER_ROLE || only_tool_results(message),
+        Recognized::Unrecognized(message) => {
+            message.get("role").and_then(Value::as_str) != Some(USER_ROLE)
         }
+    }
 }
 
 fn is_tool_result_turn(message: &Recognized<Message>) -> bool {
@@ -767,6 +765,20 @@ mod tests {
     #[case::prefill_without_a_tool_result(
         json!([question(), assistant(json!("{\"color\": \""))]),
         json!([question(), assistant(json!("{\"color\": \""))])
+    )]
+    #[case::system_turn_after_the_tool_result(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+        ]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+        ])
     )]
     fn open_tool_loop_turns_get_an_empty_thinking_block(
         #[case] messages: Value,

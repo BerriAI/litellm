@@ -114,7 +114,7 @@ def _only_tool_results(message: object) -> bool:
 
 
 def _continues_tool_loop(message: object) -> bool:
-    return _fields(message).get("role") == "assistant" or _only_tool_results(message)
+    return _fields(message).get("role") != "user" or _only_tool_results(message)
 
 
 def _empty_thinking_block() -> Mapping[str, object]:
@@ -137,10 +137,10 @@ def _with_thinking_block(message: object) -> object:
 
 
 def _thinking_off(params: Mapping[str, object]) -> bool:
-    return (
-        _fields(params.get("thinking")).get("type") == "disabled"
-        or _fields(params.get("output_config")).get("effort") == "none"
-    )
+    thinking_type: Final = _fields(params.get("thinking")).get("type")
+    if thinking_type is not None:
+        return thinking_type == "disabled"
+    return _fields(params.get("output_config")).get("effort") == "none"
 
 
 def _open_tool_loop_start(messages: Sequence[object]) -> int:
