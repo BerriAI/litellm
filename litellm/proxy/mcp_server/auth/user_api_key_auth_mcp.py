@@ -47,6 +47,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.auth.core import team_header
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.oauth2_check import OAuth2TokenValidationError
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
@@ -93,6 +94,7 @@ from litellm.proxy.mcp_server.utils import (
     strip_known_server_prefix,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     AgentsRepository,
     MCPServerRepository,
@@ -270,7 +272,7 @@ def _signed_with(token: str, secret: str) -> bool:
     return True
 
 
-async def _bearer_is_litellm_credential(token: str) -> bool:
+async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool = True) -> bool:
     """True when ``token`` is, or may be, a credential LiteLLM issued: the master key or a JWT it signed
     (dashboard sessions, BYOK sessions), a sealed gateway bearer, or a virtual key the key table holds (a
     lookup fault counts as held). Only ``sk-`` tokens are looked up, because no other token can be a
@@ -288,7 +290,7 @@ async def _bearer_is_litellm_credential(token: str) -> bool:
         return True
     if is_sealed_gateway_bearer(token):
         return True
-    return token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token)
+    return check_virtual_keys and token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token)
 
 
 def _identity_check(
@@ -974,15 +976,25 @@ class MCPRequestHandler:
             raw_headers = dict(headers)
             from litellm.proxy.proxy_server import general_settings
 
+            final_user_api_key_auth: Final = MCPRequestHandler._with_trusted_passthrough_team_id(
+                validated_user_api_key_auth,
+                request=request,
+                path=request_route,
+                mcp_servers=mcp_servers,
+                trust_team_header=(
+                    "mcp_passthrough_trust_team_header" in general_settings
+                    and general_settings["mcp_passthrough_trust_team_header"] is True
+                ),
+            )
             custom_key_header_name: Final = OPTIONAL_STRING_ADAPTER.validate_python(
                 general_settings.get("litellm_key_header_name")
             )
             admitted_credential: Final = (
                 None
-                if validated_user_api_key_auth.mcp_forwards_caller_authorization
+                if final_user_api_key_auth.mcp_forwards_caller_authorization
                 else MCPRequestHandler.caller_admission_credential(
                     headers,
-                    validated_user_api_key_auth,
+                    final_user_api_key_auth,
                     custom_key_header_name=custom_key_header_name,
                 )
             )
@@ -992,7 +1004,7 @@ class MCPRequestHandler:
                 mcp_auth_header,
                 mcp_server_auth_headers,
             ) = MCPRequestHandler.scrub_gateway_admission_credentials(
-                admitted=is_mcp_admitted_user_subject(validated_user_api_key_auth),
+                admitted=is_mcp_admitted_user_subject(final_user_api_key_auth),
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 mcp_auth_header=mcp_auth_header,
@@ -1001,7 +1013,7 @@ class MCPRequestHandler:
             )
 
             return (
-                validated_user_api_key_auth,
+                final_user_api_key_auth,
                 mcp_auth_header,
                 mcp_servers,
                 mcp_server_auth_headers,
@@ -1152,6 +1164,87 @@ class MCPRequestHandler:
             if server is None or server.auth_type != MCPAuth.true_passthrough:
                 return False
         return True
+
+    _PASSTHROUGH_TEAM_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
+
+    @staticmethod
+    def parse_trusted_passthrough_team_id(headers: Mapping[str, str]) -> str | None:
+        """Parse and validate x-litellm-team-id against the allowlisted format (1-255 ASCII chars)."""
+        raw_team_id: Final = team_header(headers)
+        if not raw_team_id:
+            return None
+        candidate: Final = raw_team_id.strip()
+        if not MCPRequestHandler._PASSTHROUGH_TEAM_ID_PATTERN.fullmatch(candidate):
+            return None
+        return candidate
+
+    @staticmethod
+    def _target_servers_are_passthrough_or_oauth_delegate(
+        path: str, mcp_servers: list[str] | None, client_ip: str | None
+    ) -> bool:
+        """True only when every resolved target server uses true_passthrough or oauth_delegate."""
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            global_mcp_server_manager,
+        )
+
+        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        if not target_names:
+            return False
+
+        servers: Final = tuple(
+            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip) for name in target_names
+        )
+        return all(
+            server is not None and (server.is_true_passthrough or server.is_oauth_delegate) for server in servers
+        )
+
+    @staticmethod
+    def can_inherit_passthrough_team_id(path: str, mcp_servers: list[str] | None, client_ip: str | None) -> bool:
+        """True unless explicit target servers include a non-passthrough, non-oauth_delegate server."""
+        if not MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers):
+            return True
+        return MCPRequestHandler._target_servers_are_passthrough_or_oauth_delegate(
+            path=path, mcp_servers=mcp_servers, client_ip=client_ip
+        )
+
+    @staticmethod
+    def is_passthrough_team_header_trusted_for_servers(mcp_servers: list[str] | None, client_ip: str | None) -> bool:
+        """True when opt-in team header trust is enabled and every named server is passthrough or oauth_delegate."""
+        from litellm.proxy.proxy_server import (
+            general_settings,  # pyright: ignore[reportUnknownVariableType]  # legacy global is declared as a bare dict
+        )
+
+        return (
+            "mcp_passthrough_trust_team_header" in general_settings
+            and general_settings["mcp_passthrough_trust_team_header"] is True
+            and MCPRequestHandler._target_servers_are_passthrough_or_oauth_delegate(
+                path="", mcp_servers=mcp_servers, client_ip=client_ip
+            )
+        )
+
+    @staticmethod
+    def _with_trusted_passthrough_team_id(
+        auth: UserAPIKeyAuth,
+        *,
+        request: Request,
+        path: str,
+        mcp_servers: list[str] | None,
+        trust_team_header: bool,
+    ) -> UserAPIKeyAuth:
+        if (
+            auth.team_id
+            or not trust_team_header
+            or not MCPRequestHandler._target_servers_are_passthrough_or_oauth_delegate(
+                path=path,
+                mcp_servers=mcp_servers,
+                client_ip=IPAddressUtils.get_mcp_client_ip(request),
+            )
+        ):
+            return auth
+        trusted_team_id: Final = MCPRequestHandler.parse_trusted_passthrough_team_id(request.headers)
+        if trusted_team_id is None:
+            return auth
+        return auth.model_copy(update={"mcp_passthrough_team_id": trusted_team_id})
 
     @staticmethod
     def _legacy_delegate_targets(
@@ -3228,7 +3321,7 @@ class MCPRequestHandler:
                 unreadable="raise",
             )
         except Exception as e:  # noqa: BLE001  # a key naming groups we cannot read must deny, not widen
-            if user_api_key_auth.requires_fresh_policy:
+            if user_api_key_auth.requires_fresh_policy or strict_cache_refill():
                 raise UnloadableEntitlementError(f"key access groups unreadable: {e}") from e
             return _UNREADABLE_KEY_GROUP_TOOLS
         owned: Final = tuple(
@@ -3269,7 +3362,7 @@ class MCPRequestHandler:
                 unreadable="raise",
             )
         except Exception as e:  # noqa: BLE001  # team groups we cannot read grant no tools, they never widen
-            if user_api_key_auth.requires_fresh_policy:
+            if user_api_key_auth.requires_fresh_policy or strict_cache_refill():
                 raise UnloadableEntitlementError(f"team access groups unreadable: {e}") from e
             return ()
         return MCPRequestHandler.access_group_tools_for_server(groups, server_id)
@@ -3903,9 +3996,12 @@ class MCPRequestHandler:
             )
             return list(servers)
         except Exception as e:
-            if isinstance(e, UnloadableEntitlementError) or (
-                require_readable_policy or (user_api_key_auth is not None and user_api_key_auth.requires_fresh_policy)
-            ):
+            fails_closed: Final = (
+                require_readable_policy
+                or strict_cache_refill()
+                or (user_api_key_auth is not None and user_api_key_auth.requires_fresh_policy)
+            )
+            if isinstance(e, UnloadableEntitlementError) or fails_closed:
                 raise
             verbose_logger.warning("Failed to get allowed MCP servers for team: %s", e)
             return []
@@ -4245,7 +4341,7 @@ class MCPRequestHandler:
         except UserNotFoundError:
             return None
         except Exception as e:  # noqa: BLE001  # Legacy callers retain their existing optional user-ceiling behavior
-            if check_db_only:
+            if check_db_only or strict_cache_refill():
                 raise HTTPException(503, "User policy is unavailable") from e
             verbose_logger.warning("MCP user entitlement: link for %r unresolved, no ceiling: %s", user_id, e)
             return None
@@ -4828,7 +4924,7 @@ class MCPRequestHandler:
                 for server in mcp_servers:
                     server_ids.add(server.server_id)
             except Exception as e:
-                if use_writer:
+                if use_writer or strict_cache_refill():
                     raise
                 verbose_logger.debug("Error getting MCP servers from access groups: %s", e)
         return server_ids
@@ -4868,7 +4964,7 @@ class MCPRequestHandler:
 
             return list(server_ids)
         except Exception as e:
-            if requires_fresh_policy:
+            if requires_fresh_policy or strict_cache_refill():
                 raise
             verbose_logger.warning("Failed to get MCP servers from access groups: %s", e)
             return []

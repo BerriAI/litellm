@@ -4,11 +4,9 @@
 //!
 //! Each attempt is read as Python's logger reads it, off the call's `StandardLoggingPayload`,
 //! which the gateway builds from the call's record for the hook, through the fields of
-//! [`logged_fields`]. The logger runs with its default settings but
-//! `prometheus_emit_stream_label`, since `admit` leaves a config that sets any other Prometheus
-//! setting to Python. As Python's logger snapshots its label names when it starts, the families
-//! take the `stream` label from the config the process booted with, and each config's flag decides
-//! the value. Every call the gateway serves is recorded, and `/metrics` is mounted in both modes,
+//! [`logged_fields`]. The logger snapshots its configured exclusions and stream label at boot.
+//! Each config's stream flag decides the value. Every served call is recorded.
+//! `/metrics` is mounted in both modes,
 //! where `admit` leaves the scrape to Python in front of it, since Python merges every process's
 //! files. Accepted differences: Python's registry also holds the client's
 //! `process_*`, `python_*` and `platform` collectors, which a Rust process has no counterpart of;
@@ -18,6 +16,7 @@
 //! that asks for OpenMetrics still reads it.
 
 use std::{
+    collections::BTreeSet,
     sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -40,16 +39,18 @@ use litellm_callbacks_prometheus::{
     Attempt, AttemptFacts, Event, HostFacts, Level, LogLine, LogSink, Moment, Prometheus, READS,
     SeriesLimits, Store, SystemClock,
     exposition::{self, CONTENT_TYPE, Scrape, render},
-    families::{FamiliesError, default_store},
+    families::{Exclusions, FamiliesError, configured_store},
     labels::{LabelValues, Settings},
     multiproc::Files,
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
+    services::Services,
     store::OVERFLOW_LABEL_VALUE,
 };
-use litellm_config::{Config, Environment, IsTrueFlag, LitellmRole};
+use litellm_config::{Config, Environment, IsTrueFlag, LiteLlmSettings, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::Auth;
 use litellm_gateway_auth_core::{Allowlists, Model};
+use litellm_python_compat::lenient::Lenient;
 use litellm_python_compat::{json::loaded_str, truthy::json_truthy};
 use litellm_router_core::{
     Router,
@@ -101,47 +102,91 @@ fn format_log_line(line: &LogLine) -> String {
 /// The metrics of every call the gateway serves, and how a scrape reads them. Built once for the
 /// process, so a reload keeps every series, as Python's registry does.
 pub struct Metrics {
+    exclusions: Exclusions,
     logger: Prometheus,
     manifest: Manifest,
     is_created_written: bool,
 }
 
+fn exclusion_names(setting: &Option<Lenient<BTreeSet<String>>>) -> Option<&BTreeSet<String>> {
+    static EMPTY: BTreeSet<String> = BTreeSet::new();
+    setting.as_ref().map_or(Some(&EMPTY), Lenient::valid)
+}
+
 impl Metrics {
-    /// The logger's families with its default settings and the `stream` label when `config`
-    /// asks for it, and whether a scrape writes the `_created` series, which `environment`
-    /// decides. With `PROMETHEUS_MULTIPROC_DIR` every series is also written to this process's
-    /// files there, where Python's workers write theirs, so `MultiProcessCollector` merges them.
+    /// Registers the families and labels selected by `config`. The environment controls
+    /// whether a scrape writes the `_created` series. With `PROMETHEUS_MULTIPROC_DIR`, Python's
+    /// `MultiProcessCollector` merges this process's samples with those from its workers.
     pub fn new(
         environment: &dyn Lookup,
         variables: &Environment,
         config: &Config,
     ) -> Result<Arc<Self>, FamiliesError> {
+        let settings = &config.litellm_settings;
         let files = variables
             .prometheus_multiproc_dir
             .as_ref()
             .map(|directory| Files::new(directory, std::process::id()));
-        let emit_stream_label = settings(config).emit_stream_label;
-        let store = default_store(
+        let emit_stream_label = settings
+            .prometheus_emit_stream_label
+            .is_some_and(IsTrueFlag::is_on);
+        let (store, exclusions) = configured_store(
             SeriesLimits::default(),
             Box::new(SystemClock::default()),
             files,
             emit_stream_label,
+            exclusion_names(&settings.prometheus_exclude_metrics),
+            exclusion_names(&settings.prometheus_exclude_labels),
         )?;
         Ok(Arc::new(Self::over(
             store,
             exposition::is_created_written(environment.get(DISABLE_CREATED).as_deref()),
             emit_stream_label,
+            exclusions,
         )))
     }
 
-    /// With `emit_stream_label` the logger also reads the body at the pre-call hook, for the
-    /// `stream` it sent, which only the body tells apart from a `stream` left out.
-    fn over(store: Store, is_created_written: bool, emit_stream_label: bool) -> Self {
+    /// The families `prometheus_system` records Redis and Postgres calls in, registered beside
+    /// the logger's.
+    pub(crate) fn services(&self) -> Result<Services, FamiliesError> {
+        Services::register(self.logger.store().clone())
+    }
+
+    /// A malformed exclusion, an unknown name, or a reload that requires different families.
+    pub(crate) fn unserved_exclusion(&self, settings: &LiteLlmSettings) -> Option<&'static str> {
+        [
+            (
+                "litellm_settings.prometheus_exclude_metrics",
+                &settings.prometheus_exclude_metrics,
+                &self.exclusions.metrics,
+            ),
+            (
+                "litellm_settings.prometheus_exclude_labels",
+                &settings.prometheus_exclude_labels,
+                &self.exclusions.labels,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(key, requested, registered)| {
+            let matches = registered
+                .as_ref()
+                .is_some_and(|names| exclusion_names(requested) == Some(names));
+            (!matches).then_some(key)
+        })
+    }
+
+    fn over(
+        store: Store,
+        is_created_written: bool,
+        emit_stream_label: bool,
+        exclusions: Exclusions,
+    ) -> Self {
         let reads: Vec<Field> = READS
             .into_iter()
             .chain([Field::StandardLoggingPayload])
             .collect();
         Self {
+            exclusions,
             logger: Prometheus::new(Arc::new(store), Arc::new(Logged), false),
             manifest: Manifest {
                 selection: Selection {
@@ -358,6 +403,13 @@ impl Metrics {
             .raw(Field::Model)?
             .cloned()
             .unwrap_or_else(|| Value::from(""));
+        let service_tier = litellm_gateway_inference::record::try_read(|entries| {
+            entries.service_tier().and_then(|tier| {
+                super::logged_fields::normalize_requested_service_tier(&Value::from(tier))
+            })
+        })
+        .flatten()
+        .or_else(|| super::logged_fields::requested_service_tier(payload));
         let values = json!({
             "end_user": metadata["user_api_key_end_user_id"],
             "user": metadata["user_api_key_user_id"],
@@ -380,6 +432,7 @@ impl Metrics {
             "user_agent": metadata["user_agent"],
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
+            "service_tier": service_tier,
             "stream": match configured.settings.emit_stream_label {
                 true => Value::from(
                     sent.and_then(|sent| sent.0.get().cloned())
@@ -580,7 +633,6 @@ impl Callback for Recording {
     }
 }
 
-/// Keeps the `stream` the body sends for the proxy failure hook.
 fn pre_call(input: &HookInput, sent: Option<&SentStream>) -> HookOutput {
     let (Some(sent), Some(body)) = (sent, input.fields.raw(Field::RequestBody)?) else {
         return Ok(None);
@@ -694,7 +746,7 @@ async fn scrape(State(metrics): State<Arc<Metrics>>, uri: Uri, headers: HeaderMa
 #[cfg(test)]
 mod tests {
     use litellm_callbacks::{CallFacts, FieldValues};
-    use litellm_callbacks_prometheus::ManualClock;
+    use litellm_callbacks_prometheus::{ManualClock, families::default_store};
     use rstest::rstest;
     use serde_json::json;
 
@@ -719,7 +771,7 @@ mod tests {
             emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        Metrics::over(store, false, emit_stream_label)
+        Metrics::over(store, false, emit_stream_label, Exclusions::default())
     }
 
     /// The payload document of a call the master key made, as the gateway builds it.
@@ -1007,6 +1059,38 @@ mod tests {
         assert!(
             total[0].contains(&format!("status_code=\"{status}\"")),
             "{text}"
+        );
+    }
+
+    #[rstest]
+    #[case::known_tier(json!({"service_tier": "flex"}), "flex")]
+    #[case::uppercase_tier(json!({"service_tier": "Priority"}), "priority")]
+    #[case::unknown_tier(json!({"service_tier": "attacker-controlled"}), "None")]
+    #[case::missing_tier(json!({}), "None")]
+    fn a_proxy_failure_labels_bounded_service_tier(
+        #[case] model_parameters: Value,
+        #[case] expected_tier: &str,
+    ) {
+        let metrics = metrics();
+        let mut fields = FieldValues::new(metrics.manifest.subscriptions[1].reads);
+        let mut payload = failed_payload(json!("deployment-1"));
+        payload["model_parameters"] = model_parameters;
+        fields.insert(Field::StandardLoggingPayload, payload);
+        fields.insert(Field::Model, json!("claude"));
+        let input = HookInput {
+            hook: Hook::PostCallFailure,
+            fields,
+            call: Some(CallFacts::default()),
+        };
+        let ran = metrics.post_call_failure(&input, &every_model(), None);
+        assert!(matches!(ran, Ok(None)), "{ran:?}");
+        let text = metrics.scrape(Vec::new());
+        let failed = sample(&text, "litellm_proxy_failed_requests_metric_total");
+        assert_eq!(failed.len(), 1, "{text}");
+        let expected_label = format!("service_tier=\"{expected_tier}\"");
+        assert!(
+            failed[0].contains(&expected_label),
+            "{expected_label} in {text}"
         );
     }
 

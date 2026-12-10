@@ -20,7 +20,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
+from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
@@ -277,15 +277,17 @@ def proxy_sub_call_metadata(
 ) -> dict[str, object]:  # mutable-ok: the router writes model_group and fallback keys into the metadata it is handed
     """The parent request's auth, budget, and header fields, so a sub-call bills the same key, team, and end
     user, the router filters deployments by the caller's access groups, and header-driven logging options
-    such as message redaction apply to it, plus the marker of a session the proxy minted, so the sub-call never
-    sends that session upstream as a provider affinity header, and the caller's session an ``x-litellm-trace-id``
-    header displaced, so the sub-call logs in the session the parent does. The sub-call is marked as inheriting that
-    session, so session-keyed routers never count it as a turn of the parent's conversation. The caller's auth object
-    goes without its budget reservation, which belongs to the parent request."""
+    such as message redaction apply to it, plus a session the proxy minted together with its marker, so session
+    totals, OTel conversation ids, and provider affinity headers treat that session on the sub-call as no caller's
+    just as they do on the parent, and the caller's session an ``x-litellm-trace-id`` header displaced, so the
+    sub-call logs in the session the parent does. The sub-call is marked as inheriting that session, so session-keyed
+    routers never count it as a turn of the parent's conversation. The caller's auth object goes without its budget
+    reservation, which belongs to the parent request."""
     if not parent_litellm_metadata:
         return {SESSION_ID_INHERITED_METADATA_KEY: True}
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
+        **minted_session_metadata(parent_litellm_metadata),
         SESSION_ID_INHERITED_METADATA_KEY: True,
     }
     caller: Final = parent_litellm_metadata.get(_USER_API_KEY_AUTH_METADATA_KEY)
@@ -304,13 +306,14 @@ class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
     """The parent request's callback params, proxy-stamped callback vars, and session and trace ids, so a sub-call
     logs in the same session and under the same message-logging and callback-disable settings as the request it
-    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``
-    only, never as metadata ``session_id``, which
-    deployment affinity and complexity router tier pins read. Of the parent's ``proxy_server_request`` only the
-    ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there: the router reads per-request
-    routing inputs from the rest, such as the Claude Code session that would pull a sub-call off its configured model,
-    and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it goes the Langfuse trace the parent
-    logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace without renaming it."""
+    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``,
+    while metadata ``session_id``, which deployment affinity and complexity router tier pins read, carries only a
+    session the proxy minted, beside its marker, through ``proxy_sub_call_metadata``. Of the parent's
+    ``proxy_server_request`` only the ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there:
+    the router reads per-request routing inputs from the rest, such as the Claude Code session that would pull a
+    sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it
+    goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace
+    without renaming it."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (

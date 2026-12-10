@@ -41,6 +41,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
@@ -2333,6 +2334,7 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
     *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )
@@ -2875,6 +2877,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
