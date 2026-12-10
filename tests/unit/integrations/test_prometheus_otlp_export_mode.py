@@ -288,6 +288,34 @@ def test_a_gauge_expired_by_the_default_ttl_leaves_the_push_and_frees_its_series
     assert pushed_keys() == ["c"]
 
 
+def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_check(monkeypatch, pushing_logger) -> None:
+    """The series cap checks for idle series once per cleanup interval, so a gauge the push dropped has to give its
+    slot back at that push, or a new key is refused while the push is under the cap."""
+    from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
+
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
+    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", 600)
+    monkeypatch.setattr(litellm, "prometheus_metrics_cleanup_interval_seconds", 86400)
+    logger, exporter = pushing_logger("otlp")
+    assert logger.otlp_metrics_pusher is not None
+    name: Final = "litellm_remaining_api_key_budget_metric"
+    now = [time.monotonic()]
+    monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(logger.otlp_metrics_pusher._store, "clock", lambda: now[0])
+
+    def set_budget(key: str) -> None:
+        logger.litellm_remaining_api_key_budget_metric.labels(**_label_values(logger, name, hashed_api_key=key)).set(1)
+
+    set_budget("a")
+    set_budget("b")
+    now[0] += 1200.0
+    logger.otlp_metrics_pusher.push()
+    set_budget("c")
+    logger.otlp_metrics_pusher.push()
+
+    assert [attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name)] == ["c"]
+
+
 def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(monkeypatch, pushing_logger) -> None:
     """A pushed-only counter series lives one push window, so the TTL that expires idle gauges must not drop a
     count that has not been pushed yet."""

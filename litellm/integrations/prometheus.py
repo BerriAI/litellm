@@ -821,6 +821,10 @@ class PrometheusLogger(CustomLogger):
                     _push_store.call_after_drain(
                         lambda: _windowed_tracker.forget_metrics(_push_store.windowed_metric_names())
                     )
+                    # A gauge the push expired gives its slot back now, not at the tracker's next idle check
+                    _push_store.call_after_drain(
+                        lambda: _windowed_tracker.forget_expired(_push_store.expired_gauge_labels())
+                    )
                 self.otlp_metrics_pusher = OtlpMetricsPusher(
                     store=_push_store,
                     exporter=otlp_metric_exporter or build_otlp_metric_exporter(),

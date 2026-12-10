@@ -121,6 +121,12 @@ class PushedSeriesStore:
         with self._lock:
             return frozenset(name for name, metric in self.metrics.items() if metric.kind != "gauge")
 
+    def expired_gauge_labels(self) -> Mapping[str, tuple[_LabelValues, ...]]:
+        """The gauge series the last drain expired, readable by an after-drain callback until their gauge takes
+        them."""
+        with self._lock:
+            return {name: tuple(labels) for name, labels in self._expired_gauges.items()}
+
     def take_expired_gauge_labels(self, name: str) -> tuple[_LabelValues, ...]:
         with self._lock:
             return tuple(self._expired_gauges.pop(name, ()))
