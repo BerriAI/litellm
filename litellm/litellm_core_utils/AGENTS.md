@@ -12,7 +12,7 @@
 - The install order is publish, `install_known_models`, router replay, then `model_cost_inputs.reapply`
   - Registrations land by lookup in the published table, so they are written after publishing
 - Startup and `register_model(url)` fetch with `use_http_settings=False`, which reads env vars only like main's bare httpx. Reload passes `use_http_settings=True`, so Rust layers the configured HTTP settings on top
-- Startup falls back to the bundled map on any failure. Reload never falls back and keeps the current map
+- Startup falls back to the packaged backup file on any fetch failure. A file with the bytes of the map compiled into the extension installs that map without a parse. A changed file is parsed, and one Rust rejects raises `ValueError`, since the compiled map never stands in for it. Reload never falls back and keeps the current map
 - `register_model(url)` makes one attempt and registers nothing on failure
 - `utils._register_on_current_map` reruns the whole pass on the new table after `RustTableSwapped`, and its last attempt passes `rows=None`, so no entry is lost
 - Compat names exist only so code written against main keeps working. New code never calls them, and they never gain behavior of their own

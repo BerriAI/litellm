@@ -56,6 +56,7 @@ from litellm.rust_bridge._rust import (
     RustFetchFailed,
     RustInstalled,
     RustRejected,
+    bundled_model_cost_map,
 )
 
 _CLI_ENTRYPOINT_NAMES: Final = frozenset({"lite", "litellm-proxy"})
@@ -307,6 +308,20 @@ def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object
     return installed.rows
 
 
+def _install_local_model_cost_map() -> RustInstalled:
+    """Installs the packaged backup file, so the map that is served without a fetch is the file on disk. An untouched
+    file has the bytes of the map compiled into the core, and installs that copy without a parse of its own. A changed
+    file is parsed, and raises ``ValueError`` when it is rejected: the compiled map is never installed in its place."""
+    body: Final = GetModelCostMap.read_local_model_cost_map_bytes()
+    if body == bundled_model_cost_map():
+        return model_cost_inputs.install_bundled()
+    match model_cost_inputs.install(body):
+        case RustRejected(reason=reason):
+            raise ValueError(f"the packaged model cost map was rejected: {reason}")
+        case installed:
+            return installed
+
+
 def adopt_model_cost_map(new_model_cost_map: dict) -> int:  # mutable-ok: main's signature, the dict goes live
     """Publishes the table, then writes router rows and kept registrations onto it."""
     import litellm
@@ -372,7 +387,7 @@ async def refetch_model_cost_map(
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
         _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-        return ModelCostMapReloaded(model_count=_install(model_cost_inputs.install_bundled()))
+        return ModelCostMapReloaded(model_count=_install(_install_local_model_cost_map()))
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
@@ -507,7 +522,7 @@ def get_model_cost_map(
     source: Final = None if _is_cli_process() else _remote(url, use_http_settings=False)
     if source is None:
         _mark_rows_with_rules_set("local", None, True, None, started)
-        return _rows_with_rules_set(model_cost_inputs.install_bundled())
+        return _rows_with_rules_set(_install_local_model_cost_map())
 
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     refreshed: Final = _refreshed(_BootRefresh(source, timeout, 1, started, _Installs.count))
@@ -517,7 +532,7 @@ def get_model_cost_map(
     retries: Final = fetch_policy(timeout, max_attempts).max_attempts - 1
     if isinstance(refreshed, CostMapKept) and refreshed.retryable and retries > 0:
         _start_refresh(source, timeout, retries, started)
-    return _rows_with_rules_set(model_cost_inputs.install_bundled())
+    return _rows_with_rules_set(_install_local_model_cost_map())
 
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
@@ -528,7 +543,7 @@ def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_
         return get_model_cost_map(url, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
-    bundled: Final = model_cost_inputs.install_bundled()
+    bundled: Final = _install_local_model_cost_map()
     _start_refresh(source, None, None, started)
     return _rows_with_rules_set(bundled)
 
