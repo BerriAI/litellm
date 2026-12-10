@@ -112,6 +112,7 @@ async def test_keyless_mcp_tool_call_threads_sanitized_headers_and_caller_sessio
     metadata: Final = captured["metadata"]
     assert isinstance(metadata, dict)
     assert metadata["session_id"] == "keyless-sess-1"
+    assert metadata["trace_id"] == captured["litellm_trace_id"] == "keyless-sess-1"
     headers: Final = metadata["headers"]
     assert isinstance(headers, dict)
     assert headers["langfuse_session_id"] == "lf-keyless-1"
