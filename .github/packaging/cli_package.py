@@ -12,7 +12,7 @@ from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
-SOURCE_ALIAS: Final = f".data/purelib/{PACKAGE_NAME}/__init__.py"
+SOURCE_ALIAS: Final = f".data/platlib/{PACKAGE_NAME}/__init__.py"
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:

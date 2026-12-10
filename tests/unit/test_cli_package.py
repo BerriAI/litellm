@@ -20,7 +20,7 @@ else:
     import tomli as tomllib
 
 ROOT: Final = Path(__file__).resolve().parents[2]
-ALIAS: Final = ROOT / ".github/packaging/data/purelib"
+ALIAS: Final = ROOT / ".github/packaging/data/platlib"
 
 
 def _mapper() -> ModuleType:
@@ -138,7 +138,7 @@ def test_editable_cli_imports_live_source_without_initializing_sdk(
 
 def test_wheel_mapping_replaces_source_alias_with_cli_package(tmp_path: Path) -> None:
     files: Final = {
-        "litellm-1.0.data/purelib/litellm_cli/__init__.py": (ALIAS / "litellm_cli/__init__.py").read_bytes(),
+        "litellm-1.0.data/platlib/litellm_cli/__init__.py": (ALIAS / "litellm_cli/__init__.py").read_bytes(),
         "litellm/cli/__init__.py": b"MARKER = 1\n",
         "litellm/cli/main.py": b"def cli(): return 'lazy'\n",
         "litellm-1.0.dist-info/RECORD": b"",
@@ -156,7 +156,7 @@ def test_console_scripts_import_from_unmapped_maturin_packages_without_initializ
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project: Final = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    shutil.copytree(ROOT / project["tool"]["maturin"]["data"] / "purelib", tmp_path, dirs_exist_ok=True)
+    shutil.copytree(ROOT / project["tool"]["maturin"]["data"] / "platlib", tmp_path, dirs_exist_ok=True)
     shutil.copytree(ROOT / "litellm/cli", tmp_path / "litellm/cli")
     (tmp_path / "litellm/__init__.py").write_text("raise AssertionError('SDK initialized')\n")
     with monkeypatch.context() as context:
