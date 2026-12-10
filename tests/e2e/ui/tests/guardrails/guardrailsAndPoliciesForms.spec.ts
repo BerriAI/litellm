@@ -139,6 +139,45 @@ test.describe("Guardrails and policies forms", () => {
     expect(patchBody.guardrail_name).toBe(renamedName);
   });
 
+  test("editing only the execution mode keeps the guardrail ID and persists after reload", async ({ page }) => {
+    const name = `e2e-mode-${crypto.randomUUID()}`;
+    createdGuardrailNames.push(name);
+    const created = await page.request.post(`${rootPath()}/guardrails`, {
+      headers: { Authorization: `Bearer ${masterKey()}` },
+      data: {
+        guardrail: {
+          guardrail_name: name,
+          litellm_params: {
+            guardrail: "litellm_content_filter",
+            mode: "pre_call",
+            blocked_words: [{ keyword: "sample-marker", action: "BLOCK" }],
+          },
+        },
+      },
+    });
+    expect(created.ok(), `Create guardrail (HTTP ${created.status()})`).toBe(true);
+    const { guardrail_id: id } = (await created.json()) as StoredGuardrail;
+    await page.goto(`${rootPath()}/ui/guardrails?guardrail=${encodeURIComponent(id)}`);
+    await page.getByRole("tab", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "Edit Settings" }).click();
+    const modes = page.getByRole("combobox", { name: /^Mode\b/i });
+    await expect(modes).toBeVisible();
+    await page.getByRole("button", { name: /^Clear all/i }).click();
+    await modes.click();
+    await page.getByRole("option", { name: /^post_call/ }).click();
+    await modes.press("Escape");
+    const saved = page.waitForResponse(
+      (response) => response.request().method() === "PATCH" && new URL(response.url()).pathname === `${rootPath()}/guardrails/${id}`,
+    );
+    await page.getByRole("button", { name: "Save Changes" }).click();
+    const response = await saved;
+    expect(response.ok(), `Update guardrail (HTTP ${response.status()})`).toBe(true);
+    expect(response.request().postDataJSON()).toEqual({ litellm_params: { mode: "post_call" } });
+    await page.reload();
+    await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "post_call", exact: true })).toBeVisible();
+  });
+
   test("custom code guardrail creates and updates from guardrail info", async ({ page }) => {
     const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
     const initialName = `e2e-g14-code-${suffix}`;

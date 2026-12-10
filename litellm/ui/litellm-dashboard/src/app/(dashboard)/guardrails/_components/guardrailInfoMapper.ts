@@ -1,13 +1,18 @@
 import { asText, readRecord, type GuardrailFormValues } from "./GuardrailFormField";
 import {
+  changedGuardrailModes,
   getLoggingOnlyScopeUpdate,
   guardrail_provider_map,
   loggingOnlyContinueFromParams,
   loggingOnlyScopeToChoice,
+  modeIncludesLoggingOnly,
+  ordinaryGuardrailModes,
   skipSystemMessageToChoice,
   skipToolMessageToChoice,
   streamScopeByModeFromConfig,
-  streamScopeForUpdate,
+  isGuardrailStreamScope,
+  streamScopeForMode,
+  streamScopePayload,
   toModeArray,
   type GuardrailStreamScope,
   type SkipSystemMessageChoice,
@@ -28,6 +33,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
   const storedParams = guardrailData.litellm_params;
   const values: GuardrailFormValues = {
     guardrail_name: guardrailData.guardrail_name,
+    mode: ordinaryGuardrailModes(storedParams?.mode),
     default_on: storedParams?.default_on,
     logging_only_scope_choice: loggingOnlyScopeToChoice(storedParams?.logging_only_scope),
     logging_only_continue_on_input_failure: loggingOnlyContinueFromParams(storedParams),
@@ -44,6 +50,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
 
 interface BuildGuardrailUpdateParams {
   values: GuardrailFormValues;
+  dirtyFields: Readonly<Record<string, unknown>>;
   guardrailData: any;
   selectedPiiEntities: string[];
   selectedPiiActions: Record<string, string>;
@@ -54,8 +61,32 @@ interface BuildGuardrailUpdateParams {
   guardrailProviderSpecificParams: GuardrailProviderParamsMap | null;
 }
 
+const editedStreamScope = (
+  stored: unknown,
+  storedModes: string[],
+  modes: string[],
+  draft: Record<string, GuardrailStreamScope>,
+): GuardrailStreamScope | Record<string, GuardrailStreamScope> | undefined => {
+  const edits = Object.entries(draft).filter(
+    ([mode, scope]) => modes.includes(mode) && scope !== streamScopeForMode(stored, mode),
+  );
+  if (!edits.length) return undefined;
+  if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
+    const restrictions = Object.entries({ ...stored, ...Object.fromEntries(edits) }).filter(
+      (entry): entry is [string, GuardrailStreamScope] => isGuardrailStreamScope(entry[1]) && entry[1] !== "both",
+    );
+    return restrictions.length ? Object.fromEntries(restrictions) : "both";
+  }
+  const retained = Array.from(new Set([...storedModes, ...modes]));
+  return (
+    streamScopePayload(retained, { ...streamScopeByModeFromConfig(stored, retained), ...Object.fromEntries(edits) }) ??
+    "both"
+  );
+};
+
 export const buildGuardrailUpdatePayload = ({
   values,
+  dirtyFields,
   guardrailData,
   selectedPiiEntities,
   selectedPiiActions,
@@ -66,9 +97,16 @@ export const buildGuardrailUpdatePayload = ({
   guardrailProviderSpecificParams,
 }: BuildGuardrailUpdateParams): Record<string, any> | null => {
   const { logging_only_scope_choice: scopeChoice, logging_only_continue_on_input_failure: continueFlag } = values;
+  const storedMode: unknown = guardrailData.litellm_params?.mode;
+  const changedModes = changedGuardrailModes(storedMode, values.mode);
   const updateData: any = {
-    litellm_params: getLoggingOnlyScopeUpdate(guardrailData.litellm_params, scopeChoice, continueFlag),
+    litellm_params: modeIncludesLoggingOnly(changedModes ?? storedMode)
+      ? getLoggingOnlyScopeUpdate(guardrailData.litellm_params, scopeChoice, continueFlag)
+      : {},
   };
+  if (changedModes?.length) {
+    updateData.litellm_params.mode = changedModes.length === 1 ? changedModes[0] : changedModes;
+  }
 
   if (values.guardrail_name !== guardrailData.guardrail_name) {
     updateData.guardrail_name = values.guardrail_name;
@@ -78,11 +116,12 @@ export const buildGuardrailUpdatePayload = ({
     updateData.litellm_params.default_on = values.default_on;
   }
 
-  const modes = toModeArray(guardrailData.litellm_params?.mode);
-  const nextStreamScope = streamScopeForUpdate(
-    modes,
-    (values.stream_scope_by_mode as Record<string, GuardrailStreamScope> | undefined) ?? {},
+  const modes = toModeArray(storedMode);
+  const nextStreamScope = editedStreamScope(
     guardrailData.litellm_params?.stream_scope,
+    modes,
+    changedModes ?? modes,
+    (values.stream_scope_by_mode as Record<string, GuardrailStreamScope> | undefined) ?? {},
   );
   if (nextStreamScope !== undefined) {
     updateData.litellm_params.stream_scope = nextStreamScope;
@@ -112,7 +151,7 @@ export const buildGuardrailUpdatePayload = ({
     }
   }
 
-  const originalGuardrailInfo = guardrailData.guardrail_info;
+  const originalGuardrailInfo = guardrailData.guardrail_info ?? undefined;
   const newGuardrailInfo = values.guardrail_info ? JSON.parse(asText(values.guardrail_info)) : undefined;
   if (JSON.stringify(originalGuardrailInfo) !== JSON.stringify(newGuardrailInfo)) {
     updateData.guardrail_info = newGuardrailInfo;
@@ -193,14 +232,12 @@ export const buildGuardrailUpdatePayload = ({
     }
 
     allowedParams.forEach((paramName) => {
-      if (paramName === "patterns" || paramName === "blocked_words" || paramName === "categories") {
+      if (["mode", "patterns", "blocked_words", "categories"].includes(paramName)) {
         return;
       }
-      const directValue = values[paramName];
-      const paramValue =
-        directValue === undefined || directValue === null || directValue === ""
-          ? readRecord(values.optional_params, paramName)
-          : directValue;
+      const directEdit = dirtyFields[paramName];
+      if (!directEdit && !readRecord(dirtyFields.optional_params, paramName)) return;
+      const paramValue = directEdit ? values[paramName] : readRecord(values.optional_params, paramName);
 
       const originalValue = guardrailData.litellm_params?.[paramName];
       const hasChanged = JSON.stringify(paramValue) !== JSON.stringify(originalValue);

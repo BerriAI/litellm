@@ -13,8 +13,10 @@ import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { ParseKeys } from "i18next";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { FieldGroup } from "@/components/ui/field";
@@ -27,6 +29,7 @@ import { SimpleTooltip, TooltipProvider } from "@/components/ui/tooltip";
 import {
   asText,
   GuardrailField,
+  GuardrailModeField,
   labelWithHint,
   type GuardrailFormValues,
   LoggingOnlyScopeField,
@@ -38,8 +41,11 @@ import { GuardrailSettingsActions } from "./GuardrailSettingsActions";
 import { GuardrailModeCard } from "./GuardrailModeDisplay";
 import { GuardrailReadOnlyDetails } from "./GuardrailReadOnlyDetails";
 import {
+  formatGuardrailMode,
   getGuardrailLogoAndName,
+  getSupportedModesForProvider,
   guardrail_provider_map,
+  ordinaryGuardrailModes,
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
 } from "./guardrail_info_helpers";
@@ -69,25 +75,23 @@ export interface GuardrailInfoProps {
   onDeleted: () => void;
   accessToken: string | null;
   isAdmin: boolean;
+  canEditMode?: boolean;
 }
 
-const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose, onDeleted, accessToken, isAdmin }) => {
+const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({
+  guardrailId,
+  onClose,
+  onDeleted,
+  accessToken,
+  isAdmin,
+  canEditMode = false,
+}) => {
   const { t, i18n: locale } = useTranslation();
   const [guardrailData, setGuardrailData] = useState<any>(null);
   const [guardrailProviderSpecificParams, setGuardrailProviderSpecificParams] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
-  const schema = useMemo(
-    () =>
-      createGuardrailInfoSchema({
-        guardrailProvider,
-        providerParams: guardrailProviderSpecificParams,
-        t,
-      }),
-    [guardrailProvider, guardrailProviderSpecificParams, t],
-  );
-  const form = useZodForm(schema, { defaultValues: {} });
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
   const [selectedPiiActions, setSelectedPiiActions] = useState<{ [key: string]: string }>({});
   const [guardrailSettings, setGuardrailSettings] = useState<{
@@ -98,6 +102,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       entities: string[];
     }>;
     supported_modes: string[];
+    supported_modes_by_provider?: Record<string, string[]>;
     providers_without_directional_logging_only_scope?: string[];
     content_filter_settings?: {
       prebuilt_patterns: Array<{
@@ -116,6 +121,21 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       }>;
     };
   } | null>(null);
+  const storedMode: unknown = guardrailData?.litellm_params?.mode;
+  const supportedModes = getSupportedModesForProvider(guardrailSettings, guardrailProvider);
+  const schema = useMemo(() => {
+    const options = {
+      guardrailProvider,
+      providerParams: guardrailProviderSpecificParams,
+      storedMode,
+      supportedModes,
+      t,
+    };
+    return createGuardrailInfoSchema(options);
+  }, [guardrailProvider, guardrailProviderSpecificParams, storedMode, supportedModes, t]);
+  const form = useZodForm(schema, { defaultValues: {} });
+  const { dirtyFields } = form.formState;
+  const draftMode = useWatch({ control: form.control, name: "mode" }) ?? storedMode;
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
   const [hasUnsavedContentFilterChanges, setHasUnsavedContentFilterChanges] = useState(false);
   const emptyToolPermissionConfig: ToolPermissionConfig = {
@@ -240,7 +260,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     Object.entries(mapped).forEach(([key, value]) => {
       setValue(key, value);
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, setValue]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -288,6 +308,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       const updateParams = {
         values,
+        dirtyFields,
         guardrailData,
         selectedPiiEntities,
         selectedPiiActions,
@@ -312,7 +333,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       setIsEditing(false);
     } catch (error) {
       console.error("Error updating guardrail:", error);
-      toast.fromError(t("guardrails.info.toasts.updateFailed"));
+      toast.fromError(
+        error instanceof ApiError && error.status === 422 ? error : t("guardrails.info.toasts.updateFailed"),
+      );
     }
   };
 
@@ -361,6 +384,26 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   };
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
+  const storedModes = ordinaryGuardrailModes(storedMode);
+  const modeIsFixed = supportedModes?.length === 1 && storedModes?.length === 1 && supportedModes[0] === storedModes[0];
+  const canEditProviderMode = canEditMode && !isConfigGuardrail && guardrailProvider !== "custom_code";
+  const editableModes = canEditProviderMode && storedModes && !modeIsFixed ? supportedModes : undefined;
+
+  const cancelEditing = () => {
+    setIsEditing(false);
+    setHasUnsavedContentFilterChanges(false);
+    const saved = guardrailInfoToFormValues(guardrailData);
+    for (const key of [
+      "mode",
+      "stream_scope_by_mode",
+      "logging_only_scope_choice",
+      "logging_only_continue_on_input_failure",
+    ]) {
+      form.setValue(key, saved[key]);
+    }
+    form.clearErrors("mode");
+    resetToolPermissionEditor();
+  };
 
   return (
     <div className="p-4">
@@ -587,9 +630,18 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           )}
                         </GuardrailField>
 
+                        {editableModes?.length ? (
+                          <GuardrailModeField control={form.control} modes={editableModes} />
+                        ) : (
+                          <div>
+                            <p className="font-medium">{t("guardrails.modeDisplay.mode")}</p>
+                            <p>{formatGuardrailMode(storedMode) || "-"}</p>
+                          </div>
+                        )}
                         <StreamScopeFormField
                           control={form.control}
-                          modes={toModeArray(guardrailData.litellm_params?.mode)}
+                          modes={toModeArray(draftMode)}
+                          storedScope={guardrailData.litellm_params?.stream_scope}
                         />
 
                         <GuardrailField
@@ -615,7 +667,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         </GuardrailField>
                         <LoggingOnlyScopeField
                           control={form.control}
-                          mode={guardrailData.litellm_params?.mode}
+                          mode={draftMode}
                           directionalScopeSupported={directionalScopeSupported}
                         />
                         {guardrailData.litellm_params?.guardrail === "presidio" && (
@@ -705,15 +757,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         </GuardrailField>
 
                         <div className="mt-6 flex justify-end gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => {
-                              setIsEditing(false);
-                              setHasUnsavedContentFilterChanges(false);
-                              resetToolPermissionEditor();
-                            }}
-                          >
+                          <Button type="button" variant="outline" onClick={cancelEditing}>
                             {t("guardrails.info.settings.cancel")}
                           </Button>
                           <Button type="submit">{t("guardrails.info.settings.save")}</Button>

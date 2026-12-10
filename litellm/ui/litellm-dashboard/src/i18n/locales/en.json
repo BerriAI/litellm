@@ -12561,7 +12561,8 @@
         "mode": {
           "label": "Mode",
           "hint": "How the guardrail should be applied",
-          "required": "Please select a mode"
+          "required": "Please select a mode",
+          "unsupported": "Remove the unsupported selection ({{modes}})."
         },
         "alwaysOn": {
           "label": "Always On",

@@ -327,7 +327,7 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
   });
 
-  it("clears a stored nested param to null because no form field ever binds it", async () => {
+  it("preserves an unedited nested provider setting when another field changes", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(nestedProviderParams);
     vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
       guardrail({ guardrailIdentifier: "gr-abc", tuning: { retries: 2 } }),
@@ -342,7 +342,7 @@ describe("GuardrailInfoView update payload characterization", () => {
     await saveChanges(user);
 
     await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
-    expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new", tuning: null } });
+    expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
   });
 
   it("sends an unnormalised numeric provider field as the raw string the input produced", async () => {

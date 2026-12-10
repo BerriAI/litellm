@@ -12524,7 +12524,8 @@
         "mode": {
           "label": "模式",
           "hint": "选择护栏的执行方式",
-          "required": "请选择执行模式"
+          "required": "请选择执行模式",
+          "unsupported": "请移除不支持的模式（{{modes}}）。"
         },
         "alwaysOn": {
           "label": "始终启用",

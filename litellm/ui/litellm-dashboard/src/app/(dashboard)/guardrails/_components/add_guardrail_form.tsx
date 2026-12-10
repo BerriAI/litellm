@@ -32,7 +32,6 @@ import { buildAddGuardrailPayload } from "./addGuardrailMapper";
 import { createAddGuardrailSchema } from "./addGuardrailSchema";
 import { StreamScopeFormField } from "./StreamScopeFields";
 import { Logo } from "@/components/molecules/logo/Logo";
-import { MultiSelect } from "@/components/shared/MultiSelect";
 import { FieldGroup } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,9 +49,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import {
-  asStringArray,
   asText,
   GuardrailField,
+  GuardrailModeField,
   labelWithHint,
   type GuardrailFormValues,
   LoggingOnlyScopeField,
@@ -71,17 +70,6 @@ import {
 import PiiConfiguration from "./pii_configuration";
 import ToolPermissionRulesEditor, { ToolPermissionConfig } from "./tool_permission/ToolPermissionRulesEditor";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-
-// Define human-friendly descriptions for each mode
-const MODE_DESCRIPTION_KEYS: Record<string, ParseKeys> = {
-  pre_call: "guardrails.addForm.modeDescriptions.preCall",
-  during_call: "guardrails.addForm.modeDescriptions.duringCall",
-  post_call: "guardrails.addForm.modeDescriptions.postCall",
-  logging_only: "guardrails.addForm.modeDescriptions.loggingOnly",
-  pre_mcp_call: "guardrails.addForm.modeDescriptions.preMcpCall",
-  during_mcp_call: "guardrails.addForm.modeDescriptions.duringMcpCall",
-  post_mcp_call: "guardrails.addForm.modeDescriptions.postMcpCall",
-};
 
 interface GuardrailPreset {
   provider: string;
@@ -566,7 +554,8 @@ const AddGuardrailForm: React.FC<AddGuardrailFormProps> = ({ visible, onClose, a
       [providerLabels[key] ?? key, ...(guardrail_provider_search_aliases[guardrail_provider_map[key]] ?? [])].some(
         (term) => providerFilter.contains(term, query),
       );
-    const supportedModes = getSupportedModesForProvider(guardrailSettings, selectedProvider) ?? DEFAULT_MODES;
+    const providerId = selectedProvider ? guardrail_provider_map[selectedProvider] : null;
+    const supportedModes = getSupportedModesForProvider(guardrailSettings, providerId) ?? DEFAULT_MODES;
     const alwaysOnItems = ALWAYS_ON_ITEMS.map(({ labelKey, value }) => ({ label: t(labelKey), value }));
     return (
       <FieldGroup>
@@ -623,25 +612,7 @@ const AddGuardrailForm: React.FC<AddGuardrailFormProps> = ({ visible, onClose, a
           )}
         </GuardrailField>
 
-        <GuardrailField
-          control={form.control}
-          name="mode"
-          label={labelWithHint(t("guardrails.addForm.fields.mode.label"), t("guardrails.addForm.fields.mode.hint"))}
-        >
-          {({ id, value, onChange }) => (
-            <MultiSelect
-              id={id}
-              options={supportedModes.map((mode) => ({
-                label: mode,
-                value: mode,
-                description: MODE_DESCRIPTION_KEYS[mode] ? t(MODE_DESCRIPTION_KEYS[mode]) : undefined,
-              }))}
-              value={asStringArray(value)}
-              onValueChange={onChange}
-              placeholder=""
-            />
-          )}
-        </GuardrailField>
+        <GuardrailModeField control={form.control} modes={supportedModes} />
 
         <StreamScopeFormField control={form.control} modes={toModeArray(form.watch("mode"))} />
 

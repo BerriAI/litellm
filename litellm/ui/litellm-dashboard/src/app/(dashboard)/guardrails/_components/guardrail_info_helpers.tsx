@@ -130,6 +130,21 @@ export const toModeArray = (raw: unknown): string[] => {
   return [];
 };
 
+export const ordinaryGuardrailModes = (raw: unknown): string[] | undefined => {
+  if (typeof raw === "string") return [raw];
+  return Array.isArray(raw) && raw.every((mode): mode is string => typeof mode === "string") ? raw : undefined;
+};
+
+export const changedGuardrailModes = (stored: unknown, draft: unknown): string[] | undefined => {
+  const original = ordinaryGuardrailModes(stored);
+  const selected = ordinaryGuardrailModes(draft);
+  if (!original || !selected) return undefined;
+  const previous = new Set(original);
+  return previous.size === new Set(selected).size && selected.every((mode) => previous.has(mode))
+    ? undefined
+    : selected;
+};
+
 export type LoggingOnlyScope = "input" | "output";
 export type LoggingOnlyScopeChoice = "default" | LoggingOnlyScope;
 export type LoggingOnlyScopeOption = { label: string; value: LoggingOnlyScopeChoice };
@@ -244,13 +259,9 @@ export const formatGuardrailMode = (raw: unknown): string => {
 // Resolves the supported modes for the selected provider, falling back to the global list
 export const getSupportedModesForProvider = (
   settings: { supported_modes?: string[]; supported_modes_by_provider?: Record<string, string[]> } | null,
-  selectedProvider: string | null,
+  providerId: string | null | undefined,
 ): string[] | undefined => {
-  const providerKey = selectedProvider ? guardrail_provider_map[selectedProvider]?.toLowerCase() : null;
-  const perProvider =
-    providerKey && settings?.supported_modes_by_provider
-      ? settings.supported_modes_by_provider[providerKey]
-      : undefined;
+  const perProvider = providerId ? settings?.supported_modes_by_provider?.[providerId.toLowerCase()] : undefined;
   return perProvider ?? settings?.supported_modes;
 };
 

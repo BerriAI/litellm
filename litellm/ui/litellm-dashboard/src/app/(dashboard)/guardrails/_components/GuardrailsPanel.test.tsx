@@ -67,10 +67,6 @@ vi.mock("./TeamGuardrailsTab", () => ({
   TeamGuardrailsTab: () => <div>Mock Team Guardrails Tab</div>,
 }));
 
-vi.mock("@/utils/roles", () => ({
-  isAdminRole: vi.fn((role: string) => role === "admin"),
-}));
-
 vi.mock("./guardrail_info_helpers", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./guardrail_info_helpers")>()),
   getGuardrailLogoAndName: vi.fn(() => ({
@@ -98,7 +94,7 @@ beforeAll(() => {
 describe("GuardrailsPanel", () => {
   const defaultProps = {
     accessToken: "test-token",
-    userRole: "admin",
+    userRole: "proxy_admin",
   };
 
   const mockGetGuardrailsList = vi.mocked(getGuardrailsList);

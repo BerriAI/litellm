@@ -16,7 +16,7 @@ import {
 import { cn } from "@/lib/cva.config";
 import AddGuardrailForm from "./add_guardrail_form";
 import GuardrailTable from "./guardrail_table";
-import { isAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole } from "@/utils/roles";
 import GuardrailInfoView from "./guardrail_info";
 import GuardrailTestPlayground from "./GuardrailTestPlayground";
 import { Guardrail } from "@/components/guardrails/types";
@@ -167,6 +167,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
                   }}
                   accessToken={accessToken}
                   isAdmin={isAdmin}
+                  canEditMode={isProxyAdminRole(userRole ?? "")}
                 />
               ) : (
                 <GuardrailTable

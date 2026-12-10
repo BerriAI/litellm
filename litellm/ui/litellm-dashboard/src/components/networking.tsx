@@ -137,6 +137,7 @@ import type {
 } from "@/app/(dashboard)/usage/_components/components/SubscriptionCost/types";
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -5880,6 +5881,9 @@ export const updateGuardrailCall = async (
     if (!response.ok) {
       const errorData = await response.text();
       handleError(errorData);
+      if (response.status === 422) {
+        throw new ApiError(unwrapProxyErrorMessage(errorData), response.status, errorData);
+      }
       throw new Error("Failed to update guardrail");
     }
 

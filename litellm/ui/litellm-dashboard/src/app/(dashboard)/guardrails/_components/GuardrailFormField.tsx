@@ -12,6 +12,7 @@ import {
   type RegisterOptions,
 } from "react-hook-form";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -120,6 +121,42 @@ export const GuardrailField: React.FC<GuardrailFieldProps> = ({
       {description !== undefined && <FieldDescription id={descriptionId}>{description}</FieldDescription>}
       <FieldError id={errorId} errors={[fieldState.error]} />
     </Field>
+  );
+};
+
+const MODE_DESCRIPTION_KEYS: Record<string, ParseKeys> = {
+  pre_call: "guardrails.addForm.modeDescriptions.preCall",
+  during_call: "guardrails.addForm.modeDescriptions.duringCall",
+  post_call: "guardrails.addForm.modeDescriptions.postCall",
+  logging_only: "guardrails.addForm.modeDescriptions.loggingOnly",
+  pre_mcp_call: "guardrails.addForm.modeDescriptions.preMcpCall",
+  during_mcp_call: "guardrails.addForm.modeDescriptions.duringMcpCall",
+  post_mcp_call: "guardrails.addForm.modeDescriptions.postMcpCall",
+};
+
+export const GuardrailModeField = ({ control, modes }: { control: GuardrailFormControl; modes: string[] }) => {
+  const { t } = useTranslation();
+  return (
+    <GuardrailField
+      control={control}
+      name="mode"
+      label={labelWithHint(t("guardrails.addForm.fields.mode.label"), t("guardrails.addForm.fields.mode.hint"))}
+    >
+      {({ id, value, onChange, "aria-describedby": describedBy }) => (
+        <MultiSelect
+          id={id}
+          aria-describedby={describedBy}
+          options={modes.map((mode) => ({
+            label: mode,
+            value: mode,
+            description: MODE_DESCRIPTION_KEYS[mode] ? t(MODE_DESCRIPTION_KEYS[mode]) : undefined,
+          }))}
+          value={asStringArray(value)}
+          onValueChange={onChange}
+          placeholder=""
+        />
+      )}
+    </GuardrailField>
   );
 };
 
