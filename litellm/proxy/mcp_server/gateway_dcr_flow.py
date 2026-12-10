@@ -60,7 +60,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
@@ -206,6 +208,8 @@ class MintedProxyCredential(LiteLLMBaseModel):
     user_id: str = Field(min_length=1)
     team_id: str | None = None
     user_role: str | None = None
+    user_email: str | None = None
+    user_alias: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -518,7 +522,10 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    serialized: Final = payload.model_dump_json(exclude_none=True)
+    if prefix == GATEWAY_AUTH_CODE_PREFIX:
+        return encrypt_bearer_token(serialized, prefix=prefix)
+    return prefix + encrypt_value_helper(serialized)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
@@ -529,7 +536,11 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
     or does not validate returns ``None`` for the caller to map onto an OAuth error."""
     if not value.startswith(prefix):
         return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    decrypted: Final = (
+        decrypt_bearer_token(value, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    )
     if not isinstance(decrypted, str):
         return None
     try:
@@ -1606,6 +1617,8 @@ class _ProxyCredentialTokenResponse(TypedDict):
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
     user_role: ReadOnly[str | None]
+    user_email: NotRequired[ReadOnly[str | None]]
+    user_alias: NotRequired[ReadOnly[str | None]]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
     agent_id: NotRequired[ReadOnly[str]]
@@ -1624,7 +1637,9 @@ def proxy_credential_response(
     the refresh token is a gateway-sealed rotating token bound to the team the credential
     was minted for, so a renewal keeps the team the user consented to, and to the rotation
     chain (``family``) the presented token belonged to. ``user_role`` is the role the credential
-    carries, so an application that signs people in here can follow it. A token exchange also states
+    carries, so an application that signs people in here can follow it, and ``user_email`` and
+    ``user_alias`` are the email and name the proxy stores for the user, for that application to show
+    who signed in; the proxy does not verify either. A token exchange also states
     ``issued_token_type``, which RFC 8693 section 2.2.1 requires."""
     bound_principal: Final = principal.model_copy(update=MappingProxyType({"team_id": minted.team_id}))
     refresh: Final = mint_session_refresh_token(bound_principal, signing.keys, signing.now, family=family)
@@ -1638,6 +1653,8 @@ def proxy_credential_response(
         "user_id": minted.user_id,
         "team_id": minted.team_id,
         "user_role": minted.user_role,
+        "user_email": minted.user_email,
+        "user_alias": minted.user_alias,
     }
     credential: Final[_ProxyCredentialTokenResponse] = renewable if scope is None else {**renewable, "scope": scope}
     if issued_token_type is None:
@@ -1650,7 +1667,9 @@ def assertion_credential_response(
     minted: MintedProxyCredential, scope: str | None, agent: AgentStamp | None = None
 ) -> Response:
     """The proxy-API token response for an assertion grant: the same access token, with the
-    scope the assertion carried, the agent it was stamped for, and no refresh token."""
+    scope the assertion carried, the agent it was stamped for, and no refresh token. It leaves out
+    the user's email and name: the requesting app has them from its identity provider, and a
+    credential narrowed to a scope could not read them from the proxy."""
     unscoped: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
         "token_type": "Bearer",

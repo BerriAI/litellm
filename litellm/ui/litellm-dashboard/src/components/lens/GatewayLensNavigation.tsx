@@ -4,12 +4,12 @@ import { createContext, Fragment, useContext, useState, type ReactNode } from "r
 import { useTranslation } from "react-i18next";
 import {
   Activity,
-  Bell,
   BookOpen,
   Bot,
   CalendarDays,
   ChartNoAxesColumn,
   Database,
+  FileText,
   FlaskConical,
   Layers,
   Lightbulb,
@@ -49,6 +49,7 @@ const navigationFields = {
   agents: z.array(option),
   agentLabel: z.string(),
   bookCallLabel: z.string(),
+  docsUrl: z.string().url().startsWith("https://docs.litellm.ai/").optional().catch(undefined),
 };
 const model = z.object(navigationFields);
 
@@ -90,7 +91,8 @@ const tabIcons = new Map([
   ["home", House],
   ["agents", Bot],
   ["traces", Activity],
-  ["alerts", Bell],
+  ["alerts", Radio],
+  ["prompts", FileText],
   ["profiles", ChartNoAxesColumn],
   ["findings", Sparkles],
   ["datasets", Database],
@@ -105,7 +107,7 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
   const { setOpenMobile } = useSidebar();
   const { t } = useTranslation();
   if (!navigation) return null;
-  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel } = navigation.model;
+  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel, docsUrl } = navigation.model;
   const selectedAgent =
     currentAgent === null
       ? null
@@ -202,7 +204,7 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
           <SidebarMenuButton
             tooltip={t("lensWorkspace.docs")}
             className={buttonClassName}
-            render={<a href="https://docs.litellm.ai/docs/proxy/lens" target="_blank" rel="noreferrer" />}
+            render={<a href={docsUrl ?? "https://docs.litellm.ai/docs/proxy/lens"} target="_blank" rel="noreferrer" />}
           >
             <BookOpen aria-hidden />
             <span className={collapsed ? "sr-only" : undefined}>{t("lensWorkspace.docs")}</span>

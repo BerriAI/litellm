@@ -43,6 +43,23 @@ _PodSelection: TypeAlias = tuple[str, int, Literal["round_robin", "session_affin
 _DeploymentT = TypeVar("_DeploymentT")
 
 
+class _SessionHash(Protocol):
+    def copy(self) -> "_SessionHash": ...
+
+    def update(self, data: bytes, /) -> None: ...
+
+    def digest(self) -> bytes: ...
+
+
+def _session_hash_prefix(session_id: str) -> _SessionHash:
+    seed: Final = f"{session_id}\x00".encode()
+    try:
+        return hashlib.blake2b(seed, digest_size=8, usedforsecurity=False)
+    except (TypeError, ValueError):
+        # FIPS builds that route blake2b through OpenSSL accept no digest_size
+        return hashlib.sha256(seed, usedforsecurity=False)
+
+
 @dataclass(frozen=True, slots=True)
 class KubernetesPodLookup:
     service_host: str
@@ -434,9 +451,7 @@ class KubernetesPodDiscovery:
         session_id: str | None,
         retry_count: int,
     ) -> _PodSelection | None:
-        session_hash_prefix: Final = (
-            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8) if session_id is not None else None
-        )
+        session_hash_prefix: Final = _session_hash_prefix(session_id) if session_id is not None else None
 
         def session_rank(address: str) -> int:
             if session_hash_prefix is None:
