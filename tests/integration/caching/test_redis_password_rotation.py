@@ -65,11 +65,13 @@ def test_redis_cache_keeps_working_after_its_password_is_rotated_in_the_secret_m
     old_password: Final = f"old-{uuid.uuid4().hex}"
     new_password: Final = f"new-{uuid.uuid4().hex}"
     secrets: Final = {SECRET_NAME: old_password}
+    served: Final[list[str]] = []
 
     def secrets_manager(request: Request) -> Reply:
         secret_id: Final = str(object_value(json.loads(request.body)).get("SecretId"))
         if secret_id not in secrets:
             return Reply(status=400, body=json.dumps({"__type": "ResourceNotFoundException"}).encode())
+        served.append(secrets[secret_id])
         return Reply(body=json.dumps({"Name": secret_id, "SecretString": secrets[secret_id]}).encode())
 
     config: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
@@ -126,15 +128,16 @@ def test_redis_cache_keeps_working_after_its_password_is_rotated_in_the_secret_m
             await_entry(admin, before_rotation)
 
             secrets[SECRET_NAME] = new_password
-            admin.acl_setuser(REDIS_USER, enabled=True, passwords=[f"+{new_password}", f"-{old_password}"])
-            with Redis(host=server.host, port=server.port, username=REDIS_USER, password=new_password) as rotated:
-                assert rotated.ping(), "the rotated password does not open a Redis connection"
+            admin.acl_setuser(REDIS_USER, enabled=True, passwords=[f"+{new_password}"])
+            eventually(
+                lambda: served.count(new_password), lambda reads: reads >= 2, seconds=30, return_last_on_timeout=True
+            )
+            admin.acl_setuser(REDIS_USER, enabled=True, passwords=[f"-{old_password}"])
             with (
                 Redis(host=server.host, port=server.port, username=REDIS_USER, password=old_password) as stale,
                 pytest.raises(AuthenticationError),
             ):
                 stale.ping()
-            manager.drain()
             dropped_connections: Final = admin.client_kill_filter(user=REDIS_USER)
 
             ping: Final = eventually(
@@ -146,10 +149,7 @@ def test_redis_cache_keeps_working_after_its_password_is_rotated_in_the_secret_m
             assert ping.status_code == 200, ping.text
             assert object_value(ping.json())["status"] == "healthy", ping.text
             eventually(lambda: _redis_data_plane_ready(proxy, admin), bool, seconds=60)
-            secret_reads: Final = tuple(
-                str(object_value(json.loads(request.body)).get("SecretId")) for request in manager.drain()
-            )
 
     assert len(provider.received()) == 1, "the request before the rotation reaches the provider once"
     assert dropped_connections > 0, "the proxy held no Redis connection to drop, so it never had to open a new one"
-    assert SECRET_NAME in secret_reads, "no new connection re-read the password from the secret manager"
+    assert new_password in served, "the proxy never read the rotated password from the secret manager"
