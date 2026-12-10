@@ -128,7 +128,12 @@ pub fn all_deployments(
     }
     Ok(match registry.core_deployments_named(model_name) {
         Some(named) => keep(named),
-        None if team_id.is_some() => keep(registry.all().to_vec()),
+        None if team_id.is_some() => registry
+            .all()
+            .iter()
+            .filter(|d| core_should_include_deployment(d, model_name, team_id))
+            .cloned()
+            .collect(),
         None => Vec::new(),
     })
 }
