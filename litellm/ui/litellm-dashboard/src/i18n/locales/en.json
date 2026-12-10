@@ -4067,7 +4067,92 @@
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
+        "approvals": "Approval Requests",
         "examples": "Examples"
+      },
+      "approvals": {
+        "quota": {
+          "enterpriseTitle": "Enterprise: Unlimited budget approval requests",
+          "enterpriseDescription": "All entity levels (keys, users, teams, team members, organizations) supported with no request cap.",
+          "ossTitle": "OSS Quota: {{used}} / {{limit}} all-time approval requests used",
+          "ossRemaining": "{{remaining}} remaining on OSS. Upgrade to Enterprise for unlimited requests.",
+          "ossExhausted": "OSS limit reached. Upgrade to Enterprise for unlimited budget approval requests."
+        },
+        "filters": {
+          "statusLabel": "Filter by status",
+          "entityLabel": "Filter by entity type",
+          "allStatuses": "All statuses",
+          "allEntities": "All",
+          "backlogPending": "Pending",
+          "backlogDone": "Done",
+          "backlogAll": "All",
+          "refresh": "Refresh"
+        },
+        "status": {
+          "pending_review": "Pending Review",
+          "approved": "Approved",
+          "denied": "Denied"
+        },
+        "entity": {
+          "key": "Virtual Key",
+          "user": "User",
+          "team": "Team",
+          "team_member": "Team Member",
+          "organization": "Organization"
+        },
+        "table": {
+          "entity": "Entity",
+          "requester": "Requester",
+          "spendCap": "Spend / Cap",
+          "requested": "Requested",
+          "status": "Status",
+          "actions": "Actions",
+          "review": "Review",
+          "view": "View",
+          "loading": "Loading approval requests…",
+          "empty": "No budget approval requests match these filters.",
+          "utilization": "{{pct}}% used",
+          "loadFailed": "Failed to load budget approval requests"
+        },
+        "detail": {
+          "title": "Review Budget Request",
+          "close": "Close review panel",
+          "requester": "Requested by",
+          "submittedAt": "Submitted",
+          "currentSpend": "Current Spend",
+          "currentCap": "Current Cap",
+          "requestedCap": "Requested Cap",
+          "justification": "Justification",
+          "usageChartTitle": "Usage Chart",
+          "usageChartAlt": "Usage chart for {{entity}}",
+          "usageChartUnavailable": "Usage chart unavailable",
+          "lensTitle": "Lens Spend Insights",
+          "lensLiveBadge": "Live Lens",
+          "lensDemoBadge": "Lens Demo Preview",
+          "lensDemoNotice": "Connect LiteLLM Lens to replace this preview with live utilization and waste metrics.",
+          "lensScore": "AI Utilization Score",
+          "lensWaste": "Avoidable Waste",
+          "lensCache": "Cache Hit Rate",
+          "lensSessions": "Sessions",
+          "lensTopModel": "Top Model",
+          "approveSection": "Approve Budget Increase",
+          "customCapLabel": "Approved max budget (USD)",
+          "approveButton": "Approve",
+          "autorouterSection": "Assign Autorouter Instead",
+          "autorouterLabel": "Autorouter model",
+          "autorouterPlaceholder": "e.g. auto-router",
+          "autorouterButton": "Assign Autorouter",
+          "denySection": "Deny Request",
+          "denyReasonLabel": "Denial reason (optional)",
+          "denyReasonPlaceholder": "Explain why this increase is declined",
+          "denyButton": "Deny",
+          "readOnlyNotice": "Proxy Admin role required to approve, deny, or assign an autorouter.",
+          "decisionSummary": "Reviewed by {{actor}}",
+          "toastApproved": "Budget increase approved.",
+          "toastDenied": "Budget increase denied.",
+          "toastAutorouter": "Autorouter assigned.",
+          "toastActionFailed": "Failed to submit decision"
+        }
       },
       "toast": {
         "deleted": "Budget deleted.",
@@ -6604,6 +6689,9 @@
         "cacheSeparate": "Cache counts are reported separately. Do not add them to total tokens."
       }
     }
+  },
+  "newBadge": {
+    "label": "New"
   },
   "betaBadge": {
     "label": "Beta"

@@ -100,6 +100,7 @@ import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
 export type { MenuVisibilityContext };
 import BetaBadge from "./BetaBadge";
+import NewBadge from "./NewBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
@@ -120,6 +121,7 @@ export interface MenuItem {
   route?: string;
   label: React.ReactNode;
   untranslatedLabel?: string;
+  badge?: React.ReactNode;
   roles?: string[];
   children?: MenuItem[];
   icon?: React.ReactNode;
@@ -442,6 +444,7 @@ const menuGroups: MenuGroup[] = [
         key: "budgets",
         page: "budgets",
         label: "shell.nav.items.budgets",
+        badge: <NewBadge />,
         icon: <Wallet {...ICON} />,
         roles: all_admin_roles,
       },
@@ -736,6 +739,9 @@ const Sidebar_: React.FC<SidebarProps> = ({
     <>
       {item.icon}
       <span className="flex-1 truncate group-data-[collapsible=icon]:hidden">{labelOf(item)}</span>
+      {item.badge && (
+        <span className="shrink-0 group-data-[collapsible=icon]:hidden">{item.badge}</span>
+      )}
       {item.external_url && (
         <ExternalLink className="size-3.5 shrink-0 opacity-70 group-data-[collapsible=icon]:hidden" />
       )}

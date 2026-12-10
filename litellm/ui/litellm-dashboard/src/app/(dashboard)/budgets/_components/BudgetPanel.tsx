@@ -12,11 +12,13 @@ import { prism } from "react-syntax-highlighter/dist/esm/styles/prism";
 
 import { useSyntaxTheme } from "@/hooks/useSyntaxTheme";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
+import NewBadge from "@/components/NewBadge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import BudgetApprovalRequestsTab from "./BudgetApprovalRequestsTab";
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
@@ -105,6 +107,12 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             }
           >
             <PageTabsTrigger value="budgets">{t("budgets.panel.tabs.budgets")}</PageTabsTrigger>
+            <PageTabsTrigger value="approvals">
+              <span className="inline-flex items-center gap-1.5">
+                {t("budgets.panel.tabs.approvals")}
+                <NewBadge />
+              </span>
+            </PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>
           </PageTabsBar>
         </PageHeaderControls>
@@ -142,6 +150,9 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             confirmLoading={deleteBudget.isPending}
           />
         </div>
+      </TabsContent>
+      <TabsContent value="approvals" className="flex min-h-0 flex-1 flex-col">
+        <BudgetApprovalRequestsTab accessToken={accessToken} canModify={canModify} />
       </TabsContent>
       <TabsContent value="examples" className="min-h-0 flex-1 overflow-y-auto" keepMounted>
         <div className="pt-6">
