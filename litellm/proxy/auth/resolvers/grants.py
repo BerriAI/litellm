@@ -33,6 +33,7 @@ from litellm.proxy.auth.auth_checks import (
     get_team_object,
     get_user_object,
 )
+from litellm.proxy.auth.host.facts import deactivated
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
@@ -112,6 +113,11 @@ class UserGone:
 
 
 @dataclass(frozen=True, slots=True)
+class UserDeactivated:
+    user_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class TeamGone:
     team_id: str
 
@@ -130,7 +136,7 @@ class LookupDegraded:
     error: Exception
 
 
-GrantDenial: TypeAlias = UserGone | TeamGone | NotAMember
+GrantDenial: TypeAlias = UserGone | UserDeactivated | TeamGone | NotAMember
 GrantOutcome: TypeAlias = ResolvedGrants | GrantDenial | LookupDegraded
 
 
@@ -161,6 +167,16 @@ def raise_public(denial: GrantDenial) -> NoReturn:
         case UserGone(user_id=user_id):
             raise ProxyException(
                 message=f"Authentication Error, user '{user_id}' no longer exists.",
+                type=ProxyErrorTypes.auth_error,
+                param="user_id",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+        case UserDeactivated(user_id=user_id):
+            raise ProxyException(
+                message=(
+                    f"Authentication Error, User={user_id} has been deactivated via SCIM. "
+                    "Keys owned by this user cannot be used."
+                ),
                 type=ProxyErrorTypes.auth_error,
                 param="user_id",
                 code=status.HTTP_401_UNAUTHORIZED,
@@ -230,6 +246,8 @@ class GrantResolver:
             return UserGone(user_id=lookup.user_id or "")
         except Exception as error:
             return LookupDegraded(error=error)
+        if user_object is not None and deactivated(user_object):
+            return UserDeactivated(user_id=user_object.user_id)
         if team_id is None:
             return ResolvedGrants(user_object, None, membership, effective_user_id)
         if user_object is not None and team_id not in user_object.teams:
