@@ -2470,6 +2470,24 @@ async def test_a_pdf_too_big_to_read_holds_the_largest_input_window_on_a_deploym
 
 
 @pytest.mark.asyncio
+async def test_a_key_without_fail_closed_enforcement_holds_nothing_for_an_uncounted_request_without_a_pdf(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    group: Final = "self-hosted"
+
+    reservation: Final = await _reserve_long_prompt(
+        _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
+        group,
+        max_budget=1.0,
+        fail_closed=False,
+        request_body={"model": group, "file": "audio.wav"},
+        route="/v1/audio/transcriptions",
+    )
+
+    assert reservation is None
+
+
+@pytest.mark.asyncio
 @_STAND_IN_COUNTED
 async def test_a_key_without_fail_closed_enforcement_holds_a_long_prompt_at_its_count(
     spend_counter_store: SpendCounterStore, group: str, backend_model: str
@@ -2854,6 +2872,81 @@ def test_mixed_openai_and_gemini_group_guards_decoy_and_high_gemini_cap() -> Non
     assert decoy_small == pytest.approx(uncapped)
     assert high_max_output == pytest.approx(high_max_tokens)
     assert high_max_output > uncapped
+
+
+def _priced_deployment(group: str, litellm_params: dict[str, object], prices: dict[str, float]) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": litellm_params,
+        "model_info": {"id": f"{group}-{litellm_params['model']}", **prices},
+    }
+
+
+_GPT_4O_MINI: Final = {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}
+
+
+def _vertex_claude(location: str) -> dict[str, object]:
+    return {"model": "vertex_ai/claude-haiku-5-5", "vertex_project": "p", "vertex_location": location}
+
+
+def _claude_prices(input_rate: float) -> dict[str, float]:
+    return {
+        "input_cost_per_token": input_rate,
+        "input_cost_per_token_above_100k_tokens": 5 * input_rate,
+        "output_cost_per_token": 5e-07,
+        "regional_endpoint_uplift_multiplier": 1.1,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_dearest_deployments_own_bill(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _RASTER_IMAGE
+
+    openai_prices: Final = {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+    cheap_openai_prices: Final = {"input_cost_per_token": 1e-09, "output_cost_per_token": 1e-09}
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("mixed", _GPT_4O_MINI, openai_prices),
+            _priced_deployment("mixed", _vertex_claude("global"), _claude_prices(1e-07)),
+            _priced_deployment("on-openai", _GPT_4O_MINI, openai_prices),
+            _priced_deployment("on-claude", _vertex_claude("global"), _claude_prices(1e-07)),
+            _priced_deployment("dear-claude-global", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("dear-claude-global", _vertex_claude("global"), _claude_prices(1e-05)),
+            _priced_deployment("dear-claude-regional", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("dear-claude-regional", _vertex_claude("us-east5"), _claude_prices(1e-05)),
+        ]
+    )
+    pdf: Final = pdf_base64(
+        tuple(f"Page {page}." for page in range(5)),
+        xobjects=(_RASTER_IMAGE,),
+        drawing=b" q 500 0 0 500 56 146 cm /X0 Do Q",
+    )
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+    reservations: Final = {
+        group: await _reserve_long_prompt(
+            router,
+            group,
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body={"model": group, "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+        for group in ("mixed", "on-openai", "on-claude", "dear-claude-global", "dear-claude-regional")
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert all(reservations.values())
+    assert reservations["mixed"]["reserved_cost"] == pytest.approx(
+        max(reservations["on-openai"]["reserved_cost"], reservations["on-claude"]["reserved_cost"])
+    )
+    assert reservations["dear-claude-regional"]["reserved_cost"] == pytest.approx(
+        reservations["dear-claude-global"]["reserved_cost"] * 1.1
+    )
 
 
 @pytest.mark.asyncio

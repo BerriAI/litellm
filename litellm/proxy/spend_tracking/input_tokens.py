@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
+    PdfCountBudgetExceeded,
     calculate_img_tokens,
     count_file_tokens,
     deployment_openai_model,
@@ -154,16 +155,39 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
+def _carries_a_pdf(request_body: Mapping[str, object]) -> bool:
+    return any(_PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS)
+
+
 def _counts_on_event_loop(request_body: Mapping[str, object]) -> bool:
     """Whether counting is cheap enough for the event loop: short input text and no PDF, whose page parsing time
     no input size bounds."""
-    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not any(
-        _PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS
+    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not _carries_a_pdf(
+        request_body
     )
 
 
+async def reads_a_pdf_past_its_work_limit(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
+) -> bool:
+    """Whether counting `request_body` for any of `models` stops at an inline PDF whose text takes more work to read
+    than `BUDGET_HOLD_MAX_PDF_WORK`."""
+    if not models or not _carries_a_pdf(request_body):
+        return False
+    return await asyncio.to_thread(_reads_a_pdf_past_its_work_limit, request_body, models, served_models)
+
+
+def _reads_a_pdf_past_its_work_limit(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str]
+) -> bool:
+    counts: Final = (
+        _input_tokens_or_past_pdf_work_limit(request_body, model, served_models, _ESTIMATE) for model in models
+    )
+    return any(isinstance(counted, PdfCountBudgetExceeded) for counted in counts)
+
+
 async def count_input_tokens(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     raw_body: bytes | None,
     models: Sequence[str],
     served_models: Sequence[str] = (),
@@ -192,7 +216,7 @@ async def count_input_tokens(
 
 
 async def _count_group(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     raw_body: bytes | None,
     tokenizer: RustTokenizer | None,
     models: tuple[str, ...],
@@ -238,7 +262,7 @@ async def _native_counts(
 
 
 def _count_input_tokens_for_models(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     models: Sequence[str],
     served_models: Sequence[str] = (),
     counting: _Counting = _ESTIMATE,
@@ -381,6 +405,12 @@ def models_held_for(model: str, llm_router: Router | None, team_id: str | None) 
     return tuple(dict.fromkeys(filter(None, names)))
 
 
+def deployment_count_names(model: str, deployment: object) -> tuple[str, str | None]:
+    """The name `models_counted_for` counts a request for `model` on `deployment` with, and the name
+    `models_held_for` bounds it with, if any."""
+    return _counted_name(model, deployment), _held_name(model, deployment)
+
+
 def _held_name(model: str, deployment: object) -> str | None:
     counted: Final = _counted_name(model, deployment)
     if _served_provider(deployment) in _OPENAI_TOKENIZED_PROVIDERS:
@@ -511,57 +541,76 @@ def _as_object(value: object) -> object:
 
 
 def count_input_tokens_for_model(
-    request_body: dict,
+    request_body: Mapping[str, object],
     model: str,
     served_models: Sequence[str] = (),
     counting: _Counting = _ESTIMATE,
 ) -> int | None:
-    tokenizer: Final = counting.custom_tokenizer
+    counted: Final = _input_tokens_or_past_pdf_work_limit(request_body, model, served_models, counting)
+    return None if isinstance(counted, PdfCountBudgetExceeded) else counted
+
+
+def _input_tokens_or_past_pdf_work_limit(
+    request_body: Mapping[str, object], model: str, served_models: Sequence[str], counting: _Counting
+) -> int | PdfCountBudgetExceeded | None:
     try:
-        with pdf_count_budget(counting.max_pdf_work):
-            if "messages" in request_body:
-                messages: Final = _as_object(request_body.get("messages"))
-                try:
-                    counted: Final = litellm.token_counter(
-                        model=model,
-                        custom_tokenizer=tokenizer,
-                        messages=request_body.get("messages") or (),
-                        tools=request_body.get("tools"),
-                        tool_choice=request_body.get("tool_choice"),
-                        use_default_image_token_count=counting.use_default_image_token_count,
-                    )
-                except ValueError:
-                    return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
-                # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
-                if messages_contain_input_audio_content_blocks(messages):
-                    return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
-                return counted
-            if "prompt" in request_body:
-                return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
-            if "input" in request_body:
-                return _count_responses_input_tokens(
-                    model=model,
-                    value=billable_input_since_newest_compaction(request_body.get("input")),
-                    served_models=served_models,
-                    counting=counting,
-                )
-            if "query" in request_body or "documents" in request_body:
-                query_tokens: Final = _count_text_tokens(
-                    model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
-                )
-                document_tokens: Final = _count_text_tokens(
-                    model=model, text=request_body.get("documents"), custom_tokenizer=tokenizer
-                )
-                return query_tokens + document_tokens
-            if "contents" in request_body:
-                return _count_contents_tokens(
-                    request_body=REQUEST_BODY_FIELDS.validate_python(request_body),
-                    model=model,
-                    served_models=served_models,
-                    counting=counting,
-                )
+        return _input_tokens_for_model(dict(request_body), model, served_models, counting)
+    except PdfCountBudgetExceeded as past_work_limit:
+        return past_work_limit
     except Exception:
         verbose_proxy_logger.debug("Unable to count input tokens for budget reservation", exc_info=True)
+    return None
+
+
+def _input_tokens_for_model(
+    request_body: dict,
+    model: str,
+    served_models: Sequence[str],
+    counting: _Counting,
+) -> int | None:
+    tokenizer: Final = counting.custom_tokenizer
+    with pdf_count_budget(counting.max_pdf_work):
+        if "messages" in request_body:
+            messages: Final = _as_object(request_body.get("messages"))
+            try:
+                counted: Final = litellm.token_counter(
+                    model=model,
+                    custom_tokenizer=tokenizer,
+                    messages=request_body.get("messages") or (),
+                    tools=request_body.get("tools"),
+                    tool_choice=request_body.get("tool_choice"),
+                    use_default_image_token_count=counting.use_default_image_token_count,
+                )
+            except ValueError:
+                return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
+            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
+            if messages_contain_input_audio_content_blocks(messages):
+                return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
+            return counted
+        if "prompt" in request_body:
+            return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
+        if "input" in request_body:
+            return _count_responses_input_tokens(
+                model=model,
+                value=billable_input_since_newest_compaction(request_body.get("input")),
+                served_models=served_models,
+                counting=counting,
+            )
+        if "query" in request_body or "documents" in request_body:
+            query_tokens: Final = _count_text_tokens(
+                model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
+            )
+            document_tokens: Final = _count_text_tokens(
+                model=model, text=request_body.get("documents"), custom_tokenizer=tokenizer
+            )
+            return query_tokens + document_tokens
+        if "contents" in request_body:
+            return _count_contents_tokens(
+                request_body=REQUEST_BODY_FIELDS.validate_python(request_body),
+                model=model,
+                served_models=served_models,
+                counting=counting,
+            )
     return None
 
 
@@ -740,7 +789,7 @@ def _count_adapted_gemini_tokens(request_body: Mapping[str, object], model: str,
         return None
     return _sum_if_all_sized(
         (
-            count_input_tokens_for_model(request_body=dict(completion), model=model, counting=counting),
+            _input_tokens_for_model(dict(completion), model, (), counting),
             _count_text_tokens(
                 model=model, text=completion.get("response_format"), custom_tokenizer=counting.custom_tokenizer
             ),

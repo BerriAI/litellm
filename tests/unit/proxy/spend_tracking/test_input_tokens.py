@@ -806,6 +806,33 @@ def test_a_pdf_whose_font_turns_each_code_into_a_long_string_is_not_read_past_th
     assert (tokens is not None) is counted
 
 
+_TYPE1_FONT_PROGRAM: Final = b"%!PS-AdobeFont-1.0: Sans 001.001\n/Encoding 256 array\ndup 65 /A put\ncurrentfile eexec\n"
+
+
+@pytest.mark.parametrize(
+    ("declared_length", "counted"),
+    [(10**9, False), (len(_TYPE1_FONT_PROGRAM), True)],
+    ids=["past_the_limit", "within_the_limit"],
+)
+def test_a_font_program_counts_toward_the_pdf_work_limit(declared_length: int, counted: bool) -> None:
+    font_id: Final = _FIRST_OBJECT_AFTER_ONE_PAGE
+    pdf: Final = pdf_base64(
+        ("A",),
+        xobjects=(
+            f"<< /Type /Font /Subtype /Type1 /BaseFont /Sans /FontDescriptor {font_id + 1} 0 R >>".encode(),
+            f"<< /Type /FontDescriptor /FontName /Sans /Flags 4 /FontFile {font_id + 2} 0 R >>".encode(),
+            _stream(f"/Length1 {declared_length} /Length2 0 /Length3 0", _TYPE1_FONT_PROGRAM),
+        ),
+        page_resources=f"<< /Font << /F1 {font_id} 0 R >> >>",
+    )
+
+    tokens: Final = count_input_tokens_for_model(
+        request_body=_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), model=CL100K_MODEL
+    )
+
+    assert (tokens is not None) is counted
+
+
 @pytest.mark.parametrize(
     ("form_drawing", "counted"), [(b"/X0 Do", False), (b"", True)], ids=["draws_itself", "draws_nothing"]
 )

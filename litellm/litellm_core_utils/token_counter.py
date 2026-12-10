@@ -1947,7 +1947,10 @@ class _PdfWidthScan:
 
 _pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
 _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
-_PDF_FONT_PROGRAMS: Final = (("/FontFile", 128), ("/FontFile3", 16))
+_PDF_FONT_PROGRAMS: Final = ("/FontFile", "/FontFile3")
+_PDF_FONT_PROGRAM_LENGTHS: Final = ("/Length1", "/Length2", "/Length3")
+_PDF_FONT_PROGRAM_BYTES_PER_WORK: Final = 12
+_PDF_NAME_WORK: Final = 5
 _PDF_FONT_WORK: Final = 64
 _PDF_FORM_DRAW_WORK: Final = 128
 _PDF_PAGE_WORK: Final = 256
@@ -1998,8 +2001,37 @@ def _pdf_resources(node: object) -> Mapping[str, object]:
     return _pdf_dictionary(_pdf_object(node.get_inherited("/Resources", None))) or _NO_PDF_RESOURCES
 
 
-def _pdf_stream_bytes(node: object) -> bytes:
-    return node.get_data() if has_attributes(node, _PdfContent, "get_data") else b""
+def _pdf_stream_bytes(node: object, bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
+    if not has_attributes(node, _PdfContent, "get_data"):
+        return b""
+    return _pdf_decoded(node.get_data, bytes_per_work, paid_bytes)
+
+
+def _pdf_decoded(decode: Callable[[], bytes], bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
+    """`decode`'s streams, each stopped once it decodes to more bytes than `paid_bytes` and the work left pay for at
+    `bytes_per_work` bytes a unit, so a stream past the work limit costs no more than the limit to find."""
+    reading: Final = _pdf_reading.get()
+    if reading is None:
+        return decode()
+    from pypdf import (
+        apply_configuration,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+    )
+    from pypdf.errors import (
+        LimitReachedError,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+    )
+
+    most: Final = max(1, paid_bytes + max(reading.work_left, 0) * bytes_per_work)
+    try:
+        with apply_configuration(
+            zlib_maximum_output_length=most,
+            lzw_maximum_output_length=most,
+            run_length_maximum_output_length=most,
+            brotli_maximum_output_length=most,
+            array_based_stream_maximum_output_length=most,
+        ):
+            return decode()
+    except LimitReachedError:
+        raise PdfCountBudgetExceeded
 
 
 def _pdf_cmap_lines(data: bytes) -> tuple[bytes, ...]:
@@ -2130,7 +2162,7 @@ def _pdf_cid_widths_work(font: Mapping[str, object]) -> Iterator[int]:
     yield max(scan.entries for scan in scans) // _PDF_CID_WIDTHS_PER_WORK
 
 
-def _pdf_font_program_work(font: Mapping[str, object]) -> int:
+def _pdf_font_program(font: Mapping[str, object]) -> Mapping[str, object] | None:
     """The embedded Type1 font program pypdf parses for its encoding when the font names no base encoding."""
     encoding: Final = _pdf_value(font, "/Encoding")
     names_base_encoding: Final = isinstance(encoding, str) or (
@@ -2138,11 +2170,28 @@ def _pdf_font_program_work(font: Mapping[str, object]) -> int:
     )
     descriptor: Final = _pdf_dictionary(_pdf_value(font, "/FontDescriptor"))
     if _pdf_value(font, "/Subtype") != "/Type1" or names_base_encoding or descriptor is None:
-        return 0
-    programs: Final = (
-        (_pdf_stream_bytes(_pdf_value(descriptor, key)), per_work) for key, per_work in _PDF_FONT_PROGRAMS
+        return None
+    programs: Final = (_pdf_value(descriptor, key) for key in _PDF_FONT_PROGRAMS)
+    return next(
+        (_pdf_dictionary(program) for program in programs if has_attributes(program, _PdfContent, "get_data")), None
     )
-    return next((len(data) // per_work for data, per_work in programs if data), 0)
+
+
+def _pdf_declared_length(program: Mapping[str, object], key: str) -> int:
+    length: Final = _pdf_value(program, key)
+    return max(0, int(length)) if isinstance(length, (int, float)) else 0
+
+
+def _pdf_font_program_work(font: Mapping[str, object]) -> Iterator[int]:
+    """The font program pypdf parses, charged at the decoded size it declares before it is decoded and at any size it
+    decodes to past that after."""
+    program: Final = _pdf_font_program(font)
+    if program is None:
+        return
+    declared: Final = sum(_pdf_declared_length(program, key) for key in _PDF_FONT_PROGRAM_LENGTHS)
+    yield declared // _PDF_FONT_PROGRAM_BYTES_PER_WORK
+    decoded: Final = _pdf_stream_bytes(program, _PDF_FONT_PROGRAM_BYTES_PER_WORK, declared)
+    yield max(0, len(decoded) - declared) // _PDF_FONT_PROGRAM_BYTES_PER_WORK
 
 
 def _pdf_font_work(font_resource: object) -> Iterator[int]:
@@ -2154,13 +2203,14 @@ def _pdf_font_work(font_resource: object) -> Iterator[int]:
     yield _pdf_differences_work(font)
     yield _pdf_char_procs_work(font)
     yield from _pdf_cid_widths_work(font)
-    yield _pdf_font_program_work(font)
+    yield from _pdf_font_program_work(font)
 
 
 def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], bytes]) -> Iterator[int]:
     """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content, once
     more for each four characters past the first four that the longest string a font maps one code to adds, and the
-    text read so far once more for every show, line and flush, since pypdf copies it at each."""
+    text read so far once more for every show, line and flush, since pypdf copies it at each. Each name in the content
+    costs more again, for the name object pypdf builds from it and for `_pdf_drawn_forms` to look it up."""
     if not resources:
         return
     fonts: Final = _pdf_dictionary(_pdf_value(resources, "/Font"))
@@ -2170,6 +2220,7 @@ def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], 
     text_read: Final = len(data) * _pdf_glyph_expansion(font_resources)
     yield text_read
     yield sum(map(data.count, _PDF_TEXT_COPY_OPERATORS)) * text_read // _PDF_COPIED_CHARS_PER_WORK
+    yield data.count(b"/") * _PDF_NAME_WORK
 
 
 def _pdf_glyph_expansion(font_resources: Sequence[object]) -> int:
@@ -2232,6 +2283,8 @@ def _pdf_form_work(form: Mapping[str, object]) -> Iterator[int]:
     yield _PDF_FORM_DRAW_WORK
     try:
         yield from _pdf_extraction_work(_pdf_resources(form), partial(_pdf_stream_bytes, form))
+    except PdfCountBudgetExceeded:
+        raise
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return
 
@@ -2284,7 +2337,10 @@ def _page_text(page: _PdfPage) -> str:
 
 
 def _pdf_page_content(page: _PdfPage) -> bytes:
-    contents: Final = page.get_contents()
+    return _pdf_decoded(lambda: _pdf_content_bytes(page.get_contents()))
+
+
+def _pdf_content_bytes(contents: _PdfContent | None) -> bytes:
     return contents.get_data() if contents is not None else b""
 
 
