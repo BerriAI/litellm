@@ -22,6 +22,8 @@ pub enum Mode {
     Search,
     VectorStore,
     VideoGeneration,
+    #[serde(rename = "3d_generation")]
+    ThreeDGeneration,
 }
 
 /// Gemini audio generation API the model is served through.

@@ -32,6 +32,7 @@ from litellm.proxy.auth.auth_utils import (
     check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
+    enforce_key_ip_allowlist,
     get_customer_user_header_from_mapping,
     log_once_if_budget_reservation_disabled,
     warn_once_if_custom_auth_skips_common_checks,
@@ -55,6 +56,48 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (None, None, None, False, True),
+        ([], None, None, True, True),
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.3.0", None, False, False),
+        (["::ffff:192.0.2.0/120"], "192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", False, False),
+        (["192.0.2.0/24"], "192.0.2.7", None, True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "", True, False),
+        (["192.0.2.0/24"], None, None, False, False),
+    ],
+)
+def test_key_ip_allowlist_enforces_the_resolved_address(
+    allowlist: list[str] | None, peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    if permitted:
+        assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
+    else:
+        with pytest.raises(HTTPException) as denial:
+            enforce_key_ip_allowlist(allowlist, request, use_xff)
+        assert denial.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -7099,3 +7142,44 @@ def test_a_refusal_before_authentication_is_marked_and_raised_as_it_was() -> Non
     assert [frame.name for frame in traceback.extract_tb(refusal.__traceback__)] == [
         "test_a_refusal_before_authentication_is_marked_and_raised_as_it_was"
     ]
+
+
+@pytest.mark.parametrize(
+    ("role", "stored", "top_level", "sent_metadata", "refused"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, True, None, True),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, False, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, True, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.INTERNAL_USER, True, True, None, False),
+        (LitellmUserRoles.INTERNAL_USER, None, False, {"throttle_on_budget_exceeded": False}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"project": "x"}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, None, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, True, None, False),
+    ],
+)
+def test_only_proxy_admins_enable_budget_throttle_on_a_key(
+    role: LitellmUserRoles,
+    stored: bool | None,
+    top_level: bool | None,
+    sent_metadata: dict[str, object] | None,
+    refused: bool,
+) -> None:
+    from litellm.proxy._types import UpdateKeyRequest
+    from litellm.proxy.auth.auth_utils import enforce_budget_throttle_is_admin_only
+
+    fields: Final = {
+        **({} if top_level is None else {"throttle_on_budget_exceeded": top_level}),
+        **({} if sent_metadata is None else {"metadata": sent_metadata}),
+    }
+    request: Final = UpdateKeyRequest(key="k1", **fields)
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+    assert rejection.value.status_code == 403
+    assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}

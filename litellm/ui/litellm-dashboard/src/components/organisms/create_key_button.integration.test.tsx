@@ -121,6 +121,13 @@ const OPENAPI_SCHEMA = {
           key: { type: "string", title: "Key" },
           soft_budget: { type: "number", title: "Soft Budget" },
           blocked: { type: "boolean", title: "Blocked" },
+          model_max_budget: {
+            anyOf: [
+              { type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } },
+              { type: "null" },
+            ],
+            title: "Model Max Budget",
+          },
           max_budget: { type: "number", title: "Max Budget" },
         },
       },
@@ -200,7 +207,7 @@ const SECTION_PAYLOAD_ADDITIONS: Record<keyof typeof SECTIONS, Record<string, un
   router: { router_settings: ROUTER_SETTINGS_DEFAULT },
   aliases: {},
   lifecycle: {},
-  advanced: { key: undefined, soft_budget: undefined, blocked: undefined },
+  advanced: { allowed_ips: undefined, key: undefined, soft_budget: undefined, blocked: undefined },
 };
 
 const ALL_OPEN_PAYLOAD = {
@@ -488,6 +495,19 @@ describe("CreateKey", () => {
       expect(Object.keys(serialised).sort()).toStrictEqual([...wireKeys].sort());
     });
 
+    it("sends the IP addresses and networks entered in Advanced Settings", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      fireEvent.change(await screen.findByLabelText("Allowed IPs"), {
+        target: { value: "192.0.2.0/24, 2001:db8::7" },
+      });
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ allowed_ips: ["192.0.2.0/24", "2001:db8::7"] });
+    });
+
     it("moves a picked private skill under object_permission.skills and off the top level", async () => {
       await openModal();
       await nameTheKey();
@@ -639,6 +659,34 @@ describe("CreateKey", () => {
       await submit();
 
       expect((await createdPayload()).access_group_ids).toStrictEqual(["ag-1"]);
+    });
+
+    it("uses the per-model editor as the only budget input and submits both rows", async () => {
+      state.authorized.premiumUser = true;
+      vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "model-a" }, { id: "model-b" }] });
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      expect(await screen.findByLabelText("Soft Budget")).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: /^Model Max Budget/i })).not.toBeInTheDocument();
+
+      for (const [index, [model, limit]] of [
+        ["model-a", "0.2"],
+        ["model-b", "0.8"],
+      ].entries()) {
+        await userEvent.click(screen.getByRole("button", { name: /Add Model Budget/i }));
+        await userEvent.click(screen.getAllByPlaceholderText("Select model")[index]);
+        await userEvent.click(await screen.findByRole("option", { name: model }));
+        fireEvent.change(screen.getAllByPlaceholderText("Max Budget")[index], { target: { value: limit } });
+        await userEvent.click(screen.getByText("Monthly", { selector: "[data-slot=select-value]" }));
+        await userEvent.click(await screen.findByRole("option", { name: /Calendar month/i }));
+      }
+      await submit();
+      expect((await createdPayload()).model_max_budget).toStrictEqual({
+        "model-a": { budget_limit: 0.2, time_period: "1mo" },
+        "model-b": { budget_limit: 0.8, time_period: "1mo" },
+      });
     });
 
     it("moves the schema-driven Advanced Settings fields onto the payload under their own keys", async () => {

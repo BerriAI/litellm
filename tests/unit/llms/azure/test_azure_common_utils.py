@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from queue import SimpleQueue
+from types import MappingProxyType
 from typing import Awaitable, Callable, Final, Literal, Optional
 from urllib.parse import parse_qs
 from unittest.mock import ANY, MagicMock, patch
@@ -3355,3 +3356,274 @@ def test_non_chat_calls_on_a_foundry_project_v1_base_reach_azure(
     respx_mock.post().mock(return_value=httpx.Response(200, json=upstream_body))
 
     assert call() == "ok"
+
+
+_SHARED_KEY_FILES_API_VERSION: Final = "2025-04-01-preview"
+_SHARED_KEY_FILE_JSON: Final = MappingProxyType(
+    {
+        "id": "file-abc123",
+        "object": "file",
+        "bytes": 3,
+        "created_at": 1699000000,
+        "filename": "batch.jsonl",
+        "purpose": "batch",
+    }
+)
+
+
+def _shared_key_file_call(api_base: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "file_id": "file-abc123",
+            "custom_llm_provider": "azure",
+            "api_base": api_base,
+            "api_key": "shared-key",
+            "api_version": _SHARED_KEY_FILES_API_VERSION,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("retrieve_max_retries", "download_max_retries", "download_attempts"),
+    [
+        pytest.param(0, None, 1 + litellm.constants.DEFAULT_MAX_RETRIES, id="retries-off-then-default"),
+        pytest.param(None, 0, 1, id="default-then-retries-off"),
+        pytest.param(0, 3.0, 4, id="retries-off-then-whole-number-float"),
+        pytest.param(0, -1, 1 + litellm.constants.DEFAULT_MAX_RETRIES, id="retries-off-then-negative"),
+    ],
+)
+async def test_azure_file_download_retries_as_asked_after_a_retrieve_with_the_same_key(
+    retrieve_max_retries: int | None,
+    download_max_retries: float | None,
+    download_attempts: int,
+    no_azure_api_key,
+    respx_mock,
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://shared-key-retries.openai.azure.com"
+    query: Final = {"api-version": _SHARED_KEY_FILES_API_VERSION}
+    respx_mock.get(f"{api_base}/openai/files/file-abc123", params=query).respond(200, json=dict(_SHARED_KEY_FILE_JSON))
+    download: Final = respx_mock.get(f"{api_base}/openai/files/file-abc123/content", params=query).respond(
+        503, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}}
+    )
+
+    await litellm.afile_retrieve(**_shared_key_file_call(api_base), max_retries=retrieve_max_retries)
+    with pytest.raises(openai.InternalServerError):
+        await litellm.afile_content(**_shared_key_file_call(api_base), max_retries=download_max_retries)
+
+    assert download.call_count == download_attempts
+
+
+@pytest.mark.parametrize(
+    ("retrieve_timeout", "download_timeout"),
+    [pytest.param(2.0, 7.0, id="numbers"), pytest.param("2.0", "7.0", id="strings")],
+)
+async def test_azure_file_calls_with_the_same_key_each_run_with_their_own_timeout(
+    retrieve_timeout: float | str, download_timeout: float | str, no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://shared-key-timeout.openai.azure.com"
+    query: Final = {"api-version": _SHARED_KEY_FILES_API_VERSION}
+    retrieve: Final = respx_mock.get(f"{api_base}/openai/files/file-abc123", params=query).respond(
+        200, json=dict(_SHARED_KEY_FILE_JSON)
+    )
+    download: Final = respx_mock.get(f"{api_base}/openai/files/file-abc123/content", params=query).respond(
+        200, content=b"{}\n"
+    )
+
+    await litellm.afile_retrieve(**_shared_key_file_call(api_base), timeout=retrieve_timeout)
+    await litellm.afile_content(**_shared_key_file_call(api_base), timeout=download_timeout)
+
+    assert [route.calls.last.request.extensions["timeout"]["read"] for route in (retrieve, download)] == [2.0, 7.0]
+
+
+async def test_azure_file_calls_with_many_timeouts_keep_another_resources_cached_client(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    other_resource: Final = MappingProxyType(
+        {
+            "api_key": "other-key",
+            "api_base": "https://other-resource.openai.azure.com",
+            "api_version": _SHARED_KEY_FILES_API_VERSION,
+            "_is_async": True,
+        }
+    )
+    other_client: Final = BaseAzureLLM().get_azure_openai_client(**other_resource)
+    api_base: Final = "https://many-timeouts.openai.azure.com"
+    retrieve: Final = respx_mock.get(
+        f"{api_base}/openai/files/file-abc123", params={"api-version": _SHARED_KEY_FILES_API_VERSION}
+    ).respond(200, json=dict(_SHARED_KEY_FILE_JSON))
+    timeouts: Final = tuple(
+        30 + n / 1000 for n in range(litellm.in_memory_llm_clients_cache.max_size_in_memory + 1)
+    )
+
+    for timeout in timeouts:
+        await litellm.afile_retrieve(**_shared_key_file_call(api_base), timeout=timeout)
+
+    assert tuple(call.request.extensions["timeout"]["read"] for call in retrieve.calls) == timeouts
+    assert BaseAzureLLM().get_azure_openai_client(**other_resource) is other_client
+
+
+async def test_azure_file_list_with_an_empty_timeout_uses_the_default_timeout(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://empty-timeout.openai.azure.com"
+    listing: Final = respx_mock.get(
+        f"{api_base}/openai/files", params={"api-version": _SHARED_KEY_FILES_API_VERSION}
+    ).respond(200, json={"object": "list", "data": [dict(_SHARED_KEY_FILE_JSON)]})
+
+    listed: Final = await litellm.afile_list(
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="shared-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        timeout="",
+    )
+
+    assert [file.id for file in listed.data] == ["file-abc123"]
+    assert listing.calls.last.request.extensions["timeout"]["read"] == openai.DEFAULT_TIMEOUT.read
+
+
+async def test_azure_streamed_chat_with_an_empty_max_retries_streams_the_answer(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://empty-retries-stream.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/deployments/gpt-entra/chat/completions").respond(
+        200, headers={"content-type": "text/event-stream"}, content=_CHAT_STREAM_BODY
+    )
+
+    chunks: Final = await litellm.acompletion(
+        model="azure/gpt-entra",
+        api_base=api_base,
+        api_key="stream-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        max_retries="",
+    )
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in chunks]) == "ok"
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("max_retries", ["abc", "2.5", "3.0", "²"], ids=["word", "fraction", "decimal", "superscript"])
+def test_azure_image_generation_with_an_unreadable_max_retries_still_draws_the_image(
+    max_retries: str, no_azure_api_key, respx_mock
+):
+    api_base: Final = "https://unreadable-retries.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=api_base).respond(
+        200, json={"created": 1, "data": [{"b64_json": "aGk="}]}
+    )
+
+    response: Final = litellm.image_generation(
+        model="azure/gpt-image-1",
+        prompt="a red dot",
+        api_base=api_base,
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        api_key="image-key",
+        max_retries=max_retries,
+    )
+
+    assert response.data[0].b64_json == "aGk="
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("max_retries", ["", "  ", "3", -1], ids=["empty", "blank", "string", "negative"])
+def test_azure_assistants_list_with_any_max_retries_returns_the_assistants(
+    max_retries: str | int, no_azure_api_key, respx_mock
+):
+    api_base: Final = "https://assistants-retries.openai.azure.com"
+    route: Final = respx_mock.get(url__startswith=f"{api_base}/openai/assistants").respond(
+        200,
+        json={
+            "object": "list",
+            "data": [
+                {
+                    "id": "asst_retries",
+                    "object": "assistant",
+                    "created_at": 1,
+                    "model": "gpt-4o",
+                    "tools": [],
+                    "name": None,
+                    "description": None,
+                    "instructions": None,
+                    "metadata": {},
+                }
+            ],
+            "first_id": "asst_retries",
+            "last_id": "asst_retries",
+            "has_more": False,
+        },
+    )
+
+    assistants: Final = litellm.get_assistants(
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="assistants-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        max_retries=max_retries,
+    )
+
+    assert [assistant.id for assistant in assistants.data] == ["asst_retries"]
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("max_retries", ["abc", "2.5", "3.0"], ids=["word", "fraction", "decimal"])
+async def test_azure_streamed_chat_with_an_unreadable_max_retries_is_rejected_before_sending(
+    max_retries: str, no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://unreadable-retries-stream.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=api_base).respond(
+        200, headers={"content-type": "text/event-stream"}, content=_CHAT_STREAM_BODY
+    )
+
+    with pytest.raises(litellm.APIError):
+        await litellm.acompletion(
+            model="azure/gpt-entra",
+            api_base=api_base,
+            api_key="stream-key",
+            api_version=_SHARED_KEY_FILES_API_VERSION,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            max_retries=max_retries,
+        )
+
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+def test_azure_caller_client_is_used_whatever_timeout_and_retries_the_call_carries(is_async: bool, no_azure_api_key):
+    caller_client: Final = (openai.AsyncAzureOpenAI if is_async else openai.AzureOpenAI)(
+        api_key="caller-key", azure_endpoint="https://caller-client.openai.azure.com", api_version="2024-10-21"
+    )
+
+    assert (
+        BaseAzureLLM().get_azure_openai_client(
+            api_key="caller-key",
+            api_base="https://caller-client.openai.azure.com",
+            client=caller_client,
+            litellm_params={"timeout": "not-a-number", "max_retries": "not-a-number"},
+            _is_async=is_async,
+        )
+        is caller_client
+    )
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+def test_azure_calls_with_the_same_timeout_and_retries_reuse_one_client(is_async: bool, no_azure_api_key):
+    resource: Final = MappingProxyType(
+        {
+            "api_key": "reuse-key",
+            "api_base": "https://reuse-resource.openai.azure.com",
+            "api_version": _SHARED_KEY_FILES_API_VERSION,
+            "_is_async": is_async,
+            "litellm_params": {"timeout": 45.0, "max_retries": 1},
+        }
+    )
+
+    assert BaseAzureLLM().get_azure_openai_client(**resource) is BaseAzureLLM().get_azure_openai_client(**resource)
