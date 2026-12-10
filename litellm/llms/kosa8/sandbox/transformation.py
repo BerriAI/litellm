@@ -7,6 +7,8 @@ Talks to the kosa8 Cloud REST API directly over httpx (no SDK dependency):
   - delete: DELETE {api_base}/v1/sandboxes/{id}
 """
 
+import io
+import json
 from collections.abc import Mapping
 from typing import Final, cast
 
@@ -105,12 +107,9 @@ class Kosa8SandboxConfig(BaseSandboxConfig):
             url=join_api_base(base, f"v1/sandboxes/{encode_url_path_segment(handle.id)}/code"),
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={"code": code, "language": "python"},
+            stream=True,
         )
-        if len(response.content) > SANDBOX_MAX_OUTPUT_BYTES:
-            raise ValueError(
-                f"Sandbox output exceeded {SANDBOX_MAX_OUTPUT_BYTES} bytes; aborting to avoid unbounded memory use."
-            )
-        data: Final = _JSON_OBJECT.validate_python(response.json())
+        data: Final = _JSON_OBJECT.validate_python(json.loads(await self._read_capped_body(response)))
         return CodeExecutionResult(
             stdout=_TEXT.validate_python(data.get("stdout") or ""),
             stderr=_TEXT.validate_python(data.get("stderr") or ""),
@@ -148,6 +147,20 @@ class Kosa8SandboxConfig(BaseSandboxConfig):
         stored_key: Final = hidden_params.get("api_key")
         key: Final = api_key or (stored_key if isinstance(stored_key, str) else None) or self.validate_environment()
         return key, self._api_base(api_base or hidden_params.get("api_base"))
+
+    @staticmethod
+    async def _read_capped_body(response: httpx.Response) -> bytes:
+        body: Final = io.BytesIO()
+        try:
+            async for chunk in response.aiter_bytes():
+                if body.tell() + len(chunk) > SANDBOX_MAX_OUTPUT_BYTES:
+                    raise ValueError(
+                        f"Sandbox output exceeded {SANDBOX_MAX_OUTPUT_BYTES} bytes; aborting to avoid unbounded memory use."
+                    )
+                _ = body.write(chunk)
+        finally:
+            await response.aclose()
+        return body.getvalue()
 
     @staticmethod
     def _as_handle(container: ContainerHandle | str) -> ContainerHandle:

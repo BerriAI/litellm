@@ -162,6 +162,27 @@ async def test_arun_code_refuses_output_over_the_cap():
 
 
 @pytest.mark.asyncio
+async def test_arun_code_stops_reading_once_output_passes_the_cap():
+    chunk = b"a" * (1024 * 1024)
+    chunks_sent = 0
+
+    async def endless_output():
+        nonlocal chunks_sent
+        yield b'{"stdout": "'
+        for _ in range(4 * SANDBOX_MAX_OUTPUT_BYTES // len(chunk)):
+            chunks_sent += 1
+            yield chunk
+
+    fake = FakeKosa8(code_response=lambda _: httpx.Response(200, content=endless_output()))
+    fake.live.add("sbx_9")
+
+    with pytest.raises(ValueError, match="exceeded"):
+        await Kosa8SandboxConfig().arun_code(container="sbx_9", code="1", api_key="k8c_live_test", client=fake.client())
+
+    assert chunks_sent <= SANDBOX_MAX_OUTPUT_BYTES // len(chunk) + 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
     [
