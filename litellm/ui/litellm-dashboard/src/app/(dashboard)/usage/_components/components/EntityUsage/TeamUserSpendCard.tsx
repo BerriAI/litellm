@@ -82,12 +82,14 @@ const columns: ColumnDef<TeamUserSpendRow>[] = [
 const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, startTime, endTime, teamIds }) => {
   const { t } = useTranslation();
   const hasTeams = teamIds.length > 0;
-  const { data, isLoading, error } = useQuery({
+  const spendByUserQuery = {
     queryKey: ["teamSpendByUser", startTime?.toISOString(), endTime?.toISOString(), teamIds],
     queryFn: () =>
       accessToken && startTime && endTime ? teamSpendByUserCall(accessToken, startTime, endTime, teamIds) : null,
     enabled: Boolean(accessToken && startTime && endTime) && hasTeams,
-  });
+    retry: false,
+  };
+  const { data, isLoading, error } = useQuery(spendByUserQuery);
   const rows = useMemo(() => sortBySpendDesc(data?.results ?? []), [data]);
 
   return (
