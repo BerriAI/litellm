@@ -12,6 +12,7 @@ import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
@@ -33,6 +34,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
 KEY_HASH: Final = "key-hash-batch"
+SECOND_KEY_HASH: Final = "key-hash-second"
 USER_ID: Final = "user-batch"
 TEAM_ID: Final = "team-batch"
 MODEL_GROUP: Final = "batch-qa-primary"
@@ -450,6 +452,51 @@ async def test_polls_of_a_finished_batch_charge_each_per_model_budget_once():
 
     assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
     assert await _spend(limiter, USER_SPEND_KEY) == pytest.approx(BATCH_COST)
+
+
+def _event_claiming_a_recorded_batch_cost(
+    call_type: str, response_cost: float, carrier: str, key_hash: str = KEY_HASH
+) -> dict[str, object]:
+    event: Final = _event(call_type, response_cost)
+    logged: Final = event["standard_logging_object"]
+    params: Final = event["litellm_params"]
+    return {
+        **event,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "user_api_key_hash": key_hash}},
+        "litellm_params": {
+            **params,
+            carrier: {
+                **params.get(carrier, {}),
+                UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {"cost": response_cost},
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_charged_for_it():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    finished: Final = _batch("batch_first", "completed")
+    second_key_event: Final = _event_claiming_a_recorded_batch_cost(
+        "aretrieve_batch", BATCH_COST, carrier="litellm_metadata", key_hash=SECOND_KEY_HASH
+    )
+
+    await _poll(limiter, finished, response_cost=BATCH_COST)
+    await _log_success(limiter, second_key_event, response_obj=finished)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
+    assert await _spend(limiter, f"virtual_key_spend:{SECOND_KEY_HASH}:{MODEL_GROUP}:1d") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("carrier", ["metadata", "litellm_metadata"])
+async def test_a_chat_request_claiming_an_already_recorded_batch_cost_is_still_charged(carrier: str):
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    chat_event: Final = _event_claiming_a_recorded_batch_cost("acompletion", CHAT_COST, carrier=carrier)
+
+    await _log_success(limiter, chat_event, response_obj=None)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(CHAT_COST)
 
 
 @pytest.mark.asyncio
