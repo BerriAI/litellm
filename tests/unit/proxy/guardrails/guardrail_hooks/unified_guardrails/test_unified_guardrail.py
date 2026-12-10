@@ -2979,6 +2979,46 @@ class TestStreamingScanDedup:
         assert any("blocked" in text for text in sent)
 
     @pytest.mark.asyncio
+    async def test_chat_note_only_reply_whose_finish_comes_in_its_own_chunk_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        notes = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+            provider_specific_fields={"phase": "commentary"},
+        )
+        chunks = [_stream_chunk(""), notes, _stream_chunk(None, finish_reason="length")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_notes_released_right_before_a_provider_failure_are_scanned_before_the_client_gets_them(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        async def upstream():
+            yield _stream_chunk("")
+            yield ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+                provider_specific_fields={"phase": "commentary"},
+            )
+            raise RuntimeError("upstream timed out")
+
+        out = []
+        with contextlib.suppress(RuntimeError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=upstream(),
+                request_data={"guardrail_to_apply": guardrail, "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 

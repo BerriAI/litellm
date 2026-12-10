@@ -3,6 +3,7 @@
 import copy
 import io
 import itertools
+import re
 import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -38,7 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import COMMENTARY_
 from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import content_is_commentary, message_commentary
 from litellm.types.llms.anthropic import (
     AnthropicStopDetails,
     AppliedEdit,
@@ -72,6 +73,7 @@ _THINKING_BLOCK: Final[TypeAdapter[ChatCompletionThinkingBlock | ChatCompletionR
     ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock
 )
 _PROMPT_MESSAGES: Final = TypeAdapter(list[AllMessageValues])
+_NOTE_WORD_BREAK: Final = re.compile(r"(?<=\s)(?=\S)")
 _PROMPT_TOOLS: Final = TypeAdapter(list[ChatCompletionToolParam])
 _AnthropicStreamEvent: TypeAlias = dict[str, object] | MessageBlockDelta | ContentBlockDelta
 
@@ -585,6 +587,35 @@ class _CombinedChunkSplitter:
         }
         return note, remainder
 
+    @staticmethod
+    def _with_note_text(chunk: "ModelResponseStream", text: str) -> "ModelResponseStream":
+        choice: Final = chunk.choices[0]
+        fields: Final = choice.delta.provider_specific_fields
+        note_fields: Final = (
+            {**(fields or {}), "commentary": text} if message_commentary(choice.delta) is not None else fields
+        )
+        delta: Final = choice.delta.model_copy(update={"content": text, "provider_specific_fields": note_fields})
+        return chunk.model_copy(update={"choices": [choice.model_copy(update={"delta": delta})]})
+
+    @staticmethod
+    def _note_words(chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+        """A note the bridge held arrives whole, so it goes out a word at a time, the pace it was written at,
+        which lets a guardrail that checks every few events stop it partway, as it stops an answer."""
+        if len(chunk.choices) != 1:
+            return (chunk,)
+        delta: Final = chunk.choices[0].delta
+        is_note: Final = message_commentary(delta) is not None or content_is_commentary(chunk)
+        words: Final = tuple(_NOTE_WORD_BREAK.split(delta.content)) if is_note and delta.content else ()
+        if len(words) < 2:
+            return (chunk,)
+        leading: Final = copy.deepcopy(chunk)
+        leading.choices[0].finish_reason = None
+        _CombinedChunkSplitter._clear_usage(leading)
+        return (
+            *(_CombinedChunkSplitter._with_note_text(leading, word) for word in words[:-1]),
+            _CombinedChunkSplitter._with_note_text(chunk, words[-1]),
+        )
+
     def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
         if self._carries_only_unrenderable_reasoning_details(chunk):
             return ()
@@ -597,7 +628,8 @@ class _CombinedChunkSplitter:
             for combined_chunk in combined_chunks
             for split_chunk in self._split_by_payload_kind(combined_chunk)  # comprehension-ok: flattens nested splits
         )
-        block_chunks: Final = tuple(itertools.chain.from_iterable(map(self._split_thinking_blocks, split_chunks)))
+        word_chunks: Final = tuple(itertools.chain.from_iterable(map(self._note_words, split_chunks)))
+        block_chunks: Final = tuple(itertools.chain.from_iterable(map(self._split_thinking_blocks, word_chunks)))
         signed_chunks: Final = tuple(itertools.chain.from_iterable(map(self._defer_signature, block_chunks)))
         return tuple(itertools.chain.from_iterable(map(self._route_tool_calls, signed_chunks)))
 

@@ -1876,3 +1876,27 @@ async def test_separated_commentary_is_a_distinct_streamed_text_block(
     terminal_event: Final = next(event for event in events if event["type"] == "message_delta")
     assert terminal_event["usage"]["output_tokens"] == 7
     assert terminal_event["delta"]["stop_reason"] == "end_turn"
+
+
+@pytest.mark.parametrize("released_as", ["commentary", "content"])
+def test_a_held_progress_note_streams_a_word_at_a_time_so_a_sampled_guardrail_can_stop_it_partway(
+    released_as: str,
+) -> None:
+    from litellm.types.utils import ModelResponseStream
+
+    note: Final = "Checking the weather in Paris."
+    first: Final = (
+        ModelResponseStream(
+            choices=[StreamingChoices(delta=Delta(content="Sunny", provider_specific_fields={"commentary": note}))]
+        )
+        if released_as == "commentary"
+        else ModelResponseStream(
+            choices=[StreamingChoices(delta=Delta(content=note))], provider_specific_fields={"phase": "commentary"}
+        )
+    )
+    finish: Final = ModelResponseStream(choices=[StreamingChoices(finish_reason="stop", delta=Delta())])
+
+    events: Final = list(AnthropicStreamWrapper(completion_stream=iter((first, finish)), model="gpt-6.2-sol"))
+
+    assert tuple(_text_deltas(events))[:5] == ("Checking ", "the ", "weather ", "in ", "Paris.")
+    _assert_deltas_match_their_block_type(events)

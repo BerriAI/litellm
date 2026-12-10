@@ -272,6 +272,10 @@ def message_commentary(message: object) -> str | None:
     return commentary if isinstance(commentary, str) and commentary else None
 
 
+def content_is_commentary(chunk: object) -> bool:
+    return stream_item_field(stream_item_field(chunk, "provider_specific_fields"), "phase") == "commentary"
+
+
 def message_text_fields(message: object) -> tuple[tuple[Literal["content", "commentary"], str], ...]:
     fields: Final[tuple[tuple[Literal["content", "commentary"], object], ...]] = (
         ("commentary", message_commentary(message)),
