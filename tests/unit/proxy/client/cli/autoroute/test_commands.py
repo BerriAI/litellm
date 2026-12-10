@@ -274,6 +274,27 @@ class TestStartCommand:
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == original_settings
 
+    def test_interrupted_startup_reports_a_backup_it_cannot_restore(self, monkeypatch, tmp_path):
+        config_path, _log_path, _settings_path, backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        write_settings = commands_module.write_claude_settings
+
+        def _corrupt_the_backup_then_hang_up(*args, **kwargs):
+            write_settings(*args, **kwargs)
+            backup_path.write_text("{not json")
+            signal.raise_signal(signal.SIGHUP if hasattr(signal, "SIGHUP") else signal.SIGINT)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "write_claude_settings", _corrupt_the_backup_then_hang_up)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert "invalid or unexpected JSON" in result.output
+
     def test_terminates_ephemeral_proxy_when_claude_settings_is_corrupt(self, monkeypatch, tmp_path):
         """The health check can pass and the proxy can come up fine, but if
         ~/.claude/settings.json turns out to be corrupt, the just-started proxy must not be left

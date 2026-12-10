@@ -1,5 +1,4 @@
 import atexit
-import contextlib
 import secrets
 import signal
 import threading
@@ -51,6 +50,18 @@ _STOP_SIGNALS: Final = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTE
 def _on_stop_signals(handler: Callable[[int, FrameType | None], None]) -> None:
     for stop_signal in _STOP_SIGNALS:
         signal.signal(stop_signal, handler)
+
+
+def _restore_claude_settings_or_report() -> bool:
+    try:
+        restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
+    except ClaudeSettingsError as e:
+        # Runs from atexit/a signal handler too, outside Click's own exception
+        # handling -- raising here would only produce an unhandled-exception
+        # warning on stderr, not a clean message.
+        click.echo(str(e), err=True)
+        return False
+    return True
 
 
 def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
@@ -193,8 +204,7 @@ def start(port: int) -> None:
         _on_stop_signals(_handle_signal)
         terminate(process.pid)
         clear_pid_record()
-        with contextlib.suppress(ClaudeSettingsError):
-            restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
+        _restore_claude_settings_or_report()
         raise
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
@@ -207,13 +217,7 @@ def start(port: int) -> None:
             return
         terminate(process.pid)
         clear_pid_record()
-        try:
-            restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
-        except ClaudeSettingsError as e:
-            # Runs from atexit/a signal handler too, outside Click's own exception
-            # handling -- raising here would only produce an unhandled-exception
-            # warning on stderr, not a clean message.
-            click.echo(str(e), err=True)
+        if not _restore_claude_settings_or_report():
             return
         click.echo("\nStopped ephemeral proxy and restored Claude Code settings.")
         click.echo(
