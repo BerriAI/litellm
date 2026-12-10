@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 import httpx
 from typing_extensions import ReadOnly
 
+import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
@@ -61,6 +62,21 @@ ANTHROPIC_VERSION: Final = "2023-06-01"
 _CLAUDE_MODEL_PREFIXES: Final = (
     "claude-",
     "claude_",
+)
+
+_OPENAI_MODEL_PREFIX: Final = "openai-"
+
+_CORTEX_OPENAI_ONLY_PARAMS: Final = (
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "n",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "top_logprobs",
 )
 
 
@@ -109,6 +125,16 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _openai_only_params(model: str) -> tuple[str, ...]:
+    name: Final = model.lower().removeprefix("snowflake/")
+    if not name.startswith(_OPENAI_MODEL_PREFIX):
+        return ()
+    accepted_by_openai: Final = frozenset(
+        litellm.OpenAIConfig().get_supported_openai_params(name.removeprefix(_OPENAI_MODEL_PREFIX))
+    )
+    return tuple(param for param in _CORTEX_OPENAI_ONLY_PARAMS if param in accepted_by_openai)
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -257,7 +283,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             params.append("thinking")
         else:
             params.append("stream_options")
-        return params
+        return [*params, *_openai_only_params(model)]
 
     def get_complete_url(
         self,

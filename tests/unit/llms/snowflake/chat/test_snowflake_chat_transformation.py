@@ -932,6 +932,65 @@ class TestSnowflakeChatCompletion:
         assert response.usage.prompt_tokens == 10
         assert response.usage.completion_tokens == 30
 
+    @pytest.mark.parametrize(
+        ("model", "params"),
+        [
+            (
+                "snowflake/openai-gpt-4.1",
+                {
+                    "response_format": {"type": "json_object"},
+                    "stop": ["END"],
+                    "n": 2,
+                    "frequency_penalty": 0.5,
+                    "presence_penalty": 0.5,
+                    "logprobs": True,
+                    "top_logprobs": 2,
+                    "logit_bias": {"50256": -100},
+                    "parallel_tool_calls": False,
+                },
+            ),
+            (
+                "snowflake/openai-gpt-5",
+                {"response_format": {"type": "json_object"}, "reasoning_effort": "low", "n": 2},
+            ),
+        ],
+    )
+    def test_openai_model_forwards_the_params_cortex_supports_for_it(self, model: str, params: dict[str, object]):
+        with patch.object(HTTPHandler, "post", return_value=_make_mock_response(_chat_response())) as mock_post:
+            completion(
+                model=model,
+                messages=self.messages,
+                api_key="fake-jwt",
+                account_id="FAKE-ACCOUNT",
+                api_base=FAKE_API_BASE,
+                **params,
+            )
+
+        sent_body: Final = loads_json_object(mock_post.call_args.kwargs["data"])
+        assert {name: sent_body.get(name) for name in params} == params
+
+    @pytest.mark.parametrize(
+        ("model", "param"),
+        [
+            ("snowflake/mistral-7b", {"response_format": {"type": "json_object"}}),
+            ("snowflake/mistral-7b", {"stop": ["END"]}),
+            ("snowflake/openai-gpt-5", {"stop": ["END"]}),
+            ("snowflake/openai-gpt-4.1", {"reasoning_effort": "low"}),
+        ],
+    )
+    def test_param_the_model_does_not_honor_is_still_rejected(self, model: str, param: dict[str, object]):
+        with patch.object(HTTPHandler, "post", return_value=_make_mock_response(_chat_response())) as mock_post:
+            with pytest.raises(litellm.UnsupportedParamsError):
+                completion(
+                    model=model,
+                    messages=self.messages,
+                    api_key="fake-jwt",
+                    account_id="FAKE-ACCOUNT",
+                    api_base=FAKE_API_BASE,
+                    **param,
+                )
+        mock_post.assert_not_called()
+
     @pytest.mark.parametrize("sync_mode", [True, False])
     def test_chat_completion_snowflake_stream(self, sync_mode):
         sse_body = "".join(f"data: {chunk}\n\n" for chunk in _streaming_chunks()) + "data: [DONE]\n\n"
