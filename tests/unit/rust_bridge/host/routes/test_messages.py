@@ -49,6 +49,7 @@ from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
+from litellm.types.utils import ModelResponse, Usage
 
 
 def test_response_is_a_detached_public_messages_dict() -> None:
@@ -465,6 +466,71 @@ def test_body_params_derive_no_effort_from_a_param_the_deployment_lists(
     }
 
     assert set(messages_host.body_params(request, asynchronous=True)).difference({"messages", "model"}) == expected_keys
+
+
+_CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015"}
+_CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "thinking", "kept_edits"),
+    [
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            [_CLEAR_TOOL_USES_EDIT],
+            id="dropped-thinking-takes-the-edit",
+        ),
+        pytest.param(
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT],
+            id="model-thinking-by-default-keeps-the-edit",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            None,
+            [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT],
+            id="no-thinking-sent-keeps-the-edit",
+        ),
+    ],
+)
+def test_body_params_drop_the_clear_thinking_edit_with_a_deployment_dropped_thinking(
+    model: str, thinking: dict[str, object] | None, kept_edits: list[dict[str, str]]
+) -> None:
+    request: Final[dict[str, object]] = {
+        "model": model,
+        "custom_llm_provider": "anthropic",
+        "messages": [],
+        "max_tokens": 2048,
+        "thinking": thinking,
+        "context_management": {"edits": [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT]},
+        "additional_drop_params": ["thinking"],
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert (body.get("thinking"), body["context_management"]) == (None, {"edits": kept_edits})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_body_params_keep_the_clear_thinking_edit_when_the_effort_turns_thinking_back_on() -> None:
+    edits: Final = [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT]
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [],
+        "max_tokens": 2048,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+        "context_management": {"edits": edits},
+        "additional_drop_params": ["thinking"],
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["context_management"] == {"edits": edits}
 
 
 @pytest.mark.parametrize(
@@ -4224,7 +4290,56 @@ def test_settings_hand_the_route_the_deployment_facts_its_logging_would_price_wi
 ) -> None:
     logger: Final = _priced_logger(litellm_params)
 
-    settings: Final = messages_host.settings({"litellm_logging_obj": logger}, {**_CALL, "model": model})
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **litellm_params, "model": model}
+    )
+
+    assert settings["pricing"] == expected
+
+
+_FAILED_DEPLOYMENT: Final = MappingProxyType(
+    {"litellm_metadata": {"model_info": {"id": "failed-deployment", "base_model": "claude-haiku-4-5"}}}
+)
+
+
+@pytest.mark.parametrize(
+    ("routed", "expected"),
+    [
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "base_model": "claude-opus-5-5"}}},
+            {
+                "deployment_id": "answering-deployment",
+                "base_model": "claude-opus-5-5",
+                "region": None,
+                "vertex_location": None,
+                "data_residency": None,
+            },
+            id="another-base-model",
+        ),
+        pytest.param(
+            {
+                "litellm_metadata": {"model_info": {"id": "answering-deployment"}},
+                "input_cost_per_token": 7e-6,
+                "output_cost_per_token": 7e-6,
+            },
+            None,
+            id="a-custom-price-python-prices",
+        ),
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "pricing_provider": "bedrock"}}},
+            None,
+            id="a-pricing-provider-python-prices",
+        ),
+    ],
+)
+def test_a_retry_or_fallback_is_priced_as_the_deployment_it_was_routed_to_not_the_one_that_failed(
+    routed: Mapping[str, object], expected: Mapping[str, object] | None
+) -> None:
+    logger: Final = _priced_logger(_FAILED_DEPLOYMENT)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **routed, "model": "anthropic/claude-opus-5-5"}
+    )
 
     assert settings["pricing"] == expected
 
@@ -4266,6 +4381,49 @@ def test_the_route_prices_at_the_vertex_location_its_logging_would_price_at(
 
     assert isinstance(priced_at, dict)
     assert priced_at["vertex_location"] == logged_at == (deployment_location or "europe-west4")
+
+
+_LONDON_BEDROCK: Final = MappingProxyType(
+    {
+        "model": "bedrock/amazon.nova-pro-v1:0",
+        "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+        "aws_region_name": "us-east-1",
+    }
+)
+
+
+def test_a_bedrock_call_hands_the_route_the_region_of_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
+    pricing: Final = messages_host.settings({"litellm_logging_obj": _priced_logger({})}, {**_CALL, **_LONDON_BEDROCK})[
+        "pricing"
+    ]
+
+    assert isinstance(pricing, dict)
+    assert pricing["region"] == "eu-west-2"
+
+
+def test_a_bedrock_model_id_call_python_prices_is_priced_for_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    logger: Final = _priced_logger({})
+    request: Final = {
+        **_CALL,
+        **_LONDON_BEDROCK,
+        "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+        "litellm_logging_obj": logger,
+    }
+
+    assert messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"] is None
+    messages_host.log_resolved_call(request, "bedrock")
+    price: Final = litellm.model_cost["bedrock/eu-west-2/amazon.nova-pro-v1:0"]
+
+    assert logger.response_cost_calculator(
+        result=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000))
+    ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
 
 
 def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:
