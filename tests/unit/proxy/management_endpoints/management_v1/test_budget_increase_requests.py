@@ -535,6 +535,58 @@ def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: s
     assert result.json()["current_max_budget"] == 10
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "owner_models", "alias_target", "status"),
+    (
+        ("user", ("no-default-models",), None, 400),
+        ("key", ("ordinary",), None, 403),
+        ("key", ("no-default-models", "efficient"), None, 403),
+        ("key", ("efficient",), "ordinary", 403),
+        ("key", ("efficient",), None, 200),
+    ),
+)
+def test_autorouter_assignment_respects_the_user_model_policy(
+    entity_type: str, owner_models: tuple[str, ...], alias_target: str | None, status: int
+) -> None:
+    database: Final = BudgetRequestDatabase()
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "efficient",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=router)
+    _entity(database, "user", "owner", models=owner_models)
+    if entity_type == "key":
+        _entity(database, "key", "personal-key")
+        asyncio.run(
+            database.litellm_verificationtoken.update(
+                where={"token": "personal-key"},
+                data={"user_id": "owner", "aliases": {"efficient": alias_target} if alias_target else {}},
+            )
+        )
+    entity_id: Final = "personal-key" if entity_type == "key" else "owner"
+    path: Final = _request_path(_file(http, entity_type, entity_id))
+
+    assigned: Final = http.post(f"{path}/assign_autorouter", json={"autorouter_model": "efficient"})
+
+    assert assigned.status_code == status, assigned.text
+    assert database.litellm_usertable.rows["owner"].model_dump()["models"] == owner_models
+    assert http.get(REQUESTS).json()["data"][0]["status"] == (
+        "autorouter_assigned" if status == 200 else "pending_review"
+    )
+    if entity_type == "key":
+        assert database.litellm_verificationtoken.rows["personal-key"].model_dump()["models"] == (
+            ("original-model", "efficient") if status == 200 else ("original-model",)
+        )
+
+
 @pytest.mark.parametrize("blocked", (True, False))
 def test_assign_autorouter_resolves_team_public_name_and_honors_pause_state(blocked: bool) -> None:
     database: Final = BudgetRequestDatabase()

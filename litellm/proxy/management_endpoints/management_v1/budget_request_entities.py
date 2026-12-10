@@ -10,8 +10,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team_membership import LiteLLM_TeamMembership
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import check_model_access_helper, resolve_effective_team_member_budget
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._types import LitellmUserRoles, ModelAccessDeniedProxyException, SpecialModelNames, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import (
+    can_user_call_model,
+    check_model_access_helper,
+    resolve_effective_team_member_budget,
+)
+from litellm.proxy.common_utils.model_listing_utils import alias_map
 from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
@@ -64,6 +70,7 @@ class EntityRow(BaseModel):
 
     max_budget: float | None = None
     models: tuple[str, ...] = ()
+    aliases: object = None
     spend: float
     budget_id: str | None = None
     user_id: str | None = None
@@ -206,8 +213,21 @@ class Entity:
     ) -> None:
         if self.type == "team_member":
             raise HTTPException(400, "Autorouter assignment is not supported for team_member entities")
+        if self.type == "user" and SpecialModelNames.no_default_models.value in row.models:
+            raise HTTPException(400, "Autorouter assignment requires default model access for the user")
         team_id: Final = row.team_id if self.type in ("team", "key") else None
         _validate_autorouter(router, model, team_id)
+        if self.type == "key" and team_id is None and row.user_id is not None:
+            owner: Final = await Entity("user", row.user_id).load(db)
+            try:
+                await can_user_call_model(
+                    model,
+                    router,
+                    LiteLLM_UserTable(user_id=row.user_id, models=list(owner.models)),
+                    key_model_aliases=alias_map(row.aliases),
+                )
+            except ModelAccessDeniedProxyException as exc:
+                raise HTTPException(403, "Autorouter is not allowed by the key owner") from exc
         team: Final = await Entity("team", team_id).load(db) if self.type == "key" and team_id else None
         org_id: Final = (
             None
