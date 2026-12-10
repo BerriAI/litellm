@@ -161,11 +161,6 @@ POST /config/pass_through_endpoint/{endpoint_id}  # known gap: pass-through endp
 GET /config/pass_through_endpoint/team/{team_id}  # known gap: pass-through endpoint resource
 GET /vector_store/list                            # known gap: plural vector stores data source
 GET /jwt/key/mapping/list                         # known gap: plural jwt key mappings data source
-GET /customer/info                                # known gap: litellm_customer resource
-GET /customer/list                                # known gap: litellm_customer resource
-POST /customer/new                                # known gap: litellm_customer resource
-POST /customer/update                             # known gap: litellm_customer resource
-POST /customer/delete                             # known gap: litellm_customer resource
 GET /team/{team_id}/callback                      # known gap: team callback resource
 POST /team/{team_id}/callback                     # known gap: team callback resource
 DELETE /team/{team_id}/callback/{callback_name}   # known gap: team callback resource
