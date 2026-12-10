@@ -2966,6 +2966,109 @@ async def test_native_tool_call_response_headers_hook_sees_the_recorded_response
     }
 
 
+class _ReturnsHeaders(CustomLogger):
+    def __init__(self, headers: Mapping[str, object]) -> None:
+        super().__init__()
+        self.headers: Final = headers
+        self.calls: tuple[tuple[tuple[str, ...], object], ...] = ()
+
+    async def async_post_call_response_headers_hook(
+        self,
+        data: dict[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: dict[str, str] | None = None,
+    ) -> Mapping[str, object]:
+        self.calls = (*self.calls, (tuple(sorted(data)), response))
+        return self.headers
+
+
+@pytest.mark.asyncio
+async def test_native_tool_call_keeps_only_the_callback_response_headers_a_client_can_receive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ReturnsHeaders(
+                {
+                    "x-custom-header": " custom-value\t",
+                    "x-callback-count": 5,
+                    "x-callback-split": "a\r\nSet-Cookie: injected=1",
+                    "x-callback-control": "a\x7fb",
+                    "x-callback-€": "named",
+                    "x-callback-label": "中文",
+                    "Content-Type": "text/plain",
+                }
+            )
+        ],
+    )
+    holder: Final = MCPCallbackResponseHeaders()
+
+    await operations._record_callback_response_headers(
+        holder,
+        prepare_context(),
+        CallToolRequestParams(name="lookup", arguments={}),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert dict(holder.headers()) == {"x-custom-header": "custom-value", "x-callback-count": "5"}
+
+
+def _scope_holding(holder: object) -> ServerRequestContext:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.mcp_debug import MCP_CALLBACK_RESPONSE_HEADERS_SCOPE_KEY
+
+    return ServerRequestContext(
+        session=SimpleNamespace(),
+        lifespan_context={},
+        protocol_version="2025-06-18",
+        method="tools/call",
+        params=None,
+        request_id=1,
+        meta=None,
+        request=Request({"type": "http", "headers": [], MCP_CALLBACK_RESPONSE_HEADERS_SCOPE_KEY: holder}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_artifact_tool_call_gives_the_response_headers_callback_the_artifact_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
+
+    callback: Final = _ReturnsHeaders({"x-custom-header": "custom-value"})
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    holder: Final = MCPCallbackResponseHeaders()
+    token: Final = active_mcp_request_ctx_var.set(_scope_holding(holder))
+    try:
+        result: Final = await GatewayOperations().execute(
+            CallToolRequest(
+                params=CallToolRequestParams(
+                    name="litellm_list_artifacts", arguments={"litellm_tool_target": "litellm_artifacts"}
+                )
+            ),
+            prepare_context(UserAPIKeyAuth(user_id="owner")),
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    assert isinstance(result, CallToolResult) and result.is_error is True
+    assert result.content == [TextContent(type="text", text="Gateway artifact tools are unavailable for this request")]
+    assert callback.calls == ((("arguments", "model", "name"), result),)
+    assert dict(holder.headers()) == {"x-custom-header": "custom-value"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("granted", "expected"),

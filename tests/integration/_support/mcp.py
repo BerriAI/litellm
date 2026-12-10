@@ -337,6 +337,7 @@ class ScriptedTool:
     description: str | Callable[[Mapping[str, str]], str] | None = None
     input_schema: JsonRpc = field(default_factory=lambda: {"type": "object"})
     event_stream: bool = False
+    stream_pause: float = 0
 
     def listing(self, headers: Mapping[str, str]) -> JsonRpc:
         described: Final = self.description(headers) if callable(self.description) else self.description
@@ -398,7 +399,12 @@ def scripted_peer(*tools: ScriptedTool) -> Iterator[McpPeer]:
         )
         if not tool.event_stream:
             return reply
-        return Reply(content_type="text/event-stream", body=b"event: message\ndata: " + reply.body + b"\n\n")
+        event: Final = b"event: message\ndata: " + reply.body + b"\n\n"
+        if not tool.stream_pause:
+            return Reply(content_type="text/event-stream", body=event)
+        return Reply(
+            content_type="text/event-stream", chunks=(b": working\n\n", event), pause_between_chunks=tool.stream_pause
+        )
 
     with wire_server(provider) as wire:
         yield McpPeer(wire.url + "/mcp", observed)

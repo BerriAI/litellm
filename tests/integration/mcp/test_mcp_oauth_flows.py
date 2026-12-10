@@ -2838,6 +2838,56 @@ def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_f
         assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
 
 
+_AWAITING_RESPONSE_HEADERS_CALLBACK: Final = """\
+import asyncio
+
+from litellm.integrations.custom_logger import CustomLogger
+
+
+class AwaitingResponseHeaders(CustomLogger):
+    async def async_post_call_response_headers_hook(self, data, user_api_key_dict, response, request_headers=None):
+        await asyncio.sleep(0.2)
+        return {"x-custom-header": "custom-value"}
+
+
+loaded = AwaitingResponseHeaders()
+"""
+
+
+def test_managed_reauthorization_challenge_on_a_native_tool_call_goes_out_before_an_awaiting_callback_adds_headers(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    (tmp_path / "awaiting_headers.py").write_text(_AWAITING_RESPONSE_HEADERS_CALLBACK)
+    base: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = tmp_path / "awaiting_headers.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {**base, "litellm_settings": {**base["litellm_settings"], "callbacks": ["awaiting_headers.loaded"]}}
+        )
+    )
+    with (
+        oauth_server() as auth,
+        _live_token_enforcing_peer(auth) as (peer, wire),
+        owned_proxy(gateway, tmp_path, {}, config=config, database_setup=()) as hooked,
+        hooked.scenario() as scenario,
+    ):
+        alias: Final = "reauthhdr" + uuid.uuid4().hex[:8]
+        _identity, key, issued = _complete_per_user_oauth(hooked, scenario, peer, auth, alias, scenario.user())
+        caller: Final = McpCaller(hooked, key, "server_mcp", alias)
+        served: Final = caller.rpc("tools/call", {"name": f"{alias}-add", "arguments": ADD})
+        auth.revoke_access_token(_issued_token(issued))
+        auth.revoke_refresh_tokens()
+        challenged: Final = caller.rpc("tools/call", {"name": f"{alias}-add", "arguments": ADD})
+        again: Final = caller.rpc("tools/call", {"name": f"{alias}-add", "arguments": ADD})
+    assert served.status_code == 200 and served.headers.get("x-custom-header") == "custom-value", served.headers
+    assert challenged.status_code == 401, challenged.text
+    assert challenged.headers.get("www-authenticate") == (
+        f'Bearer resource_metadata="{_base(hooked)}/.well-known/oauth-protected-resource/{alias}/mcp"'
+    )
+    assert "x-custom-header" not in challenged.headers, challenged.headers
+    assert again.status_code == 401 and "x-custom-header" not in again.headers, again.headers
+
+
 def test_rejected_access_on_the_aggregate_route_challenges_with_the_aggregate_resource(gateway: Gateway) -> None:
     with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
         alias: Final = "deadagg" + uuid.uuid4().hex[:8]

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import uuid
 from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ from integration._support.database import read_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
     EntryPoint,
+    JsonRpcFailure,
     McpCaller,
     McpPeer,
     Outcome,
@@ -278,6 +280,7 @@ class ResponseHeaderRecorder(CustomLogger):
                 "user_api_key": (data.get("metadata") or {{}}).get("user_api_key"),
                 "caller": user_api_key_dict.api_key,
                 "trace": trace,
+                "data_keys": sorted(data),
                 "response": None if response is None else response.model_dump(mode="json"),
             }}
         )
@@ -294,6 +297,12 @@ class ResponseHeaderRecorder(CustomLogger):
                 "set-cookie": "callback=1",
                 "access-control-allow-origin": "*",
             }}
+        if mode == "crlf":
+            return {{"x-custom-header": "custom-value", "x-callback-split": "a\\r\\nSet-Cookie: injected=1"}}
+        if mode == "non_string":
+            return {{"x-custom-header": "custom-value", "x-callback-count": 5}}
+        if mode == "duplicate":
+            return {{"x-custom-header": "custom-value", "cache-control": "callback"}}
         return {{"x-custom-header": "custom-value"}}
 
 
@@ -958,7 +967,16 @@ def test_tool_call_carries_callback_response_headers_on_every_native_streamable_
 
 @pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
 @pytest.mark.parametrize(
-    ("mode", "expected"), (("raise", None), ("none", None), ("echo", "trace"), ("unsafe", "custom-value"))
+    ("mode", "expected"),
+    (
+        ("raise", None),
+        ("none", None),
+        ("echo", "trace"),
+        ("unsafe", "custom-value"),
+        ("crlf", "custom-value"),
+        ("non_string", "custom-value"),
+        ("duplicate", "custom-value"),
+    ),
 )
 def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_callback_does(
     hooks_rig: HooksRig, gateway: Gateway, entry: EntryPoint, mode: str, expected: str | None
@@ -979,6 +997,13 @@ def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_
     assert called.headers.get("x-custom-header") == (trace if expected == "trace" else expected), called.headers
     assert called.headers.get("content-type") == control.headers.get("content-type"), called.headers
     assert "set-cookie" not in called.headers and "access-control-allow-origin" not in called.headers, called.headers
+    assert "x-callback-split" not in called.headers, called.headers
+    assert called.headers.get("x-callback-count") == ("5" if mode == "non_string" else None), called.headers
+    transport_cache_control: Final = control.headers.get_list("cache-control")
+    duplicated: Final = [*transport_cache_control, "callback"] if entry == "root" else ["callback"]
+    assert called.headers.get_list("cache-control") == (
+        duplicated if mode == "duplicate" else transport_cache_control
+    ), called.headers
     assert after.headers.get("x-custom-header") == "custom-value", (after.headers, after.text)
     assert len(_traced(sunk, trace)) == 1, sunk
 
@@ -1052,6 +1077,197 @@ def test_native_listing_with_a_body_past_the_routing_peek_stays_free_of_callback
     assert listed.status_code == 200 and f"{server.alias}-lookup" in listed.text, listed.text
     assert "x-custom-header" not in listed.headers, listed.headers
     assert _traced(sunk, trace) == (), sunk
+
+
+URL_ELICITATION: Final = {
+    "code": -32042,
+    "message": "This request requires more information.",
+    "data": {
+        "elicitations": [
+            {
+                "mode": "url",
+                "elicitationId": "el-1",
+                "url": "https://consent.example.invalid/authorize",
+                "message": "Authorize to continue.",
+            }
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
+def test_native_tool_call_that_needs_url_elicitation_carries_callback_response_headers_on_the_jsonrpc_error(
+    hooks_rig: HooksRig, entry: EntryPoint
+) -> None:
+    trace: Final = "elicit-" + uuid.uuid4().hex
+    consent: Final = ScriptedTool("lookup", lambda _: JsonRpcFailure(URL_ELICITATION))
+    with scripted_peer(consent) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        hooks_rig.sunk()
+        called: Final = _lookup_response(hooks_rig.sibling, server, entry, {"x-integration-trace": trace})
+        sunk: Final = hooks_rig.sunk()
+    status, error, failed = _lookup_outcome(called)
+    assert (status, failed) == (200, True) and json.loads(str(error)) == URL_ELICITATION, called.text
+    assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
+    saw: Final = _only(_traced(sunk, trace))
+    assert (saw["model"], saw["response"]) == (f"MCP: {server.alias}-lookup", None), saw
+
+
+@dataclass(frozen=True, slots=True)
+class TimedCall:
+    seconds_to_headers: float
+    headers: httpx.Headers
+    text: str
+
+
+def _timed_lookup(gateway: Gateway, server: LookupServer, trace: str) -> TimedCall:
+    started: Final = time.monotonic()
+    with gateway.client.stream(
+        "POST",
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": f"{server.alias}-lookup", "arguments": {"record": "r-1"}},
+        },
+        headers={
+            "x-litellm-api-key": server.key,
+            "Accept": "application/json, text/event-stream",
+            "x-integration-trace": trace,
+        },
+        timeout=40,
+    ) as response:
+        seconds: Final = time.monotonic() - started
+        return TimedCall(seconds, response.headers, response.read().decode())
+
+
+def _streamed_slow_lookup(seconds: float) -> ScriptedTool:
+    return ScriptedTool("lookup", lambda _: text_result("slept"), event_stream=True, stream_pause=seconds)
+
+
+def test_native_tool_call_headers_wait_for_the_tool_result_and_carry_the_callback_response_headers(
+    hooks_rig: HooksRig, gateway: Gateway
+) -> None:
+    tool_seconds: Final = 2
+    trace: Final = "timing-" + uuid.uuid4().hex
+    with (
+        scripted_peer(_streamed_slow_lookup(tool_seconds)) as peer,
+        hooks_rig.sibling.scenario() as hooked,
+        gateway.scenario() as plain,
+    ):
+        with_callback: Final = _timed_lookup(hooks_rig.sibling, _lookup_server(hooked, peer), trace)
+        without_callback: Final = _timed_lookup(gateway, _lookup_server(plain, peer), trace)
+    assert with_callback.seconds_to_headers >= tool_seconds, with_callback
+    assert with_callback.headers.get("x-custom-header") == "custom-value", with_callback
+    assert without_callback.seconds_to_headers < tool_seconds, without_callback
+    assert "x-custom-header" not in without_callback.headers, without_callback
+    assert '"slept"' in with_callback.text and '"slept"' in without_callback.text, (with_callback, without_callback)
+
+
+def test_native_tool_call_slower_than_the_stream_ping_loses_the_callback_response_headers(hooks_rig: HooksRig) -> None:
+    tool_seconds: Final = 17
+    trace: Final = "ping-" + uuid.uuid4().hex
+    with scripted_peer(_streamed_slow_lookup(tool_seconds)) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        hooks_rig.sunk()
+        called: Final = _timed_lookup(hooks_rig.sibling, server, trace)
+        sunk: Final = hooks_rig.sunk()
+    assert called.seconds_to_headers < tool_seconds, called
+    assert called.text.startswith(":") and '"slept"' in called.text, called
+    assert "x-custom-header" not in called.headers, called
+    assert _texts(object_value(_only(_traced(sunk, trace))["response"])["content"]) == ["slept"], sunk
+
+
+class ProgressSeen:
+    def __init__(self) -> None:
+        self.values: tuple[tuple[float, float | None], ...] = ()
+
+    async def remember(self, progress: float, total: float | None, message: str | None) -> None:
+        self.values = (*self.values, (progress, total))
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressCall:
+    result: Mapping[str, JsonValue]
+    progress: tuple[tuple[float, float | None], ...]
+    headers: httpx.Headers
+
+
+def _sdk_progress_call(gateway: Gateway, key: str, alias: str, asks_for_progress: bool) -> ProgressCall:
+    responses: Final = ResponseHeadersByMethod()
+    progress: Final = ProgressSeen()
+
+    async def run() -> ProgressCall:
+        client: Final = httpx.AsyncClient(
+            headers={"x-litellm-api-key": key, "x-mcp-servers": alias},
+            timeout=30,
+            trust_env=False,
+            event_hooks={"response": [responses.remember]},
+        )
+        url: Final = str(gateway.client.base_url).rstrip("/") + "/mcp"
+        async with streamable_http_client(url, http_client=client) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                result: Final = await session.call_tool(
+                    f"{alias}-progress",
+                    {"steps": 2},
+                    progress_callback=progress.remember if asks_for_progress else None,
+                )
+        return ProgressCall(
+            JSON_OBJECT.validate_python(result.model_dump(mode="json")), progress.values, responses.seen["tools/call"]
+        )
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("asks_for_progress", (False, True))
+def test_native_tool_call_that_relays_progress_before_the_result_loses_the_callback_response_headers(
+    hooks_rig: HooksRig, asks_for_progress: bool
+) -> None:
+    with mcp_peer("sse", rich=True) as peer, hooks_rig.sibling.scenario() as scenario:
+        alias: Final = "prog" + uuid.uuid4().hex[:8]
+        key: Final = scenario.key(object_permission={"mcp_servers": [register_mcp(scenario, peer, alias)]})
+        called: Final = _sdk_progress_call(hooks_rig.sibling, key, alias, asks_for_progress)
+    assert _texts(called.result["content"]) == ["2 steps"], called
+    assert sorted(called.progress) == ([(1.0, 2.0), (2.0, 2.0)] if asks_for_progress else []), called
+    assert called.headers.get("x-custom-header") == (None if asks_for_progress else "custom-value"), called
+
+
+def test_native_tool_search_call_carries_callback_response_headers_and_the_callback_sees_the_virtual_result(
+    hooks_rig: HooksRig,
+) -> None:
+    trace: Final = "search-" + uuid.uuid4().hex
+    with scripted_peer(_lookup_tool()) as peer, hooks_rig.sibling.scenario() as scenario:
+        alias: Final = "hdr" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity], "mcp_tool_search_enabled": True})
+        hooks_rig.sunk()
+        called: Final = McpCaller(hooks_rig.sibling, key, "mcp", headers={"x-integration-trace": trace}).rpc(
+            "tools/call",
+            {"name": "mcp_tool_call", "arguments": {"tool_name": f"{alias}-lookup", "arguments": {"record": "r-1"}}},
+        )
+        sunk: Final = hooks_rig.sunk()
+        assert len(tool_calls(peer.drain())) == 1, "the peer did not serve exactly one tools/call"
+    assert _lookup_outcome(called) == (200, "found", False), called.text
+    assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
+    saw: Final = _only(_traced(sunk, trace))
+    assert (saw["model"], saw["data_keys"]) == ("MCP: mcp_tool_call", ["arguments", "model", "name"]), saw
+    assert _texts(object_value(saw["response"])["content"]) == ["found"], saw
+
+
+def test_legacy_sse_tool_call_returns_the_result_without_running_the_response_headers_callback(
+    hooks_rig: HooksRig,
+) -> None:
+    with scripted_peer(_lookup_tool()) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        hooks_rig.sunk()
+        called: Final = McpCaller(hooks_rig.sibling, server.key, "sse", server.alias).rpc(
+            "tools/call", {"name": f"{server.alias}-lookup", "arguments": {"record": "r-1"}}
+        )
+        sunk: Final = hooks_rig.sunk()
+    assert _lookup_outcome(called) == (200, "found", False), called.text
+    assert _native(sunk, "response_headers") == (), sunk
 
 
 @dataclass(frozen=True, slots=True)

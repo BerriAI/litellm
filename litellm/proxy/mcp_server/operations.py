@@ -68,6 +68,7 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
@@ -4021,8 +4022,25 @@ async def _record_callback_response_headers(
         request_headers=dict(context.raw_headers or {}),
     )
     holder.record_headers(
-        {name: value for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+        sendable_headers(
+            {name: value for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+        )
     )
+
+
+async def _call_tool_with_callback_response_headers(
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None,
+    proxy_logging: "ProxyLogging",
+) -> CallToolResult | InputRequiredResult:
+    try:
+        result: Final = await _execute_mcp_server_tool_call(context, params, host_progress_callback)
+    except Exception:
+        await _record_callback_response_headers(active_callback_response_headers(), context, params, proxy_logging)
+        raise
+    await _record_callback_response_headers(active_callback_response_headers(), context, params, proxy_logging)
+    return result
 
 
 async def _execute_mcp_server_tool_call(
@@ -4067,6 +4085,7 @@ async def _execute_mcp_server_tool_call(
                 client_ip=_client_ip,
             )
             if artifact_tool_result is not None:
+                callback_headers.response = artifact_tool_result
                 return artifact_tool_result
 
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
@@ -4624,11 +4643,9 @@ class GatewayOperations:
             case CallToolRequest(params=params):
                 from litellm.proxy.proxy_server import proxy_logging_obj
 
-                result: Final = await _execute_mcp_server_tool_call(context, params, self._host_progress_callback)
-                await _record_callback_response_headers(
-                    active_callback_response_headers(), context, params, proxy_logging_obj
+                return await _call_tool_with_callback_response_headers(
+                    context, params, self._host_progress_callback, proxy_logging_obj
                 )
-                return result
             case ListPromptsRequest(params=params):
                 return await _execute_list_prompts(
                     context, params or PaginatedRequestParams(), self._host_progress_callback
