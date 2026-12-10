@@ -27,6 +27,7 @@ from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -536,9 +537,7 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_o
     )
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: ledger.lock_wait_seconds)
 
-    result: Final = await repository.apply_pending(
-        _lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of
-    )
+    result: Final = await repository.apply_pending(_lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of)
 
     assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
     assert ledger.pending == {"held-1", "other-1"}
@@ -781,9 +780,7 @@ async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_un
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"]
-)
+@pytest.mark.parametrize(("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"])
 async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_flush_batches_the_rest(
     taken: str, committed: tuple[tuple[str, ...], ...]
 ) -> None:
@@ -878,3 +875,51 @@ async def test_a_flush_applies_due_retries_together_up_to_the_configured_batch_s
     assert ledger.acknowledged == (("r1", "r2"), ("r3",)), "retries apply in batches of the configured size"
     assert ledger.pending == ()
     assert ledger.spend == 0.75
+
+
+class _KeySwappedLedger(_Ledger):
+    def update_key(self, *, where: object, data: object) -> None:
+        raise DataError(
+            {
+                "user_facing_error": {
+                    "message": "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                }
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_its_transaction_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
+    monkeypatch.setattr(destructive_migration_runner, "_finished", False)
+    monkeypatch.setattr(destructive_migration_runner, "_pending", ())
+    database: Final = _database_over(_KeySwappedLedger(pending=True, unavailable=False))
+    open_transactions: Final[list[bool]] = []
+    reads_inside_a_transaction: Final[list[bool]] = []
+
+    async def enter() -> object:
+        open_transactions.append(True)
+        return transaction
+
+    async def leave(*_: object) -> bool:
+        _ = open_transactions.pop()
+        return False
+
+    async def read(_statement: str, *_args: object) -> tuple[Mapping[str, object], ...]:
+        reads_inside_a_transaction.append(bool(open_transactions))
+        return ()
+
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aenter__ = AsyncMock(side_effect=enter)
+    database.tx.return_value.__aexit__ = AsyncMock(side_effect=leave)
+    database.db = SimpleNamespace(query_raw=read)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert reads_inside_a_transaction
+    assert not any(reads_inside_a_transaction)
+    assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
