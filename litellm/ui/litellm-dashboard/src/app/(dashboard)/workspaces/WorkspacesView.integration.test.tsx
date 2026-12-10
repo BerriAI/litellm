@@ -58,7 +58,7 @@ it("explains what to set when the proxy has no Workspaces service configured", a
 
 it("starts the workspace without a team picker when the developer is on one team", async () => {
   serve({
-    "POST proxy:/workspaces/ticket": ticket,
+    "GET proxy:/workspaces/ticket": ticket,
     "GET /_ws/api/me": () => json(me()),
     "POST /_ws/api/workspace/start": () => json({ workspace: {} }),
   });
@@ -77,7 +77,7 @@ it("holds the start button until a developer on several teams picks one", async 
     { id: "team-1", alias: "Platform" },
     { id: "team-2", alias: "Research" },
   ];
-  serve({ "POST proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(me({ teams })) });
+  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(me({ teams })) });
 
   view();
 
@@ -85,26 +85,57 @@ it("holds the start button until a developer on several teams picks one", async 
   expect(screen.getByText("Choose a team")).toBeInTheDocument();
 });
 
-it("frames the running workspace under the spend bar and signs in with a fresh ticket", async () => {
-  const running = me({
+const WITHIN_BUDGET = { spend: 1.5, budget: 6, teamSpend: 2, teamBudget: 20 };
+const TEAM_BUDGET_SPENT = { spend: 1.5, budget: 6, teamSpend: 20, teamBudget: 20 };
+
+const running = (usage: typeof WITHIN_BUDGET) =>
+  me({
     ready: true,
     workspace: { id: "ab12", user_id: "dev-1", state: "running", team_alias: "Platform", created_at: 0 },
-    usage: { spend: 1.5, budget: 6, teamSpend: 20, teamBudget: 20 },
+    usage,
   });
-  serve({ "POST proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(running) });
+
+it("gives the running workspace the whole page and signs in with a fresh ticket", async () => {
+  const state = running(WITHIN_BUDGET);
+  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
 
   view();
 
   const frame = await screen.findByTitle("OpenCode workspace");
   expect(frame).toHaveAttribute("src", `${SERVICE}/_ws/enter?ticket=ticket-1`);
+  expect(screen.getByRole("button", { name: "Show workspace details" })).toBeInTheDocument();
+  expect(screen.queryByText("$1.50 of $6.00")).not.toBeInTheDocument();
+});
+
+it("shows spend and budget once the developer opens the edge panel, and hides them again", async () => {
+  const state = running(WITHIN_BUDGET);
+  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
+
+  view();
+  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details" }));
+
   expect(screen.getByText("$1.50 of $6.00")).toBeInTheDocument();
   expect(screen.getByRole("meter", { name: "Workspace spend" })).toHaveAttribute("aria-valuenow", "25");
+  expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+
+  await userEvent.click(screen.getByRole("button", { name: "Hide workspace details" }));
+
+  expect(screen.queryByText("$1.50 of $6.00")).not.toBeInTheDocument();
+});
+
+it("flags an exhausted budget on the collapsed tab and explains it in the panel", async () => {
+  const state = running(TEAM_BUDGET_SPENT);
+  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
+
+  view();
+  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details. Budget reached" }));
+
   expect(screen.getByRole("alert")).toHaveTextContent("Budget reached");
 });
 
 it("tells a removed user their files are kept instead of offering a restart", async () => {
   const removed = me({ workspace: { id: "ab12", user_id: "dev-1", state: "user_removed", created_at: 0 } });
-  serve({ "POST proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(removed) });
+  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(removed) });
 
   view();
 
@@ -115,7 +146,7 @@ it("tells a removed user their files are kept instead of offering a restart", as
 it("lets an admin release a removed user's retained workspace", async () => {
   const retained = { id: "cd34", user_id: "gone-1", email: "gone@example.com", state: "user_removed", created_at: 0 };
   serve({
-    "POST proxy:/workspaces/ticket": ticket,
+    "GET proxy:/workspaces/ticket": ticket,
     "GET /_ws/api/me": () => json(me({ user: { id: "admin-1", admin: true } })),
     "GET /_ws/api/workspaces": () => json({ workspaces: [retained] }),
     "POST /_ws/api/workspaces/cd34/release": () => json({ workspace: {} }),

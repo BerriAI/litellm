@@ -22524,7 +22524,10 @@
         "other": "The workspace did not start. Try again."
       }
     },
-    "bar": {
+    "panel": {
+      "show": "Show workspace details",
+      "showBudgetReached": "Show workspace details. Budget reached",
+      "hide": "Hide workspace details",
       "team": "Team",
       "workspaceSpend": "Workspace spend",
       "teamSpend": "Team spend",

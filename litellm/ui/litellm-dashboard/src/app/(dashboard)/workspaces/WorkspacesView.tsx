@@ -6,14 +6,14 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ApiError } from "@/lib/http/client";
-import { isWorkspacesUnconfigured } from "@/lib/http/workspacesService";
+import { isWorkspacesUnconfigured, type WorkspacesService } from "@/lib/http/workspacesService";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { AllWorkspacesTable } from "./components/AllWorkspacesTable";
 import { RepositoryAccessDialog } from "./components/RepositoryAccessDialog";
-import { WorkspaceBar } from "./components/WorkspaceBar";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
 import { WorkspaceLauncher } from "./components/WorkspaceLauncher";
+import { WorkspacePanel } from "./components/WorkspacePanel";
 import { useAllWorkspaces, useMyWorkspace, useWorkspaceActions, useWorkspacesService } from "./hooks/useWorkspaces";
 import { workspacePhase } from "./utils";
 
@@ -35,6 +35,70 @@ function Notice({ title, children }: { title: string; children: React.ReactNode 
   );
 }
 
+function LoadFailure({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const { t } = useTranslation();
+  if (isWorkspacesUnconfigured(error))
+    return (
+      <Notice title={productNames.liteLLMWorkspaces}>
+        <p>{t("workspaces.unconfigured.body")}</p>
+        <p>
+          {t("workspaces.unconfigured.setup")} <code>{codeSamples.workspacesUrlEnv}</code>{" "}
+          <code>{codeSamples.workspacesSigningKeyEnv}</code>
+        </p>
+        <p className="text-xs">{t("workspaces.disclaimer")}</p>
+      </Notice>
+    );
+  return (
+    <Notice title={t("workspaces.unreachable.title")}>
+      <p role="alert">{t("workspaces.unreachable.body")}</p>
+      <Button variant="outline" className="self-start" onClick={onRetry}>
+        {t("workspaces.retry")}
+      </Button>
+    </Notice>
+  );
+}
+
+function AllWorkspaces({
+  service,
+  busy,
+  onAction,
+}: {
+  service: WorkspacesService;
+  busy: boolean;
+  onAction: React.ComponentProps<typeof AllWorkspacesTable>["onAction"];
+}) {
+  const { t } = useTranslation();
+  const all = useAllWorkspaces(service, true);
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      {all.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {t("workspaces.unreachable.body")}
+        </p>
+      ) : (
+        <AllWorkspacesTable workspaces={all.data ?? []} busy={busy} onAction={onAction} />
+      )}
+    </div>
+  );
+}
+
+function PhaseNotice({ phase }: { phase: ReturnType<typeof workspacePhase> }) {
+  const { t } = useTranslation();
+  if (phase === "starting")
+    return (
+      <Notice title={t("workspaces.starting.title")}>
+        <p role="status">{t("workspaces.starting.body")}</p>
+      </Notice>
+    );
+  if (phase === "removed")
+    return (
+      <Notice title={t("workspaces.removed.title")}>
+        <p>{t("workspaces.removed.body")}</p>
+      </Notice>
+    );
+  return null;
+}
+
 export default function WorkspacesView() {
   const { t } = useTranslation();
   const service = useWorkspacesService();
@@ -44,7 +108,6 @@ export default function WorkspacesView() {
   const [repositoriesOpen, setRepositoriesOpen] = useState(false);
   const isAdmin = me.data?.user.admin === true;
   const showAll = isAdmin && tab === "all";
-  const all = useAllWorkspaces(service, showAll);
 
   if (me.isPending)
     return (
@@ -53,27 +116,7 @@ export default function WorkspacesView() {
       </p>
     );
 
-  if (me.isError) {
-    if (isWorkspacesUnconfigured(me.error))
-      return (
-        <Notice title={productNames.liteLLMWorkspaces}>
-          <p>{t("workspaces.unconfigured.body")}</p>
-          <p>
-            {t("workspaces.unconfigured.setup")} <code>{codeSamples.workspacesUrlEnv}</code>{" "}
-            <code>{codeSamples.workspacesSigningKeyEnv}</code>
-          </p>
-          <p className="text-xs">{t("workspaces.disclaimer")}</p>
-        </Notice>
-      );
-    return (
-      <Notice title={t("workspaces.unreachable.title")}>
-        <p role="alert">{t("workspaces.unreachable.body")}</p>
-        <Button variant="outline" className="self-start" onClick={() => me.refetch()}>
-          {t("workspaces.retry")}
-        </Button>
-      </Notice>
-    );
-  }
+  if (me.isError) return <LoadFailure error={me.error} onRetry={() => void me.refetch()} />;
 
   const { workspace, teams, usage, git } = me.data;
   const phase = workspacePhase(me.data);
@@ -82,10 +125,11 @@ export default function WorkspacesView() {
     ? t(START_ERRORS[startReason as keyof typeof START_ERRORS] ?? "workspaces.launcher.errors.other")
     : null;
   const openRepositories = () => setRepositoriesOpen(true);
+  const framed = phase === "running" && workspace !== undefined && !showAll;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {isAdmin && (
+      {isAdmin && !framed && (
         <Tabs value={tab} onValueChange={(next) => void setTab(next === "all" ? "all" : "mine")} className="px-4 pt-3">
           <TabsList>
             <TabsTrigger value="mine">{t("workspaces.tabs.mine")}</TabsTrigger>
@@ -94,43 +138,27 @@ export default function WorkspacesView() {
         </Tabs>
       )}
       {showAll ? (
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          {all.isError ? (
-            <p role="alert" className="text-sm text-destructive">
-              {t("workspaces.unreachable.body")}
-            </p>
-          ) : (
-            <AllWorkspacesTable
-              workspaces={all.data ?? []}
-              busy={actions.act.isPending}
-              onAction={(id, action) => actions.act.mutate({ id, action })}
-            />
-          )}
-        </div>
+        <AllWorkspaces
+          service={service}
+          busy={actions.act.isPending}
+          onAction={(id, action) => actions.act.mutate({ id, action })}
+        />
       ) : (
         <>
           {phase === "running" && workspace && (
-            <>
-              <WorkspaceBar
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <WorkspaceFrame key={workspace.started_at ?? workspace.id} service={service} />
+              <WorkspacePanel
                 workspace={workspace}
                 usage={usage}
                 stopping={actions.stop.isPending}
                 onStop={() => actions.stop.mutate()}
                 onRepositoryAccess={openRepositories}
+                onShowAll={isAdmin ? () => void setTab("all") : undefined}
               />
-              <WorkspaceFrame key={workspace.started_at ?? workspace.id} service={service} />
-            </>
+            </div>
           )}
-          {phase === "starting" && (
-            <Notice title={t("workspaces.starting.title")}>
-              <p role="status">{t("workspaces.starting.body")}</p>
-            </Notice>
-          )}
-          {phase === "removed" && (
-            <Notice title={t("workspaces.removed.title")}>
-              <p>{t("workspaces.removed.body")}</p>
-            </Notice>
-          )}
+          <PhaseNotice phase={phase} />
           {(phase === "none" || phase === "stopped") && (
             <WorkspaceLauncher
               teams={teams}
