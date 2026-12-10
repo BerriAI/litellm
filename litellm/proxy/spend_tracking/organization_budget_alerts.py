@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from math import inf
 from typing import TYPE_CHECKING, Final
 
@@ -25,23 +25,21 @@ def _recipients(org: "LiteLLM_OrganizationTable") -> Mapping[str, Sequence[str]]
     return parse_threshold_emails(metadata.get(MAX_BUDGET_ALERT_EMAILS))
 
 
-def _crossings(org: "LiteLLM_OrganizationTable") -> tuple[OrganizationThresholdEmail, ...]:
+def _crossings(org: "LiteLLM_OrganizationTable") -> Iterator[OrganizationThresholdEmail]:
     budget: Final = org.litellm_budget_table
     if budget is None or budget.max_budget is None or not 0 < budget.max_budget < inf:
-        return ()
-    return tuple(
-        OrganizationThresholdEmail(
-            organization_id=org.organization_id,
-            budget_reset_at=budget.budget_reset_at,
-            spend=org.spend,
-            max_budget=budget.max_budget,
-            percentage=pct,
-            recipient_hash=recipient_digest(email),
-        )
-        for pct, emails in _recipients(org).items()
-        if organization_reached_threshold(org.spend, budget.max_budget * (int(pct) / 100.0))
-        for email in emails
-    )
+        return
+    for pct, emails in _recipients(org).items():
+        if organization_reached_threshold(org.spend, budget.max_budget * (int(pct) / 100.0)):
+            for email in emails:
+                yield OrganizationThresholdEmail(
+                    organization_id=org.organization_id,
+                    budget_reset_at=budget.budget_reset_at,
+                    spend=org.spend,
+                    max_budget=budget.max_budget,
+                    percentage=pct,
+                    recipient_hash=recipient_digest(email),
+                )
 
 
 async def email_organization_budget_alerts(

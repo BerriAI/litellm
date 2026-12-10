@@ -4,7 +4,7 @@ import hashlib
 import time
 from collections.abc import Sequence
 from datetime import datetime
-from itertools import islice
+from itertools import chain, islice
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -65,9 +65,7 @@ class OrganizationThresholdEmail(BaseModel):
 class OrganizationAlertRetries:
     def __init__(self, cache: DualCache) -> None:
         self._cache: Final = cache
-        self._local: Final[
-            dict[str, tuple[float, OrganizationThresholdEmail]]
-        ] = {}  # mutable-ok: pending local deliveries
+        self._local: Final[dict[str, tuple[float, OrganizationThresholdEmail]]] = {}
 
     @with_service_target("budget_alert_delivery")
     async def enqueue(self, events: Sequence[OrganizationThresholdEmail]) -> None:
@@ -77,7 +75,7 @@ class OrganizationAlertRetries:
             for event in events:
                 self._local.setdefault(event.key, (now, event))
         elif events:
-            args: Final = tuple(value for event in events for value in (event.key, event.model_dump_json()))
+            args: Final = chain.from_iterable((event.key, event.model_dump_json()) for event in events)
             await redis.async_register_script(_ENQUEUE)(keys=(_QUEUE, _EVENTS), args=(now, *args))
 
     @with_service_target("budget_alert_delivery")
