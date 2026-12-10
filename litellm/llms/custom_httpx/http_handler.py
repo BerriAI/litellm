@@ -655,28 +655,13 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
+_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&\s\"'\\<>#]*")
+
+
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
-    # Find the start of the key parameter
-    if isinstance(error_message, str):
-        key_index: Final = error_message.find("key=")
-    else:
+    if not isinstance(error_message, str):
         return error_message
-
-    # If key is found
-    if key_index != -1:
-        # Find the end of the key parameter (next & or end of string)
-        next_param: Final = error_message.find("&", key_index)
-
-        if next_param == -1:
-            # If no more parameters, mask until the end of the string
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]"
-        else:
-            # Replace the key with redacted value, keeping other parameters
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]" + error_message[next_param:]
-
-        return masked_message
-
-    return error_message
+    return _KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", error_message)
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
@@ -725,7 +710,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                ).decode("utf-8", errors="replace")
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -774,10 +759,12 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                await _safe_aread_response(
-                    e.response,
-                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                (
+                    await _safe_aread_response(
+                        e.response,
+                        timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
+                    )
+                ).decode("utf-8", errors="replace")
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -819,6 +806,13 @@ def _raise_timeout(error: httpx.TimeoutException, started_at: float) -> NoReturn
 
 class HTTPResponseLimitError(ValueError):
     pass
+
+
+def _encode_as_declared(text: str, response: httpx.Response) -> bytes:
+    try:
+        return text.encode(response.charset_encoding or "utf-8", errors="replace")
+    except (LookupError, TypeError):
+        return text.encode("utf-8")
 
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
@@ -865,7 +859,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content,
+                content=response_content if text is None else _encode_as_declared(text, original_error.response),
                 headers=response_headers,
                 request=masked_request,
             ),

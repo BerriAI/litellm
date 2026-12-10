@@ -7,6 +7,7 @@ Covers:
 - _raise_masked_sync_error and _raise_masked_async_error
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -310,3 +311,61 @@ class TestHTTPHandlerErrorPaths:
                 await getattr(async_handler, method)(**kwargs)
 
             assert "SECRET" not in str(exc_info.value.request.url)
+
+
+class TestStreamErrorBodyIsText:
+    """Streaming error bodies must reach exception mapping as text, not a bytes repr."""
+
+    body = '{"error":{"code":429,"message":"Café ☕ quota"}}'
+
+    def test_sync_stream_message_is_decoded_text(self):
+        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=True)
+
+        err = exc_info.value
+        assert isinstance(err.message, str)
+        assert err.message == self.body
+        assert err.text == self.body
+
+    @pytest.mark.asyncio
+    async def test_async_stream_message_is_decoded_text(self):
+        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            await _raise_masked_async_error(orig, stream=True)
+
+        err = exc_info.value
+        assert isinstance(err.message, str)
+        assert err.message == self.body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("is_async", [True, False])
+    async def test_attached_response_body_key_is_masked(self, stream: bool, is_async: bool):
+        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            if is_async:
+                await _raise_masked_async_error(orig, stream=stream)
+            else:
+                _raise_masked_sync_error(orig, stream=stream)
+
+        assert "LEAKED_KEY" not in exc_info.value.response.text
+        assert exc_info.value.response.text == exc_info.value.text
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_echoed_key_in_json_body_keeps_the_body_parseable(self, stream: bool):
+        body = '{"error":{"message":"rejected https://x/y?key=LEAKED_KEY","code":429}}'
+        orig = _make_httpx_status_error(status_code=503, body=body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        parsed = json.loads(exc_info.value.response.text)
+        assert "LEAKED_KEY" not in exc_info.value.response.text
+        assert parsed["error"]["code"] == 429
+
+    def test_sync_stream_body_key_is_masked(self):
+        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=True)
+
+        assert "LEAKED_KEY" not in exc_info.value.message
