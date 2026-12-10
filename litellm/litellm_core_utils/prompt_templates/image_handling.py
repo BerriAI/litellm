@@ -270,6 +270,7 @@ _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
 _KNOWN_CODINGS: Final = frozenset({"gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress"})
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
+_COMPRESSION_HEADER_SIZE: Final = 2
 
 
 def _bare_media_type(media_type: str) -> str:
@@ -404,12 +405,17 @@ def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
         yield chunk
 
 
+def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
+    first: Final = next(chunks, b"")
+    return first + next(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
 def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     if response.is_stream_consumed:
         return response.content[:max_bytes]
     codings: Final = _content_codings(response)
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
-    first: Final = next(chunks, b"")
+    first: Final = _leading_bytes(chunks)
     decode: Final = _bounded_decoder(codings, first)
     if decode is None:
         return _refuse_undecodable(codings)
@@ -452,12 +458,17 @@ async def _starting_with(first: bytes, rest: AsyncIterator[bytes]) -> AsyncItera
         yield chunk
 
 
+async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
+    first: Final = await anext(chunks, b"")
+    return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
 async def _async_decoded_prefix(
     response: Response, max_bytes: int, undecodable: Callable[[tuple[str, ...]], bytes]
 ) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = response.aiter_raw()
-    first: Final = await anext(chunks, b"")
+    first: Final = await _async_leading_bytes(chunks)
     decode: Final = _bounded_decoder(codings, first)
     if decode is None:
         return undecodable(codings)

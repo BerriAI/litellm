@@ -1054,14 +1054,15 @@ async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY) - 1)
 
 
-def _serve_one_chunk(monkeypatch, mode: str, headers: dict[str, str], body: bytes) -> None:
+def _serve_chunks(monkeypatch, mode: str, headers: dict[str, str], *chunks: bytes) -> None:
     async def streamed():
-        yield body
+        for chunk in chunks:
+            yield chunk
 
     monkeypatch.setattr(litellm, "user_url_validation", False)
     if mode == "sync":
         monkeypatch.setattr(image_handling, "safe_get", url_utils.safe_get)
-        sync_transport: Final = MockTransport(lambda request: Response(200, headers=headers, content=iter((body,))))
+        sync_transport: Final = MockTransport(lambda request: Response(200, headers=headers, content=iter(chunks)))
         monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=sync_transport)))
         return
     monkeypatch.setattr(image_handling, "async_safe_get", url_utils.async_safe_get)
@@ -1078,7 +1079,7 @@ async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_
     monkeypatch, mode, encoding, compress
 ):
     limit: Final = 200_000
-    _serve_one_chunk(
+    _serve_chunks(
         monkeypatch,
         mode,
         {"content-type": "image/png", "content-encoding": encoding},
@@ -1094,6 +1095,27 @@ async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_
         tracemalloc.stop()
 
     assert peak < 5 * limit
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("encoding", "compress"),
+    (("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", _raw_deflate)),
+)
+async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_sent_one_byte_at_a_time(
+    monkeypatch, mode, encoding, compress
+):
+    body: Final = compress(PNG_BODY)
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": encoding},
+        *(body[i : i + 1] for i in range(len(body))),
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
 
 
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):
