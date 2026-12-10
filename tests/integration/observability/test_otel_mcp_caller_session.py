@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Final, cast
 
 import pytest
-from integration._support.client import Gateway, gateway_from_environment, held
+from integration._support.client import Gateway, eventually, gateway_from_environment, held
 from integration._support.mcp import INITIALIZE, EntryPoint, McpCaller, echo_tool, register_mcp, scripted_peer
 from integration._support.otlp_sink import AuditConfigWriter, Span, SpanSinks, recorded_spans, spans_for_trace
 from integration._support.process import OwnedProxy, owned_proxy_process
@@ -268,7 +268,7 @@ def test_a_rejected_mcp_request_cannot_name_a_session_or_a_user(
 
 
 @on_langfuse
-def test_an_upstream_credential_header_named_like_a_session_header_never_reaches_a_span(
+def test_an_upstream_credential_header_named_like_a_session_header_never_reaches_a_span_or_a_spend_log(
     traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
 ) -> None:
     proxy, _ = traced_proxy
@@ -285,9 +285,15 @@ def test_an_upstream_credential_header_named_like_a_session_header_never_reaches
         assert outcome.error is None, outcome.raw
         listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
         called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+        spend_logs: Final = eventually(
+            lambda: proxy.request("GET", "/spend/logs", params={"api_key": key}).text,
+            lambda logged: "list_mcp_tools" in logged and "call_mcp_tool" in logged,
+            seconds=60,
+        )
 
     exported: Final = str([span["attributes"] for span in (*listed_spans, *called_spans)])
     assert credential not in exported
+    assert credential not in spend_logs
     assert _sessions(called_spans, _is_transport, _is_tool_call) == [None, None]
 
 
