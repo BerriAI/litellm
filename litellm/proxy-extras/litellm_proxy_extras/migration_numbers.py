@@ -9,6 +9,7 @@ A build whose migration is missing from the file has no number, which never matc
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -20,7 +21,8 @@ def unnumbered_migrations(*migration_dirs: Path, manifest: Path) -> frozenset[st
         line.split(maxsplit=1)[1].strip() for line in manifest.read_text().splitlines() if line.strip()
     )
     shipped: Final = frozenset(
-        path.parent.name for migrations_dir in migration_dirs for path in migrations_dir.glob("*/migration.sql")
+        path.parent.name
+        for path in chain.from_iterable(migrations_dir.glob("*/migration.sql") for migrations_dir in migration_dirs)
     )
     return shipped - numbered
 
