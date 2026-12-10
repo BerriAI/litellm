@@ -813,11 +813,9 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
     server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
     assert server is not None
 
-    # Cold REST-style lookup works by server ID and server name before any tools/list call.
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_ID, LIST_ARTIFACTS_TOOL_NAME) == ()
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_NAME, LIST_ARTIFACTS_TOOL_NAME) == ()
 
-    # Listing registers prefixed spellings in the tool ownership map without clobbering upstream bare names.
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
     assert len(page.tools) == 3
@@ -825,7 +823,6 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
     assert resolved is not None
     assert resolved.server_id == ARTIFACTS_MCP_ID
 
-    # An upstream server that owns the same bare tool name is NOT captured by the built-in artifacts server.
     upstream = MCPServer(
         server_id="upstream-id",
         name="upstream",
@@ -841,7 +838,6 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
     )
     assert global_mcp_server_manager.get_mcp_server_from_tool_name(PUBLISH_ARTIFACT_TOOL_NAME) is upstream
 
-    # call_tool respects request server scope (x-mcp-servers) for BuiltinArtifactsServer.
     scoped_out = await global_mcp_server_manager.call_tool(
         ARTIFACTS_MCP_NAME,
         LIST_ARTIFACTS_TOOL_NAME,
@@ -851,7 +847,6 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
     )
     assert scoped_out.is_error is True
 
-    # Optional catalog listings return clean empty pages without hitting an upstream URL.
     prompts = await global_mcp_server_manager.get_optional_catalog_page(server, ListPromptsRequest(), caller)
     resources = await global_mcp_server_manager.get_optional_catalog_page(server, ListResourcesRequest(), caller)
     templates = await global_mcp_server_manager.get_optional_catalog_page(
