@@ -550,8 +550,10 @@ async def test_gemini_ai_studio_async_transform_sends_https_links_google_can_fet
     assert sorted(async_only_image_fetch.fetched) == sorted([extensionless, plain_http])
 
 
-async def test_gemini_ai_studio_async_transform_still_inlines_a_linked_image_in_a_tool_result(async_only_image_fetch):
+async def test_gemini_ai_studio_async_transform_sends_tool_result_links_google_can_fetch(async_only_image_fetch):
     image = f"https://img.example/{uuid.uuid4()}.png"
+    hinted_file = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    extensionless = f"https://cdn.example/files/{uuid.uuid4().hex}"
 
     body = await _gemini_ai_studio_async_request_body(
         [
@@ -566,15 +568,33 @@ async def test_gemini_ai_studio_async_transform_still_inlines_a_linked_image_in_
             {
                 "role": "tool",
                 "tool_call_id": "call_1",
-                "content": [{"type": "text", "text": "done"}, {"type": "image_url", "image_url": {"url": image}}],
+                "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "image_url", "image_url": {"url": image}},
+                    {"type": "file", "file": {"file_id": hinted_file, "format": "image/jpeg"}},
+                    {"type": "image_url", "image_url": {"url": extensionless}},
+                ],
             },
         ]
     )
 
-    sent = json.dumps(body["contents"])
-    assert async_only_image_fetch.fetched == [image]
-    assert image not in sent
-    assert async_only_image_fetch.base64_png in sent
+    assert body["contents"][-1]["parts"][0]["function_response"]["parts"] == [
+        _file_link(image, "image/png"),
+        _file_link(hinted_file, "image/jpeg"),
+        {"inline_data": {"mime_type": "image/png", "data": async_only_image_fetch.base64_png}},
+    ]
+    assert async_only_image_fetch.fetched == [extensionless]
+
+
+def _file_links(node: object) -> list[object]:
+    if isinstance(node, list):
+        return [link for item in node for link in _file_links(item)]
+    if not isinstance(node, dict):
+        return []
+    return [
+        *([{"file_data": node["file_data"]}] if "file_data" in node else []),
+        *(link for value in node.values() for link in _file_links(value)),
+    ]
 
 
 def _echo_request_parts(request: httpx.Request) -> httpx.Response:
@@ -863,11 +883,13 @@ async def test_gemini_ai_studio_sync_and_async_transforms_build_the_same_content
     )
     async_body: Final = await _gemini_ai_studio_async_request_body(messages(), model)
 
-    sent: Final = json.dumps(sync_body["contents"])
     assert sync_body["contents"] == async_body["contents"]
-    assert _file_link(user_link, "image/png") in sync_body["contents"][0]["parts"]
-    assert tool_image not in sent
-    assert tool_pdf not in sent
+    assert _file_links(sync_body["contents"]) == [
+        _file_link(user_link, "image/png"),
+        _file_link(tool_image, "image/png"),
+        _file_link(tool_pdf, "application/pdf"),
+    ]
+    assert set(served_png) == {f"http://img.example/{model}.png", f"https://cdn.example/files/{model}"}
 
 
 _WEB_PAGE_LINKS: Final = (

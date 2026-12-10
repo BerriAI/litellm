@@ -99,7 +99,7 @@ from .common_utils import (
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type
+from .image_handling import RemoteMedia, convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 
 if TYPE_CHECKING:
@@ -1622,14 +1622,15 @@ def require_well_formed_slices(
     )
 
 
-def gemini_tool_media_needs_download(source: GeminiMediaSource) -> bool:
+def gemini_tool_media_needs_download(source: GeminiMediaSource, *, ai_studio: bool = False) -> bool:
     from litellm.llms.vertex_ai.common_utils import gemini_fetches_url_itself
+    from litellm.llms.vertex_ai.gemini.transformation import inlines_remote_media
 
-    return (
-        source.inline_in_tool_result
-        and source.url.startswith(("http://", "https://"))
-        and not gemini_fetches_url_itself(source.url)
-    )
+    if not source.url.startswith(("http://", "https://")):
+        return False
+    if ai_studio:
+        return inlines_remote_media(RemoteMedia(source.url, {"format": source.format}, "file"))
+    return source.inline_in_tool_result and not gemini_fetches_url_itself(source.url)
 
 
 def checked_gemini_video_part(
@@ -1822,8 +1823,7 @@ def _gemini_tool_media_part(
                     )
                 ),
             )
-            if gemini_tool_media_needs_download(kept_source)
-            or (inline_only and kept_source.url.startswith(("http://", "https://")))
+            if gemini_tool_media_needs_download(kept_source, ai_studio=not vertex)
             else kept_source
         )
         part: Final = encode_gemini_media_source(

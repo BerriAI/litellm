@@ -5,7 +5,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.vertex_ai import ContentType
 from litellm.utils import supports_reasoning
 
-from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history, inline_ai_studio_tool_result_media
+from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
 
 
@@ -107,7 +107,7 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         litellm_params: dict[str, object] | None = None,
     ) -> list[ContentType]:
         return gemini_convert_messages_with_history(
-            messages=inline_ai_studio_tool_result_media(messages),
+            messages=messages,
             model=model,
             litellm_params=litellm_params,
             custom_llm_provider="gemini",

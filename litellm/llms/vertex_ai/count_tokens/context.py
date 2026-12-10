@@ -212,14 +212,16 @@ async def gemini_count_contents(
 ) -> Sequence[ContentType] | VertexGeminiCountContextError:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.asyncify import asyncify
+    from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
     from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
-    from litellm.llms.vertex_ai.gemini.transformation import async_inline_media_gemini_cannot_fetch
+    from litellm.llms.vertex_ai.gemini.transformation import inlines_remote_media
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     config: Final = GoogleAIStudioGeminiConfig() if custom_llm_provider == "gemini" else VertexGeminiConfig()
     try:
-        chat_messages: Final = await async_inline_media_gemini_cannot_fetch(
-            list(_chat_messages(messages, messages_format, model, custom_llm_provider)), custom_llm_provider
+        chat_messages: Final = await async_inline_remote_media(
+            list(_chat_messages(messages, messages_format, model, custom_llm_provider)),
+            should_inline=inlines_remote_media,
         )
         return await asyncify(config.transform_messages)(
             messages=chat_messages, model=model, litellm_params=dict(litellm_params)
