@@ -134722,5 +134722,51 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fal_ai/alibaba/happy-wan/us/prime/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate, live on 2026-12-10 (fal charged $0.17 for a 5 second 480p video); the page prints the promotion end as January 14, 2026 at 00:00 UTC, a date already past, so the page is re-read from 2026-12-14 (the end date its sibling Prime pages printed on 2026-12-07); the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply once the promotion ends (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/us/prime/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate, live on 2026-12-10 (fal charged $0.17 for a 5 second 480p video); the page prints the promotion end as January 14, 2026 at 00:00 UTC, a date already past, so the page is re-read from 2026-12-14 (the end date its sibling Prime pages printed on 2026-12-07); the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply once the promotion ends (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/recraft/remove-background": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per successful request, one output image; served through the /fal_ai pass-through route, which sends the image_url body the endpoint needs"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://fal.ai/models/recraft/remove-background"
     }
 }
