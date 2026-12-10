@@ -131,13 +131,19 @@ def _carried_span(
     return _merged_into_first(copies, tuple(change for change in changes if change))
 
 
-def _carried_text(copy: str, original: str, guardrailed: str) -> str:
+def _copy_opcodes(copies: tuple[str, ...], originals: tuple[str, ...]) -> Iterator[tuple[str, int, int, int, int]]:
+    normalized_copies: Final = _normalized(copies)
+    normalized_originals: Final = _normalized(originals)
+    if normalized_copies == normalized_originals:
+        return iter((("equal", 0, len(copies), 0, len(originals)),))
+    return iter(SequenceMatcher(None, normalized_copies, normalized_originals).get_opcodes())
+
+
+def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
     copies: Final = tuple(copy.split())
-    originals: Final = tuple(original.split())
-    changes: Final = _aligned_texts(originals, tuple(guardrailed.split()))
-    opcodes: Final = SequenceMatcher(None, _normalized(copies), _normalized(originals)).get_opcodes()
     carried: Final = chain.from_iterable(
-        _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2]) for tag, i1, i2, j1, j2 in opcodes
+        _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2])
+        for tag, i1, i2, j1, j2 in _copy_opcodes(copies, originals)
     )
     return _with_tokens(copy, iter(carried))
 
@@ -147,8 +153,10 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...])
         return sent_texts
     if len(returned_texts) >= len(sent_texts):
         return _aligned_texts(sent_texts, returned_texts)
+    originals: Final = tuple(sent_texts[0].split())
+    changes: Final = _aligned_texts(originals, tuple(returned_texts[0].split()))
     unreturned: Final = sent_texts[len(returned_texts) :]
-    return (*returned_texts, *(_carried_text(copy, sent_texts[0], returned_texts[0]) for copy in unreturned))
+    return (*returned_texts, *(_carried_text(copy, originals, changes) for copy in unreturned))
 
 
 def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
