@@ -5,7 +5,12 @@ import pytest
 
 import litellm
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
-from litellm.integrations.corveil.conversation import caller_conversation_id, conversation_after, logged_request
+from litellm.integrations.corveil.conversation import (
+    caller_conversation_id,
+    compacted_messages,
+    conversation_after,
+    logged_request,
+)
 
 NOW = 1_760_000_000.0
 MAX_CHARS = 2000
@@ -133,3 +138,34 @@ def test_a_replayed_history_is_measured_once_however_many_turns_replay_it() -> N
     assert (conversation.calls, len(conversation.messages), opening.serialized) == (5, 9, 1)
     whole: Final = len(json.dumps(conversation.messages, default=str)) + len(conversation.final)
     assert conversation.size == whole + len("conv")
+
+
+def test_tool_output_made_of_text_blocks_is_measured_without_serializing_it() -> None:
+    """Agents replay their tool output on every request, so recording it must not re-serialize it each time."""
+    marker: Final = _Counted()
+    output: Final = {"type": "text", "text": "ls output", "cache_control": marker}
+    messages: Final = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [output]}]}]
+
+    kept = [compacted_messages(messages, MAX_CHARS) for _ in range(3)]
+
+    assert marker.serialized == 0
+    assert (
+        kept[0]
+        == kept[2]
+        == ({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [output]}]},)
+    )
+
+
+def test_long_tool_output_made_of_blocks_is_cut_as_text_with_its_images_as_placeholders() -> None:
+    screenshot: Final = {"type": "image", "source": {"type": "base64", "data": "A" * 50_000}}
+    short: Final = [{"type": "text", "text": "a"}, screenshot]
+    long: Final = [{"type": "text", "text": "a" * 1500}, screenshot, {"type": "text", "text": "b" * 1500}]
+
+    def tool_content(content: list[dict[str, object]]) -> object:
+        message = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}]}
+        (kept,) = compacted_messages([message], MAX_CHARS)
+        return kept["content"][0]["content"]
+
+    whole: Final = "a" * 1500 + "\n[image]\n" + "b" * 1500
+    assert tool_content(short) == [{"type": "text", "text": "a"}, {"type": "text", "text": "[image]"}]
+    assert tool_content(long) == whole[:MAX_CHARS] + f"\n[cut {len(whole) - MAX_CHARS} chars]"

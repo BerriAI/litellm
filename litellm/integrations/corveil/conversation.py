@@ -162,6 +162,40 @@ def owned_conversation_id(session_id: str, payload: Mapping[str, object]) -> str
     return hashlib.sha256(f"{owner}\0{session_id}".encode()).hexdigest()[:32]
 
 
+def _cut(text: str, max_chars: int) -> str:
+    return text[:max_chars] + f"\n[cut {len(text) - max_chars} chars]"
+
+
+def _block_text(block: object) -> str:
+    """A text block's own text, without serializing it. Any other block is measured as its JSON."""
+    block_fields: Final = fields(block)
+    text: Final = block_fields.get("text")
+    if block_fields.get("type") == "text" and isinstance(text, str):
+        return text
+    return json.dumps(block, default=str)
+
+
+def _compacted_tool_output(block_fields: Mapping[str, object], max_chars: int) -> object:
+    """
+    A tool result cut to ``max_chars``.
+
+    Clients replay their tool output on every request, so output made of blocks is measured by its text
+    rather than serialized each time, and its images and files become placeholders like any other block's.
+    """
+    inner: Final = block_fields.get("content")
+    blocks: Final = objects(inner)
+    if isinstance(inner, list):
+        parts: Final = [_compacted_block(part, max_chars) for part in blocks]
+        texts: Final = [_block_text(part) for part in parts]
+        if sum(len(text) for text in texts) <= max_chars:
+            return {**block_fields, "content": parts}
+        return {**block_fields, "content": _cut("\n".join(texts), max_chars)}
+    text: Final = inner if isinstance(inner, str) else json.dumps(inner, default=str)
+    if len(text) <= max_chars:
+        return dict(block_fields)
+    return {**block_fields, "content": _cut(text, max_chars)}
+
+
 def _compacted_block(block: object, max_chars: int) -> object:
     """Cut long tool output and replace files and images with a placeholder, since neither belongs in a transcript."""
     block_fields: Final = fields(block)
@@ -170,11 +204,7 @@ def _compacted_block(block: object, max_chars: int) -> object:
         return {"type": "text", "text": "[image]" if "image" in str(kind) else f"[{kind}]"}
     if kind != "tool_result":
         return block
-    inner: Final = block_fields.get("content")
-    text: Final = inner if isinstance(inner, str) else json.dumps(inner, default=str)
-    if len(text) <= max_chars:
-        return block
-    return {**block_fields, "content": text[:max_chars] + f"\n[cut {len(text) - max_chars} chars]"}
+    return _compacted_tool_output(block_fields, max_chars)
 
 
 def _compacted_message(message: object, max_chars: int) -> object:
