@@ -136,8 +136,16 @@ def _kept_distance(
 
 
 @dataclass(frozen=True, slots=True)
+class _Owner:
+    tool_type: str | None
+    name: str | None
+    namespace_description: str | None
+    member_type: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class _Source:
-    owner: tuple[object, object, object, object]
+    owner: _Owner
     rebuildable: Tool | None
 
 
@@ -467,21 +475,26 @@ def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:
     return original.get("type") == "function" or tuple(group) == (original,)
 
 
-def _member_types(original: Tool, group_size: int) -> tuple[object, ...]:
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _member_types(original: Tool, group_size: int) -> tuple[str | None, ...]:
     member_types: Final = (
-        tuple(member.get("type") for member in _namespace_members(original) if _has_chat_tool(member))
+        tuple(_text(member.get("type")) for member in _namespace_members(original) if _has_chat_tool(member))
         if original.get("type") == "namespace"
         else ()
     )
     return member_types if len(member_types) == group_size else (None,) * group_size
 
 
-def _source(original: Tool, group: Sequence[Tool], member_type: object) -> _Source:
+def _source(original: Tool, group: Sequence[Tool], member_type: str | None) -> _Source:
     rebuildable: Final = original if _rebuilds_from_chat_tools(original, group) else None
-    namespace_description: Final = (original.get("description") or "") if original.get("type") == "namespace" else None
-    return _Source(
-        owner=(original.get("type"), original.get("name"), namespace_description, member_type), rebuildable=rebuildable
+    namespace_description: Final = (
+        (_text(original.get("description")) or "") if original.get("type") == "namespace" else None
     )
+    owner: Final = _Owner(_text(original.get("type")), _text(original.get("name")), namespace_description, member_type)
+    return _Source(owner=owner, rebuildable=rebuildable)
 
 
 def _sources(original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]) -> tuple[_Source, ...]:
