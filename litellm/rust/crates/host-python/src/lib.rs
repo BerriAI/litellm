@@ -15,6 +15,7 @@ mod fork_gate;
 mod gil;
 mod handle;
 mod hooks;
+mod loop_wake;
 mod marshal;
 mod owned;
 mod runtime;

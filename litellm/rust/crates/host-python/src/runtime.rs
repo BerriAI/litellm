@@ -5,12 +5,14 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::fork_gate::{ForkGate, Refused, RuntimeAlreadyStarted};
+use crate::loop_wake;
 use crate::{Error, Pythonized, panic_to_pyerr, release_gil};
 use futures_util::FutureExt;
 use litellm_error::Report;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3_async_runtimes::TaskLocals;
 use serde::Serialize;
 use tokio::runtime::{Handle, Runtime};
 use tokio::time::{self, MissedTickBehavior};
@@ -207,6 +209,41 @@ where
             result.and_then(|value| value.into_bound_py_any(py)),
         ),
         Poll::Pending => future_into_py(py, async move { future.await? }),
+    }
+}
+
+/// Runs `future` on the runtime and returns an asyncio future the running loop settles once it
+/// finishes. It carries no value, so the finishing task never takes the GIL.
+#[expect(clippy::disallowed_methods, reason = "this is the gated door")]
+pub(crate) fn run_async_unit<F>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = PyResult<()>> + Send + 'static,
+{
+    let runtime = runtime()?;
+    let locals = TaskLocals::with_running_loop(py)?.copy_context(py)?;
+    let (settled, completions, id) = loop_wake::register(&locals.event_loop(py))?;
+    runtime.spawn(async move {
+        let result = pyo3_async_runtimes::tokio::scope(locals, catch_future_panic(future))
+            .await
+            .and_then(|result| result);
+        completions.finish(id, result);
+    });
+    Ok(settled)
+}
+
+pub(crate) fn poll_attached<T, F>(future: Pin<&mut F>) -> PyResult<Poll<T>>
+where
+    F: Future<Output = PyResult<T>> + Send,
+{
+    let runtime = runtime()?;
+    let _runtime = runtime.enter();
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }))
+    .map_err(panic_to_pyerr)?;
+    match result {
+        Poll::Ready(result) => result.map(Poll::Ready),
+        Poll::Pending => Ok(Poll::Pending),
     }
 }
 

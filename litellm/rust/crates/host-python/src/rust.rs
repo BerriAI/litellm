@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use tokio::sync::Mutex;
 
 use crate::Error;
-use crate::runtime::{poll_async_value, run_async_value, run_sync_value};
+use crate::runtime::{poll_attached, run_async_unit, run_sync_value};
 
 type RustResult<M> = Result<
     MachineStep<
@@ -81,13 +81,15 @@ where
         };
         if self.asynchronous {
             let mut future = Box::pin(future);
-            if let Poll::Ready(()) = poll_async_value(py, future.as_mut())? {
+            if let Poll::Ready(()) = poll_attached(future.as_mut())? {
                 return Ok(RustPoll::Ready(self.take_result()?));
             }
             let (abort, registration) = AbortHandle::new_pair();
-            self.abort = Some(abort);
+            if let Some(previous) = self.abort.replace(abort) {
+                previous.abort();
+            }
             Ok(RustPoll::Suspend(
-                run_async_value(py, async move {
+                run_async_unit(py, async move {
                     Abortable::new(future, registration)
                         .await
                         .map_err(|_| Error::RustExecutionClosed)?
