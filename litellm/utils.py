@@ -7841,13 +7841,6 @@ def _strip_mantle_region_prefix(model: str) -> str:
     return split_mantle_region_prefix(model)[1]
 
 
-def _region_free_bedrock_arn(model: str) -> str | None:
-    from litellm.llms.bedrock.common_utils import split_bedrock_region_path
-
-    region_free: Final = split_bedrock_region_path(model)[1]
-    return region_free if region_free.startswith("arn:") else None
-
-
 def get_potential_model_names(model: str, custom_llm_provider: str | None) -> PotentialModelNamesAndCustomLLMProvider:
     if custom_llm_provider is None:
         # Get custom_llm_provider
@@ -7876,14 +7869,21 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         provider_prefixed_model_name = combined_model_name
 
     bedrock_arn: Final = (
-        _region_free_bedrock_arn(split_model) if custom_llm_provider in ("bedrock", "bedrock_converse") else None
+        split_model
+        if custom_llm_provider in ("bedrock", "bedrock_converse") and split_model.startswith("arn:")
+        else None
     )
     if custom_llm_provider in ("bedrock", "bedrock_converse"):
-        from litellm.llms.bedrock.common_utils import extract_model_name_from_bedrock_arn, strip_bedrock_routing_prefix
+        from litellm.llms.bedrock.common_utils import (
+            extract_model_name_from_bedrock_arn,
+            split_bedrock_region_path,
+            strip_bedrock_routing_prefix,
+        )
 
+        region_free_bedrock_model: Final = split_bedrock_region_path(split_model)[1]
         split_model = (
-            extract_model_name_from_bedrock_arn(bedrock_arn)
-            if bedrock_arn is not None
+            extract_model_name_from_bedrock_arn(region_free_bedrock_model)
+            if region_free_bedrock_model.startswith("arn:")
             else strip_bedrock_routing_prefix(split_model)
         )
 

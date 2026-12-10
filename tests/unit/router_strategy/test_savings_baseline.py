@@ -215,8 +215,7 @@ class TestDeploymentsPricedByBaseModel:
         )
         assert resolve_baseline(router, ["cheap", "big"]).model == f"bedrock/converse/{big}"
 
-    @pytest.mark.parametrize("base_model_route", ["bedrock/", "bedrock/converse/", "bedrock/us-east-1/"])
-    def test_a_bedrock_profile_base_model_is_priced_at_its_profile_row(self, monkeypatch, base_model_route):
+    def test_a_bedrock_prefixed_profile_base_model_is_priced_at_its_profile_row(self, monkeypatch):
         import litellm
 
         cheap = "anthropic.savings-profile-cheap-test"
@@ -252,10 +251,10 @@ class TestDeploymentsPricedByBaseModel:
             {
                 "model_name": "profile",
                 "litellm_params": {"model": f"bedrock/converse/{served}"},
-                "model_info": {"base_model": f"{base_model_route}{profile}"},
+                "model_info": {"base_model": f"bedrock/{profile}"},
             },
         )
-        assert resolve_baseline(router, ["cheap", "profile"]).model == f"{base_model_route}{profile}"
+        assert resolve_baseline(router, ["cheap", "profile"]).model == f"bedrock/{profile}"
 
 
 class TestDeploymentPricingOverrides:

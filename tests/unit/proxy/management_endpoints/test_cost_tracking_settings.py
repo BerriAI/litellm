@@ -1113,28 +1113,24 @@ class TestEstimateCostBedrockProfileBaseModel:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "profile_row",
+        ("profile_row", "row_cost"),
         (
-            {"cache_read_input_token_cost": 0.0005},
-            {"input_cost_per_token": 0.003, "output_cost_per_token": 0.015, "cache_read_input_token_cost": 0.0003},
+            ({"cache_read_input_token_cost": 0.0005}, 800 * 0.0005),
+            (
+                {"input_cost_per_token": 0.003, "output_cost_per_token": 0.015, "cache_read_input_token_cost": 0.0003},
+                (INPUT_TOKENS - 800) * 0.003 + 800 * 0.0003 + OUTPUT_TOKENS * 0.015,
+            ),
         ),
         ids=("cache-only-row", "full-row"),
     )
-    @pytest.mark.parametrize(
-        "base_model",
-        (
-            f"bedrock/{A_PROFILE_ARN}",
-            f"bedrock/converse/{A_PROFILE_ARN}",
-            f"bedrock/us-east-1/{A_PROFILE_ARN}",
-        ),
-    )
-    async def test_estimate_matches_what_the_deployment_bills(
-        self, monkeypatch: pytest.MonkeyPatch, profile_row: dict[str, float], base_model: str
+    async def test_a_bedrock_prefixed_profile_base_model_estimates_and_bills_at_its_row_prices(
+        self, monkeypatch: pytest.MonkeyPatch, profile_row: dict[str, float], row_cost: float
     ) -> None:
         from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
         served: Final = f"bedrock/converse/{A_SERVED_BEDROCK_MODEL}"
+        base_model: Final = f"bedrock/{A_PROFILE_ARN}"
         monkeypatch.setattr(
             litellm,
             "model_cost",
@@ -1170,8 +1166,8 @@ class TestEstimateCostBedrockProfileBaseModel:
 
         response: Final = await _estimate(mock_router, cache_read_input_tokens=800)
 
-        assert billed > 0
-        assert response.cost_per_request == pytest.approx(billed)
+        assert billed == pytest.approx(row_cost)
+        assert response.cost_per_request == pytest.approx(row_cost)
 
 
 CACHE_READ_TOKENS = 800

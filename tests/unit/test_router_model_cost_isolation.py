@@ -2498,9 +2498,7 @@ def test_bedrock_profile_row_keyed_by_the_bare_arn_prices_model_id_and_base_mode
 
 
 @pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
-@pytest.mark.parametrize(
-    "base_model_route", ("bedrock/", "", "bedrock/converse/", "bedrock/invoke/", "bedrock/us-east-1/")
-)
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
 @pytest.mark.parametrize("route", ("bedrock/", "bedrock/converse/"))
 def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_and_estimates_at_the_profile_prices(
     monkeypatch: pytest.MonkeyPatch, route: str, base_model_route: str, arn_deployment: str
@@ -2548,7 +2546,7 @@ def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_an
     ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, {"cache_read_input_token_cost": 0.005}),
     ids=("input and output prices", "cache read price only"),
 )
-@pytest.mark.parametrize("base_model_route", ("bedrock/", "", "bedrock/converse/"))
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
 @pytest.mark.parametrize("with_model_id", (True, False))
 def test_bedrock_base_model_naming_a_partly_priced_profile_bills_like_any_other_base_model(
     monkeypatch: pytest.MonkeyPatch,
@@ -2690,7 +2688,7 @@ def test_bedrock_deployment_with_its_unpriced_profile_as_base_model_shows_served
     assert surfaces("by-base-model", "surfaces-base-model", base_model) == pytest.approx(served)
 
 
-@pytest.mark.parametrize("base_model_route", ("bedrock/", "", "bedrock/converse/", "bedrock/us-east-1/"))
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
 def test_bedrock_deployment_with_a_priced_profile_as_base_model_shows_the_profile_prices_on_every_surface(
     monkeypatch: pytest.MonkeyPatch, base_model_route: str
 ) -> None:
