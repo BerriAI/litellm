@@ -1802,7 +1802,7 @@ if MCP_AVAILABLE:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         stored: Final = await get_mcp_server(prisma_client, server_id)
         server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
-        if stored is None or server is None:
+        if stored is None or server is None or global_mcp_server_manager.quarantines_submission(stored):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},
@@ -1837,7 +1837,7 @@ if MCP_AVAILABLE:
             )
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         stored: Final = await get_mcp_server(prisma_client, server_id)
-        if stored is None:
+        if stored is None or global_mcp_server_manager.quarantines_submission(stored):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},

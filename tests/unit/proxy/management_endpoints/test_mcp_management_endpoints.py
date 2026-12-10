@@ -9301,6 +9301,7 @@ class TestPinMCPServerTools:
         )
         manager.update_server = AsyncMock()
         manager.reload_servers_from_database = AsyncMock()
+        manager.quarantines_submission = MagicMock(return_value=False)
         return manager
 
     @pytest.mark.asyncio
@@ -9457,6 +9458,31 @@ class TestPinMCPServerTools:
         assert exc.value.status_code == 400
         assert "nothing to pin" in exc.value.detail["error"]
         store_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pin_and_unpin_refuse_a_quarantined_submission_sharing_a_config_id(self):
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            pin_mcp_server_tools,
+            unpin_mcp_server_tools,
+        )
+
+        stored = generate_mock_mcp_server_db_record(server_id="srv-1")
+        store_mock = AsyncMock(return_value=stored)
+        manager = self._manager([("list_notes", "List notes", {})])
+        manager.quarantines_submission = MagicMock(return_value=True)
+        admin = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+
+        with ExitStack() as stack:
+            for p in self._pin_patches(stored, store_mock, manager):
+                stack.enter_context(p)
+            with pytest.raises(HTTPException) as pin_exc:
+                await pin_mcp_server_tools(server_id="srv-1", request=_make_mock_request(), user_api_key_dict=admin)
+            with pytest.raises(HTTPException) as unpin_exc:
+                await unpin_mcp_server_tools(server_id="srv-1", user_api_key_dict=admin)
+
+        assert (pin_exc.value.status_code, unpin_exc.value.status_code) == (404, 404)
+        store_mock.assert_not_awaited()
+        manager.get_tools_from_server.assert_not_awaited()
 
 
 @dataclass(frozen=True)
