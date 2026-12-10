@@ -60,7 +60,7 @@ function ArtifactViewer() {
   return (
     <div className="flex h-screen flex-col">
       <div role="note" className="flex-none border-b bg-muted px-3 py-1.5 text-xs text-foreground">
-        {t("artifacts.viewer.notice", { owner: opened.data.owner_user_id })}
+        {t("artifacts.viewer.notice", { owner: opened.data.owner_email ?? opened.data.owner_user_id })}
       </div>
       <iframe
         title={t("artifacts.viewer.frameTitle", { title: opened.data.title })}

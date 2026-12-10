@@ -49,7 +49,7 @@ MAX_LISTED_ARTIFACTS: Final = 100
 MAX_SHARE_RECIPIENTS: Final = 100
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
-_WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
+_WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -137,6 +137,7 @@ class Artifact(BaseModel):
     title: str
     visibility: ArtifactVisibility
     owner_user_id: str
+    owner_email: str | None = None
     team_id: str | None
     shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
@@ -163,6 +164,7 @@ class Viewer:
     team_ids: frozenset[str] = frozenset()
     key_team_id: str | None = None
     has_user_row: bool = True
+    user_email: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,7 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
     user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.user_id)
     return Viewer(
         user_id=key.user_id,
+        user_email=user.user_email if user is not None else None,
         is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN,
         team_ids=frozenset(user.teams) if user is not None else frozenset(),
         key_team_id=None if key.team_id in (None, UI_SESSION_TOKEN_TEAM_ID) else key.team_id,
@@ -267,6 +270,7 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
         title=row.title,
         visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
+        owner_email=row.owner.user_email if viewer is not None and row.owner is not None else None,
         team_id=row.team_id if editable else None,
         shared_with=tuple(
             ArtifactRecipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
@@ -551,6 +555,7 @@ async def prepare_publish(
         title=request.title,
         visibility=request.visibility or (previous.visibility if previous is not None else ArtifactVisibility.PRIVATE),
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
+        owner_email=previous.owner_email if previous is not None else viewer.user_email,
         team_id=team_id,
         shared_with=invited if invited is not None else (previous.shared_with if previous is not None else ()),
         updated_at=revision.isoformat(),

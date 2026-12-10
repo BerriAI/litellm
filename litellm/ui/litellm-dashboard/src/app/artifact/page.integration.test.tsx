@@ -28,6 +28,7 @@ const ARTIFACT = {
   title: "Q4 report",
   visibility: "team",
   owner_user_id: "alice",
+  owner_email: "alice@example.com",
   team_id: "team-a",
   shared_with: [],
   updated_at: null,
@@ -68,9 +69,17 @@ describe("Artifact viewer page", () => {
     const frame = await screen.findByTitle("Artifact: Q4 report");
     expect(frame).toHaveAttribute("sandbox", "allow-scripts");
     expect(frame).toHaveAttribute("srcdoc", artifactFrameDocument(PAGE));
-    expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice");
+    expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice@example.com");
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("falls back to the owner user ID in the notice when no owner email is returned", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: { ...ARTIFACT, owner_email: null } };
+
+    renderWithProviders(<ArtifactPage />);
+
+    expect(await screen.findByRole("note")).toHaveTextContent("Published through this gateway by user alice");
   });
 
   it("stops showing a page once the gateway refuses it on a later fetch", async () => {

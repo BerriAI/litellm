@@ -29862,6 +29862,8 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /** Owner Email */
+            owner_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */
@@ -45299,6 +45301,8 @@ export interface components {
             can_edit: boolean;
             /** Html */
             html: string;
+            /** Owner Email */
+            owner_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */

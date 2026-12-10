@@ -123,6 +123,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         title="Q4 report",
         visibility="private",
         owner_user_id="owner",
+        owner_email="owner@example.com",
         team_id="team-a",
         shared_with=(),
         updated_at=revision.isoformat(),
@@ -487,13 +488,16 @@ async def test_a_key_whose_user_has_no_row_cannot_publish():
     [
         (
             UserAPIKeyAuth(user_id="owner", team_id="team-b"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b", True, "owner@example.com"),
         ),
         (
             UserAPIKeyAuth(user_id="owner", team_id="litellm-dashboard"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"})),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), None, True, "owner@example.com"),
         ),
-        (UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN), Viewer("out", True)),
+        (
+            UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN),
+            Viewer("out", True, frozenset(), None, True, "out@example.com"),
+        ),
         (UserAPIKeyAuth(team_id="team-a"), None),
     ],
 )
@@ -783,3 +787,20 @@ async def test_revision_checks_accept_the_same_database_millisecond_with_differe
     )
     assert isinstance(shared, Artifact)
     assert datetime.fromisoformat(shared.updated_at) > revision
+
+
+@pytest.mark.asyncio
+async def test_owner_email_is_returned_to_signed_in_viewers_and_withheld_from_unauthenticated_opens():
+    prisma = fake_prisma()
+    settings = db_settings(allow_public_links=True)
+    by_owner = await _publish(prisma, config=settings, visibility="public")
+    by_root = await _publish(prisma, viewer=ADMIN, config=settings, visibility="everyone")
+
+    listed = await service.list_visible(prisma, ADMIN, Sharing(public_links=True, everyone=True))
+    signed_in_open = await service.opened(prisma, settings, TEAMMATE, by_owner.artifact_id)
+    public_open = await service.opened(prisma, settings, None, by_owner.artifact_id)
+
+    emails_by_id = {artifact.artifact_id: artifact.owner_email for artifact in listed.artifacts}
+    assert emails_by_id == {by_owner.artifact_id: "owner@example.com", by_root.artifact_id: None}
+    assert signed_in_open is not None and signed_in_open.owner_email == "owner@example.com"
+    assert public_open is not None and public_open.owner_email is None

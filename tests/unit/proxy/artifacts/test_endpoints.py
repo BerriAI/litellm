@@ -57,8 +57,10 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
     assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert as_owner.json()["owner_email"] == "owner@example.com"
     assert as_owner.headers["cache-control"] == "private, no-store"
     assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
+    assert as_teammate.json()["owner_email"] == "owner@example.com"
     assert (
         (denied.status_code, denied.json())
         == (missing.status_code, missing.json())
@@ -79,6 +81,7 @@ async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_th
     kept_apart = gateway.get("/artifact/list").json()
 
     assert sorted(a["title"] for a in as_owner["artifacts"]) == ["for everyone", "private"]
+    assert all(a["owner_email"] == "owner@example.com" for a in as_owner["artifacts"])
     assert ([a["title"] for a in as_outsider["artifacts"]], as_outsider["has_more"]) == (["for everyone"], False)
     assert (as_outsider["allow_public_links"], as_outsider["allow_sharing_with_everyone"]) == (False, True)
     assert (kept_apart["artifacts"], kept_apart["allow_sharing_with_everyone"]) == ([], False)
@@ -163,6 +166,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
         False,
     )
     assert opened.json()["team_id"] is None
+    assert opened.json()["owner_email"] is None
     assert opened.headers["cache-control"] == "private, no-store"
     assert (refused.status_code, once_links_are_off.status_code, malformed.status_code) == (404, 404, 404)
     assert lookups_while_links_are_off == 0

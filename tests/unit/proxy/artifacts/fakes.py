@@ -108,12 +108,14 @@ class FakeArtifacts:
         if row is None:
             return None
         with_page = "pages" in (include or {})
+        with_owner = "owner" in (include or {})
         self.page_reads += with_page
         if with_page and self.before_page_read is not None:
             landing, self.before_page_read = self.before_page_read, None
             landing()
             row = self.rows.get(row.artifact_id, row)
-        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None})
+        owner = SimpleNamespace(user_email=self.users[row.user_id].get("user_email")) if with_owner else None
+        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None, "owner": owner})
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
