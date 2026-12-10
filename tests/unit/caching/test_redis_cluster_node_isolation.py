@@ -6,8 +6,9 @@ stalling for the full pause duration before this fix, and zero after -- these te
 the same behavior at the unit level so it can run without a live Redis Cluster."""
 
 import asyncio
+from collections import deque
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from redis.exceptions import (
@@ -329,7 +330,13 @@ async def test_moved_error_retries_without_full_reinit_before_threshold() -> Non
 async def test_ask_error_sends_asking_and_retries_on_redirected_node() -> None:
     ask_error = AskError("0 127.0.0.1:7001")
     target_node = _FakeClusterNode("node-a")
-    target_node.execute_command = AsyncMock(side_effect=[ask_error, None, b"value"])
+    target_node.execute_command = AsyncMock(side_effect=ask_error)
+    connection = Mock()
+    connection.send_command = AsyncMock()
+    connection.disconnect = AsyncMock()
+    target_node._free = deque()
+    target_node.acquire_connection = Mock(return_value=connection)
+    target_node.parse_response = AsyncMock(side_effect=[None, b"value"])
     instance = _build_cluster_instance()
     instance.RedisClusterRequestTTL = 2
     instance.get_node = Mock(return_value=target_node)
@@ -338,6 +345,41 @@ async def test_ask_error_sends_asking_and_retries_on_redirected_node() -> None:
 
     assert result == b"value"
     instance.get_node.assert_called_once_with(node_name="127.0.0.1:7001")
+    connection.send_command.assert_has_awaits(
+        [call("ASKING", check_health=False), call("GET", "k", check_health=False)]
+    )
+    connection.disconnect.assert_not_awaited()
+    assert tuple(target_node._free) == (connection,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [asyncio.CancelledError, TryAgainError])
+async def test_failed_ask_exchange_disconnects_before_the_socket_can_be_reused(
+    error_type: type[BaseException],
+) -> None:
+    source = _FakeClusterNode("source", raises=AskError("0 127.0.0.1:7001"))
+    destination = _FakeClusterNode("destination", raises=AssertionError("redirect must use the ASK socket"))
+    destination._free = deque()
+    connection = Mock()
+    connection.send_command = AsyncMock()
+
+    async def disconnect(*, nowait: bool) -> None:
+        assert nowait
+        assert connection not in destination._free
+
+    connection.disconnect = AsyncMock(side_effect=disconnect)
+    destination.acquire_connection = Mock(return_value=connection)
+    destination.parse_response = AsyncMock(side_effect=[None, error_type("interrupted redirected response")])
+    instance = _build_cluster_instance()
+    instance.RedisClusterRequestTTL = 2
+    instance.get_node = Mock(return_value=destination)
+
+    with pytest.raises(ClusterError if error_type is TryAgainError else error_type):
+        await instance._execute_command(source, "GET", "k")
+
+    connection.disconnect.assert_awaited_once()
+    assert tuple(destination._free) == (connection,)
+    instance.aclose.assert_not_awaited()
 
 
 @pytest.mark.asyncio

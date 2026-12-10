@@ -725,8 +725,6 @@ _SLOT_BOUNDS: Final = (0, 5461, 10923, 16384)
 
 @pytest.mark.parametrize("redirect", ("ASK", "MOVED"))
 def test_cold_end_user_charges_survive_redis_slot_migration(gateway: Gateway, tmp_path: Path, redirect: str) -> None:
-    if redirect == "ASK":
-        pytest.skip("Existing LTS bug: the cluster client can exhaust ASK redirects during slot migration")
     with ExitStack() as stack:
         nodes: Final = tuple(stack.enter_context(owned_redis(tmp_path, cluster=True)) for _ in range(3))
         clients: Final = tuple(stack.enter_context(Redis(host=node.host, port=node.port)) for node in nodes)
@@ -768,6 +766,9 @@ def test_cold_end_user_charges_survive_redis_slot_migration(gateway: Gateway, tm
         counter_key: Final = f"spend:end_user:{end_user}"
         _new_customer(candidate, end_user, spend=6.0, models=[model])
         scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+        if redirect == "ASK":
+            with pytest.raises(ResponseError, match=rf"^ASK {slot} "):
+                source.get(counter_key)
         with pytest.raises(ResponseError, match=rf"^{redirect} {slot} "):
             source.eval("return redis.call('GET', KEYS[1])", 1, counter_key)
         assert observer.get(counter_key) is None
