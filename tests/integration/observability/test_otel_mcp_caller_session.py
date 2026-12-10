@@ -1,0 +1,297 @@
+"""A caller that sends the same session header on its model calls and its MCP requests finds both under one session
+in the tracing backend, so every span an MCP request exports has to carry that session, and only for a caller the
+proxy admitted."""
+
+import json
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Final, cast
+
+import pytest
+from integration._support.client import Gateway, gateway_from_environment, held
+from integration._support.mcp import INITIALIZE, EntryPoint, McpCaller, echo_tool, register_mcp, scripted_peer
+from integration._support.otlp_sink import AuditConfigWriter, Span, SpanSinks, recorded_spans, spans_for_trace
+from integration._support.process import OwnedProxy, owned_proxy_process
+from integration._support.wire import Reply, Request, Wire, wire_server
+from pydantic import JsonValue
+
+SESSION: Final = "session.id"
+CONVERSATION: Final = "gen_ai.conversation.id"
+MCP_SESSION: Final = "mcp.session.id"
+OPERATION: Final = "gen_ai.operation.name"
+SERVER_KIND: Final = 2
+CLIENT_KIND: Final = 3
+CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-mcp-caller-session",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9},
+}
+SESSION_HEADERS: Final = ("x-litellm-session-id", "langfuse_session_id", "x-claude-code-session-id")
+on_every_backend: Final = pytest.mark.parametrize("traced_proxy", ["langfuse_otel", "otel"], indirect=True)
+on_langfuse: Final = pytest.mark.parametrize("traced_proxy", ["langfuse_otel"], indirect=True)
+on_a_collector: Final = pytest.mark.parametrize("traced_proxy", ["otel"], indirect=True)
+
+
+def _session() -> str:
+    return f"sess-{uuid.uuid4().hex}"
+
+
+def _traced(caller: McpCaller) -> tuple[McpCaller, str]:
+    trace_id: Final = uuid.uuid4().hex
+    return (
+        McpCaller(
+            caller.gateway,
+            caller.key,
+            caller.entry,
+            caller.alias,
+            headers={**caller.headers, "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+        ),
+        trace_id,
+    )
+
+
+def _is_transport(span: Span) -> bool:
+    return span["kind"] == SERVER_KIND and str(span["name"]).startswith("POST ")
+
+
+def _is_tool_call(span: Span) -> bool:
+    return span["kind"] == CLIENT_KIND and str(span["name"]).startswith("tools/call ")
+
+
+def _is_model_call(span: Span) -> bool:
+    return OPERATION in span["attributes"] and not str(span["name"]).startswith("tools/")
+
+
+def _is_tool_listing(span: Span) -> bool:
+    return span["kind"] == CLIENT_KIND and str(span["name"]) == "tools/list"
+
+
+def _settled(url: str, trace_id: str, *finished: Callable[[Span], bool]) -> tuple[Span, ...]:
+    def trace() -> tuple[Span, ...]:
+        return spans_for_trace(recorded_spans(url)[1], trace_id)
+
+    held(trace, lambda spans: all(any(done(span) for span in spans) for done in finished), holding=3, seconds=40)
+    return trace()
+
+
+def _sessions(spans: tuple[Span, ...], *selected: Callable[[Span], bool]) -> list[JsonValue]:
+    return [span["attributes"].get(SESSION) for span in spans if any(select(span) for select in selected)]
+
+
+def _identities(spans: tuple[Span, ...], selected: Callable[[Span], bool]) -> list[tuple[JsonValue, JsonValue]]:
+    return [(span["attributes"].get(SESSION), span["attributes"].get(CONVERSATION)) for span in spans if selected(span)]
+
+
+@contextmanager
+def _booted(directory: Path, config: Path, environment: Mapping[str, str]) -> Iterator[OwnedProxy]:
+    with (
+        gateway_from_environment() as gateway,
+        owned_proxy_process(
+            gateway,
+            directory,
+            {"LITELLM_OTEL_V2": "1", "OTEL_BSP_SCHEDULE_DELAY": "300", **environment},
+            config=config,
+            workers=2,
+        ) as owned,
+    ):
+        yield owned
+
+
+@pytest.fixture(scope="module")
+def provider() -> Iterator[Wire]:
+    def reply(_request: Request) -> Reply:
+        return Reply(body=json.dumps(CHAT_COMPLETION).encode())
+
+    with wire_server(reply) as wire:
+        yield wire
+
+
+@pytest.fixture(scope="module")
+def traced_proxy(
+    request: pytest.FixtureRequest,
+    audit_sinks: SpanSinks,
+    otel_audit_config: AuditConfigWriter,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[Gateway, str]]:
+    callback: Final = cast("str", request.param)
+    directory: Final = tmp_path_factory.mktemp("mcp-caller-session")
+    langfuse: Final = {
+        "LANGFUSE_HOST": audit_sinks.operator,
+        "LANGFUSE_PUBLIC_KEY": "-".join(("pk", "lf", uuid.uuid4().hex)),
+        "LANGFUSE_SECRET_KEY": "-".join(("sk", "lf", uuid.uuid4().hex)),
+    }
+    with _booted(
+        directory,
+        otel_audit_config(directory, {"callbacks": [callback]}),
+        langfuse if callback == "langfuse_otel" else {},
+    ) as owned:
+        yield owned.gateway, callback
+
+
+@on_langfuse
+@pytest.mark.parametrize("header", SESSION_HEADERS)
+@pytest.mark.parametrize("entry", ["mcp", "server_mcp"])
+def test_every_span_of_an_mcp_request_carries_the_callers_session(
+    entry: EntryPoint, header: str, traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(proxy, key, entry, alias, headers={header: session})
+        opening, opening_trace = _traced(caller)
+        opened: Final = opening.rpc("initialize", INITIALIZE)
+        assert opened.status_code == 200, opened.text
+        listing, listing_trace = _traced(caller)
+        assert listing.list_tools().error is None
+        calling, calling_trace = _traced(caller)
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        opened_spans: Final = _settled(audit_sinks.operator, opening_trace, _is_transport)
+        listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
+        called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+
+    assert _sessions(opened_spans, _is_transport) == [session]
+    assert _sessions(listed_spans, _is_transport, _is_tool_listing) == [session, session]
+    assert _sessions(called_spans, _is_transport, _is_tool_call) == [session, session]
+    tool_call: Final = next(span for span in called_spans if _is_tool_call(span))
+    assert tool_call["attributes"].get(CONVERSATION) == session
+    assert tool_call["attributes"].get(MCP_SESSION) != session
+
+
+@on_every_backend
+@pytest.mark.parametrize(
+    "headers",
+    [
+        ("x-litellm-session-id",),
+        ("langfuse_session_id",),
+        ("baggage",),
+        ("x-litellm-trace-id",),
+        ("x-litellm-trace-id", "x-litellm-session-id"),
+        ("x-litellm-session-id", "langfuse_session_id"),
+    ],
+    ids="+".join,
+)
+def test_an_mcp_request_lands_in_the_session_of_the_model_call_sent_with_the_same_headers(
+    headers: tuple[str, ...], traced_proxy: tuple[Gateway, str], provider: Wire, audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    named: Final = {header: _session() for header in headers}
+    sent: Final = {header: f"session.id={value}" if header == "baggage" else value for header, value in named.items()}
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    model_trace: Final = uuid.uuid4().hex
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=provider.url + "/v1")
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        answered: Final = proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            key=key,
+            headers={**sent, "traceparent": f"00-{model_trace}-{uuid.uuid4().hex[:16]}-01"},
+        )
+        assert answered.status_code == 200, answered.text
+        listing, listing_trace = _traced(McpCaller(proxy, key, "mcp", alias, headers=sent))
+        assert listing.list_tools().error is None
+        calling, calling_trace = _traced(McpCaller(proxy, key, "mcp", alias, headers=sent))
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        model_spans: Final = _settled(audit_sinks.operator, model_trace, _is_transport, _is_model_call)
+        listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
+        called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+
+    model_call: Final = _identities(model_spans, _is_model_call)
+    model_request: Final = _sessions(model_spans, _is_transport)
+    assert len(model_call) == 1 and model_call[0][1] in named.values(), model_call
+    assert _identities(called_spans, _is_tool_call) == model_call
+    assert _sessions(called_spans, _is_transport) == model_request
+    assert _sessions(listed_spans, _is_transport, _is_tool_listing) == model_request * 2
+
+
+@on_every_backend
+def test_an_mcp_request_without_a_session_header_exports_no_session(
+    traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        calling, trace_id = _traced(McpCaller(proxy, key, "mcp", alias))
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport, _is_tool_call)
+
+    assert [
+        (span["name"], name) for span in spans for name in (SESSION, CONVERSATION) if name in span["attributes"]
+    ] == []
+
+
+@on_every_backend
+def test_a_rejected_mcp_request_cannot_name_a_session_or_a_user(
+    traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    session: Final = _session()
+    user: Final = f"user-{uuid.uuid4().hex}"
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        register_mcp(scenario, peer, alias)
+        rejected, trace_id = _traced(
+            McpCaller(
+                proxy,
+                "-".join(("sk", "unknown", uuid.uuid4().hex)),
+                "server_mcp",
+                alias,
+                headers={
+                    "x-litellm-session-id": session,
+                    "langfuse_session_id": session,
+                    "langfuse_trace_user_id": user,
+                },
+            )
+        )
+        refused: Final = rejected.rpc("tools/call", {"name": f"{alias}-echo", "arguments": {"note": "hi"}})
+        assert refused.status_code == 401, refused.text
+        spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport)
+
+    exported: Final = str([span["attributes"] for span in spans])
+    assert session not in exported
+    assert user not in exported
+
+
+@on_a_collector
+def test_a_collector_gets_no_langfuse_fields_on_mcp_spans(
+    traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        calling, trace_id = _traced(
+            McpCaller(
+                proxy,
+                key,
+                "mcp",
+                alias,
+                headers={
+                    "x-litellm-session-id": session,
+                    "langfuse_trace_name": "named-by-the-caller",
+                    "langfuse_trace_release": "release-by-the-caller",
+                },
+            )
+        )
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport, _is_tool_call)
+
+    assert [(span["name"], name) for span in spans for name in span["attributes"] if name.startswith("langfuse.")] == []

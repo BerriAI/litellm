@@ -998,7 +998,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     "tool_name": sanitized_tool_name,
                     "server_name": server_name,
                     "headers": logging_safe_headers,
-                    **({"trace_id": caller_session_id, "session_id": caller_session_id} if caller_session_id else {}),
+                    **({"session_id": caller_session_id} if caller_session_id else {}),
                 }
                 logging_request_data = {
                     "model": f"MCP: {tool_name}",
@@ -1018,8 +1018,8 @@ class LiteLLM_Proxy_MCP_Handler:
                         },
                     },
                 }
-                if litellm_trace_id or caller_session_id:
-                    logging_request_data["litellm_trace_id"] = litellm_trace_id or caller_session_id
+                if litellm_trace_id:
+                    logging_request_data["litellm_trace_id"] = litellm_trace_id
                 if request_trace_id:
                     logging_metadata["existing_trace_id"] = request_trace_id
                 if request_tags:

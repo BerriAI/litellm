@@ -1232,11 +1232,11 @@ async def test_execute_tool_calls_propagates_caller_session_id_from_headers(monk
     )
 
     assert captured["litellm_session_id"] == "nested-sess-1"
-    assert captured["litellm_trace_id"] == "nested-sess-1"
+    assert "litellm_trace_id" not in captured
     metadata: Final = captured["metadata"]
     assert isinstance(metadata, dict)
     assert metadata["session_id"] == "nested-sess-1"
-    assert metadata["trace_id"] == "nested-sess-1"
+    assert "trace_id" not in metadata
 
 
 def test_extract_tool_call_details_reads_anthropic_tool_use_input():

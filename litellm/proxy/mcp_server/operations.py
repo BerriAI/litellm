@@ -70,6 +70,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
+    get_chain_id_from_headers,
     get_session_id_from_headers,
 )
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
@@ -1456,8 +1457,8 @@ async def _get_tools_from_mcp_servers(
         # This is intentionally minimal: only async_success_handler / post_call_failure_hook
         rules_obj: Final = Rules()
         list_tools_call_id: Final = str(uuid.uuid4())
-        chain_id: Final = get_session_id_from_headers(raw_headers)
-        effective_litellm_trace_id: Final = litellm_trace_id or chain_id
+        caller_session_id: Final = get_session_id_from_headers(raw_headers)
+        effective_litellm_trace_id: Final = litellm_trace_id or get_chain_id_from_headers(raw_headers)
         spend_logs_metadata: Final[dict[str, object]] = {
             "mcp_operation": "list_tools",
         }
@@ -1471,11 +1472,11 @@ async def _get_tools_from_mcp_servers(
             "call_type": CallTypes.list_mcp_tools.value,
             "litellm_call_id": list_tools_call_id,
             "litellm_trace_id": effective_litellm_trace_id,
-            **({"litellm_session_id": chain_id} if chain_id else {}),
+            **({"litellm_session_id": caller_session_id} if caller_session_id else {}),
             "metadata": {
                 "spend_logs_metadata": spend_logs_metadata,
                 "headers": logging_safe_mcp_headers(raw_headers),
-                **({"trace_id": chain_id, "session_id": chain_id} if chain_id else {}),
+                **({"session_id": caller_session_id} if caller_session_id else {}),
                 **({"tags": request_tags} if request_tags else {}),
                 **({"existing_trace_id": request_trace_id} if request_trace_id else {}),
             },
@@ -4060,7 +4061,8 @@ async def _execute_mcp_server_tool_call(
             return virtual_tool_result
 
         body_data: Final = {"name": params.name, "arguments": params.arguments}
-        chain_id: Final = get_session_id_from_headers(raw_headers)
+        chain_id: Final = get_chain_id_from_headers(raw_headers)
+        caller_session_id: Final = get_session_id_from_headers(raw_headers)
         if chain_id:
             body_data["litellm_trace_id"] = chain_id
             body_data["litellm_session_id"] = chain_id
@@ -4099,7 +4101,7 @@ async def _execute_mcp_server_tool_call(
                 **body_data,
                 "metadata": {
                     "headers": logging_safe_mcp_headers(raw_headers),
-                    **({"trace_id": chain_id, "session_id": chain_id} if chain_id else {}),
+                    **({"session_id": caller_session_id} if caller_session_id else {}),
                 },
             }
         )

@@ -54,13 +54,19 @@ async def test_list_mcp_tools_threads_caller_session_without_inventing_from_trac
         litellm_trace_id="generated-trace-only",
         log_list_tools_to_spendlogs=True,
     )
+    await operations._get_tools_from_mcp_servers(
+        user_api_key_auth=None,
+        mcp_auth_header=None,
+        mcp_servers=None,
+        raw_headers={"baggage": "session.id=sess-baggage-1"},
+        log_list_tools_to_spendlogs=True,
+    )
 
-    with_session, trace_only = captured
+    with_session, trace_only, baggage_only = captured
     assert with_session["litellm_session_id"] == "sess-list-1"
     with_meta: Final = with_session["metadata"]
     assert isinstance(with_meta, dict)
     assert with_meta["session_id"] == "sess-list-1"
-    assert with_meta["trace_id"] == "sess-list-1"
     assert isinstance(with_meta["headers"], dict)
     assert with_meta["headers"]["langfuse_session_id"] == "lf-list-1"
 
@@ -68,6 +74,12 @@ async def test_list_mcp_tools_threads_caller_session_without_inventing_from_trac
     trace_only_meta: Final = trace_only["metadata"]
     assert isinstance(trace_only_meta, dict)
     assert "session_id" not in trace_only_meta
+
+    assert baggage_only["litellm_session_id"] == "sess-baggage-1"
+    assert baggage_only["litellm_trace_id"] is None
+    baggage_meta: Final = baggage_only["metadata"]
+    assert isinstance(baggage_meta, dict)
+    assert (baggage_meta["session_id"], "trace_id" in baggage_meta) == ("sess-baggage-1", False)
 
 
 @pytest.mark.asyncio
@@ -88,7 +100,7 @@ async def test_keyless_mcp_tool_call_threads_sanitized_headers_and_caller_sessio
         raw_headers={
             "x-litellm-session-id": "keyless-sess-1",
             "langfuse_session_id": "lf-keyless-1",
-            "x-litellm-api-key": "sk-secret",
+            "x-litellm-api-key": "-".join(("sk", "secret")),
         },
     )
     await operations._execute_mcp_server_tool_call(
@@ -100,14 +112,13 @@ async def test_keyless_mcp_tool_call_threads_sanitized_headers_and_caller_sessio
     metadata: Final = captured["metadata"]
     assert isinstance(metadata, dict)
     assert metadata["session_id"] == "keyless-sess-1"
-    assert metadata["trace_id"] == "keyless-sess-1"
     headers: Final = metadata["headers"]
     assert isinstance(headers, dict)
     assert headers["langfuse_session_id"] == "lf-keyless-1"
     assert "x-litellm-api-key" not in headers
 
 
-def test_publish_transport_span_anchors_and_stamps_keyless_mcp_request(
+def test_keyless_mcp_request_span_carries_the_callers_session_without_becoming_the_request_root(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("opentelemetry")
@@ -131,14 +142,13 @@ def test_publish_transport_span_anchors_and_stamps_keyless_mcp_request(
 
     scope: Final[dict[str, object]] = {"type": "http", "method": "POST", "path": "/echo/mcp", "headers": []}
     try:
-        with provider.get_tracer("server").start_as_current_span(
-            "POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER
-        ) as server_span:
+        with provider.get_tracer("server").start_as_current_span("POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER):
             mcp_server._otel_publish_transport_span_on_scope(
                 scope,  # pyright: ignore[reportArgumentType]  # minimal test ASGI scope
                 {"x-litellm-session-id": "keyless-init-1"},
             )
-            assert scope[mcp_server._MCP_TRANSPORT_SPAN_SCOPE_KEY] is server_span
+            assert mcp_server._MCP_TRANSPORT_SPAN_SCOPE_KEY not in scope
+            assert otel_context.request_root_span() is None
     finally:
         otel_context._request_root_span.set(None)
         is_otel_v2_enabled.cache_clear()

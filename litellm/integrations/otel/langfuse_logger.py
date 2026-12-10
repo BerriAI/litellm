@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import get_current_span
 
 import litellm
 from litellm._logging import verbose_logger
@@ -57,13 +58,14 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
     def stamp_request_trace_controls_from_headers(self, headers: Mapping[str, str] | None) -> None:
         if not headers:
             return
-        root: Final = request_root_span()
-        if root is None or not root.is_recording():
+        anchored: Final = request_root_span()
+        span: Final = anchored if anchored is not None else get_current_span()
+        if not span.is_recording():
             return
         from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
 
         controls: Final = trace_controls_from_headers(headers, session_id=get_session_id_from_headers(headers))
-        self._stamp_trace_attributes(root, LangfuseMapper.trace_attributes(controls))
+        self._stamp_trace_attributes(span, LangfuseMapper.trace_attributes(controls))
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         root: Final = request_root_span()

@@ -395,11 +395,15 @@ def _otel_publish_transport_span_on_scope(
     an optional dependency; a no-op when otel_v2 is unavailable or no request span is
     anchored."""
     try:
-        from litellm.integrations.otel.logger import anchor_authenticated_request_span
+        from litellm.integrations.otel.logger import stamp_caller_trace_controls_on_request_span
+        from litellm.integrations.otel.plumbing.context import (
+            request_root_span,
+        )
 
-        span: Final = anchor_authenticated_request_span(raw_headers)
+        span: Final = request_root_span()
     except ImportError:
         return
+    stamp_caller_trace_controls_on_request_span(raw_headers)
     if span is not None:
         scope[_MCP_TRANSPORT_SPAN_SCOPE_KEY] = span
 
@@ -3137,7 +3141,6 @@ if MCP_AVAILABLE:
                 mcp_server_auth_headers=mcp_server_auth_headers,
                 raw_headers=raw_headers,
             )
-            _otel_publish_transport_span_on_scope(scope, raw_headers)
             connection_auth: Final = set_auth_context(
                 user_api_key_auth=user_api_key_auth,
                 mcp_auth_header=mcp_auth_header,

@@ -5,7 +5,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
@@ -1142,21 +1142,10 @@ def seed_request_identity(user_api_key_dict: object, model: str | None = None, r
         )
 
 
-def anchor_authenticated_request_span(headers: Mapping[str, str] | None = None) -> "Span | None":
-    existing: Final = request_root_span()
+def stamp_caller_trace_controls_on_request_span(headers: Mapping[str, str] | None) -> None:
     logger: Final = _registered_v2_logger()
-    span: Final = (
-        existing
-        if existing is not None
-        else (
-            logger.create_litellm_proxy_request_started_span(datetime.now(timezone.utc), headers)
-            if logger is not None
-            else None
-        )
-    )
-    if span is not None and logger is not None:
+    if logger is not None:
         logger.stamp_request_trace_controls_from_headers(headers)
-    return span
 
 
 def fan_out_provider() -> ApiTracerProvider:
