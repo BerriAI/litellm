@@ -162,7 +162,8 @@ def test_each_turn_reserves_its_full_character_cost_before_forwarding(gateway: G
             assert first[-1]["type"] == "complete", first
             second: Final = send_turn(connection)
             assert [frame["type"] for frame in second] == ["error"], second
-            assert second[0]["status"] in (400, 403, 429), second
+            assert second[0]["status"] == 422, second
+            assert gnani_peer.requests.qsize() == 1
         rows: Final = eventually(
             lambda: gateway.rows(SPEND, (hashlib.sha256(key.encode()).hexdigest(),)),
             lambda rows: len(rows) == 1,
@@ -217,7 +218,7 @@ def test_inflight_turns_share_limits_across_connections_and_release_resources(
                 with socket(gateway, model, key) as second:
                     refused: Final = send_turn(second)
                     assert refused[0]["type"] == "error", refused
-                    assert refused[0]["status"] in (400, 403, 429), refused
+                    assert refused[0]["status"] == (422 if limit == "budget" else 429), refused
                 gnani_peer.release.set()
                 assert receive_turn(first)[-1]["type"] == "complete"
                 if limit == "parallel":
