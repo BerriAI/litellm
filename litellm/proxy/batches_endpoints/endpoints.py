@@ -1287,6 +1287,10 @@ async def cancel_batch(
             verbose_proxy_logger=verbose_proxy_logger,
         )
         response.endpoint = created_batch_endpoint(response, stored_batch)
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            _litellm_metadata_of(data).update(accounting_metadata)
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
         await update_batch_in_database(
             batch_id=batch_id,
             unified_batch_id=unified_batch_id,
@@ -1297,6 +1301,7 @@ async def cancel_batch(
             db_batch_object=db_batch_object,
             operation="cancel",
             user_api_key_dict=user_api_key_dict,
+            poller_owns_accounting=poller_owns_accounting,
         )
 
         ### CALL HOOKS ### - modify outgoing data
