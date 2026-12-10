@@ -41,6 +41,7 @@ from tests.unit.test_router.core.construction_precall_helpers import (
     collect_other_routers,
     host_callback_names,
 )
+from tests.unit.test_router.core.gaps_l11100_helpers import TIERS, complexity_marker
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MakeCore = Callable[..., RouterCore]
@@ -860,6 +861,26 @@ def test_model_group_affinity_config_adds_an_affinity_callback_with_every_global
         callback.enable_session_id_affinity,
     ) == (False, False, False)
     assert callback.model_group_affinity_config == {"g": ["deployment_affinity"]}
+
+
+@pytest.mark.parametrize("optional_pre_call_checks", [None, ["session_affinity"]])
+def test_router_affinity_settings_reach_the_affinity_callback_a_complexity_router_registered(
+    make_core: MakeCore, optional_pre_call_checks: list[str] | None
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "a"),
+            complexity_marker(config={"tiers": {tier: "g" for tier in TIERS}, "deployment_affinity": True}),
+        ],
+        optional_pre_call_checks=optional_pre_call_checks,
+        model_group_affinity_config={"g": ["responses_api_deployment_check"]},
+        deployment_affinity_ttl_seconds=60,
+        session_affinity_repin_on_failover=True,
+    )
+    (callback,) = core.optional_callbacks  # pyright: ignore[reportAttributeAccessIssue]
+    assert callback.model_group_affinity_config == {"g": ["responses_api_deployment_check"]}
+    assert callback.ttl_seconds == 60
+    assert callback.session_affinity_repin_on_failover is True
 
 
 def test_model_group_encrypted_content_affinity_adds_both_affinity_callbacks(
