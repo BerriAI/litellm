@@ -13,7 +13,7 @@ from psycopg import sql
 
 _NAME: Final = "20261210013000_restore_daily_team_spend_key"
 _MIGRATION: Final = Path(__file__).parents[4] / (
-    f"litellm/proxy-extras/litellm_proxy_extras/destructive_migrations/{_NAME}/migration.sql"
+    f"litellm/proxy-extras/litellm_proxy_extras/destructive_migrations/{_NAME}.sql"
 )
 _SUMMED: Final = (
     "prompt_tokens",
