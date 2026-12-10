@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, NamedTuple
 from unittest.mock import Mock
 
 import anyio
@@ -1605,50 +1605,15 @@ async def _frames_until_a_block_closes(sse: AnthropicResponsesSSEByteStream) -> 
     return (frame, *await _frames_until_a_block_closes(sse))
 
 
-@pytest.mark.parametrize(
-    ("delta_type", "streamed", "whole_item_parts", "thinking_sent_once"),
-    [
-        pytest.param(
-            "response.reasoning_summary_text.delta",
-            "Weighing which fox story fits best.",
-            ("Weighing which fox story fits best.",),
-            "Weighing which fox story fits best.",
-            id="whole_item_repeats_the_deltas",
-        ),
-        pytest.param(
-            "response.reasoning_summary_text.delta",
-            "Weighing which fox story fits best.Picking the river one.",
-            ("Weighing which fox story fits best.", "Picking the river one."),
-            "Weighing which fox story fits best.Picking the river one.",
-            id="whole_item_repeats_the_deltas_as_two_summary_parts",
-        ),
-        pytest.param(
-            "response.reasoning_summary_text.delta",
-            "Weighing which",
-            ("Weighing which fox story fits best.",),
-            "Weighing which fox story fits best.",
-            id="whole_item_carries_more_than_the_deltas",
-        ),
-        pytest.param(
-            "response.reasoning_summary_text.delta",
-            "Weighing which fox story fits best.Picking",
-            ("Weighing which fox story fits best.", "Picking the river one."),
-            "Weighing which fox story fits best.Picking the river one.",
-            id="whole_item_carries_more_in_its_second_summary_part",
-        ),
-        pytest.param(
-            "response.reasoning_text.delta",
-            "Foxes like rivers, so the river story fits.",
-            ("Weighing which fox story fits best.",),
-            "Foxes like rivers, so the river story fits.",
-            id="whole_item_summarizes_raw_reasoning_the_client_already_has",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when_its_whole_item_follows(
-    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
-) -> None:
+class _RelayedThinking(NamedTuple):
+    thinking_blocks: int
+    thinking: tuple[str, ...]
+    billed_output_tokens: int
+
+
+async def _relay_deltas_without_an_item_id_then_their_whole_item(
+    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...]
+) -> _RelayedThinking:
     upstream: Final = ResponsesAPIStreamingIterator(
         response=httpx.Response(
             200,
@@ -1664,21 +1629,90 @@ async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when
     )
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
     events: Final = [json.loads(frame.split(b"data: ", 1)[1]) for frame in await _frames_until_a_block_closes(sse)]
-
     partial: Final = sse.partial_response_on_disconnect()
     await sse.aclose()
-
-    assert [event["type"] for event in events].count("content_block_start") == 1
-    assert (
-        "".join(
+    assert partial is not None
+    return _RelayedThinking(
+        thinking_blocks=[event["type"] for event in events].count("content_block_start"),
+        thinking=tuple(
             event["delta"]["thinking"]
             for event in events
             if event["type"] == "content_block_delta" and event["delta"]["type"] == "thinking_delta"
-        )
-        == thinking_sent_once
+        ),
+        billed_output_tokens=partial.response.usage.output_tokens,
     )
-    assert partial is not None
-    assert partial.response.usage.output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=thinking_sent_once)
+
+
+@pytest.mark.parametrize(
+    ("streamed", "whole_item_parts", "thinking_sent_once"),
+    [
+        pytest.param(
+            "Weighing which fox story fits best.",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_repeats_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking the river one.",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_repeats_the_deltas_as_two_summary_parts",
+        ),
+        pytest.param(
+            "Weighing which",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_carries_more_than_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_carries_more_in_its_second_summary_part",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when_its_whole_item_follows(
+    streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        "response.reasoning_summary_text.delta", streamed, whole_item_parts
+    )
+
+    assert relayed.thinking_blocks == 1
+    assert "".join(relayed.thinking) == thinking_sent_once
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=thinking_sent_once)
+
+
+@pytest.mark.parametrize(
+    ("delta_type", "streamed", "whole_item_text"),
+    [
+        pytest.param(
+            "response.reasoning_text.delta",
+            "Foxes like rivers, so the river story fits.",
+            "Weighing which fox story fits best.",
+            id="summary_of_raw_reasoning_the_client_already_has",
+        ),
+        pytest.param(
+            "response.reasoning_summary_text.delta",
+            "Weighing which fox story fits best.",
+            "Picked the river story after all.",
+            id="summary_reworded_since_it_was_streamed",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_that_does_not_continue_thinking_streamed_without_an_item_id_is_sent_and_billed_whole(
+    delta_type: str, streamed: str, whole_item_text: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        delta_type, streamed, (whole_item_text,)
+    )
+
+    assert relayed.thinking_blocks == 2
+    assert relayed.thinking == (streamed, whole_item_text)
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=streamed + whole_item_text)
 
 
 @pytest.mark.asyncio
