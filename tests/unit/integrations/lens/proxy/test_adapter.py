@@ -10,6 +10,7 @@ from starlette.requests import Request
 from litellm.integrations.lens.proxy.adapter import (
     Connection,
     Identity,
+    browser_session,
     delegated_identity,
     login_redirect,
     login_user_name,
@@ -19,7 +20,6 @@ from litellm.integrations.lens.proxy.adapter import (
 )
 from litellm.integrations.lens.proxy.buffering import request_body
 from litellm.integrations.lens.proxy.pages import forward, lens_request
-from litellm.integrations.lens.proxy.buffering import BufferBudget
 from litellm.integrations.lens.remote import LensConnection
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
@@ -310,6 +310,20 @@ async def test_missing_connection_keeps_setup_readable_and_rejects_lens_requests
 
 
 @pytest.mark.asyncio
+async def test_service_setup_uses_the_same_explicit_lens_store_as_export_startup(
+    monkeypatch: pytest.MonkeyPatch, identity: Identity
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv("LITELLM_LENS_URL", raising=False)
+    monkeypatch.delenv("LENS_GATEWAY_SECRET", raising=False)
+    monkeypatch.setitem(proxy_server.general_settings, "tracing", {"store": {"type": "lens"}})
+    result: Final = await service_connection(identity)
+    assert result.configured is True
+    assert result.connected is False
+
+
+@pytest.mark.asyncio
 async def test_forwarding_requires_a_user_or_authenticated_key(connection: Connection, identity: Identity) -> None:
     anonymous: Final = identity.model_copy(update={"user_id": None, "token": None})
     request: Final = Request({"type": "http", "method": "GET", "headers": []})
@@ -383,6 +397,42 @@ def test_lens_login_redirects_a_signed_in_user_to_lens_with_a_sign_in_only_token
     assert response.headers["referrer-policy"] == "no-referrer"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gateway_url", "lens_url", "browser_url"),
+    (
+        ("https://gateway.test", "https://lens.test/team-a/", "https://lens.test/team-a"),
+        ("http://localhost:4000", "http://localhost:4318", "http://localhost:4318"),
+        ("http://127.0.0.1:4000", "http://[::1]:4318", "http://[::1]:4318"),
+        ("http://127.1:4000", "http://localhost:4318", "http://localhost:4318"),
+        ("https://gateway.test", "http://localhost:4318", ""),
+        ("https://gateway.test", "http://127.2.3.4:4318", ""),
+        ("https://gateway.test", "http://127.1:4318", ""),
+        ("https://gateway.test", "http://2130706433:4318", ""),
+        ("https://gateway.test", "http://[::ffff:127.0.0.1]:4318", ""),
+        ("https://gateway.test", "http://[::1]:4318", ""),
+        ("https://gateway.test", "http://0.0.0.0:4318", ""),
+        ("https://gateway.test", "http://lens.localhost.:4318", ""),
+        ("https://gateway.test", "file:///tmp/lens", ""),
+        ("https://gateway.test", "https://user:password@lens.test", ""),
+        ("https://gateway.test", "https://lens.test?token=fixture", ""),
+        ("https://gateway.test", "https://lens.test#fixture", ""),
+        ("https://gateway.test", "http://[invalid", ""),
+        ("https://gateway.test", "https://lens.test:invalid", ""),
+        ("https://gateway.test", "https://lens.test:65536", ""),
+        ("https://gateway.test", "", ""),
+    ),
+)
+async def test_service_check_only_offers_browser_destinations_for_the_current_gateway(
+    monkeypatch: pytest.MonkeyPatch, identity: Identity, gateway_url: str, lens_url: str, browser_url: str
+) -> None:
+    monkeypatch.delenv("LENS_GATEWAY_SECRET", raising=False)
+    monkeypatch.setenv("LITELLM_LENS_PUBLIC_URL", lens_url)
+    status: Final = await service_connection(identity, gateway_url)
+    assert status.browser_url == browser_url
+    assert status.url == lens_url.rstrip("/")
+
+
 def test_lens_login_token_names_the_signed_in_user_and_request_tokens_never_do(
     connection: Connection, identity: Identity
 ) -> None:
@@ -422,6 +472,48 @@ def test_lens_login_token_cannot_be_used_as_a_forwarded_request_identity(
     assert token is not None
     with pytest.raises(jwt.InvalidAudienceError):
         jwt.decode(token, SECRET, algorithms=["HS256"], audience="litellm-lens", options={"verify_exp": False})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "permitted"), [("192.0.2.7", True), ("198.51.100.7", False)])
+async def test_lens_browser_session_enforces_the_backing_keys_ip_allowlist(
+    monkeypatch: pytest.MonkeyPatch, peer: str, permitted: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    key: Final = "sk-" + "lens-browser-session"
+    hashed: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        AuthObject.virtual_key(hashed),
+        UserAPIKeyAuth(token=hashed, user_id="lens-user", allowed_ips=["192.0.2.0/24"], allowed_routes=["/lens/login"]),
+    )
+    monkeypatch.setattr(proxy_server, "master_key", SECRET)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    cookie: Final = jwt.encode(
+        {"user_id": "lens-user", "key": key, "login_method": "sso", "exp": 4070908800}, SECRET, algorithm="HS256"
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/lens/login",
+            "client": (peer, 8000),
+            "headers": [(b"cookie", f"token={cookie}".encode())],
+        }
+    )
+    if permitted:
+        auth: Final = await browser_session(request)
+        assert auth is not None and auth.user_id == "lens-user"
+        return
+    with pytest.raises(HTTPException) as denial:
+        await browser_session(request)
+    assert denial.value.status_code == 403
 
 
 def test_lens_login_sends_a_browser_without_a_dashboard_session_to_gateway_sign_in(connection: Connection) -> None:

@@ -1565,6 +1565,71 @@ async def test_the_billing_event_carries_the_creating_keys_project_and_every_cre
     }
 
 
+@pytest.mark.asyncio
+async def test_the_billing_event_carries_the_organization_project_and_tag_model_budgets():
+    organization_budget: Final = {"gpt-5": {"budget_limit": 1.0, "time_period": "1d"}}
+    project_budget: Final = {"gpt-5": {"budget_limit": 2.0, "time_period": "7d"}}
+    tag_budget: Final = {"gpt-5": {"budget_limit": 3.0, "time_period": "30d"}}
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(
+            _StoredResponse(
+                id="job-scope-budgets",
+                unified_object_id="resp_scope_budgets",
+                status="queued",
+                created_by="alice",
+                api_key="hash-alice",
+                team_id="team-alpha",
+                request_tags=["capped-tag", "uncapped-tag"],
+            ),
+        )
+    )
+    billed_logger: Final = _RecordingBilledLogger()
+    poller: Final = _poller_over(table, billed_logger)
+    poller.prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            key_alias=None,
+            organization_id=None,
+            spend=0.0,
+            max_budget=None,
+            project_id="project-1",
+            litellm_project_table=SimpleNamespace(
+                project_alias="project-one", litellm_budget_table=SimpleNamespace(model_max_budget=project_budget)
+            ),
+            model_max_budget=None,
+        )
+    )
+    poller.prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            team_alias=None, organization_id="org-1", spend=0.0, max_budget=None, model_max_budget=None
+        )
+    )
+    poller.prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(litellm_budget_table=SimpleNamespace(model_max_budget=organization_budget))
+    )
+    poller.prisma_client.db.litellm_tagtable.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(tag_name="capped-tag", litellm_budget_table=SimpleNamespace(model_max_budget=tag_budget)),
+            SimpleNamespace(tag_name="uncapped-tag", litellm_budget_table=None),
+        ]
+    )
+
+    await poller.bill_if_finished(response_id="resp_scope_budgets", response=_terminal_response())
+
+    (billed,) = billed_logger.billed
+    assert {
+        field: billed.metadata.get(field)
+        for field in (
+            "user_api_key_organization_model_max_budgets",
+            "user_api_key_project_model_max_budgets",
+            "user_api_key_tag_model_max_budgets",
+        )
+    } == {
+        "user_api_key_organization_model_max_budgets": {"org-1": organization_budget},
+        "user_api_key_project_model_max_budgets": {"project-1": project_budget},
+        "user_api_key_tag_model_max_budgets": {"capped-tag": tag_budget},
+    }
+
+
 _TIER_MODEL_BUDGET: Final = {"gpt-5": {"max_budget": 4.0, "budget_duration": "1d"}}
 _KEY_MODEL_BUDGET: Final = {"gpt-5": {"max_budget": 1.0, "budget_duration": "1d"}}
 

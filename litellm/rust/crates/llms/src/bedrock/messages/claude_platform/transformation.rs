@@ -16,6 +16,7 @@ use litellm_router_types::LitellmParams;
 use serde::de::Error as _;
 use serde_json::Value;
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
     Error, ErrorDetail,
     anthropic::messages::transformation::{
@@ -149,12 +150,20 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 }
 
 impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -169,7 +178,7 @@ impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
         params: &LitellmParams,
     ) -> Result<MessagesRequest, Error> {
         if let Some(type_name) = params.claude_platform.ignored_override_type() {
-            litellm_tracing::warn!(
+            tracing::warn!(
                 "bedrock/claude_platform: ignoring claude_platform_unsupported_params of type {type_name}; expected a list of param names. Using the default unsupported-param set."
             );
         }
@@ -322,7 +331,7 @@ fn without_params(request: MessagesRequest, names: &[&str]) -> Result<MessagesRe
         .into_iter()
         .partition(|(name, _)| names.contains(&name.as_str()));
     if !dropped.is_empty() {
-        litellm_tracing::warn!(
+        tracing::warn!(
             "bedrock/claude_platform: dropping unsupported Messages API param(s) {} from the request body; the Claude Platform on AWS endpoint rejects unknown fields. The request will proceed without them.",
             python_tuple(dropped.iter().map(|(name, _)| name.as_str()))
         );
@@ -679,7 +688,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(litellm_llms_types::recognized::Recognized::known)
+                .and_then(litellm_llms_types::recognized::Recognized::as_known)
                 .copied(),
             temperature
         );

@@ -11,7 +11,6 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 FRESH_CONNECTION: Final = MappingProxyType({"Connection": "close"})
 IMAGE_RESPONSE: Final = {
     "created": 1,
-    "background": None,
     "data": [
         {
             "b64_json": None,
@@ -20,9 +19,6 @@ IMAGE_RESPONSE: Final = {
             "provider_specific_fields": None,
         }
     ],
-    "output_format": None,
-    "quality": None,
-    "size": None,
     "svg_usage": None,
     "usage": {
         "total_tokens": 0,

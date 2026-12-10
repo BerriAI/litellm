@@ -31,11 +31,11 @@ import litellm
 from litellm.integrations import s3_v2
 from litellm.integrations.s3_v2 import S3Logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.types.integrations.s3_v2 import S3LoggerSettings
 from litellm.types.integrations.custom_logger_v2 import Outcome
 
-pytestmark = pytest.mark.skipif(not hasattr(_native, "NativeS3Log"), reason="the built _native has no NativeS3Log")
+pytestmark = pytest.mark.skipif(not hasattr(_rust, "S3Log"), reason="the built _rust has no S3Log")
 
 START: Final = datetime(2025, 9, 14, 9, 5, 7, 42)
 _ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"
@@ -1637,14 +1637,17 @@ async def test_unlisted_statuses_are_not_retried_in_call(
     monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket, status: int, code: str | None
 ) -> None:
     logger: Final = _logger(monkeypatch, bucket)
-    bucket.reply("/test-bucket/", (status, _coded_body(code)))
+    bucket.reply("/test-bucket/", (status, _coded_body(code)), (200, ""))
 
-    started: Final = time.monotonic()
     await _upload(logger, _payload("req"))
 
-    assert len(bucket.puts()) == 1
-    assert time.monotonic() - started < 0.5
-    assert len(logger.sink.queued_keys()) == 1
+    assert _names(bucket.puts()) == ["req.json"]
+    assert logger.sink.queued_keys() == [_key("req")]
+
+    await logger.flush_queue()
+
+    assert _names(bucket.puts()) == ["req.json", "req.json"]
+    assert logger.sink.queued_keys() == []
 
 
 @pytest.mark.asyncio
@@ -3129,10 +3132,15 @@ async def test_the_drop_warning_prints_the_retry_age_as_python_does(
     bucket.reply("_elem-1.json", (400, "<Error><Code>EntityTooLarge</Code></Error>"))
     await _log_all(logger, [_payload(f"elem-{i}") for i in range(2)])
 
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        await logger.flush_queue()
-
-    assert (
+    dropped: Final = (
         "s3 logging: 1 uploads dropped this flush: 1 rejected as terminal by S3, "
         f"0 retrying longer than s3_max_retry_age_seconds={shown}"
-    ) in _warnings(caplog)
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await logger.flush_queue()
+        for _ in range(500):
+            if dropped in _warnings(caplog):
+                break
+            await asyncio.sleep(0.01)
+
+    assert dropped in _warnings(caplog)

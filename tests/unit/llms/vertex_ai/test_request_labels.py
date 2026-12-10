@@ -11,7 +11,6 @@ import litellm
 from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
 from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
 from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import VertexAIGeminiImageGenerationConfig
-from litellm.llms.vertex_ai.image_generation.vertex_imagen_transformation import VertexAIImagenImageGenerationConfig
 from litellm.llms.vertex_ai.multimodal_embeddings.transformation import VertexAIMultimodalEmbeddingConfig
 from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
@@ -40,17 +39,6 @@ def gemini_labels(litellm_params: dict[str, JsonValue], optional_params: dict[st
 def embedding_labels(litellm_params: dict[str, JsonValue], optional_params: dict[str, JsonValue]) -> object:
     request: Final = VertexAITextEmbeddingConfig().transform_openai_request_to_vertex_embedding_request(
         input=["hi"], optional_params=dict(optional_params), model="text-embedding-005", litellm_params=litellm_params
-    )
-    return request.get("labels")
-
-
-def imagen_labels(litellm_params: dict[str, JsonValue], optional_params: dict[str, JsonValue]) -> object:
-    request: Final = VertexAIImagenImageGenerationConfig().transform_image_generation_request(
-        model="imagen-4.0-generate-001",
-        prompt="a cat",
-        optional_params=dict(optional_params),
-        litellm_params=dict(litellm_params),
-        headers={},
     )
     return request.get("labels")
 
@@ -131,7 +119,7 @@ def claude_labels(litellm_params: dict[str, JsonValue], optional_params: dict[st
     return decoded_labels(claude_headers(litellm_params, optional_params))
 
 
-LABELLED_SURFACES: Final = [gemini_labels, embedding_labels, imagen_labels]
+LABELLED_SURFACES: Final = [gemini_labels, embedding_labels]
 REQUESTER_METADATA_SURFACES: Final = [*LABELLED_SURFACES, rerank_labels]
 SETTING_GATED_SURFACES: Final = [gemini_image_labels, multimodal_embedding_labels, google_genai_labels]
 ALL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
@@ -224,7 +212,6 @@ def test_identity_and_spend_logs_metadata_label_every_vertex_surface(
     [
         (gemini_labels, 64),
         (embedding_labels, 64),
-        (imagen_labels, 64),
         (gemini_image_labels, 64),
         (claude_labels, 32),
         (multimodal_embedding_labels, 64),

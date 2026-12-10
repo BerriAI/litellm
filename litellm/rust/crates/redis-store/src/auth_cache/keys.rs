@@ -1,6 +1,9 @@
 use litellm_python_compat::{Value, json};
+use sha2::{Digest, Sha256};
 
-/// One object the auth cache holds. `key` writes the bytes `main`'s Python writes for it. Some of
+pub(super) const LENS_PRIVACY_PREFIX: &str = "lens_user_privacy:\0";
+
+/// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
 /// `:`), so a key is never parsed back: writers name the object, and evictions carry wire keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -9,6 +12,7 @@ pub enum AuthObject {
     /// A virtual key, cached under its bare `hash_token` digest.
     Key(String),
     User(String),
+    LensUserPrivacy(String),
     Team(String),
     TeamAlias(String),
     /// The admission check's `LiteLLM_TeamMembership` row.
@@ -16,7 +20,7 @@ pub enum AuthObject {
         team_id: String,
         user_id: String,
     },
-    /// The budget reservation's copy of the same row, under a key of its own on `main`.
+    /// The budget reservation's copy of the same row, under a key of its own in Python.
     TeamMembershipReservation {
         user_id: String,
         team_id: String,
@@ -63,6 +67,7 @@ pub enum AuthObject {
         claim_value: String,
     },
     AgentIdentity {
+        provider: String,
         tenant_id: String,
         client_id: String,
     },
@@ -74,6 +79,11 @@ impl AuthObject {
         match self {
             Self::Key(hashed_token) => hashed_token.clone(),
             Self::User(user_id) => user_id.clone(),
+            // Bare Postgres user IDs cannot contain NUL. A digest also keeps Redis hash tags out of the ID.
+            Self::LensUserPrivacy(user_id) => format!(
+                "{LENS_PRIVACY_PREFIX}{:x}",
+                Sha256::digest(user_id.as_bytes())
+            ),
             Self::Team(id) => format!("team_id:{id}"),
             Self::TeamAlias(alias) => format!("team_alias:{alias}"),
             Self::TeamMembership { team_id, user_id } => format!("{team_id}_{user_id}"),
@@ -134,9 +144,13 @@ impl AuthObject {
                 Some(issuer) => format!("jwt_key_mapping:{issuer}:{claim_name}:{claim_value}"),
             },
             Self::AgentIdentity {
+                provider,
                 tenant_id,
                 client_id,
-            } => format!("agent_identity:{}", json_strings(&[tenant_id, client_id])),
+            } => format!(
+                "agent_identity:{}",
+                json_strings(&[provider, tenant_id, client_id])
+            ),
             Self::GlobalProxySpend => "default_user_id:spend".to_owned(),
         }
     }

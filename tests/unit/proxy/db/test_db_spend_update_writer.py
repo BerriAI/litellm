@@ -297,6 +297,16 @@ def test_enqueue_tool_registry_upsert_reads_every_choice():
     assert enqueued == ["tool_alpha", "tool_beta"]
 
 
+def test_tool_discovery_enqueues_only_names_that_fit_the_index() -> None:
+    db_writer = DBSpendUpdateWriter()
+    db_writer._enqueue_tool_registry_upsert(
+        kwargs={"tools": [{"function": {"name": "é" * 257}}, {"function": {"name": "healthy_tool"}}]},
+        completion_response=None,
+    )
+
+    assert tuple(item["tool_name"] for item in db_writer.tool_discovery_queue.flush()) == ("healthy_tool",)
+
+
 class _LoggedSuccesses(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -1340,11 +1350,7 @@ async def test_commit_spend_updates_to_db_increments_every_customer_hierarchy_ta
     ):
         update_many = getattr(mock_batcher, table).update_many
         update_many.assert_called_once_with(where={column: entity_id}, data={"spend": {"increment": 0.5}})
-    assert committed[-3:] == [
-        "customer_org_list_transactions",
-        "customer_team_list_transactions",
-        "customer_member_list_transactions",
-    ]
+    assert tuple(committed) == _SPEND_TABLE_COMMIT_ORDER
 
 
 @pytest.mark.parametrize("scope", ("org", "team", "member"))
@@ -2663,6 +2669,41 @@ async def test_shutdown_drain_finishes_the_rollups_update_database_started():
 
 
 @pytest.mark.asyncio
+async def test_team_spend_for_the_same_tool_name_on_two_mcp_servers_stays_on_separate_daily_rows() -> None:
+    db_writer: Final = DBSpendUpdateWriter()
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    for server, spend in (("github-search", 0.25), ("jira-search", 0.5)):
+        await db_writer.add_spend_log_transaction_to_daily_team_transaction(
+            payload={  # pyright: ignore[reportArgumentType]  # only the fields the daily rollup reads
+                "request_id": f"req-{server}",
+                "api_key": "hashed-key",
+                "user": "test-user",
+                "team_id": "test-team",
+                "startTime": "2024-01-01T00:00:00",
+                "endTime": "2024-01-01T00:00:01",
+                "model": "",
+                "custom_llm_provider": "",
+                "mcp_namespaced_tool_name": server,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "spend": spend,
+                "metadata": '{"usage_object": {}}',
+            },
+            prisma_client=prisma,
+        )
+
+    daily_team: Final = (
+        await db_writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert daily_team is not None
+    assert sorted((row["mcp_namespaced_tool_name"], row["spend"]) for row in daily_team.values()) == [
+        ("github-search", 0.25),
+        ("jira-search", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("response_cost", [float("nan"), float("inf"), float("-inf")])
 async def test_update_database_records_a_non_finite_response_cost_as_zero(response_cost: float) -> None:
     db_writer: Final = DBSpendUpdateWriter()
@@ -3926,6 +3967,7 @@ _REQUEUE_SAFETY_CASES: Final = [
             id="statement never reached the database",
         ),
         pytest.param(_postgres_rejection("22021"), False, id="postgres refused the data itself"),
+        pytest.param(_postgres_rejection("54000"), False, id="postgres refused a program limit violation"),
         pytest.param(
             _postgres_rejection("23502"),
             False,
@@ -5600,11 +5642,12 @@ async def test_update_database_charges_each_deployments_video_though_their_provi
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_reports_no_cost():
+async def test_update_database_keeps_a_video_poll_that_reports_no_cost_off_the_create_row():
     """
     Built-in video providers charge at create and report nothing on the status poll, so those
-    polls keep the ordinary queued write under the create row's id and still count as requests
-    in the daily rollups, leaving the video with its one create row.
+    polls keep the ordinary queued write and still count as requests in the daily rollups. They
+    share one row of their own, since a poll written under the create's id drops the create row
+    whenever the poll is flushed first (#55740).
     """
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
@@ -5621,7 +5664,8 @@ async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_re
     assert db_writer._batch_database_updates.await_count == 2
     rows = prisma.db.litellm_spendlogs.rows
     assert {request_id: (row["call_type"], row["spend"]) for request_id, row in rows.items()} == {
-        "video_abc": ("avideo_generation", 0.3)
+        "video_abc": ("avideo_generation", 0.3),
+        "video_abc_video_status": ("avideo_status", 0.0),
     }
 
 

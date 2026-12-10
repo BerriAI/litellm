@@ -129,7 +129,7 @@ async fn clean_exit_is_a_success() {
     let outcome = session.run(&Scripted, &prompt("hi"), LIMIT).await.unwrap();
 
     assert_eq!(outcome.exit_code, Some(0));
-    assert!(outcome.succeeded());
+    assert!(outcome.is_success());
 }
 
 #[tokio::test]
@@ -139,7 +139,7 @@ async fn failing_exit_without_a_parsed_error_reports_stderr() {
     let outcome = session.run(&Scripted, &prompt("hi"), LIMIT).await.unwrap();
 
     assert_eq!(outcome.exit_code, Some(3));
-    assert!(!outcome.succeeded());
+    assert!(!outcome.is_success());
     assert_eq!(outcome.errors, ["boom\n"]);
 }
 
