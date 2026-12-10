@@ -18022,12 +18022,15 @@ def _team_spend_by_user_database(
     keys: Sequence[SimpleNamespace] = (),
     deleted_keys: Sequence[SimpleNamespace] = (),
     users: Sequence[SimpleNamespace] = (),
+    daily_user_spend_owners: Sequence[Mapping[str, object]] = (),
 ) -> None:
     prisma.db.litellm_teamtable.find_many = AsyncMock(return_value=list(teams))
     prisma.db.litellm_verificationtoken.find_many = _rows_matching_the_filter(keys)
     prisma.db.litellm_deletedverificationtoken.find_many = _rows_matching_the_filter(deleted_keys)
     prisma.db.litellm_usertable.find_many = _rows_matching_the_filter(users)
-    prisma.db.tx = MagicMock(return_value=statement_timeout_reads(MagicMock(), AsyncMock(return_value=[])))
+    prisma.db.tx = MagicMock(
+        return_value=statement_timeout_reads(MagicMock(), AsyncMock(return_value=list(daily_user_spend_owners)))
+    )
     statement_timeout_reads(
         prisma,
         AsyncMock(side_effect=key_spend) if isinstance(key_spend, Exception) else AsyncMock(return_value=key_spend),
@@ -18135,6 +18138,7 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
             _team_key_spend("team-beta", "", 0.125, 1),
         ],
         keys=[_team_spend_by_user_key("sk-ownerless", None)],
+        daily_user_spend_owners=[{"api_key": "", "first_owner": "carol", "last_owner": "carol"}],
     )
 
     response = await get_team_spend_by_user(
