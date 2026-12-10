@@ -8,6 +8,7 @@ See: https://github.com/BerriAI/litellm/issues/24770
 """
 
 import copy
+from typing import Final
 
 import pytest
 
