@@ -231,3 +231,29 @@ async def test_langfuse_route_refuses_a_config_team_without_langfuse_keys_whose_
         )
 
     assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_langfuse_route_refuses_a_config_team_whose_settings_were_ignored(monkeypatch):
+    from litellm.proxy import proxy_server
+
+    config: Final = proxy_server.ProxyConfig()
+    config.config = {
+        "litellm_settings": {
+            "default_team_settings": [
+                {
+                    "team_id": "team-legacy",
+                    "success_callback": ["langfuse"],
+                    "langfuse_public_key": "config-public",
+                    "langfuse_secret_key": "config-secret",
+                    "langfuse_hosst": "http://team-langfuse.example",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(proxy_server, "proxy_config", config)
+
+    with pytest.raises(HTTPException) as exc:
+        await _langfuse_upstream_authorization(monkeypatch, {})
+
+    assert exc.value.status_code == 400
