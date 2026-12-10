@@ -524,9 +524,11 @@ class _PendingToolCalls:
         if client_id is None:
             return None
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return self._claim(portable_tool_call_id(client_id), default_id) or self._first_call_by_explicit_id.get(
-            (default_id, client_id)
-        )
+        claimed: Final = self._claim(portable_tool_call_id(client_id), default_id)
+        if claimed is None:
+            return self._first_call_by_explicit_id.get((default_id, client_id))
+        self._first_call_by_explicit_id.setdefault((default_id, client_id), claimed)
+        return claimed
 
     def match_name(self, response: _GenAIFunctionResponse) -> str | None:
         default_id: Final = _default_tool_call_id(response.get("name"))

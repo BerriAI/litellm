@@ -3287,6 +3287,52 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             [
                 {
                     "role": "model",
+                    "parts": [
+                        _weather_call("b", "get_weather", "Rome"),
+                        _weather_call("a.b", "get_weather", "Paris"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a:b", "get_weather", 18), _weather_result("a:b", "get_weather", 18)],
+                },
+            ],
+            [
+                ("a-b", '{"temp_c": 18}'),
+                ("a-b", '{"temp_c": 18}'),
+                ("b", missing_tool_result_message("b", "get_weather")["content"]),
+            ],
+            id="repeat_of_an_id_that_cleans_to_the_answered_call_keeps_that_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("a.b", "get_weather", "Paris"),
+                        _weather_call("a:b", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        _weather_result("a:b", "get_weather", 21),
+                        _weather_result("a:b", "get_weather", 18),
+                        _weather_result("a:b", "get_weather", 21),
+                    ],
+                },
+            ],
+            [
+                ("a-b_2", '{"temp_c": 21}'),
+                ("a-b", '{"temp_c": 18}'),
+                ("a-b_2", '{"temp_c": 21}'),
+            ],
+            id="repeat_after_an_exact_and_a_cleaned_match_keeps_the_exact_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
                     "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
                 },
                 {
