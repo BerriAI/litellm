@@ -107,7 +107,7 @@ class BudgetIncreaseQuota(BaseModel):
 
     is_enterprise: bool
     enterprise_required_for_unlimited: bool = True
-    used_all_time: int
+    used_all_time: int | None = None
     limit_all_time: int | None = None
     remaining: int | None = None
     upgrade_message: str | None = None
@@ -125,17 +125,19 @@ def is_enterprise_budget_approval_license() -> bool:
 
 
 async def _quota(store: CustomerHierarchyStore, *, is_enterprise: bool | None = None) -> BudgetIncreaseQuota:
-    used: Final = await _table(store).count(where={})
     enterprise: Final = is_enterprise_budget_approval_license() if is_enterprise is None else is_enterprise
     if enterprise:
         return BudgetIncreaseQuota(
             is_enterprise=True,
             enterprise_required_for_unlimited=True,
-            used_all_time=used,
+            used_all_time=None,
             limit_all_time=None,
             remaining=None,
             upgrade_message=None,
         )
+    # Bounded fetch (max 10 rows) avoids an unbounded COUNT(*) full-table scan on large tables.
+    used_rows: Final = await _table(store).find_many(take=OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS)
+    used: Final = len(used_rows)
     remaining: Final = max(0, OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS - used)
     return BudgetIncreaseQuota(
         is_enterprise=False,
