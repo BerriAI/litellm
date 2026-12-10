@@ -135031,7 +135031,7 @@
         "max_output_tokens": 262144,
         "mode": "audio_transcription",
         "output_cost_per_token": 1.2e-05,
-        "rpm": 2000.0,
+        "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supported_endpoints": [
             "/v1/audio/transcriptions"
@@ -135045,7 +135045,7 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": false,
-        "tpm": 800000.0
+        "tpm": 800000
     },
     "gemini/gemini-transcribe-live-1": {
         "input_cost_per_audio_token": 3.5e-06,
@@ -135055,7 +135055,7 @@
         "max_output_tokens": 8192,
         "mode": "audio_transcription",
         "output_cost_per_token": 2.1e-05,
-        "rpm": 10.0,
+        "rpm": 10,
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supported_endpoints": [
             "/v1/realtime"
@@ -135068,6 +135068,6 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": false,
-        "tpm": 250000.0
+        "tpm": 250000
     }
 }
