@@ -1090,6 +1090,46 @@ describe("control plane dashboard mode", () => {
     await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/fleet/models"))).toHaveLength(2));
   });
 
+  it("lists drifted fields and unmanaged objects and names the dataplanes the report could not reach", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read"], bindings: null });
+    const item = { regional_id: "", fleet_id: null, fields: [], error: null };
+    overrideResponse(fetcher, "/fleet/drift", () =>
+      Response.json({
+        partial: true,
+        unreachable: [{ id: "west", reason: "Dataplane could not be reached." }],
+        items: [
+          {
+            ...item,
+            kind: "team",
+            dataplane_id: "east",
+            regional_id: "east-team",
+            name: "engineering",
+            fleet_id: "fleet-engineering",
+            state: "drifted",
+            fields: ["budget_duration", "max_budget"],
+          },
+          {
+            ...item,
+            kind: "model",
+            dataplane_id: "east",
+            regional_id: "east-rogue",
+            name: "shadow-gpt",
+            state: "unmanaged",
+          },
+          { ...item, kind: "key", dataplane_id: "east", regional_id: "east-key", name: null, state: "unmanaged" },
+        ],
+      }),
+    );
+    await signIn("fleet-drift");
+    const drifted = within(await screen.findByRole("row", { name: /engineering/ }));
+    expect(drifted.getByRole("cell", { name: "Drifted" })).toBeInTheDocument();
+    expect(drifted.getByRole("cell", { name: "budget_duration, max_budget" })).toBeInTheDocument();
+    const unnamedKey = within(screen.getByRole("row", { name: /^Key/ }));
+    expect(unnamedKey.getAllByRole("cell", { name: "east-key" })).toHaveLength(2);
+    expect(unnamedKey.getByRole("cell", { name: "Unmanaged" })).toBeInTheDocument();
+    expect(screen.getByText("Unreachable: west (Dataplane could not be reached.)")).toBeInTheDocument();
+  });
+
   it("defines a fleet model and shows synchronization failures per dataplane", async () => {
     const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: ["east"] });
     const model = { fleet_model_id: "fleet-chat", model_name: "Fleet chat", revision: "r2" };

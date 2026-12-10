@@ -1,7 +1,16 @@
 import { useTranslation } from "react-i18next";
 import { useMemo, type ReactNode } from "react";
 import type { ColumnDef } from "@tanstack/react-table";
-import { ChartNoAxesCombined, ClipboardList, KeyRound, Layers, Server, Shield, Users } from "lucide-react";
+import {
+  ChartNoAxesCombined,
+  ClipboardList,
+  GitCompareArrows,
+  KeyRound,
+  Layers,
+  Server,
+  Shield,
+  Users,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -13,6 +22,7 @@ const sectionIcons = {
   "fleet-models": Layers,
   "fleet-keys": KeyRound,
   "fleet-teams": Users,
+  "fleet-drift": GitCompareArrows,
   "fleet-usage": ChartNoAxesCombined,
   dataplanes: Server,
   roles: Shield,

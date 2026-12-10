@@ -254,6 +254,24 @@
     "dataplanesDescription": "View and manage the proxies connected to the control plane.",
     "rolesDescription": "Manage control-plane roles and the scopes they grant.",
     "fleetTeams": "Fleet Teams",
+    "fleetDrift": "Fleet Drift",
+    "fleetDriftDescription": "Compare every dataplane's teams, models, and keys with desired state, and find objects the fleet does not manage yet.",
+    "fleetDriftReport": {
+      "kind": "Kind",
+      "name": "Name",
+      "stateLabel": "State",
+      "fields": "Drifted fields",
+      "regionalId": "Regional ID",
+      "kindName": { "team": "Team", "model": "Model", "key": "Key" },
+      "state": {
+        "in_sync": "In sync",
+        "drifted": "Drifted",
+        "missing": "Missing",
+        "pending": "Pending",
+        "error": "Error",
+        "unmanaged": "Unmanaged"
+      }
+    },
     "fleetUsage": "Fleet Usage",
     "dataplanes": "Dataplanes",
     "roles": "Roles",
