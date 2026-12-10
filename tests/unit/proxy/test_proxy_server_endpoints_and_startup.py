@@ -14076,6 +14076,65 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
     assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
 
 
+def _redis_blocks_config(cache_params: dict[str, object], coordination_redis: dict[str, object]) -> dict[str, object]:
+    return {
+        "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_key": "os.environ/MODEL_KEY"}}],
+        "litellm_settings": {"cache": True, "cache_params": cache_params},
+        "general_settings": {"master_key": "os.environ/MODEL_KEY", "coordination_redis": coordination_redis},
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_params", "coordination_redis", "expected"),
+    [
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            ("os.environ/CACHE_REDIS_PASSWORD", "read-at-startup"),
+            id="cache_params only",
+        ),
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": "true"},
+            ("read-at-startup", "os.environ/CACHE_REDIS_PASSWORD"),
+            id="coordination_redis only",
+        ),
+        pytest.param(
+            {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": False},
+            ("read-at-startup", "read-at-startup"),
+            id="semantic cache and refresh off",
+        ),
+        pytest.param(
+            {"password": "written-password", "password_refresh": True},
+            {"password": "written-password", "password_refresh": True},
+            ("written-password", "written-password"),
+            id="password written in the config",
+        ),
+    ],
+)
+def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
+    monkeypatch, cache_params, coordination_redis, expected
+):
+    """Config load resolves every `os.environ/` value. A Redis block with password refresh on must come out with
+    its password still a reference, or the Redis client has no name to re-read after a rotation."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw = _redis_blocks_config(cache_params, coordination_redis)
+
+    config = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == expected
+    assert config["model_list"][0]["litellm_params"]["api_key"] == "resolved-key"
+    assert config["general_settings"]["master_key"] == "resolved-key"
+
+
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
     """A coordination_redis block with startup_nodes must construct a cluster
     client, so cluster-aware consumers (v3 rate limiter) take the cluster path."""

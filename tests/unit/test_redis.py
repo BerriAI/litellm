@@ -3580,6 +3580,7 @@ def test_password_refresh_shares_one_provider_between_clients_of_the_same_secret
 
     assert first is second
     assert other is not first
+    assert "password" not in merge_redis_kwargs({**settings, "password": "os.environ/CACHE_PASSWORD"})
 
 
 def _built_sync_client(**settings: object) -> CredentialProvider:

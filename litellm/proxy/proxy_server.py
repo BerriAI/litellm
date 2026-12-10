@@ -5253,6 +5253,46 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
 
 
 _CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
+    {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
+)
+
+
+def _refreshed_password_reference(section: str, raw_block: object) -> str | None:
+    """The `os.environ/` reference a Redis block's password refresh re-reads, or None when the block asks for no
+    refresh. In `cache_params` only the Redis cache refreshes, since the other cache types are handed the value."""
+    if not isinstance(raw_block, Mapping):
+        return None
+    block: Final = _CACHE_PARAMS.validate_python(raw_block)
+    password: Final = block.get("password")
+    if not (isinstance(password, str) and password.startswith("os.environ/")):
+        return None
+    if section == "litellm_settings" and block.get("type", "redis") != "redis":
+        return None
+    return password if litellm._redis.password_refresh_enabled(block.get("password_refresh")) else None
+
+
+def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object) -> object:
+    block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
+    if block_name is None or not isinstance(settings, Mapping) or not isinstance(raw_settings, Mapping):
+        return settings
+    resolved_settings: Final = _CACHE_PARAMS.validate_python(settings)
+    resolved_block: Final = resolved_settings.get(block_name)
+    reference: Final = _refreshed_password_reference(
+        section, _CACHE_PARAMS.validate_python(raw_settings).get(block_name)
+    )
+    if reference is None or not isinstance(resolved_block, Mapping):
+        return settings
+    return {**resolved_settings, block_name: {**_CACHE_PARAMS.validate_python(resolved_block), "password": reference}}
+
+
+def keeping_refreshed_redis_passwords(resolved: Mapping[str, object], raw: Mapping[str, object]) -> dict[str, object]:
+    """`resolved` with the password of each Redis block that has password refresh on put back as the `os.environ/`
+    reference `raw` wrote, because the refresh re-reads the password by that name on every new connection."""
+    return {
+        section: _section_keeping_refreshed_password(section, settings, raw.get(section))
+        for section, settings in resolved.items()
+    }
 
 
 def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -6695,7 +6735,9 @@ class ProxyConfig:
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
-        config = self._check_for_os_environ_vars(config=config)
+        config = keeping_refreshed_redis_passwords(
+            resolved=self._check_for_os_environ_vars(config=config), raw=_CACHE_PARAMS.validate_python(config)
+        )
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
