@@ -3626,7 +3626,7 @@ def _build_toolset_protected_resource_response(
     f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/mcp/toolset/{{toolset_name}}",
     include_in_schema=False,
 )
-async def oauth_protected_resource_toolset_standard(request: Request, toolset_name: str):
+async def oauth_protected_resource_toolset_standard(request: Request, toolset_name: str) -> dict[str, object]:
     return _build_toolset_protected_resource_response(
         request,
         toolset_name=toolset_name,
@@ -3638,7 +3638,7 @@ async def oauth_protected_resource_toolset_standard(request: Request, toolset_na
     f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/toolset/{{toolset_name}}/mcp",
     include_in_schema=False,
 )
-async def oauth_protected_resource_toolset_legacy(request: Request, toolset_name: str):
+async def oauth_protected_resource_toolset_legacy(request: Request, toolset_name: str) -> dict[str, object]:
     return _build_toolset_protected_resource_response(
         request,
         toolset_name=toolset_name,
