@@ -356,8 +356,8 @@ class PreRoutingStrategies:
         every adaptive marker, kept while it would be built the same way, the routers registered
         outside the model list, and the adaptive companion of every complexity router configured with
         ``adaptive``. Every router is built before any is replaced, and the registry is swapped whole.
-        Routers that stay keep their registration order, so the post-call hook stays with the router
-        that held it."""
+        Every (model name, tags) slot keeps its registration order, edited ones included, so untagged
+        requests and the post-call hook stay with the slot that had them."""
         standalone: Final = tuple(
             (model_name, tagged) for model_name, tagged in _registrations(self.adaptive) if self._is_standalone(tagged)
         )
@@ -365,12 +365,12 @@ class PreRoutingStrategies:
         from_markers: Final = tuple((marker.model_name, self._adaptive_registration_for(marker)) for marker in markers)
         claimed: Final = frozenset(_slots_of((*standalone, *from_markers)))
         positions: Final = MappingProxyType(
-            {id(tagged.strategy): index for index, (_, tagged) in enumerate(_registrations(self.adaptive))}
+            {slot: index for index, slot in enumerate(_slots_of(_registrations(self.adaptive)))}
         )
         registrations: Final = tuple(
             sorted(
                 (*standalone, *from_markers, *self._adaptive_companions(claimed)),
-                key=lambda registration: positions.get(id(registration[1].strategy), len(positions)),
+                key=lambda registration: positions.get((registration[0], registration[1].tags), len(positions)),
             )
         )
         self._hosted._core_adaptive_routers = {  # pyright: ignore[reportPrivateUsage]  # see above

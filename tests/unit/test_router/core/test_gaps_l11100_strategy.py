@@ -496,6 +496,23 @@ def test_set_model_list_rebuilds_an_edited_adaptive_router(make_core: MakeCore) 
     assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
 
 
+@pytest.mark.asyncio
+async def test_set_model_list_keeps_an_edited_tagged_adaptive_router_serving_untagged_requests(
+    make_core: MakeCore,
+) -> None:
+    candidates: Final = _adaptive_list()[1:]
+    team_b: Final = adaptive_marker("ar", "ar-b", ["y"], tags=["team-b"])
+    core: Final = make_core(
+        model_list=[adaptive_marker("ar", "ar-a", ["x", "y"], tags=["team-a"]), team_b, *candidates]
+    )
+
+    core.set_model_list([adaptive_marker("ar", "ar-a", ["x"], tags=["team-a"]), team_b, *candidates])  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "x"
+
+
 def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_repriced(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=_adaptive_list())
     marker_and_x: Final = _adaptive_list()[:2]
