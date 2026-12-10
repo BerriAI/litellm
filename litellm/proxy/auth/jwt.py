@@ -5,7 +5,7 @@ host a call needs and turns a denial into the proxy's public error."""
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -69,6 +69,32 @@ def presents_claims(token: str, verified: Mapping[str, object]) -> bool:
 
 def claims(verified: Mapping[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims:
     return jwt_claims(dict(verified), litellm_jwtauth)
+
+
+async def model_selected_teams(
+    auth: UserAPIKeyAuth,
+    litellm_jwtauth: LiteLLM_JWTAuth,
+    user_teams: Callable[[], Awaitable[Sequence[str]]],
+) -> tuple[str, ...]:
+    """The teams `authorize_jwt` chose `auth.team_id` from by the request's model when no team header was
+    sent, as `claimed_team` and `db_team_fallback` in gateway-auth-core do: the token's plural team claim, or
+    under `fallback_to_db_teams` the user's own teams for a token that names no team. Empty when the token
+    names its team whatever the model: a singular team claim, `team_id_default`, a team alias, or an object
+    id that RBAC does not read as the user's."""
+    if not auth.jwt_claims or auth.agent_id is not None:
+        return ()
+    mapped: Final = claims(auth.jwt_claims, litellm_jwtauth)
+    names_rbac_team: Final = bool(mapped.object_id) and (
+        mapped.team_id is not None or mapped.effective_user_id != mapped.object_id
+    )
+    if mapped.team_alias or names_rbac_team:
+        return ()
+    if mapped.team_ids and mapped.team_id is None:
+        return tuple(mapped.team_ids) if auth.team_id in mapped.team_ids else ()
+    if not litellm_jwtauth.fallback_to_db_teams or mapped.all_team_ids:
+        return ()
+    own_teams: Final = await user_teams()
+    return tuple(own_teams) if auth.team_id in own_teams else ()
 
 
 async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome:

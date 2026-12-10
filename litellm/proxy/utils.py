@@ -98,6 +98,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
+from litellm.proxy.auth.team_grants import team_grants
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.common_utils.hook_cache import HookCache
@@ -11163,6 +11164,25 @@ async def _get_team_object_for_access_groups(
     except HTTPException:
         verbose_proxy_logger.debug("Could not fetch team %s while listing models", team_id)
         return None
+
+
+async def listing_auth_for_team(
+    user_api_key_dict: "UserAPIKeyAuth",
+    team_id: str,
+    prisma_client: Optional["PrismaClient"],
+    user_api_key_cache: Optional["UserApiKeyCache"],
+    proxy_logging_obj: Optional["ProxyLogging"],
+) -> Optional["UserAPIKeyAuth"]:
+    """`user_api_key_dict` as a caller of `team_id` holding that team's grants, to list what the team adds.
+    None when the team cannot be read or is blocked."""
+    team: Final = await _get_team_object_for_access_groups(
+        team_id, prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    if team is None or team.blocked:
+        return None
+    return user_api_key_dict.model_copy(
+        update={"team_id": team_id, **team_grants(team, None, user_api_key_dict.user_id)}
+    )
 
 
 @dataclass(frozen=True, slots=True)

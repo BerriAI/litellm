@@ -11,7 +11,7 @@ from litellm._uuid import uuid
 
 load_dotenv()
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -30,6 +30,8 @@ from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
+    RoleMapping,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -352,6 +354,131 @@ def test_a_token_presents_the_claims_it_carries_and_no_others() -> None:
     assert proxy_jwt.unverified_claims(token) == claims
     assert proxy_jwt.presents_claims(token, claims) is True
     assert proxy_jwt.presents_claims(token, {**claims, "sub": "user-2"}) is False
+
+
+_PLURAL_CLAIM: Final = LiteLLM_JWTAuth(team_ids_jwt_field="groups")
+_PLURAL_CLAIM_OR_DB_TEAMS: Final = LiteLLM_JWTAuth(team_ids_jwt_field="groups", fallback_to_db_teams=True)
+_DEFAULT_TEAM_OR_DB_TEAMS: Final = LiteLLM_JWTAuth(
+    fallback_to_db_teams=True,
+    team_id_default="default",
+    user_id_jwt_field="sub",
+    object_id_jwt_field="oid",
+    role_mappings=[],
+)
+_RBAC_ROLES_OR_DB_TEAMS: Final = LiteLLM_JWTAuth(
+    team_ids_jwt_field="groups",
+    fallback_to_db_teams=True,
+    object_id_jwt_field="oid",
+    roles_jwt_field="roles",
+    role_mappings=[
+        RoleMapping(role="app", internal_role=LitellmUserRoles.TEAM),
+        RoleMapping(role="person", internal_role=LitellmUserRoles.INTERNAL_USER),
+    ],
+)
+
+
+async def _teams_a_and_b() -> tuple[str, ...]:
+    return ("a", "b")
+
+
+async def _user_teams_never_read() -> tuple[str, ...]:
+    raise AssertionError("the user's teams are read only when the token names no team under fallback_to_db_teams")
+
+
+@pytest.mark.parametrize(
+    ("settings", "claims", "user_teams", "selected"),
+    [
+        pytest.param(_PLURAL_CLAIM, {"groups": ["a", "b"]}, _user_teams_never_read, ("a", "b"), id="plural_claim"),
+        pytest.param(
+            _PLURAL_CLAIM_OR_DB_TEAMS,
+            {"groups": ["a", "b"]},
+            _user_teams_never_read,
+            ("a", "b"),
+            id="plural_claim_before_database_teams",
+        ),
+        pytest.param(_PLURAL_CLAIM, {"groups": ["b", "c"]}, _user_teams_never_read, (), id="team_outside_the_claim"),
+        pytest.param(
+            LiteLLM_JWTAuth(team_ids_jwt_field="groups", team_id_jwt_field="team"),
+            {"groups": ["a", "b"], "team": "a"},
+            _user_teams_never_read,
+            (),
+            id="singular_claim",
+        ),
+        pytest.param(
+            LiteLLM_JWTAuth(team_ids_jwt_field="groups", team_id_default="a"),
+            {"groups": ["a", "b"]},
+            _user_teams_never_read,
+            (),
+            id="default_team",
+        ),
+        pytest.param(
+            LiteLLM_JWTAuth(team_ids_jwt_field="groups", team_alias_jwt_field="team_name"),
+            {"groups": ["a", "b"], "team_name": "team a"},
+            _user_teams_never_read,
+            (),
+            id="team_alias_claim",
+        ),
+        pytest.param(_PLURAL_CLAIM, {"sub": "u"}, _user_teams_never_read, (), id="no_team_without_db_fallback"),
+        pytest.param(_PLURAL_CLAIM_OR_DB_TEAMS, {"sub": "u"}, _teams_a_and_b, ("a", "b"), id="database_teams"),
+        pytest.param(
+            LiteLLM_JWTAuth(team_id_jwt_field="team", fallback_to_db_teams=True),
+            {"team": "a"},
+            _user_teams_never_read,
+            (),
+            id="singular_claim_before_database_teams",
+        ),
+        pytest.param(
+            _DEFAULT_TEAM_OR_DB_TEAMS, {"sub": "u"}, _teams_a_and_b, ("a", "b"), id="database_teams_before_default_team"
+        ),
+        pytest.param(_DEFAULT_TEAM_OR_DB_TEAMS, {"oid": "a"}, _user_teams_never_read, (), id="rbac_team_token"),
+        pytest.param(
+            _DEFAULT_TEAM_OR_DB_TEAMS,
+            {"oid": "a", "sub": "a"},
+            _user_teams_never_read,
+            (),
+            id="rbac_team_token_whose_subject_is_its_object_id",
+        ),
+        pytest.param(
+            _RBAC_ROLES_OR_DB_TEAMS, {"oid": "a", "roles": ["app"]}, _user_teams_never_read, (), id="rbac_team_role"
+        ),
+        pytest.param(
+            _RBAC_ROLES_OR_DB_TEAMS,
+            {"oid": "a", "roles": ["app"], "groups": ["a", "b"]},
+            _user_teams_never_read,
+            (),
+            id="rbac_team_role_with_a_plural_claim",
+        ),
+        pytest.param(
+            _RBAC_ROLES_OR_DB_TEAMS, {"oid": "u", "roles": ["person"]}, _teams_a_and_b, ("a", "b"), id="rbac_user_role"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_model_selected_teams_are_the_ones_auth_picks_between_by_model(
+    settings: LiteLLM_JWTAuth,
+    claims: dict[str, object],
+    user_teams: Callable[[], Awaitable[tuple[str, ...]]],
+    selected: tuple[str, ...],
+) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="u", team_id="a", jwt_claims=claims)
+
+    assert await proxy_jwt.model_selected_teams(auth, settings, user_teams) == selected
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        pytest.param(UserAPIKeyAuth(user_id="u", team_id="a"), id="virtual_key"),
+        pytest.param(UserAPIKeyAuth(user_id="u", team_id="a", jwt_claims={"sub": "u"}, agent_id="agent"), id="agent"),
+        pytest.param(UserAPIKeyAuth(user_id="u", team_id="c", jwt_claims={"sub": "u"}), id="team_outside_the_users"),
+        pytest.param(UserAPIKeyAuth(user_id="u", jwt_claims={"sub": "u"}), id="no_team"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_model_selected_teams_are_empty_for_a_caller_whose_team_does_not_come_from_them(
+    auth: UserAPIKeyAuth,
+) -> None:
+    assert await proxy_jwt.model_selected_teams(auth, _PLURAL_CLAIM_OR_DB_TEAMS, _teams_a_and_b) == ()
 
 
 _JWKS_URL: Final = "https://idp.example/jwks"
