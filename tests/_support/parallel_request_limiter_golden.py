@@ -52,6 +52,11 @@ def _text(value: str, origin: float) -> str:
     return _STAMP.sub(lambda match: f"<t{_instant(match.group(0)).timestamp() - origin:+.3f}>", value)
 
 
+def _unset_key_lists(auth: UserAPIKeyAuth) -> set[str]:
+    held: Final = (("allowed_ips", auth.allowed_ips), ("disallowed_models", auth.disallowed_models))
+    return {name for name, value in held if value is None}
+
+
 def plain(value: object, origin: float) -> object:
     match value:
         case Ttl(milliseconds=milliseconds):
@@ -70,7 +75,7 @@ def plain(value: object, origin: float) -> object:
         case BaseException():
             return {"__error__": type(value).__name__, "text": _text(str(value), origin)}
         case BaseModel():
-            exclude: Final = {"allowed_ips"} if isinstance(value, UserAPIKeyAuth) and value.allowed_ips is None else None
+            exclude: Final = _unset_key_lists(value) if isinstance(value, UserAPIKeyAuth) else None
             return {"__model__": type(value).__name__, **_mapping(value.model_dump(mode="json", exclude=exclude), origin)}
         case SimpleNamespace():
             return {"__namespace__": _mapping(vars(value), origin)}
