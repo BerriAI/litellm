@@ -204,28 +204,12 @@ def _passthrough_entry(model: str) -> Mapping[str, object] | None:
     return _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
 
 
-def _passthrough_app_unit_rate(path: str) -> float | None:
-    """
-    Fal serves a queue result at `{owner}/{app}/requests/{id}`, without the endpoint's subpath, so a
-    result can only be priced when every cost map entry at or under that path has the same unit rate.
-    """
-    key: Final = f"{litellm.LlmProviders.FAL_AI.value}/{path}"
-    prefix: Final = f"{key}/"
-    rates: Final = frozenset(
-        _billable_unit_rate(_entry(candidate))
-        for candidate in _cost_map_keys()
-        if candidate == key or candidate.startswith(prefix)
-    )
-    return next(iter(rates)) if len(rates) == 1 else None
-
-
 def fal_ai_passthrough_bills_from_result(model: str) -> bool:
-    app: Final = "/".join(model.split("/")[:2])
-    return _billable_unit_rate(_passthrough_entry(model)) is not None and _passthrough_app_unit_rate(app) is not None
+    return _billable_unit_rate(_passthrough_entry(model)) is not None
 
 
-def fal_ai_passthrough_result_cost(path: str, response_headers: Mapping[str, str]) -> float | None:
-    unit_cost: Final = _passthrough_app_unit_rate(path)
+def fal_ai_passthrough_result_cost(model: str, response_headers: Mapping[str, str]) -> float | None:
+    unit_cost: Final = _billable_unit_rate(_passthrough_entry(model))
     units: Final = _header_billable_units(response_headers)
     if unit_cost is None or units is None:
         return None

@@ -70,7 +70,7 @@ class FalAIPassthroughLoggingHandler:
         response_cost: Final = (
             fal_ai_passthrough_cost(model, request_body)
             if is_submit
-            else fal_ai_passthrough_result_cost(app, response_headers)
+            else fal_ai_passthrough_result_cost(model, response_headers)
             if is_result
             else None
         )

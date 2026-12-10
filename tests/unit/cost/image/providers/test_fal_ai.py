@@ -560,14 +560,12 @@ _FLAT_ROW: Final = MappingProxyType(
         ({FAL_BILLABLE_UNITS_HEADER: "nan"}, None),
     ],
 )
-@pytest.mark.parametrize("result_path", ["synthetic/unit-app", "synthetic/unit-app/text-to-3d"])
 def test_passthrough_result_cost_is_reported_units_times_the_unit_rate(
-    monkeypatch: pytest.MonkeyPatch, result_path: str, headers: dict[str, str], expected: float | None
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: float | None
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/unit-app/text-to-3d", dict(_UNIT_ROW))
-    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/unit-app/image-to-3d", dict(_UNIT_ROW))
     assert fal_ai_passthrough_bills_from_result("synthetic/unit-app/text-to-3d") is True
-    assert fal_ai_passthrough_result_cost(result_path, headers) == (
+    assert fal_ai_passthrough_result_cost("synthetic/unit-app/text-to-3d", headers) == (
         None if expected is None else pytest.approx(expected)
     )
 
@@ -577,12 +575,15 @@ def test_passthrough_result_cost_is_reported_units_times_the_unit_rate(
     [dict(_FLAT_ROW), {**_UNIT_ROW, "output_cost_per_billable_unit": 0.05}],
     ids=["sibling-priced-at-submit", "sibling-with-another-unit-rate"],
 )
-def test_passthrough_does_not_bill_from_the_result_when_the_app_has_no_single_unit_rate(
+def test_passthrough_bills_a_result_at_the_submitted_models_rate_whatever_its_app_siblings_cost(
     monkeypatch: pytest.MonkeyPatch, sibling: dict[str, object]
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/mixed-app/text-to-3d", dict(_UNIT_ROW))
     monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/mixed-app/other", sibling)
-    assert fal_ai_passthrough_bills_from_result("synthetic/mixed-app/text-to-3d") is False
+    assert fal_ai_passthrough_bills_from_result("synthetic/mixed-app/text-to-3d") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/mixed-app/text-to-3d", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.03)
     assert fal_ai_passthrough_result_cost("synthetic/mixed-app", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
 
 
@@ -594,3 +595,28 @@ def test_passthrough_result_cost_ignores_units_for_a_model_without_a_unit_rate(
     assert fal_ai_passthrough_bills_from_result("synthetic/not-in-the-cost-map") is False
     assert fal_ai_passthrough_result_cost("synthetic/flat-priced-3d", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
     assert fal_ai_passthrough_result_cost("synthetic/not-in-the-cost-map", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+
+
+@pytest.mark.parametrize("model", ["ideogram/v4/instant", "ideogram/v4/tiling", "ideogram/v4/tiling/lora"])
+@pytest.mark.parametrize("units", [1.125, 1.5, 2.5])
+def test_ideogram_v4_cost_is_the_units_fal_reports_times_the_unit_rate(model: str, units: float) -> None:
+    rate: Final = litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_billable_unit"]
+    cost: Final = cost_calculator(
+        model=f"fal_ai/{model}",
+        image_response=_image_response_with_headers({FAL_BILLABLE_UNITS_HEADER: str(units)}, num_images=1),
+    )
+    assert cost == pytest.approx(units * rate)
+    assert fal_ai_passthrough_bills_from_result(model) is True
+    assert fal_ai_passthrough_result_cost(model, {FAL_BILLABLE_UNITS_HEADER: str(units)}) == pytest.approx(units * rate)
+
+
+@pytest.mark.parametrize("alias", ["ideogram/v3", "fal-ai/ideogram"])
+def test_ideogram_v3_aliases_cost_what_the_endpoint_they_run_on_costs(alias: str) -> None:
+    canonical: Final = cost_calculator(
+        model="fal_ai/fal-ai/ideogram/v3", image_response=_image_response_with_headers({}, num_images=2)
+    )
+    assert canonical > 0
+    assert (
+        cost_calculator(model=f"fal_ai/{alias}", image_response=_image_response_with_headers({}, num_images=2))
+        == canonical
+    )
