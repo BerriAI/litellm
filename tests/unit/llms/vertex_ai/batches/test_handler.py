@@ -1106,7 +1106,7 @@ async def test_vertex_async_create_batch_httpstatuserror_carries_vertex_error_bo
 
     error_body = '{"error": {"code": 400, "message": "Do not support publisher model gemini-2.0-flash"}}'
 
-    request = httpx.Request("POST", "https://fake-vertex-url")
+    request: Final = httpx.Request("POST", "https://fake-vertex-url")
     http_error = httpx.HTTPStatusError(
         message="Bad Request",
         request=request,

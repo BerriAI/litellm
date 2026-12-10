@@ -9,6 +9,7 @@ Covers:
 
 import json
 from collections.abc import Iterator
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -171,12 +172,12 @@ class TestSafeResponseHelpers:
         assert _safe_get_response_text(response) == "hello world"
 
     def test_safe_get_response_text_of_an_unread_body_is_empty(self):
-        response = httpx.Response(200, stream=_UnreadBody())
+        response: Final = httpx.Response(200, stream=_UnreadBody())
         assert _safe_get_response_text(response) == ""
 
     @pytest.mark.parametrize("charset", ["utf-32", "punycode", "not-a-codec"])
     def test_safe_get_response_text_reads_a_mislabeled_body_as_utf8(self, charset: str):
-        response = httpx.Response(
+        response: Final = httpx.Response(
             200, content="Café".encode(), headers={"content-type": f"text/plain; charset={charset}"}
         )
         assert _safe_get_response_text(response) == "Café"
@@ -330,25 +331,25 @@ async def _raise_masked(error: httpx.HTTPStatusError, stream: bool, is_async: bo
 class TestStreamErrorBodyIsText:
     """Streaming error bodies must reach exception mapping as text, not a bytes repr."""
 
-    body = '{"error":{"code":429,"message":"Café ☕ quota"}}'
+    body: Final = '{"error":{"code":429,"message":"Café ☕ quota"}}'
 
     def test_sync_stream_message_is_decoded_text(self):
-        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        orig: Final = _make_httpx_status_error(status_code=503, body=self.body)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=True)
 
-        err = exc_info.value
+        err: Final = exc_info.value
         assert isinstance(err.message, str)
         assert err.message == self.body
         assert err.text == self.body
 
     @pytest.mark.asyncio
     async def test_async_stream_message_is_decoded_text(self):
-        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        orig: Final = _make_httpx_status_error(status_code=503, body=self.body)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             await _raise_masked_async_error(orig, stream=True)
 
-        err = exc_info.value
+        err: Final = exc_info.value
         assert isinstance(err.message, str)
         assert err.message == self.body
 
@@ -356,7 +357,7 @@ class TestStreamErrorBodyIsText:
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize("is_async", [True, False])
     async def test_attached_response_body_key_is_masked(self, stream: bool, is_async: bool):
-        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        orig: Final = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             await _raise_masked(orig, stream=stream, is_async=is_async)
 
@@ -365,74 +366,92 @@ class TestStreamErrorBodyIsText:
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_echoed_key_in_json_body_keeps_the_body_parseable(self, stream: bool):
-        body = '{"error":{"message":"rejected https://x/y?key=LEAKED_KEY","code":429}}'
-        orig = _make_httpx_status_error(status_code=503, body=body)
+        body: Final = '{"error":{"message":"rejected https://x/y?key=LEAKED_KEY","code":429}}'
+        orig: Final = _make_httpx_status_error(status_code=503, body=body)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        parsed = json.loads(exc_info.value.response.text)
+        parsed: Final = json.loads(exc_info.value.response.text)
         assert "LEAKED_KEY" not in exc_info.value.response.text
         assert parsed["error"]["code"] == 429
 
     def test_sync_stream_body_key_is_masked(self):
-        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        orig: Final = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=True)
 
         assert "LEAKED_KEY" not in exc_info.value.message
 
     @pytest.mark.parametrize("stream", [True, False])
-    @pytest.mark.parametrize(
-        ("charset", "wire_encoding", "message"),
-        [
-            ("latin-1", "latin-1", "Café quota for key=LEAKED_KEY"),
-            ("punycode", "utf-8", "Café quota"),
-            ("utf-32", "utf-8", "Café quota"),
-        ],
-    )
-    def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(
-        self, stream: bool, charset: str, wire_encoding: str, message: str
-    ):
-        body = json.dumps({"error": {"code": 429, "message": message}}, ensure_ascii=False)
-        request = httpx.Request("POST", "https://example.com/v1/models")
-        response = httpx.Response(
-            503,
-            request=request,
-            content=body.encode(wire_encoding),
-            headers={"content-type": f"application/json; charset={charset}"},
+    @pytest.mark.parametrize("charset", ["latin-1", "utf-16"])
+    def test_a_masked_body_keeps_the_charset_upstream_declared(self, stream: bool, charset: str):
+        body: Final = json.dumps({"error": {"code": 429, "message": "Café quota for key=LEAKED_KEY"}}, ensure_ascii=False)
+        content_type: Final = f"application/json; charset={charset}; profile=x"
+        request: Final = httpx.Request("POST", "https://example.com/v1/models")
+        response: Final = httpx.Response(
+            503, request=request, content=body.encode(charset), headers={"content-type": content_type}
         )
-        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        orig: Final = httpx.HTTPStatusError(message="Server error", request=request, response=response)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        err = exc_info.value
-        assert err.response.headers["content-type"] == "application/json; charset=utf-8"
+        err: Final = exc_info.value
+        assert err.response.headers["content-type"] == content_type
         assert err.response.text == err.text
-        assert "LEAKED_KEY" not in err.response.text
-        assert json.loads(err.response.content)["error"]["message"].startswith("Café quota")
+        assert json.loads(err.response.content.decode(charset))["error"]["message"] == (
+            "Café quota for key=[REDACTED_API_KEY]"
+        )
 
     @pytest.mark.parametrize("stream", [True, False])
-    def test_a_body_with_nothing_to_mask_keeps_the_upstream_bytes_and_headers(self, stream: bool):
-        content = '{"error":{"code":429,"message":"Café quota"}}'.encode("latin-1")
-        content_type = "application/json; charset=iso-8859-1; profile=x"
-        request = httpx.Request("POST", "https://example.com/v1/models")
-        response = httpx.Response(503, request=request, content=content, headers={"content-type": content_type})
-        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+    @pytest.mark.parametrize("charset", ["utf-32", "x-unknown"])
+    def test_a_masked_body_its_declared_charset_cannot_decode_is_rebuilt_as_utf8(self, stream: bool, charset: str):
+        body: Final = json.dumps({"error": {"code": 429, "message": "Café quota for key=LEAKED_KEY"}}, ensure_ascii=False)
+        request: Final = httpx.Request("POST", "https://example.com/v1/models")
+        response: Final = httpx.Response(
+            503,
+            request=request,
+            content=body.encode("utf-8"),
+            headers={"content-type": f"application/json; charset={charset}; profile=x"},
+        )
+        orig: Final = httpx.HTTPStatusError(message="Server error", request=request, response=response)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        err = exc_info.value
+        err: Final = exc_info.value
+        assert err.response.headers["content-type"] == "application/json; profile=x; charset=utf-8"
+        assert err.response.text == err.text
+        assert json.loads(err.response.content)["error"]["message"] == "Café quota for key=[REDACTED_API_KEY]"
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        ("content", "content_type"),
+        [
+            ('{"error":{"code":429,"message":"Café quota"}}'.encode("latin-1"), "application/json; charset=iso-8859-1; profile=x"),
+            ('{"error":{"code":429,"message":"Café quota"}}'.encode("utf-8"), "application/json; charset=utf-32"),
+            (b'{"error":{"code":429,"message":"Caf\xe9 quota"}}', "application/json; charset=utf-8"),
+        ],
+    )
+    def test_a_body_with_nothing_to_mask_keeps_the_upstream_bytes_and_headers(
+        self, stream: bool, content: bytes, content_type: str
+    ):
+        request: Final = httpx.Request("POST", "https://example.com/v1/models")
+        response: Final = httpx.Response(503, request=request, content=content, headers={"content-type": content_type})
+        orig: Final = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err: Final = exc_info.value
         assert err.response.content == content
         assert err.response.headers["content-type"] == content_type
         assert err.response.headers["content-length"] == str(len(content))
-        assert err.response.text == err.text
+        assert json.loads(err.text)["error"]["code"] == 429
 
     def test_rebuilt_response_keeps_a_utf8_content_type_as_sent(self):
-        request = httpx.Request("POST", "https://example.com/v1/models")
-        response = httpx.Response(
+        request: Final = httpx.Request("POST", "https://example.com/v1/models")
+        response: Final = httpx.Response(
             503, request=request, content=self.body.encode(), headers={"content-type": "application/json"}
         )
-        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        orig: Final = httpx.HTTPStatusError(message="Server error", request=request, response=response)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=True)
 
@@ -444,14 +463,21 @@ class TestEchoedKeyMasking:
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
         "echoed",
-        ["api_key='SECRET_VALUE'", 'api_key="SECRET_VALUE"', "api_key= SECRET_VALUE", "api_key='SECRET_VALUE"],
+        [
+            "api_key='SECRET_VALUE'",
+            'api_key="SECRET_VALUE"',
+            'api_key=" SECRET_VALUE"',
+            'api_key="\tSECRET_VALUE"',
+            "api_key= SECRET_VALUE",
+            "api_key='SECRET_VALUE",
+        ],
     )
     def test_a_quoted_or_spaced_key_value_is_masked(self, stream: bool, echoed: str):
-        orig = _make_httpx_status_error(body=f"Invalid credentials: {echoed} was rejected")
+        orig: Final = _make_httpx_status_error(body=f"Invalid credentials: {echoed} was rejected")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        err = exc_info.value
+        err: Final = exc_info.value
         assert "SECRET_VALUE" not in err.text
         assert "SECRET_VALUE" not in err.response.text
         assert err.text.endswith(" was rejected")
@@ -461,22 +487,88 @@ class TestEchoedKeyMasking:
         "message", ['bad api_key=\\"SECRET_VALUE\\" given', "bad api_key='SECRET_VALUE' given", "missing key="]
     )
     def test_masking_a_key_inside_a_json_body_keeps_it_parseable(self, stream: bool, message: str):
-        body = f'{{"error": {{"message": "{message}", "code": 429}}}}'
-        orig = _make_httpx_status_error(status_code=503, body=body)
+        body: Final = f'{{"error": {{"message": "{message}", "code": 429}}}}'
+        orig: Final = _make_httpx_status_error(status_code=503, body=body)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        parsed = json.loads(exc_info.value.response.text)
+        parsed: Final = json.loads(exc_info.value.response.text)
         assert "SECRET_VALUE" not in parsed["error"]["message"]
         assert parsed["error"]["code"] == 429
 
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '{"error": {"message": "missing key=" , "code": 429}}',
+            '{"error": {"message": "missing key="\t, "code": 429}}',
+            '{"error": {"message": "missing key=" }, "code": 429}',
+            '{"error": {"details": ["missing key=" ], "code": 429}}',
+        ],
+    )
+    def test_a_key_closing_a_json_string_leaves_the_next_field_parseable(self, stream: bool, body: str):
+        orig: Final = _make_httpx_status_error(status_code=503, body=body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        expected: Final = json.loads(body.replace("key=", "key=[REDACTED_API_KEY]"))
+        assert json.loads(exc_info.value.response.text) == expected
+
+
+class TestEchoedRequestCredentialMasking:
+    secret: Final = "ck_live_shortsecretvalue"
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "echo", ["key=<SECRET>", "key=\\u0027SECRET\\u0027", 'key="SECRET', "key=\nSECRET", "token SECRET"]
+    )
+    @pytest.mark.parametrize(
+        ("url", "headers"),
+        [
+            ("https://example.com/v1/m:generateContent?key=ck_live_shortsecretvalue", {}),
+            ("https://example.com/v1/m:generateContent", {"x-goog-api-key": "ck_live_shortsecretvalue"}),
+            ("https://example.com/v1/chat/completions", {"authorization": "Bearer ck_live_shortsecretvalue"}),
+        ],
+    )
+    def test_the_credential_the_request_sent_is_masked_in_any_echo_format(
+        self, stream: bool, echo: str, url: str, headers: dict[str, str]
+    ):
+        request: Final = httpx.Request("POST", url, headers=headers)
+        body: Final = f"rejected {echo.replace('SECRET', self.secret)} here"
+        orig: Final = httpx.HTTPStatusError(
+            message=f"Client error for url '{request.url}'",
+            request=request,
+            response=httpx.Response(400, request=request, content=body.encode()),
+        )
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err: Final = exc_info.value
+        assert self.secret not in err.text
+        assert self.secret not in err.message
+        assert self.secret not in err.response.text
+        assert self.secret not in str(err)
+        assert err.text.endswith(" here")
+
+    def test_a_credential_too_short_to_be_a_key_is_not_masked_everywhere(self):
+        request: Final = httpx.Request("POST", "https://example.com/v1/models", headers={"x-api-key": "short"})
+        orig: Final = httpx.HTTPStatusError(
+            message="Client error",
+            request=request,
+            response=httpx.Response(400, request=request, content=b"a short story"),
+        )
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=False)
+
+        assert exc_info.value.text == "a short story"
+
 
 class TestRequestUrlKeyMasking:
-    url = "https://example.com/v1/models/m:streamGenerateContent?alt=sse&key=AIza'TAIL_SECRET"
+    url: Final = "https://example.com/v1/models/m:streamGenerateContent?alt=sse&key=AIza'TAIL_SECRET"
 
     def test_key_value_with_a_quote_is_fully_masked_in_url_and_message(self):
-        request = httpx.Request("POST", self.url)
-        orig = httpx.HTTPStatusError(
+        request: Final = httpx.Request("POST", self.url)
+        orig: Final = httpx.HTTPStatusError(
             message=f"Client error '400 Bad Request' for url '{request.url}'",
             request=request,
             response=httpx.Response(400, request=request, content=b"bad"),
@@ -484,7 +576,7 @@ class TestRequestUrlKeyMasking:
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=False)
 
-        err = exc_info.value
+        err: Final = exc_info.value
         assert "TAIL_SECRET" not in str(err.request.url)
         assert "TAIL_SECRET" not in str(err)
         assert err.request.url.params["alt"] == "sse"

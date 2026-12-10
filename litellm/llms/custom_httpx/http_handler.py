@@ -1,6 +1,6 @@
 import asyncio
-import codecs
 import concurrent.futures
+import functools
 import inspect
 import os
 import re
@@ -662,7 +662,7 @@ _KEY_PARAM_VALUE: Final = re.compile(
     (?:
         '[^'"\\\n]*'
       | \\"[^"\\\n]*\\"
-      | "(?![\s,:}\]])[^"\\\n]*"
+      | "(?![ \t]*[,:}\]])[^"\\\n]*"
       | (?:'|\\")?[^&\s"'\\<>#]*
     )
     """,
@@ -836,17 +836,47 @@ class HTTPResponseLimitError(ValueError):
 
 
 def _with_utf8_charset(content_type: str) -> str:
-    return f"{content_type.split(';', 1)[0].strip()}; charset=utf-8"
+    parts: Final = tuple(part.strip() for part in content_type.split(";"))
+    kept_params: Final = tuple(part for part in parts[1:] if not part.lower().startswith("charset="))
+    return "; ".join((parts[0], *kept_params, "charset=utf-8"))
 
 
-def _declares_utf8(response: httpx.Response) -> bool:
-    charset: Final = response.charset_encoding
-    if charset is None:
-        return True
+_CREDENTIAL_HEADERS: Final = frozenset(("authorization", "api-key", "x-api-key", "x-goog-api-key"))
+_CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
+_MIN_ECHOED_SECRET_LENGTH: Final = 8
+
+
+def _request_secrets(request: httpx.Request) -> tuple[str, ...]:
+    header_values: Final = (
+        value.rsplit(" ", 1)[-1] for name, value in request.headers.items() if name.lower() in _CREDENTIAL_HEADERS
+    )
+    query_values: Final = (
+        value for name, value in request.url.params.multi_items() if name.lower() in _CREDENTIAL_QUERY_PARAMS
+    )
+    secrets: Final = frozenset(
+        value for value in (*header_values, *query_values) if len(value) >= _MIN_ECHOED_SECRET_LENGTH
+    )
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def _mask_request_secrets(text: str, secrets: tuple[str, ...]) -> str:
+    return functools.reduce(lambda masked, secret: masked.replace(secret, "[REDACTED_API_KEY]"), secrets, text)
+
+
+def _encode_as_declared(text: str, body: bytes, response: httpx.Response) -> bytes | None:
+    if _decode_as_declared(body, response) is None:
+        return None
     try:
-        return codecs.lookup(charset).name == "utf-8"
-    except LookupError:
-        return False
+        return text.encode(response.charset_encoding or "utf-8")
+    except (LookupError, UnicodeError):
+        return None
+
+
+def _rebuilt_body(masked_text: str | None, body: bytes, response: httpx.Response) -> bytes | None:
+    if masked_text is None or masked_text == decode_error_body(body, response):
+        return None
+    as_declared: Final = _encode_as_declared(masked_text, body, response)
+    return masked_text.encode("utf-8") if as_declared is None else as_declared
 
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
@@ -857,7 +887,12 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         original_url: Final = str(original_error.request.url)
         masked_url: Final = _mask_url(original_url)
         # Mask the original exception message too (it contains the full URL)
-        masked_original_message: Final = mask_sensitive_info(str(original_error).replace(original_url, masked_url))
+        secrets: Final = _request_secrets(original_error.request)
+        masked_original_message: Final = _mask_request_secrets(
+            mask_sensitive_info(str(original_error).replace(original_url, masked_url)), secrets
+        )
+        masked_message: Final = None if message is None else _mask_request_secrets(message, secrets)
+        masked_text: Final = None if text is None else _mask_request_secrets(text, secrets)
 
         # Safely access response content — decompression can fail (e.g. zlib error).
         # `.content` returns already-decoded bytes, so we must strip transport
@@ -868,12 +903,10 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
-        rebuilt_content: Final = (
-            text.encode("utf-8")
-            if text is not None and _decode_as_declared(response_content, original_error.response) != text
-            else None
+        rebuilt_content: Final = _rebuilt_body(masked_text, response_content, original_error.response)
+        rewrite_charset: Final = (
+            rebuilt_content is not None and _decode_as_declared(rebuilt_content, original_error.response) != masked_text
         )
-        rewrite_charset: Final = rebuilt_content is not None and not _declares_utf8(original_error.response)
         response_headers: Final = {
             k: _with_utf8_charset(v) if rewrite_charset and k.lower() == "content-type" else v
             for k, v in original_error.response.headers.items()
@@ -905,8 +938,8 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
                 request=masked_request,
             ),
         )
-        self.message = message
-        self.text = text
+        self.message = masked_message
+        self.text = masked_text
         self.status_code = original_error.response.status_code
 
 
