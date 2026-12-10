@@ -5963,13 +5963,10 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
-    mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
     chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
     keeps_named_bedrock_choice: Final = (
         custom_llm_provider == "bedrock"
-        and isinstance(mapped_tool.get("name"), str)
         and chat_choice.get("type") == "function"
         and isinstance(chat_name, str)
         and bool(chat_name)
@@ -6674,8 +6671,14 @@ def completion(
                 **mapping_special_params,
             )
 
-        validated_model_info: Final = (
+        deployment_mapping_info: Final = (
             _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
+        )
+        # A `responses/` prefix leaves no trace in the model id, so tell Bedrock's route decision it is bridged.
+        validated_model_info: Final = (
+            {**(deployment_mapping_info or {}), "mode": "responses"}
+            if bridges_to_responses_api and custom_llm_provider == "bedrock"
+            else deployment_mapping_info
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(

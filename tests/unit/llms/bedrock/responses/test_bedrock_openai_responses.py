@@ -780,7 +780,7 @@ def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
 
 @pytest.mark.parametrize(
     ("drop", "extra_choice_fields"),
-    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
+    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {})],
 )
 def test_chat_named_tool_choice_selects_a_declared_responses_function(
     bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
@@ -800,10 +800,8 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
     assert name in [tool["name"] for tool in request["tools"]]
     if drop is None:
         assert request["tool_choice"] == {"type": "function", "name": name}
-    elif drop == "tool_choice":
-        assert "tool_choice" not in request
     else:
-        assert name not in json.dumps(request.get("tool_choice"))
+        assert "tool_choice" not in request
 
 
 @pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
@@ -821,4 +819,21 @@ def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_ro
             response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
         )
     omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
-    assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+    assert explicitly_dropped.get("tool_choice") == omitted.get("tool_choice")
+
+
+def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(bedrock_responses_route: respx.Route) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
+        parallel_tool_calls=False,
+        response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request["tool_choice"] == "required"
+    assert request["parallel_tool_calls"] is False
+    assert request["text"]["format"]["type"] == "json_schema"

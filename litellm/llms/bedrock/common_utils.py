@@ -1685,6 +1685,8 @@ def bedrock_route_for_request(
     Param mapping and dispatch both call this with the same inputs, so a request that falls back to
     Converse is mapped with the Converse config and sent to Converse, never one without the other.
     """
+    if (model_info or {}).get("mode") == "responses":
+        return "chat_completions"  # a Responses bridge request is sent to /responses, never to Converse
     dropped: Final = frozenset(additional_drop_params or ())
     extra_body: Final = as_str_mapping(request_params.get("extra_body")) if "extra_body" not in dropped else None
     nested_drops: Final = tuple(
