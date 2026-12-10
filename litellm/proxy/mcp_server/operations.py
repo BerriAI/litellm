@@ -155,6 +155,8 @@ from litellm.proxy.mcp_server.openapi_to_mcp_generator import (  # noqa: F401  #
 from litellm.proxy.mcp_server.result_conversion import (
     WireCompat,
     complete_call_tool_result,
+    error_text_result,
+    extract_mcp_error,
     handler_outcome,
     is_url_elicitation_required,
     to_call_tool_result,
@@ -545,6 +547,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    wire_compat: WireCompat = WireCompat.LEGACY,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -643,6 +646,7 @@ async def _dispatch_virtual_mcp_tool(
                 incoming_bearer_token=incoming_bearer_token,
                 guardrail_auth=proxy_guardrail_auth,
                 resolved_tool=proxy_target_tool if name == MCP_PROXY_CALL_TOOL_NAME else ...,
+                wire_compat=wire_compat,
             )
         except Exception as exc:
             if proxy_logging_obj is not None:
@@ -742,6 +746,7 @@ async def _dispatch_virtual_mcp_tool(
         litellm_logging_obj=virtual_logging_obj,
         incoming_bearer_token=incoming_bearer_token,
         guardrail_auth=tool_guardrail_auth,
+        wire_compat=wire_compat,
     )
 
 
@@ -4053,6 +4058,7 @@ async def _execute_mcp_server_tool_call(
             raw_headers=raw_headers,
             mcp_proxy_mode=context.mcp_proxy_mode,
             incoming_bearer_token=context.incoming_bearer_token,
+            wire_compat=context.wire_compat,
         )
         if virtual_tool_result is not None:
             return virtual_tool_result
@@ -4167,6 +4173,8 @@ async def _execute_mcp_server_tool_call(
         if is_url_elicitation_required(e):
             raise
         verbose_logger.exception("MCP mcp_server_tool_call - error: %s", e)
+        if extract_mcp_error(e) is not None:
+            return error_text_result(e)
         return CallToolResult(
             content=[TextContent(text=f"Error: {e}", type="text")],
             is_error=True,

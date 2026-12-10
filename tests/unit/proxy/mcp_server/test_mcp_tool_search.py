@@ -193,12 +193,11 @@ FAKE_VECTORS: dict[str, Vector] = {
 }
 
 
-
-
 def _paged_params():
     from mcp.types import PaginatedRequestParams
 
     return PaginatedRequestParams()
+
 
 class RecordingEmbedder:
     def __init__(self) -> None:
@@ -1484,7 +1483,8 @@ class TestDispatchVirtualMcpTool:
         sentinel_logging_obj = object()
         with (
             patch.object(
-                mcp_operations, "_build_virtual_call_logging_obj",
+                mcp_operations,
+                "_build_virtual_call_logging_obj",
                 new_callable=AsyncMock,
                 return_value=sentinel_logging_obj,
             ) as mock_build,
@@ -1617,7 +1617,9 @@ class TestCaptureHostProgressCallback:
     @pytest.mark.parametrize("token", ["tok12345", 12345, 0])
     @pytest.mark.parametrize("message", [None, "halfway"])
     @pytest.mark.parametrize("delivery_error", [None, RuntimeError("request stream closed")])
-    async def test_forwards_progress_on_originating_request(self, _mcp_request_ctx, token, message, delivery_error) -> None:
+    async def test_forwards_progress_on_originating_request(
+        self, _mcp_request_ctx, token, message, delivery_error
+    ) -> None:
         from mcp.server.connection import Connection
         from mcp.server.session import ServerSession
         from mcp.shared.dispatcher import DispatchContext
@@ -1830,7 +1832,9 @@ def _caller(
             _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
         ),
         pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
-        pytest.param(_PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"
+        ),
         pytest.param(
             _PROXY_KEYWORD,
             _ranking(model="key-emb"),
@@ -1886,7 +1890,9 @@ async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
     )
 
 
-def _catalog_for(**kwargs: object) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+def _catalog_for(
+    **kwargs: object,
+) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
     tools: Final = (
         [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
     )
@@ -1975,6 +1981,7 @@ async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_eithe
     search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "mcp_tool_search", {})
+
     async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
         raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
 
@@ -2196,10 +2203,15 @@ async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_mod
         None
         if agent_models is None
         else AgentResponse(
-            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(agent_models)}
+            agent_id="agent-1",
+            agent_name="agent",
+            agent_card_params={},
+            object_permission={"models": list(agent_models)},
         )
     )
-    caller: Final = key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    caller: Final = (
+        key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    )
     with (
         patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
             "litellm.proxy.proxy_server.llm_router", router
@@ -2256,3 +2268,83 @@ async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
         "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
         "on the key, its team or litellm_settings.mcp_tool_search",
     )
+
+
+def test_search_tools_preserves_title_output_schema_and_annotations() -> None:
+    from mcp.types import Tool, ToolAnnotations
+
+    annotated: Final = Tool(
+        name="statsig-get_gate",
+        title="Get Feature Gate",
+        description="Read a Statsig feature gate by ID",
+        inputSchema={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        outputSchema={"type": "object", "properties": {"enabled": {"type": "boolean"}}},
+        annotations=ToolAnnotations(title="Gate Reader", readOnlyHint=True, destructiveHint=False),
+    )
+    plain: Final = Tool(
+        name="statsig-list_gates",
+        description="List Statsig feature gates",
+        inputSchema={"type": "object"},
+    )
+    results: Final = search_tools("statsig", [annotated, plain], top_k=5)
+    assert results == (
+        {
+            "name": "statsig-get_gate",
+            "title": "Get Feature Gate",
+            "description": "Read a Statsig feature gate by ID",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "outputSchema": {"type": "object", "properties": {"enabled": {"type": "boolean"}}},
+            "annotations": {"title": "Gate Reader", "readOnlyHint": True, "destructiveHint": False},
+        },
+        {
+            "name": "statsig-list_gates",
+            "description": "List Statsig feature gates",
+            "inputSchema": {"type": "object"},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_mcp_tool_call_respects_wire_compat_for_structured_content() -> None:
+    from mcp.types import TextContent
+
+    from litellm.proxy.mcp_server.result_conversion import WireCompat
+    from litellm.proxy.mcp_server.tool_search import handle_mcp_tool_call
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server: Final = MCPServer(
+        server_id="srv-statsig", name="statsig", transport=MCPTransport.http, url="http://statsig"
+    )
+    upstream_result: Final = CallToolResult(
+        content=[TextContent(type="text", text='["gate_a", "gate_b"]')],
+        structured_content=["gate_a", "gate_b"],
+        is_error=False,
+    )
+    with (
+        patch(  # test-quality-ok: supplies allowed server for wire_compat check without DB lookup
+            "litellm.proxy.mcp_server.operations._get_allowed_mcp_servers",
+            new_callable=AsyncMock,
+            return_value=[server],
+        ),
+        patch(  # test-quality-ok: returns fixed upstream CallToolResult with list structured_content
+            "litellm.proxy.mcp_server.operations.execute_mcp_tool",
+            new_callable=AsyncMock,
+            return_value=upstream_result,
+        ),
+    ):
+        modern: Final = await handle_mcp_tool_call(
+            tool_name="statsig-list_gates",
+            arguments={},
+            user_api_key_dict=_caller(_ranking("keyword")),
+            wire_compat=WireCompat.MODERN,
+        )
+        legacy: Final = await handle_mcp_tool_call(
+            tool_name="statsig-list_gates",
+            arguments={},
+            user_api_key_dict=_caller(_ranking("keyword")),
+            wire_compat=WireCompat.LEGACY,
+        )
+
+    assert modern.structured_content == ["gate_a", "gate_b"]
+    assert legacy.structured_content is None

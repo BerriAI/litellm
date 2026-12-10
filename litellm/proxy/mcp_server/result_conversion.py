@@ -44,6 +44,7 @@ __all__ = (
     "WireCompat",
     "complete_call_tool_result",
     "error_text_result",
+    "extract_mcp_error",
     "handler_outcome",
     "is_url_elicitation_required",
     "parse_http_body",
@@ -69,9 +70,29 @@ INPUT_REQUIRED_UNSUPPORTED_MESSAGE: Final = (
 )
 
 
+def extract_mcp_error(exc: BaseException) -> MCPError | None:
+    if isinstance(exc, MCPError):
+        return exc
+    nested: Final[object] = getattr(exc, "exceptions", None)
+    if isinstance(nested, tuple) and len(nested) == 1 and isinstance(nested[0], BaseException):
+        return extract_mcp_error(nested[0])
+    return None
+
+
+def _format_mcp_error(exc: MCPError) -> str:
+    base: Final = f"MCPError (code {exc.error.code}): {exc.error.message}"
+    data: Final[object] = exc.error.data
+    if data is None:
+        return base
+    rendered: Final = data if isinstance(data, str) else json.dumps(data, default=str)
+    return f"{base} | data: {rendered}"
+
+
 def error_text_result(exc: Exception) -> CallToolResult:
+    mcp_error: Final = extract_mcp_error(exc)
+    text: Final = _format_mcp_error(mcp_error) if mcp_error is not None else f"{type(exc).__name__}: {exc}"
     return CallToolResult(
-        content=[TextContent(type="text", text=f"{type(exc).__name__}: {exc}")],
+        content=[TextContent(type="text", text=text)],
         is_error=True,
     )
 

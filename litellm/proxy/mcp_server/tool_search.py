@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Final, Protocol, SupportsIndex, SupportsInt, T
 import anyio
 from anyio import to_process
 from anyio.lowlevel import RunVar
-from pydantic import JsonValue, SecretStr, ValidationError
+from mcp.types import ToolAnnotations
+from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import Buffer, ReadOnly, Required, assert_never
 
 import litellm
@@ -162,6 +163,9 @@ class ToolSearchResult(TypedDict, total=False):
     name: Required[ReadOnly[str]]
     description: Required[ReadOnly[str]]
     inputSchema: Required[ReadOnly[Mapping[str, object]]]
+    title: ReadOnly[str]
+    outputSchema: ReadOnly[Mapping[str, object]]
+    annotations: ReadOnly[Mapping[str, object]]
     score: ReadOnly[float]
 
 
@@ -169,12 +173,32 @@ class MCPProxySearchResult(TypedDict, total=False):
     tool_id: Required[ReadOnly[str]]
     name: Required[ReadOnly[str]]
     description: Required[ReadOnly[str]]
+    title: ReadOnly[str]
+    annotations: ReadOnly[Mapping[str, object]]
     score: ReadOnly[float]
 
 
 class MCPProxySchemaResult(MCPProxySearchResult, total=False):
     inputSchema: Required[ReadOnly[Mapping[str, object]]]
     outputSchema: ReadOnly[Mapping[str, object]]
+
+
+_ANNOTATIONS_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def _tool_title(tool: Tool) -> str | None:
+    return tool.title if isinstance(tool.title, str) else None
+
+
+def _tool_output_schema(tool: Tool) -> Mapping[str, object] | None:
+    return tool.output_schema if isinstance(tool.output_schema, Mapping) else None
+
+
+def _tool_annotations(tool: Tool) -> dict[str, JsonValue] | None:
+    if not isinstance(tool.annotations, ToolAnnotations):
+        return None
+    dumped: Final = _ANNOTATIONS_ADAPTER.validate_python(tool.annotations.model_dump(by_alias=True, exclude_none=True))
+    return dumped or None
 
 
 class MCPProxyToolIdentity(TypedDict):
@@ -272,20 +296,21 @@ async def _with_checked_override_model(
 
 
 def _tool_result(tool: Tool) -> ToolSearchResult:
+    title: Final = _tool_title(tool)
+    output_schema: Final = _tool_output_schema(tool)
+    annotations: Final = _tool_annotations(tool)
     return {
         "name": tool.name,
         "description": tool.description or "",
         "inputSchema": tool.input_schema,
+        **({"title": title} if title is not None else {}),
+        **({"outputSchema": output_schema} if output_schema is not None else {}),
+        **({"annotations": annotations} if annotations is not None else {}),
     }
 
 
 def _scored_result(tool: Tool, score: float) -> ToolSearchResult:
-    return {
-        "name": tool.name,
-        "description": tool.description or "",
-        "inputSchema": tool.input_schema,
-        "score": score,
-    }
+    return {**_tool_result(tool), "score": score}
 
 
 _MCP_PROXY_IDENTITY_META_KEY: Final[str] = "litellm.ai/proxy_tool_identity"
@@ -314,24 +339,31 @@ def mcp_proxy_tool_id(tool: Tool) -> str:
 
 
 def _proxy_search_result(hit: MCPToolSearchHit) -> MCPProxySearchResult:
-    base: Final[MCPProxySearchResult] = {
+    title: Final = _tool_title(hit.tool)
+    annotations: Final = _tool_annotations(hit.tool)
+    return {
         "tool_id": mcp_proxy_tool_id(hit.tool),
         "name": hit.tool.name,
         "description": hit.tool.description or "",
+        **({"title": title} if title is not None else {}),
+        **({"annotations": annotations} if annotations is not None else {}),
+        **({"score": hit.score} if hit.score is not None else {}),
     }
-    return {**base, "score": hit.score} if hit.score is not None else base
 
 
 def _proxy_schema_result(tool: Tool) -> MCPProxySchemaResult:
-    base: Final[MCPProxySchemaResult] = {
+    title: Final = _tool_title(tool)
+    output_schema: Final = _tool_output_schema(tool)
+    annotations: Final = _tool_annotations(tool)
+    return {
         "tool_id": mcp_proxy_tool_id(tool),
         "name": tool.name,
         "description": tool.description or "",
         "inputSchema": tool.input_schema,
+        **({"title": title} if title is not None else {}),
+        **({"outputSchema": output_schema} if output_schema is not None else {}),
+        **({"annotations": annotations} if annotations is not None else {}),
     }
-    if tool.output_schema is None:
-        return base
-    return {**base, "outputSchema": tool.output_schema}
 
 
 def _tool_text(tool: Tool) -> str:
@@ -770,6 +802,7 @@ async def handle_mcp_proxy_tool(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     resolved_tool: Tool | None | EllipsisType = ...,
+    wire_compat: WireCompat = WireCompat.LEGACY,
 ) -> CallToolResult:
     from fastapi import HTTPException
 
@@ -871,6 +904,7 @@ async def handle_mcp_proxy_tool(
         litellm_logging_obj=litellm_logging_obj,
         incoming_bearer_token=incoming_bearer_token,
         guardrail_auth=guardrail_auth,
+        wire_compat=wire_compat,
     )
 
 
@@ -890,6 +924,7 @@ async def handle_mcp_tool_call(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     flatten_url_elicitation: bool = False,
+    wire_compat: WireCompat = WireCompat.LEGACY,
 ) -> CallToolResult:
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
@@ -934,5 +969,6 @@ async def handle_mcp_tool_call(
         guardrail_auth=guardrail_auth,
         incoming_bearer_token=incoming_bearer_token,
         flatten_url_elicitation=flatten_url_elicitation,
+        wire_compat=wire_compat,
     )
-    return complete_call_tool_result(result, WireCompat.LEGACY)
+    return complete_call_tool_result(result, wire_compat)
