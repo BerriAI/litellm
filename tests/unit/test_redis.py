@@ -3746,22 +3746,34 @@ def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference
     assert resolved == {"host": "cache.example.com", "port": 6379, "password": expected_password}
 
 
-class _AwsLikeSecretManager:
-    """Answers the way the AWS Secrets Manager client does for a secret it does not hold: None, no exception."""
+class _RecordingSecretManager(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: Final[list[str]] = []
 
-    def sync_read_secret(self, secret_name: str, primary_secret_name: str | None = None) -> str | None:
-        return None
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+        self.reads.append(secret_name)
+        return "true"
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+        return self.sync_read_secret(secret_name)
 
 
-def test_password_refresh_switch_in_the_environment_is_honored_when_the_secret_manager_has_no_such_secret(
-    clean_redis_environment, monkeypatch
+@pytest.mark.parametrize(("environment", "expected"), [(None, False), ("true", True)])
+def test_password_refresh_switch_is_read_from_the_environment_and_never_from_the_secret_manager(
+    clean_redis_environment, monkeypatch, environment, expected
 ):
-    monkeypatch.setattr(litellm, "secret_manager_client", _AwsLikeSecretManager())
-    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.AWS_SECRET_MANAGER)
+    """The switch is checked on every proxy config load, so a secret manager read here would be one call per load."""
+    manager = _RecordingSecretManager()
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
-    monkeypatch.setenv("REDIS_PASSWORD_REFRESH", "true")
+    if environment is None:
+        monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    else:
+        monkeypatch.setenv("REDIS_PASSWORD_REFRESH", environment)
 
-    assert password_refresh_enabled(None) is True
+    assert (password_refresh_enabled(None), manager.reads) == (expected, [])
 
 
 @pytest.mark.parametrize(

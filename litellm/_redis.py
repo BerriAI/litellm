@@ -533,13 +533,14 @@ def _or_secrets(value: object, read: Callable[[str], object], *names: str) -> ob
 
 
 def password_refresh_enabled(setting: object) -> bool:
-    """Whether a Redis config's `password_refresh` value, or else `REDIS_PASSWORD_REFRESH`, turns the refresh on."""
+    """Whether a Redis config's `password_refresh` value, or else the `REDIS_PASSWORD_REFRESH` environment
+    variable, turns the refresh on."""
     configured: Final = (
         get_secret(setting) if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX) else setting
     )
     if configured is not None:
         return _coerces_to_true(configured)
-    return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH") or get_secret("REDIS_PASSWORD_REFRESH"))
+    return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH"))
 
 
 def resolve_secret_references(params: Mapping[str, object], keeps_password_reference: bool) -> Mapping[str, object]:
