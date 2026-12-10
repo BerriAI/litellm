@@ -147,6 +147,21 @@ def test_bulk_update_all_users_refuses_blocked(gateway: Gateway) -> None:
         assert _chat(gateway, model, key).status_code == 200
 
 
+def test_bulk_update_refuses_all_users_with_a_blocked_users_entry(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user_id, key = _user_with_key(scenario, model)
+
+        refused: Final = gateway.request(
+            "POST", "/user/bulk_update", {"all_users": True, "users": [{"user_id": user_id, "blocked": True}]}
+        )
+
+        assert refused.status_code == 422, refused.text
+        assert "Cannot specify both 'users' and 'all_users=True'" in refused.text, refused.text
+        assert "scim_active" not in _user_metadata(user_id)
+        assert _chat(gateway, model, key).status_code == 200
+
+
 def test_a_non_admin_cannot_block_a_user(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
