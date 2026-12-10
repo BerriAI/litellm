@@ -6,10 +6,12 @@ from litellm_proxy_extras.newest_migration import newest_migration_name
 def _build(tmp_path: Path, migrations: tuple[str, ...], destructive: tuple[str, ...] = ()) -> tuple[Path, Path]:
     migrations_dir = tmp_path / "migrations"
     destructive_dir = tmp_path / "destructive_migrations"
-    for folder, names in ((migrations_dir, migrations), (destructive_dir, destructive)):
-        for name in names:
-            (folder / name).mkdir(parents=True)
-            (folder / name / "migration.sql").write_text("SELECT 1;")
+    for name in migrations:
+        (migrations_dir / name).mkdir(parents=True)
+        (migrations_dir / name / "migration.sql").write_text("SELECT 1;")
+    for name in destructive:
+        destructive_dir.mkdir(parents=True, exist_ok=True)
+        (destructive_dir / f"{name}.sql").write_text("SELECT 1;")
     return migrations_dir, destructive_dir
 
 
