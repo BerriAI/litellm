@@ -6523,3 +6523,69 @@ def test_messages_route_system_point_is_raised_only_by_a_nested_tool_result_mark
     )
 
     assert system == [{"type": "text", "text": "Be brief.", "cache_control": placed}]
+
+
+_BILLING_HEADER_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli;"
+_BILLING_STRIPPING_MODELS: Final = (
+    "vertex_ai/claude-sonnet-4-6",
+    _INVOKE_SONNET,
+    "azure_ai/claude-sonnet-4-6",
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "placed"),
+    [
+        ("anthropic/claude-sonnet-4-6", _ONE_HOUR),
+        (_CONVERSE_SONNET, _ONE_HOUR),
+        *((model, _DEFAULT_TTL) for model in _BILLING_STRIPPING_MODELS),
+    ],
+)
+@pytest.mark.parametrize(
+    "billing_message",
+    [
+        {"role": "system", "content": [{"type": "text", "text": _BILLING_HEADER_TEXT, "cache_control": _ONE_HOUR}]},
+        {"role": "system", "content": _BILLING_HEADER_TEXT, "cache_control": _ONE_HOUR},
+    ],
+    ids=["block", "string"],
+)
+def test_injected_point_is_raised_by_a_marked_billing_header_only_where_the_provider_receives_it(
+    model: str, placed: ChatCompletionCachedContent, billing_message: dict[str, object]
+) -> None:
+    _, messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model=model,
+        messages=[
+            {"role": "system", "content": "one"},
+            billing_message,
+            {"role": "user", "content": "three"},
+        ],
+        non_default_params={"cache_control_injection_points": [{"location": "message", "index": 0}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert messages[0] == {"role": "system", "content": "one", "cache_control": placed}
+
+
+@pytest.mark.parametrize(
+    ("model", "placed"),
+    [
+        ("anthropic/claude-sonnet-4-6", _DEFAULT_TTL),
+        *((model, _ONE_HOUR) for model in (*_BILLING_STRIPPING_MODELS, _CONVERSE_SONNET)),
+    ],
+)
+def test_messages_route_one_hour_point_ignores_a_short_mark_on_a_billing_header_the_provider_drops(
+    model: str, placed: ChatCompletionCachedContent
+) -> None:
+    messages, _, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        messages=[{"role": "user", "content": "one"}],
+        system=[
+            {"type": "text", "text": _BILLING_HEADER_TEXT, "cache_control": _DEFAULT_TTL},
+            {"type": "text", "text": "two"},
+        ],
+        injection_points=[{"location": "message", "index": -1, "control": _ONE_HOUR}],
+        model=model,
+    )
+
+    assert messages[0]["content"] == [{"type": "text", "text": "one", "cache_control": placed}]

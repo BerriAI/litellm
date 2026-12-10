@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
@@ -46,6 +47,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.llms.anthropic.common_utils import (
     is_claude_code_one_shot_subagent_request,
     supports_anthropic_cache_control,
+    system_without_claude_code_billing_header,
     tool_call_is_rebuilt_as_server_tool_use,
 )
 from litellm.types.integrations.anthropic_cache_control_hook import (
@@ -915,7 +917,9 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
     return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
 
 
-MarkRoute = Literal["messages", "chat", "responses", "converse"]
+MarkRoute = Literal["messages", "chat", "chat_stripped", "responses", "responses_stripped", "converse"]
+_RESPONSES_ROUTES: Final = frozenset({"responses", "responses_stripped"})
+_BILLING_STRIPPED_ROUTES: Final = frozenset({"chat_stripped", "responses_stripped"})
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
 _CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
     {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
@@ -971,7 +975,7 @@ def _chat_blocks(block: object, role: str | None, responses: bool, leading: bool
 def _non_text_blocks(block: object, role: str | None, route: MarkRoute, leading: bool) -> tuple[object, ...]:
     if route == "converse":
         return _converse_blocks(block, role in ("system", "developer"))
-    return (block,) if route == "messages" else _chat_blocks(block, role, route == "responses", leading)
+    return (block,) if route == "messages" else _chat_blocks(block, role, route in _RESPONSES_ROUTES, leading)
 
 
 def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:
@@ -986,25 +990,36 @@ def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:
     )
 
 
+def _is_billing_metadata_text(text: object) -> bool:
+    return isinstance(text, str) and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
 def _client_marked_blocks(message: AllMessageValues, route: MarkRoute, leading: bool = True) -> Iterator[object]:
     """The message and its content blocks whose client mark is known to reach the provider.
 
     Only these order an injected point's TTL. Counting a mark the provider never receives
     changes what a request that already worked is billed, so a mark is left out unless the
     provider transformation is known to send it; a developer message's own mark never is,
-    and Bedrock Converse sends nothing of a function message.
+    Bedrock Converse sends nothing of a function message, and a ``*_stripped`` route sends
+    no system text that opens with the billing header.
     """
     converse: Final = route == "converse"
     role: Final = string_field(message, "role")
     if converse and role == "function":
         return
+    strips_billing: Final = route in _BILLING_STRIPPED_ROUTES and role in ("system", "developer")
     content: Final = _attribute_or_key(message, "content")
-    if _own_mark_reaches_provider(message, content, converse):
+    if _own_mark_reaches_provider(message, content, converse) and not (
+        strips_billing and _is_billing_metadata_text(content)
+    ):
         yield message
     for block in _as_object_list(content) or ():
+        text: object = _attribute_or_key(block, "text")
         if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
             yield from _non_text_blocks(block, role, route, leading)
-        elif _text_mark_reaches_provider(message, _attribute_or_key(block, "text"), True, converse):
+        elif _text_mark_reaches_provider(message, text, True, converse) and not (
+            strips_billing and _is_billing_metadata_text(text)
+        ):
             yield block
 
 
@@ -1149,7 +1164,49 @@ def _mark_route(
         return "converse"
     if model is None or not _builds_anthropic_messages(model, provider):
         return "messages"
+    if _chat_route_strips_billing_metadata(model, provider):
+        return "responses_stripped" if responses_items else "chat_stripped"
     return "responses" if responses_items else "chat"
+
+
+def _chat_route_strips_billing_metadata(model: str, provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        served_model, served, _, _ = get_llm_provider(model=model, custom_llm_provider=provider)
+        config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=served_model, provider=LlmProviders(served)
+        )
+    except (BadRequestError, ValueError):
+        return False
+    return isinstance(config, AnthropicConfig) and config.should_strip_billing_metadata()
+
+
+def _system_blocks_sent_on_messages_route(
+    blocks: Sequence[object], model: str | None, provider: str | None
+) -> Sequence[object]:
+    """The ``system`` blocks of a ``/v1/messages`` body the provider request keeps.
+
+    A provider that rejects the billing header has it stripped, and one reached through the
+    chat adapter loses a leading Claude Code billing header.
+    """
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    served: Final = provider or (_served_provider_for_model(model) if model is not None else None)
+    if model is None or served not in LlmProviders._value2member_map_:
+        return blocks
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    if config is None:
+        return _as_object_list(system_without_claude_code_billing_header(list(blocks))) or ()
+    if not isinstance(config, AnthropicMessagesConfig) or not config.should_strip_billing_metadata():
+        return blocks
+    return tuple(block for block in blocks if not _is_billing_metadata_text(_attribute_or_key(block, "text")))
 
 
 def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
@@ -1904,7 +1961,12 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         message_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages)
         client_system_blocks: Final = _as_object_list(processed_system) or ()
         system_blocks: Final = sum(1 for block in client_system_blocks if _carries_cache_breakpoint(block))
-        client_system_is_short: Final = any(map(_block_has_short_cache_control, client_system_blocks))
+        client_system_is_short: Final = any(
+            map(
+                _block_has_short_cache_control,
+                _system_blocks_sent_on_messages_route(client_system_blocks, model, provider),
+            )
+        )
         system_target: Final = isinstance(processed_system, str) or (
             isinstance(processed_system, list) and bool(processed_system) and isinstance(processed_system[-1], dict)
         )
@@ -1956,7 +2018,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             AnthropicCacheControlHook.count_request_cache_breakpoints(injected_messages, processed_system)
             + external_breakpoints,
             openai_dialect,
-            later_one_hour or any(map(_block_has_one_hour_cache_control, _as_object_list(system_blocks_for_ttl) or ())),
+            later_one_hour
+            or any(
+                map(
+                    _block_has_one_hour_cache_control,
+                    _system_blocks_sent_on_messages_route(
+                        _as_object_list(system_blocks_for_ttl) or (), model, provider
+                    ),
+                )
+            ),
         )
 
         return processed_messages, processed_system, list(forwarded_points)
