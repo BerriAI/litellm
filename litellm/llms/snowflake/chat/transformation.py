@@ -63,6 +63,20 @@ _CLAUDE_MODEL_PREFIXES: Final = (
     "claude_",
 )
 
+# Cortex honors these for OpenAI models only and ignores them for every other family.
+# Ref: "Detailed compatibility chart" in the Cortex REST API docs.
+_OPENAI_MODEL_PARAMS: Final = ("response_format", "n", "parallel_tool_calls")
+# OpenAI rejects these on its reasoning models, so they are only offered for the others.
+_OPENAI_NON_REASONING_MODEL_PARAMS: Final = (
+    "stop",
+    "frequency_penalty",
+    "presence_penalty",
+    "logprobs",
+    "top_logprobs",
+    "logit_bias",
+)
+_OPENAI_REASONING_MODEL_PREFIXES: Final = ("openai-gpt-5", "openai-gpt-6", "openai-o")
+
 
 class _AnthropicContentBlock(TypedDict, total=False):
     type: ReadOnly[str]
@@ -257,6 +271,13 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             params.append("thinking")
         else:
             params.append("stream_options")
+        name: Final = model.lower().removeprefix("snowflake/")
+        if name.startswith("openai-"):
+            params.extend(_OPENAI_MODEL_PARAMS)
+            if name.startswith(_OPENAI_REASONING_MODEL_PREFIXES):
+                params.append("reasoning_effort")
+            else:
+                params.extend(_OPENAI_NON_REASONING_MODEL_PARAMS)
         return params
 
     def get_complete_url(
