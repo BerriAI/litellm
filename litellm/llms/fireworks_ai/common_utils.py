@@ -148,16 +148,19 @@ class FireworksAIMixin:
 FIREWORKS_SERVED_MODEL_HEADER: Final = "llm_provider-x-firerouter-served-model"
 
 
-def get_fireworks_served_model(hidden_params: Mapping[str, object] | None) -> str | None:
+def get_fireworks_served_model(hidden_params: object) -> str | None:
     """Return the model that actually served a FireRouter turn from forwarded response headers."""
-    if not isinstance(hidden_params, Mapping):
+    params: Final[Mapping[object, object] | None] = hidden_params if isinstance(hidden_params, Mapping) else None
+    if params is None:
         return None
-    additional_headers: Final = hidden_params.get("additional_headers")
-    if not isinstance(additional_headers, Mapping):
+    raw_headers: Final = params.get("additional_headers")
+    additional_headers: Final[Mapping[object, object] | None] = (
+        raw_headers if isinstance(raw_headers, Mapping) else None
+    )
+    if additional_headers is None:
         return None
     for key, value in additional_headers.items():
         if isinstance(key, str) and key.lower() == FIREWORKS_SERVED_MODEL_HEADER and isinstance(value, str):
-            served: Final = value.strip()
-            if served:
-                return served
+            if value.strip():
+                return value.strip()
     return None

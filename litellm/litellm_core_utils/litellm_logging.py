@@ -9591,7 +9591,7 @@ def get_standard_logging_object_payload(
 
             fireworks_served_model: Final = get_fireworks_served_model(hidden_params)
             if fireworks_served_model is not None:
-                model_name = fireworks_served_model
+                model_name = fireworks_served_model  # rebind-ok: preserve FireRouter served model name in SpendLogs
 
         request_cost_breakdown: Final = (
             finalized_cost.logging_breakdown()
