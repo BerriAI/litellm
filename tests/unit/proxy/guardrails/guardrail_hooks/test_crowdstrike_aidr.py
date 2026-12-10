@@ -1970,3 +1970,36 @@ async def test_tool_reference_beside_redacted_text_still_loads_its_tool() -> Non
         {"type": "text", "text": "Matched for SSN <US_SSN>"},
         {"type": "tool_reference", "tool_name": "lookup_customer"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_file_and_image_detail_survive_a_redaction_elsewhere() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    tool_content: Final = [
+        {"type": "tool_reference", "tool_name": "lookup_customer"},
+        {"type": "file", "file": {"file_id": "file-abc"}},
+        {"type": "image_url", "image_url": {"url": "https://example.com/chart.png", "detail": "high"}},
+    ]
+    data: dict[str, object] = {
+        "model": "gpt-6.2-sol",
+        "messages": [
+            {"role": "user", "content": "Find the customer tool"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "search_tools", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": json.loads(json.dumps(tool_content))},
+            {"role": "user", "content": "Look up SSN 078-05-1120"},
+        ],
+    }
+
+    async with _guardrail_redacting("078-05-1120", "<US_SSN>") as guardrail:
+        await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    messages: Final = cast(list, data["messages"])
+    assert messages[3]["content"] == "Look up SSN <US_SSN>"
+    assert messages[2]["content"] == tool_content

@@ -14,7 +14,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -245,13 +245,19 @@ def _redacted_parts(
     content: Sequence[object],
     redacted: Sequence[_ContentPart],
 ) -> list[object]:  # mutable-ok: chat content is a list
-    sources: Final = tuple(block for block in content if _normalized_part(block) is not None)
-    if len(sources) != len(redacted):
+    scanned: Final = tuple(map(_normalized_part, content))
+    positions: Final = tuple(index for index, part in enumerate(scanned) if part is not None)
+    if len(positions) != len(redacted):
         return [part.model_dump() for part in redacted]
+    answers: Final = dict(zip(positions, redacted))
     return [
-        source if is_tool_reference_part(source) and part == _normalized_part(source) else part.model_dump()
-        for source, part in zip(sources, redacted)
+        _part_after_redaction(source, part, answers.get(index))
+        for index, (source, part) in enumerate(zip(content, scanned))
     ]
+
+
+def _part_after_redaction(source: object, scanned: _ContentPart | None, answer: _ContentPart | None) -> object:
+    return source if answer is None or answer == scanned else answer.model_dump()
 
 
 def _redacted_messages(
