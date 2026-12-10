@@ -624,6 +624,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
@@ -846,6 +847,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
+    tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
     weight: int | None
     max_parallel_requests: int | None

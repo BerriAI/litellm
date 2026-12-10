@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
+from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
@@ -156,6 +157,45 @@ def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = 
 
 
 _get_request_ip_address: Final = get_request_ip_address
+
+
+def parse_key_ip_network(entry: str) -> IPv4Network | IPv6Network:
+    network: Final = ip_network(entry, strict=False)
+    if isinstance(network, IPv6Network) and network.prefixlen >= 96:
+        mapped: Final = network.network_address.ipv4_mapped
+        if mapped is not None:
+            return IPv4Network((mapped, network.prefixlen - 96))
+    return network
+
+
+def enforce_key_ip_allowlist(
+    allowed_ips: Sequence[str] | None,
+    request: Request,
+    use_x_forwarded_for: bool | None = False,
+) -> None:
+    if not allowed_ips:
+        return
+
+    client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
+    try:
+        address: Final = ip_address(client_ip or "")
+        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
+        client_address: Final = mapped if mapped is not None else address
+        networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
+        if any(client_address in network for network in networks):
+            return
+    except ValueError:
+        pass
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "Client IP is not allowed for this virtual key")
+
+
+def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request: Request) -> None:
+    if allowed_ips:
+        from litellm.proxy.proxy_server import general_settings_view
+
+        enforce_key_ip_allowlist(
+            allowed_ips, request, use_x_forwarded_for=general_settings_view().get("use_x_forwarded_for") is True
+        )
 
 
 def _check_valid_ip(
@@ -1354,8 +1394,13 @@ async def pre_db_read_auth_checks(
             detail=f"Access forbidden: IP address {passed_in_ip} not allowed.",
         )
 
-    # Check 4. Check if request route is an allowed route on the proxy
+    require_proxy_allowed_route(route)
+
+
+def require_proxy_allowed_route(route: str) -> None:
     if not RouteChecks.is_allowed_on_proxy(route):
+        from litellm.proxy.proxy_server import general_settings
+
         verbose_proxy_logger.error("Route %s not in allowed_routes=%s", route, general_settings["allowed_routes"])
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1430,13 +1475,11 @@ def get_request_route(request: Request) -> str:
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
         raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))).rstrip("/")
+        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
         if not isinstance(raw_path, str):
             return str(request.url.path)
-        # Strip root_path only when it matches whole path segments — guarding
-        # against sibling paths like "/apifoo" being truncated under
-        # root_path="/api". Trailing slashes on root_path are stripped above,
-        # so bare "/" or "/prefix/" still leave the leading "/" intact.
+        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+        # comes off only as written and on a whole segment.
         if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
             stripped: Final = raw_path[len(root_path) :]
             return stripped or "/"

@@ -28,6 +28,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
 from litellm.proxy.mcp_server.db import store_user_credential
 from litellm.proxy.mcp_server.oauth_utils import (
@@ -151,7 +152,7 @@ def session_identity_from_cookie(request: Request) -> tuple[str | None, str | No
 _session_identity_from_cookie: Final = session_identity_from_cookie
 
 
-async def _session_key_is_live(session_key: str | None) -> bool:
+async def _session_key_is_live(session_key: str | None, request: Request) -> bool:
     """Whether the session key embedded in the UI cookie still resolves.
 
     The cookie JWT stays signature-valid until ``exp``; the DB-backed session
@@ -180,7 +181,7 @@ async def _session_key_is_live(session_key: str | None) -> bool:
     if prisma_client is None:
         return True
     try:
-        await get_key_object(
+        auth: Final = await get_key_object(
             hashed_token=hash_token(session_key),
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
@@ -188,6 +189,7 @@ async def _session_key_is_live(session_key: str | None) -> bool:
         )
     except Exception:
         return False
+    enforce_request_key_ip_allowlist(auth.allowed_ips, request)
     return True
 
 
@@ -224,7 +226,10 @@ async def live_browser_session_key(request: Request) -> tuple[str, UserAPIKeyAut
     except ValidationError:
         return None
     expires: Final = expiration.replace(tzinfo=timezone.utc) if expiration.tzinfo is None else expiration
-    return (user_id, auth) if expires > datetime.now(timezone.utc) else None
+    if expires <= datetime.now(timezone.utc):
+        return None
+    enforce_request_key_ip_allowlist(auth.allowed_ips, request)
+    return user_id, auth
 
 
 async def live_browser_session(request: Request) -> tuple[str, str | None] | None:
@@ -246,7 +251,7 @@ async def _byok_session_auth(request: Request) -> UserAPIKeyAuth:
     user_id, session_key = _session_identity_from_cookie(request)
     if not user_id:
         raise HTTPException(status_code=401, detail="login_required")
-    if not await _session_key_is_live(session_key):
+    if not await _session_key_is_live(session_key, request):
         raise HTTPException(status_code=401, detail="login_required")
     return UserAPIKeyAuth(api_key="byok_session_cookie", user_id=user_id)
 
