@@ -814,21 +814,22 @@ async def test_video_status_retry_keeps_the_key_tag_exclusion(respx_mock: respx.
         enable_tag_filtering=True,
         num_retries=2,
         retry_after=0,
+        allowed_fails=0,
     )
     route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
         500, json={"error": {"message": "upstream failed"}}
     )
     video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id="creator")
 
-    with pytest.raises(litellm.InternalServerError):
+    with pytest.raises(ValueError, match="tags configuration"):
         await router.avideo_status(
             model="sora",
             video_id=video_id,
             metadata={"tags": ["!tokenhub"], "inherited_tags": ["!tokenhub"]},
+            litellm_metadata={},
         )
 
-    assert {call.request.headers["authorization"] for call in route.calls} == {"Bearer key-other"}
-    assert route.call_count > 1
+    assert [call.request.headers["authorization"] for call in route.calls] == ["Bearer key-other"]
 
 
 @pytest.mark.asyncio

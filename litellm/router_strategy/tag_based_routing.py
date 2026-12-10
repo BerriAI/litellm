@@ -347,19 +347,6 @@ def _pinned_deployment(
     )
 
 
-def _inherited_tags_of_request(request_kwargs: _RequestKwargsLike, metadata: Mapping[str, object]) -> object:
-    if "inherited_tags" in metadata:
-        return metadata["inherited_tags"]
-    return next(
-        (
-            other["inherited_tags"]
-            for name in ("metadata", "litellm_metadata")
-            if isinstance(other := request_kwargs.get(name), Mapping) and "inherited_tags" in other
-        ),
-        None,
-    )
-
-
 def _pin_meets_inherited_policy(
     pinned: _DeploymentLike,
     inherited_tags: object,
@@ -685,7 +672,7 @@ async def get_deployments_for_tag(
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
         if pinned is not None and _pin_meets_inherited_policy(
-            pinned, _inherited_tags_of_request(request_kwargs, metadata), routing_prefix, positive_tags, match_any
+            pinned, metadata.get("inherited_tags"), routing_prefix, positive_tags, match_any
         ):
             return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
@@ -851,18 +838,24 @@ def get_tags_from_request_kwargs(
 _get_tags_from_request_kwargs = get_tags_from_request_kwargs
 
 
+def _carries_caller_tags(metadata: Mapping[str, object]) -> bool:
+    if ROUTING_REQUEST_TAGS_METADATA_KEY in metadata:
+        return bool(metadata[ROUTING_REQUEST_TAGS_METADATA_KEY])
+    return "tags" in metadata
+
+
 def get_tag_metadata_variable_name_from_kwargs(
     request_kwargs: Mapping[str, object],
 ) -> Literal["metadata", "litellm_metadata"]:
     metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
-    metadata: Final = request_kwargs.get("litellm_metadata")
-    legacy_metadata: Final = request_kwargs.get("metadata")
+    metadata: Final = as_str_mapping(request_kwargs.get("litellm_metadata"))
+    legacy_metadata: Final = as_str_mapping(request_kwargs.get("metadata"))
     if (
         metadata_variable_name == "litellm_metadata"
-        and isinstance(metadata, Mapping)
-        and "tags" not in metadata
+        and metadata is not None
+        and not _carries_caller_tags(metadata)
         and "inherited_tags" not in metadata
-        and isinstance(legacy_metadata, Mapping)
+        and legacy_metadata is not None
         and "inherited_tags" in legacy_metadata
     ):
         return "metadata"
