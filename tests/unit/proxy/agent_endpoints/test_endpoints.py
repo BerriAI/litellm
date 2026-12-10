@@ -14,6 +14,7 @@ from prisma.models import LiteLLM_AgentsTable
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy._types import (
     LiteLLM_AuditLogs,
+    LiteLLM_ObjectPermissionTable,
     LitellmTableNames,
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -484,6 +485,36 @@ class TestAgentRBACInternalUser:
             "detail": "Agent 'agent-123' is not allowed for your key/team. Contact proxy admin for access."
         }
 
+    def test_default_deny_judges_a_granted_agent_by_its_stored_identity_state_not_a_stale_registry_entry(self):
+        from litellm.proxy import proxy_server
+
+        granted_app = FastAPI()
+        granted_app.include_router(router)
+        granted_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="grant", agents=["agent-123"]),
+        )
+        self.mock_registry.get_agent_by_id = MagicMock(return_value=_sample_agent_response())
+        stored_row: Final = MagicMock(spend=0.0)
+        stored_row.model_dump.return_value = {
+            **_sample_agent_response().model_dump(),
+            "identity_managed": True,
+            "enabled": False,
+        }
+        with (
+            patch.object(proxy_server, "general_settings", {"agent_access_default_deny": True}),
+            patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        ):
+            mock_prisma.writer_db = mock_prisma.db
+            mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=stored_row)
+            mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+            resp = TestClient(granted_app).get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
+        assert resp.status_code == 403
+        assert resp.json() == {
+            "detail": "Agent 'agent-123' is not allowed for your key/team. Contact proxy admin for access."
+        }
+
     def test_should_block_internal_user_from_creating_agent(self):
         resp = self.internal_client.post(
             "/v1/agents",
@@ -512,6 +543,41 @@ class TestAgentRBACInternalUser:
     def test_should_block_internal_user_from_deleting_agent(self):
         resp = self.internal_client.delete("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
         assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registry_managed", "stored", "expected"),
+    [
+        pytest.param(False, {"identity_managed": True, "enabled": False}, "stored", id="stored-row-wins"),
+        pytest.param(False, None, "registered", id="config-only-agent"),
+        pytest.param(True, None, "none", id="managed-agent-gone-from-db"),
+        pytest.param(False, RuntimeError("db down"), "none", id="policy-unavailable"),
+    ],
+)
+async def test_detail_fallback_judges_the_stored_agent_state(
+    registry_managed: bool, stored: dict[str, object] | Exception | None, expected: str
+) -> None:
+    registered: Final = _sample_agent_response().model_copy(update={"identity_managed": registry_managed})
+    row: Final = (
+        MagicMock(model_dump=MagicMock(return_value={**_sample_agent_response().model_dump(), **stored}))
+        if isinstance(stored, dict)
+        else stored
+    )
+    with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+        mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.litellm_agentstable.find_unique = (
+            AsyncMock(side_effect=row) if isinstance(row, Exception) else AsyncMock(return_value=row)
+        )
+        judged: Final = await agent_endpoints._stored_agent_state(registered)  # pyright: ignore[reportPrivateUsage]  # the route has no seam for its DB read
+
+    match expected:
+        case "stored":
+            assert [(agent.identity_managed, agent.enabled) for agent in judged] == [(True, False)]
+        case "registered":
+            assert judged == (registered,)
+        case _:
+            assert judged == ()
 
 
 class TestAgentRBACInternalUserViewOnly:

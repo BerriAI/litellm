@@ -769,6 +769,17 @@ async def create_agent(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+async def _stored_agent_state(registered: AgentResponse) -> tuple[AgentResponse, ...]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    stored: Final = await AgentIdentityStore.from_client(prisma_client).agent(registered.agent_id)
+    if isinstance(stored, AgentResponse):
+        return (stored,)
+    if stored is None and not registered.identity_managed:
+        return (registered,)
+    return ()
+
+
 @router.get(
     "/v1/agents/{agent_id}",
     tags=["[beta] A2A Agents"],
@@ -801,7 +812,7 @@ async def get_agent_by_id(
             agent_id=agent_id, user_api_key_auth=user_api_key_dict
         ) or (
             registered_agent is not None
-            and bool(await accessible_agents(user_api_key_dict, all_agents=(registered_agent,)))
+            and bool(await accessible_agents(user_api_key_dict, all_agents=await _stored_agent_state(registered_agent)))
         )
         if not is_allowed:
             raise HTTPException(
