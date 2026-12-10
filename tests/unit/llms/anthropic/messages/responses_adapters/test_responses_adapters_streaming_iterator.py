@@ -1577,7 +1577,8 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
 
 
 class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx.AsyncByteStream):
-    def __init__(self, streamed: str, whole_item_parts: tuple[str, ...]) -> None:
+    def __init__(self, delta_type: str, streamed: str, whole_item_parts: tuple[str, ...]) -> None:
+        self._delta_type: Final = delta_type
         self._streamed: Final = streamed
         self._whole_item_parts: Final = whole_item_parts
 
@@ -1590,7 +1591,7 @@ class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx
         }
         for event in (
             _CREATED_TOOL_RESPONSE_EVENT,
-            {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "delta": self._streamed},
+            {"type": self._delta_type, "sequence_number": 1, "delta": self._streamed},
             {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning_item},
         ):
             yield f"data: {json.dumps(event)}\n\n".encode()
@@ -1605,42 +1606,55 @@ async def _frames_until_a_block_closes(sse: AnthropicResponsesSSEByteStream) -> 
 
 
 @pytest.mark.parametrize(
-    ("streamed", "whole_item_parts", "thinking_sent_once"),
+    ("delta_type", "streamed", "whole_item_parts", "thinking_sent_once"),
     [
         pytest.param(
+            "response.reasoning_summary_text.delta",
             "Weighing which fox story fits best.",
             ("Weighing which fox story fits best.",),
             "Weighing which fox story fits best.",
             id="whole_item_repeats_the_deltas",
         ),
         pytest.param(
+            "response.reasoning_summary_text.delta",
             "Weighing which fox story fits best.Picking the river one.",
             ("Weighing which fox story fits best.", "Picking the river one."),
             "Weighing which fox story fits best.Picking the river one.",
             id="whole_item_repeats_the_deltas_as_two_summary_parts",
         ),
         pytest.param(
+            "response.reasoning_summary_text.delta",
             "Weighing which",
             ("Weighing which fox story fits best.",),
             "Weighing which fox story fits best.",
             id="whole_item_carries_more_than_the_deltas",
         ),
         pytest.param(
+            "response.reasoning_summary_text.delta",
             "Weighing which fox story fits best.Picking",
             ("Weighing which fox story fits best.", "Picking the river one."),
             "Weighing which fox story fits best.Picking the river one.",
             id="whole_item_carries_more_in_its_second_summary_part",
         ),
+        pytest.param(
+            "response.reasoning_text.delta",
+            "Foxes like rivers, so the river story fits.",
+            ("Weighing which fox story fits best.",),
+            "Foxes like rivers, so the river story fits.",
+            id="whole_item_summarizes_raw_reasoning_the_client_already_has",
+        ),
     ],
 )
 @pytest.mark.asyncio
 async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when_its_whole_item_follows(
-    streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
+    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
 ) -> None:
     upstream: Final = ResponsesAPIStreamingIterator(
         response=httpx.Response(
             200,
-            stream=_ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(streamed, whole_item_parts),
+            stream=_ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(
+                delta_type, streamed, whole_item_parts
+            ),
         ),
         model="gpt-5.4-nano",
         responses_api_provider_config=OpenAIResponsesAPIConfig(),

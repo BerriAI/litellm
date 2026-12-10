@@ -284,12 +284,13 @@ class AnthropicResponsesStreamWrapper:
         )
 
     def _relay_thinking_the_deltas_left_out(self, item: object, block_idx: int) -> None:
-        summary: Final = self._field(item, "summary")
-        whole: Final = "".join(
-            str(self._field(part, "text") or "") for part in iter_items(summary or self._field(item, "content") or ())
+        parts, already_sent = (
+            (self._field(item, "summary"), self._summary_chars_without_item_id)
+            if self._summary_chars_without_item_id
+            else (self._field(item, "content"), self._reasoning_text_chars_without_item_id)
         )
-        left_out: Final = whole[
-            self._summary_chars_without_item_id if summary else self._reasoning_text_chars_without_item_id :
+        left_out: Final = "".join(str(self._field(part, "text") or "") for part in iter_items(parts or ()))[
+            already_sent:
         ]
         if not left_out:
             return
@@ -470,7 +471,7 @@ class AnthropicResponsesStreamWrapper:
                     self._thinking_block_without_item_id = block_idx
                     self._summary_chars_without_item_id = 0
                     self._reasoning_text_chars_without_item_id = 0
-            if not item_id and block_idx == self._thinking_block_without_item_id:
+            if not item_id and block_idx == self._thinking_block_without_item_id and isinstance(delta, str):
                 if event_type == "response.reasoning_summary_text.delta":
                     self._summary_chars_without_item_id += len(delta)
                 else:
