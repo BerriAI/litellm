@@ -12,7 +12,7 @@ BEGIN
     CREATE TEMP TABLE "_litellm_split_team_spend" ON COMMIT DROP AS
     SELECT
         (array_agg("id" ORDER BY "created_at", "id"))[1] AS "kept_id",
-        "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint",
+        array_agg("id") AS "ids",
         MAX("model_group") AS "model_group",
         SUM("prompt_tokens") AS "prompt_tokens",
         SUM("completion_tokens") AS "completion_tokens",
@@ -35,22 +35,21 @@ BEGIN
         MIN("created_at") AS "created_at",
         MAX("updated_at") AS "updated_at"
     FROM "LiteLLM_DailyTeamSpend"
-    JOIN (
-        SELECT DISTINCT
+    WHERE ROW(
+        "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
+    )::text IN (
+        SELECT ROW(
             "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
+        )::text
         FROM "LiteLLM_DailyTeamSpend"
         WHERE "user_id" <> '' OR "ai_tool" <> ''
-    ) AS "split_candidates"
-    USING ("team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint")
+    )
     GROUP BY "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
     HAVING COUNT(*) > 1;
 
     DELETE FROM "LiteLLM_DailyTeamSpend" AS d
-    USING "_litellm_split_team_spend" AS s
-    WHERE d."team_id" = s."team_id" AND d."date" = s."date" AND d."api_key" = s."api_key" AND d."model" = s."model"
-        AND d."custom_llm_provider" = s."custom_llm_provider"
-        AND d."mcp_namespaced_tool_name" = s."mcp_namespaced_tool_name" AND d."endpoint" = s."endpoint"
-        AND d."id" <> s."kept_id";
+    USING (SELECT unnest("ids") AS "id", "kept_id" FROM "_litellm_split_team_spend") AS s
+    WHERE d."id" = s."id" AND d."id" <> s."kept_id";
 
     UPDATE "LiteLLM_DailyTeamSpend" AS d
     SET "model_group" = s."model_group",

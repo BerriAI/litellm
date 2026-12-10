@@ -131,6 +131,22 @@ def test_rows_split_by_the_nine_column_key_are_merged_and_every_total_survives(
         connection.execute(_INSERT, ("again", "team-split", "user-9", "", *(0 for _ in _SUMMED)))
 
 
+def test_rows_split_by_the_nine_column_key_are_merged_when_a_key_column_is_null(
+    connection: psycopg.Connection[tuple[object, ...]],
+):
+    connection.execute(_NINE_COLUMN_KEY)
+    connection.execute(_INSERT, ("null-plain", "team-null", "", "", *(1 for _ in _SUMMED)))
+    connection.execute(_INSERT, ("null-user", "team-null", "user-1", "", *(2 for _ in _SUMMED)))
+    connection.execute(_INSERT, ("null-lone", "team-lone", "user-1", "", *(4 for _ in _SUMMED)))
+    connection.execute('UPDATE "LiteLLM_DailyTeamSpend" SET "mcp_namespaced_tool_name" = NULL, "model" = NULL')
+
+    _run_migration(connection)
+
+    assert connection.execute(
+        'SELECT "team_id", COUNT(*), SUM("spend") FROM "LiteLLM_DailyTeamSpend" GROUP BY "team_id" ORDER BY "team_id"'
+    ).fetchall() == [("team-lone", 1, 4.0), ("team-null", 1, 3.0)]
+
+
 def test_a_database_that_never_had_the_nine_column_key_keeps_its_rows(
     connection: psycopg.Connection[tuple[object, ...]],
 ):

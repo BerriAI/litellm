@@ -8,7 +8,9 @@ recorded in ``LiteLLM_DestructiveMigration``.
 
 Every worker writes the name of the newest migration its build ships into its heartbeat row,
 together with the last time it saw a live worker reporting any other one. A worker that
-predates the column reports none, which counts as another one. A file is run only
+predates the column reports none, which counts as another one. A trigger on the heartbeat table
+restarts that clock on every row reporting another one whenever a worker registers, so a worker
+that comes and goes between two heartbeats is still seen. A file is run only
 when every live row carries this build's newest migration and none of them saw another within the
 quiet window. A worker reads that without any lock first, and only once it holds takes the advisory
 lock and locks the heartbeat table to check again and run the file, so another worker cannot register
