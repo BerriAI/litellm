@@ -13051,3 +13051,82 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     assert rejected.value.code == "403"
     assert "Missing required customer header X-User-ID" in rejected.value.message
     assert tuple(database.litellm_customerorganizationtable.rows) == ()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_checks", "common_checks", "enforce_key_models", "requested_model", "expect_denied"),
+    [
+        (False, True, None, "gpt-4o", True),
+        (False, True, True, "gpt-4o", True),
+        (False, True, True, "gpt-3.5-turbo", False),
+        (False, True, False, "gpt-4o", False),
+        (False, False, True, "gpt-4o", False),
+        (True, True, None, "gpt-4o", True),
+        (True, True, True, "gpt-4o", True),
+        (True, True, False, "gpt-4o", False),
+    ],
+)
+async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    post_checks: bool,
+    common_checks: bool,
+    enforce_key_models: bool | None,
+    requested_model: str,
+    expect_denied: bool,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, _custom_auth_identity
+
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", post_checks, raising=False)
+    settings: Final[dict[str, object]] = {
+        "disable_budget_reservation": True,
+        "custom_auth_run_common_checks": common_checks,
+        **({"custom_auth_enforce_key_models": enforce_key_models} if enforce_key_models is not None else {}),
+    }
+    for name, value in {
+        "prisma_client": None,
+        "proxy_logging_obj": MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
+        "general_settings": settings,
+        "llm_model_list": [{"model_name": "gpt-3.5-turbo"}, {"model_name": "gpt-4o"}],
+        "llm_router": None,
+        "user_model": None,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    request_data: Final[dict[str, object]] = {"model": requested_model}
+    token: Final = UserAPIKeyAuth(
+        api_key="test-custom-auth-token",
+        user_id="user-1",
+        models=["gpt-3.5-turbo"],
+    )
+
+    validated: Final = await _custom_auth_identity(
+        token=token,
+        request=request,
+        request_data=request_data,
+        route="/v1/chat/completions",
+        parent_otel_span=None,
+    )
+    if expect_denied:
+        with pytest.raises(ProxyException) as exc_info:
+            await _authorize_authenticated_request(
+                validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+            )
+        assert exc_info.value.code == "403"
+        assert "not available for this API key" in exc_info.value.message
+        return
+
+    assert (
+        await _authorize_authenticated_request(
+            validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+        )
+        is None
+    )
