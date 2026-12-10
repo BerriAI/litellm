@@ -48,13 +48,15 @@ model LiteLLM_ChangeRequestOutbox {
   payload           Json
   created_at        DateTime  @default(now()) @client.Timestamptz(3)
   available_at      DateTime  @default(now()) @client.Timestamptz(3)
-  delivery_attempts Int      @default(0)
+  delivery_attempts Int       @default(0)
+  lease_id          String?   @client.Uuid
+  exhausted_at      DateTime? @client.Timestamptz(3)
   delivered_at      DateTime? @client.Timestamptz(3)
 
   reviewed_revision LiteLLM_ChangeRequestRevision @relation(fields: [request_id, revision], references: [request_id, revision], onDelete: Restrict, onUpdate: Cascade, map: "change_request_outbox_revision")
 
   @@unique([request_id, revision, event_type], map: "change_request_outbox_event")
-  @@index([delivered_at, available_at, event_id], map: "change_request_outbox_ready_idx")
+  @@index([delivered_at, exhausted_at, available_at, event_id], map: "change_request_outbox_ready_idx")
 }
 
 model LiteLLM_GovernedAgent {

@@ -2208,6 +2208,19 @@ class HTTPHandler:
         )
 
 
+def create_direct_async_httpx_client(*, tls: ssl.SSLContext, timeout_seconds: float) -> httpx.AsyncClient:
+    """Create a caller-owned pool without redirects, cookies, or environment proxy settings."""
+    if tls.verify_mode != ssl.CERT_REQUIRED or not tls.check_hostname:
+        raise ValueError("Direct clients require TLS certificate and hostname verification")
+    return httpx.AsyncClient(
+        verify=tls,
+        cookies=blocked_cookie_jar(),
+        timeout=timeout_seconds,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
 def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
     params: Mapping[str, Any] | None = None,

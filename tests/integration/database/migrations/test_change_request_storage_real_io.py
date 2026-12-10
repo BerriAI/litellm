@@ -48,12 +48,12 @@ def shipping_database() -> Iterator[psycopg.Connection[TupleRow]]:
         yield connection
 
 
-def _stage(connection: psycopg.Connection[TupleRow]) -> None:
+def stage_change_requests(connection: psycopg.Connection[TupleRow]) -> None:
     connection.execute(cast("LiteralString", (_STAGED / "stage.sql").read_text(encoding="utf-8")), prepare=False)
 
 
 def test_prisma_models_match_staged_sql(shipping_database: psycopg.Connection[TupleRow], tmp_path: Path) -> None:
-    _stage(shipping_database)
+    stage_change_requests(shipping_database)
     staged: Final = tmp_path / "schema.prisma"
     schema: Final = _SCHEMA.read_text(encoding="utf-8").splitlines()
     back_relations: Final = {
@@ -106,12 +106,12 @@ def test_staged_ddl_rolls_back_and_preserves_legacy_writes(
     legacy_rows: Final = db.execute(projection).fetchall()
 
     with db.transaction(force_rollback=True):
-        _stage(db)
+        stage_change_requests(db)
     assert _table_names(db) == before
     assert db.execute(projection).fetchall() == legacy_rows
 
     with db.transaction():
-        _stage(db)
+        stage_change_requests(db)
     assert _table_names(db) - before == {
         "LiteLLM_ChangeRequest",
         "LiteLLM_ChangeRequestRevision",
@@ -129,7 +129,7 @@ def test_staged_ddl_rolls_back_and_preserves_legacy_writes(
     assert db.execute('SELECT agent_id FROM "LiteLLM_GovernedAgent"').fetchall() == []
 
 
-def _submit(
+def insert_pending_change_request(
     connection: psycopg.Connection[TupleRow],
     request_id: UUID,
     submitter: str,
@@ -144,11 +144,11 @@ def _submit(
 
 def test_review_snapshot_must_be_a_json_object(shipping_database: psycopg.Connection[TupleRow]) -> None:
     db: Final = shipping_database
-    _stage(db)
+    stage_change_requests(db)
     db.execute('INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES (%s)', ("team-a",))
     request_id: Final = uuid4()
     with db.transaction():
-        _submit(db, request_id, "author")
+        insert_pending_change_request(db, request_id, "author")
 
     with pytest.raises(CheckViolation, match="review_snapshot_check"):
         db.execute(
@@ -164,29 +164,29 @@ def test_submit_key_is_unique_only_within_a_team_and_typed_principal(
     shipping_database: psycopg.Connection[TupleRow],
 ) -> None:
     db: Final = shipping_database
-    _stage(db)
+    stage_change_requests(db)
     db.execute('INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES (%s), (%s)', ("team-a", "team-b"))
     with db.transaction():
-        _submit(db, uuid4(), "author-a")
-        _submit(db, uuid4(), "author-b")
-        _submit(db, uuid4(), "author-a", team="team-b")
-        _submit(db, uuid4(), "author-a", kind="key")
+        insert_pending_change_request(db, uuid4(), "author-a")
+        insert_pending_change_request(db, uuid4(), "author-b")
+        insert_pending_change_request(db, uuid4(), "author-a", team="team-b")
+        insert_pending_change_request(db, uuid4(), "author-a", kind="key")
 
     with pytest.raises(UniqueViolation, match="change_request_submit_key"), db.transaction():
-        _submit(db, uuid4(), "author-a")
+        insert_pending_change_request(db, uuid4(), "author-a")
 
 
 def test_current_revision_and_outbox_reference_the_same_request(
     shipping_database: psycopg.Connection[TupleRow],
 ) -> None:
     db: Final = shipping_database
-    _stage(db)
+    stage_change_requests(db)
     db.execute("INSERT INTO \"LiteLLM_TeamTable\" (team_id) VALUES ('team-a')")
     first: Final = uuid4()
     second: Final = uuid4()
     with db.transaction():
-        _submit(db, first, "author-a")
-        _submit(db, second, "author-b")
+        insert_pending_change_request(db, first, "author-a")
+        insert_pending_change_request(db, second, "author-b")
         db.execute(_REVISION, (second, 2))
 
     with pytest.raises(ForeignKeyViolation, match="change_request_current_revision"), db.transaction():
@@ -210,10 +210,10 @@ def test_staged_storage_rejects_invalid_request_and_governed_agent_state(
     shipping_database: psycopg.Connection[TupleRow],
 ) -> None:
     db: Final = shipping_database
-    _stage(db)
+    stage_change_requests(db)
     db.execute('INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES (%s)', ("team-a",))
     with db.transaction():
-        _submit(db, uuid4(), "author")
+        insert_pending_change_request(db, uuid4(), "author")
     db.execute(_LEGACY_AGENT, ("original-agent", "original assistant"))
 
     with pytest.raises(CheckViolation, match="change_request_decision"):
@@ -242,12 +242,12 @@ def test_approval_artifacts_can_commit_or_roll_back_as_a_unit(
     shipping_database: psycopg.Connection[TupleRow],
 ) -> None:
     db: Final = shipping_database
-    _stage(db)
+    stage_change_requests(db)
     db.execute("INSERT INTO \"LiteLLM_TeamTable\" (team_id) VALUES ('team-a')")
     request_id: Final = uuid4()
     event_id: Final = uuid4()
     with db.transaction():
-        _submit(db, request_id, "author")
+        insert_pending_change_request(db, request_id, "author")
 
     def decide_and_enqueue(expected_revision: int) -> TupleRow | None:
         return db.execute(
