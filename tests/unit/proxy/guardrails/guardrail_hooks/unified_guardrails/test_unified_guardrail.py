@@ -2941,6 +2941,44 @@ class TestStreamingScanDedup:
         assert any("blocked" in text for text in sent)
 
     @pytest.mark.asyncio
+    async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        def tool_chunk(content, arguments):
+            tool_call = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, tool_calls=[tool_call]))]
+            )
+
+        chunks = [
+            tool_chunk("Fetching BLOCKME before the lookup.", '{"ci'),
+            tool_chunk(None, 'ty":'),
+            tool_chunk(None, ' "Par'),
+            tool_chunk(None, 'is"}'),
+        ]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_final_chunk_releasing_a_note_only_reply_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        chunks = [_stream_chunk(""), _stream_chunk("Fetching BLOCKME before the lookup.", finish_reason="stop")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 

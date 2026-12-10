@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_creat
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
-from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, stream_item_field
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
@@ -267,6 +267,16 @@ def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPI
         user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
         if user_metadata:
             data["litellm_metadata"] = user_metadata
+
+
+def _choice_releases_held_notes(choice: object) -> bool:
+    delta: Final = stream_item_field(choice, "delta")
+    content: Final = stream_item_field(delta, "content")
+    carries_text: Final = isinstance(content, str) and content != ""
+    calls_a_tool_or_ends: Final = (
+        bool(stream_item_field(delta, "tool_calls")) or stream_item_field(choice, "finish_reason") is not None
+    )
+    return message_commentary(delta) is not None or (carries_text and calls_a_tool_or_ends)
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -1105,8 +1115,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         return False
 
     @staticmethod
-    def _chunk_carries_commentary(item: object) -> bool:
-        return any(message_commentary(getattr(choice, "delta", None)) for choice in _chunk_choices(item))
+    def _chunk_releases_held_notes(item: object) -> bool:
+        return any(_choice_releases_held_notes(choice) for choice in _chunk_choices(item))
 
     @staticmethod
     def _tool_call_passthrough_chunk(
@@ -1460,7 +1470,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if buffer_until_moderated:
                     withheld_items.append(item)
                 if (
-                    _remainder(chunk_counter, sampling_rate) == 0 or self._chunk_carries_commentary(item)
+                    _remainder(chunk_counter, sampling_rate) == 0 or self._chunk_releases_held_notes(item)
                 ) and pending_scan is None:
                     endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
