@@ -54,6 +54,7 @@ from litellm.constants import (
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     REDACTED_BY_LITELLM,
+    REDACTED_HEADER_VALUE,
     SENTRY_PII_DENYLIST,
 )
 from litellm.cost.ocr.calculator import ocr_batch_cost
@@ -10916,6 +10917,31 @@ def test_pre_call_redacts_and_masks_raw_request(logging_obj):
     raw_api_base = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_api_base"]
     assert _GEMINI_KEY not in raw_api_base
     assert "key=*****" in raw_api_base
+
+
+def test_pre_call_masks_the_vertex_labels_header_in_logs_but_not_on_the_wire(logging_obj):
+    labels: Final = base64.b64encode(json.dumps({"user": "jane@example.com"}).encode()).decode()
+    outbound_headers: Final = {"X-Vertex-AI-Labels": labels, "anthropic-version": "vertex-2023-10-16"}
+    metadata: Final = {"user_api_key_alias": "qa-key"}
+    logging_obj.model_call_details["litellm_params"] = {"metadata": metadata}
+    logging_obj.log_raw_request_response = True
+
+    logging_obj.pre_call(
+        input="hi",
+        api_key="",
+        additional_args={
+            "api_base": "https://us-east5-aiplatform.googleapis.com/v1/claude:rawPredict",
+            "headers": outbound_headers,
+            "complete_input_dict": {},
+        },
+    )
+
+    assert logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_headers"] == {
+        "X-Vertex-AI-Labels": REDACTED_HEADER_VALUE,
+        "anthropic-version": "vertex-2023-10-16",
+    }
+    assert labels not in metadata["raw_request"]
+    assert outbound_headers["X-Vertex-AI-Labels"] == labels
 
 
 _PRIVATE_RAW_REQUEST_ARGS: Final = {
