@@ -150,7 +150,9 @@ def _reasoning_items() -> list[dict[str, object]]:
 
 def _message_response() -> ModelResponse:
     return ModelResponse(
-        choices=[{"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}]
+        choices=[
+            {"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}
+        ]
     )
 
 
@@ -182,7 +184,12 @@ def test_redaction_hides_reasoning_item_summaries(details: dict[str, object], re
 
 
 def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted() -> None:
-    logprobs: Final = {"tokens": [SECRET], "token_logprobs": [-0.1], "text_offset": [0], "top_logprobs": [{SECRET: -0.1}]}
+    logprobs: Final = {
+        "tokens": [SECRET],
+        "token_logprobs": [-0.1],
+        "text_offset": [0],
+        "top_logprobs": [{SECRET: -0.1}],
+    }
     response: Final = TextCompletionResponse(
         choices=[{"index": 0, "text": SECRET, "logprobs": logprobs, "finish_reason": "stop"}]
     )
@@ -2785,7 +2792,9 @@ def _token_ids_answer(content: str) -> dict[str, object]:
 def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
     patched_answer: str, served_token_ids: object
 ) -> None:
-    fields = TokenDataCheckedFields(MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")}))
+    fields = TokenDataCheckedFields(
+        MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")})
+    )
 
     patched = fields.apply(Patch().set(Field.response, _token_ids_answer(patched_answer)))
 
@@ -2854,3 +2863,23 @@ def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
     assert redacted.model == response.model
     assert redacted.hidden_params["response_cost"] == 0.25
     assert SECRET in response.model_dump_json()
+
+
+@pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
+def test_retried_request_body_is_redacted_when_message_logging_is_off(via_custom_logger: bool) -> None:
+    details: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "retried_request_body": {
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": SECRET}],
+        },
+    }
+    if via_custom_logger:
+        redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+        assert redacted["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(redacted["retried_request_body"])
+        assert SECRET in str(details["retried_request_body"])
+    else:
+        perform_redaction(details, None)
+        assert details["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(details["retried_request_body"])

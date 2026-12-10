@@ -151,6 +151,7 @@ from litellm.litellm_core_utils.batch_utils import (
     batch_cost_is_final,
 )
 from litellm.litellm_core_utils.classifier_logging import (
+    ClassifierAudit,
     classifier_audit_fields,
     classifier_input_snapshot,
     is_classifier_call,
@@ -9642,7 +9643,7 @@ def get_standard_logging_object_payload(
                     )
                 )
                 if is_classifier_call(call_type or "", litellm_params) and not should_redact_message_logging(kwargs)
-                else EMPTY_MAPPING
+                else ClassifierAudit()
             ),
             id=str(id),
             litellm_call_id=kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
@@ -9725,7 +9726,6 @@ def get_standard_logging_object_payload(
             model_map_information=model_cost_information,
             error_str=error_str,
             error_information=error_information,
-            recovered_provider_errors=logging_obj.recovered_provider_errors,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),
@@ -9733,6 +9733,12 @@ def get_standard_logging_object_payload(
         )
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
+        if logging_obj.recovered_provider_errors:
+            with_recovered: Final[StandardLoggingPayload] = {
+                **payload,
+                "recovered_provider_errors": logging_obj.recovered_provider_errors,
+            }
+            return with_recovered
         return payload
     except Exception as e:
         verbose_logger.exception("Error creating standard logging object - %s", e)
@@ -9912,7 +9918,6 @@ def create_dummy_standard_logging_payload() -> StandardLoggingPayload:
         autorouter_savings=None,
         response_cost_failure_debug_info=None,
         zero_cost_diagnostic=None,
-        recovered_provider_errors=None,
         status="success",
         total_tokens=int(DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT + DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT),
         prompt_tokens=int(DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT),

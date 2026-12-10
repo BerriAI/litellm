@@ -482,8 +482,10 @@ async fn send_recovering<'a>(
     let config = request.provider.config();
     let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
     let mut attempt = 1;
+    let mut send_attempt: usize = 0;
     let mut recovered: Vec<(u16, String)> = Vec::new();
     loop {
+        send_attempt += 1;
         log_request_body(request.provider.as_str(), request.stream, &body);
         if let Some(value) = &request.unencodable_request_header {
             return Err(Error::transport(UnencodableHeader::Sent(value.clone())));
@@ -587,7 +589,7 @@ async fn send_recovering<'a>(
                 &request.identity.model,
             )
         }) {
-            let failed_attempt = recovered.len() + 1;
+            let failed_attempt = send_attempt;
             let trigger = "native_output_rebuild".to_owned();
             let recovered_error = build_recovered_provider_error(
                 failed_attempt,
@@ -623,7 +625,7 @@ async fn send_recovering<'a>(
         let Some(mut retried) = retried else {
             return Err(failure.into());
         };
-        let failed_attempt = attempt;
+        let failed_attempt = send_attempt;
         attempt += 1;
         recovered.push((failure.status, failure.text.clone()));
         let trigger = recovery_trigger(&retried.reasons);
@@ -637,7 +639,7 @@ async fn send_recovering<'a>(
             status = failure.status,
             trigger = %trigger,
             model = %request.identity.model,
-            attempt = attempt,
+            attempt = failed_attempt + 1,
             max_attempts = MESSAGES_HTTP_ERROR_ATTEMPTS,
             "Anthropic /v1/messages: retrying after a recoverable HTTP error"
         );

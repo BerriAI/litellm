@@ -2910,6 +2910,44 @@ class BaseLLMHTTPHandler:
         ):
             additional_args["complete_input_dict"] = copy.deepcopy(request_body)
 
+    def _record_anthropic_messages_recovery_attempt(
+        self,
+        *,
+        error: httpx.HTTPStatusError,
+        model: str,
+        failed_attempt: int,
+        max_attempts: int,
+        native_output_rebuild: bool,
+        logging_obj: LiteLLMLoggingObj,
+        request_body: Mapping[str, object],
+    ) -> StandardLoggingRecoveredProviderError:
+        raw_status: Final[object] = getattr(error.response, "status_code", 0)
+        status_code: Final[int] = raw_status if isinstance(raw_status, int) else 0
+        raw_text_attr: Final[object] = getattr(error.response, "text", None)
+        raw_text: Final[str] = raw_text_attr if isinstance(raw_text_attr, str) else str(error)
+        trigger: Final[str] = self._anthropic_messages_recovery_trigger(
+            status_code,
+            raw_text,
+            native_output_rebuild=native_output_rebuild,
+        )
+        verbose_logger.warning(
+            "Anthropic /v1/messages: retrying after a recoverable HTTP error "
+            "(status=%s, trigger=%s, model=%s, attempt=%s/%s).",
+            status_code,
+            trigger,
+            model,
+            failed_attempt + 1,
+            max_attempts,
+        )
+        if failed_attempt == 1:
+            self._snapshot_original_request_before_retry(logging_obj, request_body)
+        return self._build_recovered_provider_error(
+            attempt=failed_attempt,
+            status_code=status_code,
+            raw_text=raw_text,
+            trigger=trigger,
+        )
+
     async def _async_post_anthropic_messages_with_http_error_retry(
         self,
         async_httpx_client: AsyncHTTPHandler,
@@ -2962,36 +3000,18 @@ class BaseLLMHTTPHandler:
                     raise self._handle_error(e=e, provider_config=provider_config)
                 if logging_obj.baseline_cache_context is not None:
                     await logging_obj.invalidate_baseline_cache_estimate("retried_request")
-                raw_status: object = getattr(e.response, "status_code", 0)
-                status_code = raw_status if isinstance(raw_status, int) else 0
-                raw_text_attr: object = getattr(e.response, "text", None)
-                raw_text = raw_text_attr if isinstance(raw_text_attr, str) else str(e)
-                trigger = self._anthropic_messages_recovery_trigger(
-                    status_code,
-                    raw_text,
-                    native_output_rebuild=rebuild_body is not None,
-                )
-                failed_attempt = len(recovered_records) + 1
                 recovered_records = (
                     *recovered_records,
-                    self._build_recovered_provider_error(
-                        attempt=failed_attempt,
-                        status_code=status_code,
-                        raw_text=raw_text,
-                        trigger=trigger,
+                    self._record_anthropic_messages_recovery_attempt(
+                        error=e,
+                        model=model,
+                        failed_attempt=len(recovered_records) + 1,
+                        max_attempts=max_attempts,
+                        native_output_rebuild=rebuild_body is not None,
+                        logging_obj=logging_obj,
+                        request_body=request_body,
                     ),
                 )
-                verbose_logger.warning(
-                    "Anthropic /v1/messages: retrying after a recoverable HTTP error "
-                    "(status=%s, trigger=%s, model=%s, attempt=%s/%s).",
-                    status_code,
-                    trigger,
-                    model,
-                    failed_attempt + 1,
-                    max_attempts,
-                )
-                if failed_attempt == 1:
-                    self._snapshot_original_request_before_retry(logging_obj, request_body)
                 if rebuild_body is not None:
                     request_body.clear()
                     request_body.update(rebuild_body())
