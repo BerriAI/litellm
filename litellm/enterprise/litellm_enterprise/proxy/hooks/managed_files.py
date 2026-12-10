@@ -30,7 +30,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi import HTTPException
-from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
+from litellm_enterprise.proxy.common_utils.check_batch_cost import (
+    UNPOLLED_BATCH_STATUSES,
+    unbilled_batch_status_filter,
+)
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
@@ -3098,7 +3101,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             where={
                 "file_purpose": "batch",
                 "batch_processed": False,
-                "status": {"not_in": ["failed", "expired", "cancelled", "stale_expired"]},
+                **unbilled_batch_status_filter(),
             },
             take=MAX_MATCHES_TO_RETURN,
             order={"created_at": "desc"},

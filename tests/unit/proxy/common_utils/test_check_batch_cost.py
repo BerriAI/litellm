@@ -5064,6 +5064,24 @@ async def test_an_unbilled_batch_still_blocks_deleting_a_file_its_cost_may_need(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("cancelled", "failed", "expired"))
+@pytest.mark.parametrize(("batch_processed", "refused"), ((False, True), (True, False)), ids=("unbilled", "billed"))
+async def test_a_managed_batch_a_client_poll_stored_as_terminal_blocks_deleting_its_output_file_until_it_is_billed(
+    status: str, batch_processed: bool, refused: bool
+) -> None:
+    row: Final = _FakeManagedObjectRow()
+    row.status = status
+    row.batch_processed = batch_processed
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, [])
+
+    outcome: Final = await asyncio.gather(
+        TestMultiPodBatchCostClaim._run_deletion_guard(prisma, _CLAIM_OUTPUT_FILE_ID), return_exceptions=True
+    )
+
+    assert [isinstance(result, HTTPException) and result.status_code == 400 for result in outcome] == [refused]
+
+
+@pytest.mark.asyncio
 async def test_a_stale_expired_batch_no_longer_blocks_deleting_its_output_file() -> None:
     row: Final = _FakeManagedObjectRow()
     row.status = "stale_expired"

@@ -81,6 +81,25 @@ CLIENT_STAMPED_TERMINAL_BATCH_STATUSES: Final[tuple[str, ...]] = ("failed", "exp
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = (*CLIENT_STAMPED_TERMINAL_BATCH_STATUSES, "stale_expired")
 
 
+def unbilled_batch_status_filter() -> Mapping[str, object]:
+    """A client retrieve or cancel can store a managed batch's provider-terminal status before the poller has
+    billed it, so those rows stay polled until batch_processed is set. An unmanaged batch stored with one of
+    those statuses is billed by its retrieve path instead."""
+    return {
+        "AND": [
+            {
+                "OR": [
+                    {"status": {"not_in": list(UNPOLLED_BATCH_STATUSES)}},
+                    {
+                        "status": {"in": list(CLIENT_STAMPED_TERMINAL_BATCH_STATUSES)},
+                        "unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX},
+                    },
+                ]
+            }
+        ]
+    }
+
+
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
 
@@ -178,25 +197,6 @@ class CheckBatchCost:
         if self.tracks_unmanaged_batch_cost:
             return {}
         return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
-
-    @staticmethod
-    def _unbilled_status_filter() -> Mapping[str, object]:
-        """A client retrieve or cancel can store a managed batch's provider-terminal status before the poller has
-        billed it, so those rows stay polled until batch_processed is set. An unmanaged batch stored with one of
-        those statuses is billed by its retrieve path instead."""
-        return {
-            "AND": [
-                {
-                    "OR": [
-                        {"status": {"not_in": list(UNPOLLED_BATCH_STATUSES)}},
-                        {
-                            "status": {"in": list(CLIENT_STAMPED_TERMINAL_BATCH_STATUSES)},
-                            "unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX},
-                        },
-                    ]
-                }
-            ]
-        }
 
     async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
         """Query batch jobs without the batch_processed filter (for older schemas)."""
@@ -1252,7 +1252,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        **self._unbilled_status_filter(),
+                        **unbilled_batch_status_filter(),
                     },
                 )
                 self.batch_processed_support_confirmed = True

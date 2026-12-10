@@ -635,6 +635,44 @@ async def test_a_caller_that_handed_off_accounting_still_leaves_the_marker_alone
     assert data["status"] == "complete"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("cancelled", "failed", "expired"))
+@pytest.mark.parametrize(
+    ("poller_owns_accounting", "marked_processed"),
+    ((False, True), (True, False), (None, False)),
+    ids=("retrieve_billed_it", "poller_bills_it", "caller_billed_nothing"),
+)
+async def test_a_partial_batch_the_retrieve_path_billed_is_marked_processed_so_the_cost_poller_cannot_bill_it_again(
+    monkeypatch, status: str, poller_owns_accounting: bool | None, marked_processed: bool
+):
+    import litellm.proxy.openai_files_endpoints.common_utils as cu
+
+    monkeypatch.setattr(cu, "batch_cost_poller_is_active", lambda: False)
+    monkeypatch.setattr(cu, "ensure_batch_response_managed_file_ids", AsyncMock())
+
+    prisma_client = MagicMock()
+    update_mock = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update = update_mock
+    db_batch_object = MagicMock()
+    db_batch_object.status = "in_progress"
+
+    await cu.update_batch_in_database(
+        batch_id="unified-batch-id",
+        unified_batch_id="unified-batch-id",
+        response=_completed_batch().model_copy(update={"status": status}),
+        managed_files_obj=MagicMock(),
+        prisma_client=prisma_client,
+        verbose_proxy_logger=MagicMock(),
+        db_batch_object=db_batch_object,
+        operation="retrieve",
+        poller_owns_accounting=poller_owns_accounting,
+    )
+
+    data = update_mock.await_args.kwargs["data"]
+    assert data["status"] == status
+    assert data.get("batch_processed", False) is marked_processed
+
+
 from openai.types.batch import BatchRequestCounts
 
 from litellm.proxy.openai_files_endpoints.common_utils import (
