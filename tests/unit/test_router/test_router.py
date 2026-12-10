@@ -17911,8 +17911,28 @@ def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_kee
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "retry_event_lines",
-    [b"event:message_start\n", b"id: 7\nevent: message_start\n", b": note\r\nevent: message_start\r\n"],
-    ids=["no-space-after-colon", "id-line-first", "comment-line-first-crlf"],
+    [
+        b"event:message_start\n",
+        b"id: 7\nevent: message_start\n",
+        b": note\r\nevent: message_start\r\n",
+        b"",
+        b"\nevent: message_start\n",
+        b"event: message\n",
+        b"event:\n",
+        b"event: ping\nevent: message_start\n",
+        b"event: message_start\nevent: ping\n",
+    ],
+    ids=[
+        "no-space-after-colon",
+        "id-line-first",
+        "comment-line-first-crlf",
+        "data-only",
+        "leading-empty-line",
+        "default-event-name",
+        "empty-event-name",
+        "last-event-line-wins",
+        "data-names-message-start-under-a-ping-event-line",
+    ],
 )
 async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(
     retry_event_lines: bytes,
@@ -17920,9 +17940,10 @@ async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own
     retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
         b"event: message_start\n"
     )
-    message_start: Final = _anthropic_messages_message_start_chunk()
     provider = _AnthropicMessagesScriptedProvider(
-        _anthropic_messages_answers(message_start, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
         _anthropic_messages_answers(
             retry_message_start,
             _anthropic_messages_content_chunk("A"),
@@ -17933,7 +17954,149 @@ async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own
     stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
 
     assert [chunk async for chunk in stream] == [
-        message_start,
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_keepalive",
+    [
+        b"id: 7\n" + _anthropic_messages_ping_chunk(),
+        b": note\n" + _anthropic_messages_ping_chunk(),
+        b'data: {"type": "ping"}\n\n',
+        b"retry: 3000\n\n",
+        b"id: 7\n\n",
+    ],
+    ids=["ping-id-line-first", "ping-comment-line-first", "ping-data-only", "retry-field-only", "id-field-only"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines",
+    [b"event: message_start\n", b""],
+    ids=["start-with-event-line", "start-data-only"],
+)
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_behind_a_keepalive_in_any_sse_spelling(
+    retry_keepalive: bytes, retry_event_lines: bytes
+):
+    retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(
+            retry_keepalive,
+            retry_message_start,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert b"".join([chunk async for chunk in stream]) == (
+        _anthropic_messages_message_start_chunk()
+        + retry_keepalive
+        + _anthropic_messages_content_chunk("A")
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_preamble",
+    [b'event: metadata\ndata: {"type": "metadata"}\n\n', b'data: {"type": "metadata"}\n\n'],
+    ids=["named-event", "data-only-event"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines",
+    [b"event: message_start\n", b""],
+    ids=["start-with-event-line", "start-data-only"],
+)
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_behind_an_event_that_is_not_output(
+    retry_preamble: bytes, retry_event_lines: bytes
+):
+    retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(
+            retry_preamble,
+            retry_message_start,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert b"".join([chunk async for chunk in stream]) == (
+        _anthropic_messages_message_start_chunk()
+        + retry_preamble
+        + _anthropic_messages_content_chunk("A")
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_start_frame_whose_last_event_line_names_another_event_is_held_for_the_retry():
+    start_relabeled_as_ping: Final = b"event: message_start\nevent: ping\n" + (
+        _anthropic_messages_message_start_chunk().removeprefix(b"event: message_start\n")
+    )
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(start_relabeled_as_ping, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert b"".join([chunk async for chunk in stream]) == (
+        _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START + _anthropic_messages_content_chunk("A") + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_event_lines",
+    [b"event: message_start\n", b""],
+    ids=["retry-with-event-line", "retry-data-only"],
+)
+async def test_anthropic_messages_data_only_first_message_start_is_held_so_the_client_gets_the_retrys_own(
+    retry_event_lines: bytes,
+):
+    data_only_message_start: Final = _anthropic_messages_message_start_chunk().removeprefix(
+        b"event: message_start\n"
+    )
+    retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(data_only_message_start, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            retry_message_start,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        retry_message_start,
         _anthropic_messages_content_chunk("A"),
         _ANTHROPIC_MESSAGES_MESSAGE_STOP,
     ]
