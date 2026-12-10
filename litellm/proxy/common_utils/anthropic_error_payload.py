@@ -16,7 +16,7 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicErrorType,
     AnthropicExceptionMapping,
 )
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
 from litellm.proxy.common_utils.openai_error_payload import (
@@ -70,6 +70,8 @@ def route_error_content(
 
 
 def anthropic_error_status_code(exc: ProxyException) -> int:
+    if isinstance(exc, ModelAccessDeniedProxyException):
+        return status.HTTP_404_NOT_FOUND
     code: Final = exc.code
     if code.isdigit():
         return int(code)

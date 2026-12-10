@@ -210,14 +210,19 @@ impl TeamDenial {
             Self::TeamNotFound { .. } | Self::TeamAliasNotFound { .. } => auth(&InvalidCredentials),
             Self::TeamAliasAmbiguous { .. } => http(400, self),
             Self::NoDb | Self::NoTeamInToken { .. } => plain(self),
+            Self::NoModelAccess { .. } | Self::NoMemberTeamHasModel { .. } => {
+                PublicDenial::ModelAccess {
+                    status: 403,
+                    detail: self.to_string(),
+                    internal_message: self.to_string(),
+                }
+            }
             Self::NoTeamsInToken
             | Self::PassthroughRouteDenied { .. }
             | Self::RouteNotAllowed { .. }
-            | Self::NoModelAccess { .. }
             | Self::HeaderTeamNotAllowed { .. }
             | Self::HeaderTeamNotMember { .. }
             | Self::HeaderTeamRouteNotAllowed { .. }
-            | Self::NoMemberTeamHasModel { .. }
             | Self::NotTeamMember => http(403, self),
         }
     }
@@ -253,6 +258,14 @@ mod tests {
     fn plain(message: &str) -> PublicDenial {
         PublicDenial::Plain {
             message: message.to_owned(),
+        }
+    }
+
+    fn model_access(message: &str) -> PublicDenial {
+        PublicDenial::ModelAccess {
+            status: 403,
+            detail: message.to_owned(),
+            internal_message: message.to_owned(),
         }
     }
 
@@ -400,7 +413,7 @@ mod tests {
     )]
     #[case::no_model_access(
         TeamDenial::NoModelAccess { model: "gpt".to_owned(), team_ids: ids(&["b", "a"]) },
-        http(403, "No team has access to the requested model: gpt. Checked teams=[\"a\",\"b\"]. Check `/models` to see all available models.")
+        model_access("No team has access to the requested model: gpt. Checked teams=[\"a\",\"b\"]. Check `/models` to see all available models.")
     )]
     #[case::team_not_found(
         TeamDenial::TeamNotFound { team_id: "t".to_owned() },
@@ -482,7 +495,7 @@ mod tests {
     )]
     #[case::no_member_team_has_model(
         TeamDenial::NoMemberTeamHasModel { model: "gpt".to_owned() },
-        http(403, "No team you are a member of has access to the requested model: gpt. Check `/models` to see the models available to you.")
+        model_access("No team you are a member of has access to the requested model: gpt. Check `/models` to see the models available to you.")
     )]
     #[case::not_team_member(
         TeamDenial::NotTeamMember,
