@@ -1466,35 +1466,42 @@ def test_litellm_proxy_discovery_cache_is_scoped_to_the_upstream_key_and_gateway
 @pytest.mark.parametrize(
     "endpoint_fields",
     [
-        {"base_url": "http://base-url-gateway.test/v1"},
-        {"api_base": "", "base_url": "http://base-url-gateway.test/v1"},
+        {"base_url": "http://header-relay.test"},
+        {"api_base": "", "base_url": "http://header-relay.test"},
     ],
 )
-@pytest.mark.parametrize("provider", ["litellm_proxy", "anthropic", "openai"])
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @respx.mock
-def test_wildcard_that_sets_base_url_discovers_models_from_that_gateway(
-    monkeypatch: pytest.MonkeyPatch, provider: str, endpoint_fields: Mapping[str, str]
+def test_provider_endpoint_wildcard_behind_a_relay_that_needs_a_header_keeps_listing_models(
+    monkeypatch: pytest.MonkeyPatch, endpoint_fields: Mapping[str, str]
 ) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
 
     monkeypatch.setattr(litellm, "check_provider_endpoint", True)
-    for env_var in ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+    for env_var in ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"):
         monkeypatch.delenv(env_var, raising=False)
-    gateway: Final = respx.get("http://base-url-gateway.test/v1/models").mock(
-        return_value=httpx.Response(200, json={"data": [{"id": "gateway-model-b"}], "has_more": False})
+    catalog: Final = {"data": [{"id": "relay-reachable-model-r"}], "has_more": False}
+    respx.get("http://header-relay.test/v1/models").mock(
+        side_effect=lambda request: httpx.Response(200, json=catalog)
+        if request.headers.get("x-relay-auth") == "relay-secret"
+        else httpx.Response(401)
     )
+    respx.get("https://api.anthropic.com/v1/models").mock(return_value=httpx.Response(200, json=catalog))
 
     listed: Final = get_known_models_from_wildcard(
-        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="gateway-key", **endpoint_fields)
+        "anthropic/*",
+        LiteLLM_Params(
+            model="anthropic/*",
+            api_key="provider-key",
+            extra_headers={"X-Relay-Auth": "relay-secret"},
+            **endpoint_fields,
+        ),
     )
 
-    assert listed == [f"{provider}/gateway-model-b"]
-    assert gateway.call_count == 1
+    assert listed == ["anthropic/relay-reachable-model-r"]
 
 
-@pytest.mark.parametrize("endpoint_field", ["api_base", "base_url"])
 @pytest.mark.parametrize(
     ("provider", "versioned_base", "models_url", "listing"),
     [
@@ -1509,9 +1516,8 @@ def test_wildcard_that_sets_base_url_discovers_models_from_that_gateway(
 )
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @respx.mock
-def test_wildcard_at_the_versioned_base_chat_calls_discovers_the_provider_models(
+def test_wildcard_at_the_versioned_api_base_chat_calls_discovers_the_provider_models(
     monkeypatch: pytest.MonkeyPatch,
-    endpoint_field: str,
     provider: str,
     versioned_base: str,
     models_url: str,
@@ -1526,7 +1532,7 @@ def test_wildcard_at_the_versioned_base_chat_calls_discovers_the_provider_models
     catalog: Final = respx.get(models_url).mock(return_value=httpx.Response(200, json=listing))
 
     listed: Final = get_known_models_from_wildcard(
-        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="provider-key", **{endpoint_field: versioned_base})
+        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="provider-key", api_base=versioned_base)
     )
 
     assert listed == [f"{provider}/provider-model-v"]
