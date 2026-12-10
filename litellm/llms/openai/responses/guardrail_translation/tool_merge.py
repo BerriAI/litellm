@@ -2,7 +2,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, groupby, repeat
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -137,7 +137,7 @@ def _kept_distance(
 
 @dataclass(frozen=True, slots=True)
 class _Source:
-    owner: tuple[object, object, object]
+    owner: tuple[object, object, object, object]
     rebuildable: Tool | None
 
 
@@ -467,16 +467,28 @@ def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:
     return original.get("type") == "function" or tuple(group) == (original,)
 
 
-def _source(original: Tool, group: Sequence[Tool]) -> _Source:
+def _member_types(original: Tool, group_size: int) -> tuple[object, ...]:
+    member_types: Final = (
+        tuple(member.get("type") for member in _namespace_members(original) if _has_chat_tool(member))
+        if original.get("type") == "namespace"
+        else ()
+    )
+    return member_types if len(member_types) == group_size else (None,) * group_size
+
+
+def _source(original: Tool, group: Sequence[Tool], member_type: object) -> _Source:
     rebuildable: Final = original if _rebuilds_from_chat_tools(original, group) else None
-    namespace_description: Final = original.get("description") if original.get("type") == "namespace" else None
-    return _Source(owner=(original.get("type"), original.get("name"), namespace_description), rebuildable=rebuildable)
+    namespace_description: Final = (original.get("description") or "") if original.get("type") == "namespace" else None
+    return _Source(
+        owner=(original.get("type"), original.get("name"), namespace_description, member_type), rebuildable=rebuildable
+    )
 
 
 def _sources(original_tools: Sequence[Tool], flattened_groups: Sequence[Sequence[Tool]]) -> tuple[_Source, ...]:
     return tuple(
         chain.from_iterable(
-            repeat(_source(original, group), len(group)) for original, group in zip(original_tools, flattened_groups)
+            (_source(original, group, member_type) for member_type in _member_types(original, len(group)))
+            for original, group in zip(original_tools, flattened_groups)
         )
     )
 

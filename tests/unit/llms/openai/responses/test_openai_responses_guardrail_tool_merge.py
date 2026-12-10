@@ -248,6 +248,33 @@ def test_dropping_one_of_two_identical_namespace_members_keeps_the_other_in_its_
     assert merged == ({**namespace, "tools": [member]}, original[1])
 
 
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_namespace_dropped", "second_namespace_dropped"])
+def test_dropping_one_of_two_same_named_namespaces_with_no_and_empty_description_keeps_the_other(dropped):
+    member = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    without_description = {"type": "namespace", "name": "crm", "tools": [member]}
+    empty_description = {"type": "namespace", "name": "crm", "description": "", "tools": [copy.deepcopy(member)]}
+    original = [without_description, empty_description]
+    groups = _groups(original)
+    flat = _flat(groups)
+    assert flat[0] == flat[1]
+
+    merged = merge_guardrailed_tools(original, groups, [flat[1 - dropped]])
+
+    assert merged == (without_description,)
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["function_dropped", "custom_tool_dropped"])
+def test_dropping_one_of_a_namespace_function_and_custom_tool_that_flatten_alike_is_refused(dropped):
+    custom = {"type": "custom", "name": "crm__lookup", "description": "Look up a customer"}
+    custom_chat_tool = _flat(_groups([{"type": "namespace", "name": "crm", "tools": [custom]}]))[0]
+    function = {**_function("lookup", "Look up a customer"), "parameters": custom_chat_tool["function"]["parameters"]}
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [function, custom]}
+    groups = _groups([namespace])
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools([namespace], groups, [flat[1 - dropped]]) is None
+
+
 @pytest.mark.parametrize("dropped", [0, 1], ids=["first_twin_dropped", "second_twin_dropped"])
 @pytest.mark.parametrize(
     "first_twin,second_twin",
