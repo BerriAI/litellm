@@ -399,9 +399,15 @@ function KeyEditSession({
   const submitForm = (event: React.FormEvent<HTMLFormElement>) => {
     moveMetadataTagsToTagsField(form, t);
     if (!editingMemberKeyAsTeamAdmin) moveMetadataBudgetAlertsToKeyRows(form, t);
-    return form.handleSubmit((values) => handleSubmit(toSubmittedValues(values, { canViewPolicies, canViewPrompts })))(
-      event,
-    );
+    return form.handleSubmit((values) =>
+      handleSubmit(
+        toSubmittedValues(values, {
+          canViewPolicies,
+          canViewPrompts,
+          allowedIpsChanged: isProxyAdminRole(userRole ?? "") && form.getFieldState("allowed_ips").isDirty,
+        }),
+      ),
+    )(event);
   };
 
   return (
@@ -476,6 +482,18 @@ function KeyEditSession({
               />
             )}
           </FormField>
+
+          {isProxyAdminRole(userRole ?? "") && (
+            <FormField control={form.control} name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+              {(field) => (
+                <Input
+                  {...field}
+                  value={field.value ?? ""}
+                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                />
+              )}
+            </FormField>
+          )}
 
           <KeyBudgetNumberField
             control={form.control}

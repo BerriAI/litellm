@@ -513,6 +513,7 @@ jobs:
               tests/unit/a2a_protocol
               tests/unit/anthropic_interface
               tests/unit/batches
+              tests/unit/chat
               tests/unit/chat_completions
               tests/unit/completion_extras
               tests/unit/containers
@@ -632,6 +633,7 @@ jobs:
               tests/unit/proxy/alerting_endpoints
               tests/unit/proxy/decisions_endpoints
               tests/unit/proxy/memory
+              tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints

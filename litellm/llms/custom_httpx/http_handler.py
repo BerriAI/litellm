@@ -679,6 +679,25 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     return error_message
 
 
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\s*(?:[,:}\]]|$))(?:(?!(?P=quote))(?:\\[\s\S]|[^"\\])){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?!\s*(?:[,:}\]]|$))[ \t]*)?[^&\s"'\\<>]+)"""
+)
+
+
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
+
+
+def decode_streamed_error_body(body: bytes) -> str:
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
+
+
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
@@ -721,7 +740,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -773,7 +792,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 await _safe_aread_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -2210,7 +2229,7 @@ class HTTPHandler:
 
 def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     shared_session: Optional["ClientSession"] = None,
 ) -> AsyncHTTPHandler:
     """
