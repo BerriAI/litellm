@@ -4105,6 +4105,7 @@ async def _execute_mcp_server_tool_call(
                 **body_data,
                 "metadata": {
                     "headers": logging_safe_mcp_headers(raw_headers),
+                    **({"trace_id": chain_id} if chain_id else {}),
                     **({"session_id": caller_session_id} if caller_session_id else {}),
                 },
             }
