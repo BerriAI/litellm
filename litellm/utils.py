@@ -6534,6 +6534,9 @@ def get_optional_params(
 
     supported_params = supported_params or []
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
+    if custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api:
+        # The Responses bridge sends `tools` only, so a legacy `functions` list must fail loudly instead of vanishing.
+        supported_params = [param for param in supported_params if param != "functions"]
 
     _check_valid_arg(
         supported_params=supported_params or [],
