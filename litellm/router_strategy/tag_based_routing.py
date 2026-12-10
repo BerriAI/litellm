@@ -354,14 +354,17 @@ def _pin_meets_inherited_policy(
     inherited_excluded_set: frozenset[str] | None,
     inherited_required_set: frozenset[str] | None,
     inherited_positive_tags: Sequence[str],
+    request_positive_tags: Sequence[str],
     match_any: bool,
 ) -> bool:
     if not _trusted_only_pool((pinned,), excluded_set, required_set, inherited_excluded_set, inherited_required_set):
         return False
-    if match_any or not inherited_positive_tags:
+    if not inherited_positive_tags:
         return True
     pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
-    return is_valid_deployment_tag(pinned_tags, inherited_positive_tags, match_any=False)
+    return is_valid_deployment_tag(
+        pinned_tags, request_positive_tags if match_any else inherited_positive_tags, match_any
+    )
 
 
 def _resolve_or_fail_open(
@@ -673,6 +676,7 @@ async def get_deployments_for_tag(
             inherited_excluded_set,
             inherited_required_set,
             inherited_positive_tags,
+            positive_tags,
             match_any,
         ):
             return [pinned]
