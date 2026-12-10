@@ -11,7 +11,7 @@ import asyncio
 import os
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain
+from itertools import chain, islice
 
 sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the system path
 from typing import Final, Literal, Optional
@@ -26,6 +26,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import CallTypesLiteral, Choices, ModelResponse
 
 _MAX_CONCURRENT_GUARD_CALLS: Final = 4
+_MAX_MODERATION_WINDOWS_PER_REQUEST: Final = 256
 _MAX_GUARD_CHARS: Final = 1000  # dense scripts cost up to 3 tokens per char, so a window plus the template fits 4k
 _MESSAGES: Final = TypeAdapter(list[object])
 _EARLIER_MESSAGES: Final = TypeAdapter(list[Mapping[str, object]])
@@ -173,8 +174,20 @@ class _ENTERPRISE_LlamaGuard(CustomLogger):
                 else []
             )
             pending: Final = chain(chain.from_iterable(_earlier_message_windows(m) for m in earlier), (messages[-1],))
+            windows: Final = tuple(islice(pending, _MAX_MODERATION_WINDOWS_PER_REQUEST + 1))
+            if len(windows) > _MAX_MODERATION_WINDOWS_PER_REQUEST:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": (
+                            "Request exceeds maximum LlamaGuard moderation window limit "
+                            f"({_MAX_MODERATION_WINDOWS_PER_REQUEST})."
+                        )
+                    },
+                )
+            work: Final = iter(windows)
             checks: Final = tuple(
-                asyncio.create_task(self._moderate_pending(pending)) for _ in range(_MAX_CONCURRENT_GUARD_CALLS)
+                asyncio.create_task(self._moderate_pending(work)) for _ in range(_MAX_CONCURRENT_GUARD_CALLS)
             )
             try:
                 await asyncio.gather(*checks)

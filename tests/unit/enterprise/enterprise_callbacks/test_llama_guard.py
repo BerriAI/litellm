@@ -330,3 +330,20 @@ async def test_cancelling_the_hook_drains_in_flight_guard_workers(guard_model: _
         await task
 
     assert len(finished) >= 1
+
+
+@pytest.mark.asyncio
+async def test_request_exceeding_max_moderation_windows_is_rejected_without_guard_calls(
+    guard_model: _FakeGuard,
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.llama_guard import _MAX_MODERATION_WINDOWS_PER_REQUEST
+
+    data: Final = {
+        "messages": [{"role": "user", "content": f"turn {i}"} for i in range(_MAX_MODERATION_WINDOWS_PER_REQUEST + 1)]
+    }
+
+    with pytest.raises(HTTPException) as refused:
+        await _moderate(data)
+
+    assert refused.value.status_code == 400
+    assert guard_model.calls == []
