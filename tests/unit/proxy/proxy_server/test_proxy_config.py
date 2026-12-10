@@ -2385,6 +2385,7 @@ async def test_ProxyConfig_lists_each_search_tool_as_its_own_json_record(
         "    news-search (exa_ai)",
     ], messages
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("already_on", "config_value"),
@@ -2429,7 +2430,6 @@ async def test_ProxyConfig_load_config_keeps_startup_output_off_once_either_sett
     assert litellm.suppress_startup_output is True
     assert "Setting Cache on Proxy" not in out, out
     assert "Proxy initialized with Search Tools:" not in out, out
-
 
 
 def test_ProxyConfig_merge_config_and_db_search_tools_returns_superset():
@@ -5069,7 +5069,9 @@ async def test_ProxyConfig__update_general_settings_does_not_warn_about_a_stored
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await pc._update_general_settings({"budget_rollover": True, "enforce_user_param": True})
 
-    warned: Final = [record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()]
+    warned: Final = [
+        record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()
+    ]
     assert warned == ["general_settings.enforce_user_param"]
 
 
@@ -5089,10 +5091,14 @@ async def test_ProxyConfig__update_general_settings_warns_once_each_time_the_sto
         await pc._update_general_settings('{"store_prompts_in_spend_logs": true}')
 
     warnings: Final = [record.getMessage() for record in caplog.records if "JSON object" in record.getMessage()]
-    assert warnings == [
-        "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
-        "every stored general setting."
-    ] * 2
+    assert (
+        warnings
+        == [
+            "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
+            "every stored general setting."
+        ]
+        * 2
+    )
 
 
 def _paused_scheduler(monkeypatch):
@@ -5638,7 +5644,9 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     rebuild_routes: Final = AsyncMock()
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
-    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row)))
+    monkeypatch.setattr(
+        proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row))
+    )
     monkeypatch.setattr(pass_through_endpoints, "initialize_pass_through_endpoints_in_db", rebuild_routes)
     monkeypatch.setattr(pc, "_should_load_db_object", lambda *, object_type: object_type == "pass_through_endpoints")
     monkeypatch.setattr(pc, "get_credentials", AsyncMock())
@@ -5646,7 +5654,6 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     await pc.add_deployment(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), ui_settings_already_synced=True)
 
     assert rebuild_routes.await_count == (1 if rebuilds_routes else 0)
-
 
 
 # ---------------------------------------------------------------------------
@@ -6316,9 +6323,7 @@ async def test_ProxyStartupEvent_jwt_auth_resolves_agent_claims_against_live_reg
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", jwks_url)
-    proxy_server.jwks_cache.set_cache(
-        key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}]
-    )
+    proxy_server.jwks_cache.set_cache(key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}])
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", proxy_server.litellm_jwtauth)
     proxy_server.ProxyStartupEvent._initialize_jwt_auth(
@@ -6811,3 +6816,60 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+SIGV4_RECORDING_SECRET_MANAGER_MODULE = """
+import os
+
+from botocore.auth import SigV4Auth
+
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+
+class SigV4RecordingSecretManager(CustomSecretManager):
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        with open(os.environ["SIGV4_SIGN_LOG"], "a") as f:
+            f.write(f"{secret_name} {SigV4Auth._sign.__module__}\\n")
+        return "provider-from-vault"
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        return self.sync_read_secret(secret_name)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fips_mode, env, sign_module",
+    [
+        ("true", None, "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", None, "botocore.auth"),
+        ("false", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("os.environ/LITELLM_FIPS_MODE", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", "false", "botocore.auth"),
+    ],
+    ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
+)
+async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fips_mode: str, env: str | None, sign_module: str
+) -> None:
+    if env is not None:
+        monkeypatch.setenv("LITELLM_FIPS_MODE", env)
+    config_file_path: Final = _write_vault_backed_config(
+        tmp_path,
+        monkeypatch,
+        TLS_RECORDING_CONFIG.format(fips_mode=fips_mode).replace(
+            "tls_recording_secret_manager.TlsRecordingSecretManager",
+            "sigv4_recording_secret_manager.SigV4RecordingSecretManager",
+        ),
+    )
+    (tmp_path / "sigv4_recording_secret_manager.py").write_text(SIGV4_RECORDING_SECRET_MANAGER_MODULE)
+    sign_log: Final = tmp_path / "sigv4_sign.log"
+    monkeypatch.setenv("SIGV4_SIGN_LOG", str(sign_log))
+
+    try:
+        await ProxyConfig().get_config(config_file_path=config_file_path)
+    finally:
+        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
+        enforce_fips_mode({})
+
+    assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}

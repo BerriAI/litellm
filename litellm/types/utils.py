@@ -238,6 +238,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
+    supports_logprobs: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
     supports_mid_conversation_system: bool | None
     supports_url_context: bool | None
@@ -535,7 +536,35 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     uses_embed_content: bool | None
 
 
-class ModelInfo(ModelInfoBase, total=False):
+class CostMapCapabilityInfo(TypedDict, total=False):
+    supported_modalities: ReadOnly[Sequence[str] | None]
+    supported_output_modalities: ReadOnly[Sequence[str] | None]
+    supported_regions: ReadOnly[Sequence[str] | None]
+    supports_all_json_schema_keywords: ReadOnly[bool | None]
+    supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
+    supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
+    supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    supports_bedrock_invoke_messages: ReadOnly[bool | None]
+    supports_bedrock_invoke_prompt: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_response_format: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_tools_with_reasoning: ReadOnly[bool | None]
+    supports_bedrock_tool_cache_point: ReadOnly[bool | None]
+    supports_continuous_language_detection: ReadOnly[bool | None]
+    supports_fast_mode: ReadOnly[bool | None]
+    supports_forced_tool_use: ReadOnly[bool | None]
+    supports_image_input: ReadOnly[bool | None]
+    supports_logit_bias: ReadOnly[bool | None]
+    supports_logprobs: ReadOnly[bool | None]
+    supports_multimodal: ReadOnly[bool | None]
+    supports_parallel_tool_use_config: ReadOnly[bool | None]
+    supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_speed: ReadOnly[bool | None]
+    supports_stop_sequences: ReadOnly[bool | None]
+    supports_tool_schema_defs: ReadOnly[bool | None]
+
+
+class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
     Model info for a given model, this is information found in litellm.model_prices_and_context_window.json
     """
@@ -4469,6 +4498,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
         "supports_per_turn_effort",
+        "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",

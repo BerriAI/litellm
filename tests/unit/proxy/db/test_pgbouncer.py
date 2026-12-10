@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import shlex
 import signal
 import socket
 import stat
@@ -298,10 +299,13 @@ def _fake_pooler(
     like PgBouncer loading its credentials.
     """
     script: Final = directory / "fake-pgbouncer"
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\
-            #!{sys.executable}
+            #!/bin/sh
+            '''exec' {quoted_python} "$0" "$@"
+            ' '''
             import configparser, os, pathlib, select, signal, socket, sys, time
             if sys.argv[1:] == ["--version"]:
                 print({version_banner!r})

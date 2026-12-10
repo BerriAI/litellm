@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -2584,7 +2585,9 @@ def rotating_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         )
     )
     profile: Final = f"rotating-{uuid.uuid4().hex}"
-    (tmp_path / "config").write_text(f"[profile {profile}]\ncredential_process = {sys.executable} {script}\n")
+    (tmp_path / "config").write_text(
+        f"[profile {profile}]\ncredential_process = {shlex.quote(sys.executable)} {shlex.quote(str(script))}\n"
+    )
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     return profile
 

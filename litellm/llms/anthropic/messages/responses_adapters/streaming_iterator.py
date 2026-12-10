@@ -1,6 +1,7 @@
 # What is this?
 ## Translates OpenAI call to Anthropic `/v1/messages` format
 import asyncio
+import hashlib
 import json
 import threading
 from collections import deque
@@ -109,6 +110,26 @@ class _Closeable(Protocol):
     def close(self) -> None: ...
 
 
+class _SentThinking:
+    """What a thinking block has relayed, kept as a digest so a long stream is not buffered again."""
+
+    def __init__(self) -> None:
+        self._digest: Final = hashlib.sha256()
+        self._chars = 0
+
+    def add(self, thinking: str) -> None:
+        self._digest.update(thinking.encode("utf-8", "surrogatepass"))
+        self._chars += len(thinking)
+
+    def left_out_of(self, whole: str) -> str | None:
+        if not self._chars:
+            return None
+        starts_with_what_was_sent: Final = (
+            hashlib.sha256(whole[: self._chars].encode("utf-8", "surrogatepass")).digest() == self._digest.digest()
+        )
+        return whole[self._chars :] if starts_with_what_was_sent else None
+
+
 def _anthropic_error_chunk(status_code: int, message: str) -> dict[str, object]:
     from litellm.anthropic_interface.exceptions.exception_mapping_utils import (
         AnthropicExceptionMapping,
@@ -125,6 +146,11 @@ def _anthropic_error_chunk(status_code: int, message: str) -> dict[str, object]:
 @runtime_checkable
 class _RecordsRelayedToolArguments(Protocol):
     def record_relayed_tool_arguments(self, arguments: str) -> None: ...
+
+
+@runtime_checkable
+class _RecordsRelayedReasoning(Protocol):
+    def record_relayed_reasoning(self, reasoning: str) -> None: ...
 
 
 class AnthropicResponsesStreamWrapper:
@@ -172,6 +198,9 @@ class AnthropicResponsesStreamWrapper:
         # Track open function_call items by item_id so we can emit tool_use start
         self._pending_tool_ids: dict[str, str] = {}  # item_id -> call_id / name accumulator
         self._tool_input_settled_blocks: frozenset[int] = frozenset()
+        self._thinking_block_without_item_id = -1
+        self._summary_sent_without_item_id = _SentThinking()
+        self._reasoning_text_sent_without_item_id = _SentThinking()
         self._sent_message_start = False
         self._sent_message_stop = False
         self._stream_failed = False
@@ -256,6 +285,9 @@ class AnthropicResponsesStreamWrapper:
             self._chunk_queue.append({"type": "content_block_stop", "index": redacted_idx})
             return
         block_idx: Final = self._open_block(item_id, {"type": "thinking", "thinking": "", "signature": ""})
+        thinking: Final = block.get("thinking")
+        if isinstance(thinking, str) and isinstance(self.responses_stream, _RecordsRelayedReasoning):
+            self.responses_stream.record_relayed_reasoning(thinking)
         self._chunk_queue.extend(
             (
                 {
@@ -272,11 +304,44 @@ class AnthropicResponsesStreamWrapper:
             )
         )
 
+    def _thinking_the_deltas_left_out(self, item: object) -> str | None:
+        summary: Final = self._field(item, "summary")
+        parts, sent = (
+            (summary, self._summary_sent_without_item_id)
+            if summary
+            else (self._field(item, "content"), self._reasoning_text_sent_without_item_id)
+        )
+        return sent.left_out_of("".join(str(self._field(part, "text") or "") for part in iter_items(parts or ())))
+
     def _close_reasoning_item(self, item: object, item_id: str | None) -> None:
-        block_idx: Final = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
+        still_open_without_item_id: Final = (
+            self._current_block_index if self._thinking_block_without_item_id == self._current_block_index else -1
+        )
+        self._thinking_block_without_item_id = -1
+        streamed_block_idx: Final = (
+            self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
+        )
+        left_out: Final = (
+            self._thinking_the_deltas_left_out(item)
+            if streamed_block_idx < 0 and still_open_without_item_id >= 0
+            else None
+        )
+        block_idx: Final = streamed_block_idx if left_out is None else still_open_without_item_id
         if block_idx < 0:
+            if still_open_without_item_id >= 0:
+                self._chunk_queue.append({"type": "content_block_stop", "index": still_open_without_item_id})
             self._replay_whole_reasoning_item(item, item_id)
             return
+        if left_out:
+            if isinstance(self.responses_stream, _RecordsRelayedReasoning):
+                self.responses_stream.record_relayed_reasoning(left_out)
+            self._chunk_queue.append(
+                {
+                    "type": "content_block_delta",
+                    "index": block_idx,
+                    "delta": {"type": "thinking_delta", "thinking": left_out},
+                }
+            )
         encrypted_content: Final = self._field(item, "encrypted_content")
         signature: Final = (
             encrypted_reasoning_signature(encrypted_content)
@@ -425,6 +490,16 @@ class AnthropicResponsesStreamWrapper:
                     item_id,
                     {"type": "thinking", "thinking": "", "signature": ""},
                 )
+                if not item_id:
+                    self._thinking_block_without_item_id = block_idx
+                    self._summary_sent_without_item_id = _SentThinking()
+                    self._reasoning_text_sent_without_item_id = _SentThinking()
+            if not item_id and block_idx == self._thinking_block_without_item_id and isinstance(delta, str):
+                (
+                    self._summary_sent_without_item_id
+                    if event_type == "response.reasoning_summary_text.delta"
+                    else self._reasoning_text_sent_without_item_id
+                ).add(delta)
             self._chunk_queue.append(
                 {
                     "type": "content_block_delta",

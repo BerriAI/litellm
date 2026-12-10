@@ -1,16 +1,16 @@
 # What is this?
 ## Main file for assistants API logic
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import os
 from collections.abc import Coroutine, Iterable, Mapping, Sequence
 from functools import partial
-from typing import Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 import httpx
 from openai import AsyncOpenAI, OpenAI
-from openai.types.beta.assistant import Assistant
-from openai.types.beta.assistant_deleted import AssistantDeleted
 from pydantic import TypeAdapter
 
 import litellm
@@ -29,6 +29,21 @@ from ..llms.openai.openai import OpenAIAssistantsAPI
 from ..types.llms.openai import *
 from ..types.router import *
 from .utils import get_optional_params_add_message
+
+if TYPE_CHECKING:
+    from openai.types.beta.assistant_deleted import AssistantDeleted
+
+    from litellm.types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
 
 ####### ENVIRONMENT VARIABLES ###################
 openai_assistants_api: Final = OpenAIAssistantsAPI()
@@ -1388,3 +1403,9 @@ def run_thread(
             ),
         )
     return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

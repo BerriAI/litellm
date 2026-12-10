@@ -958,6 +958,45 @@ def _written_project_data(mock_prisma: mock.MagicMock) -> dict:
     return mock_prisma.db.litellm_projecttable.update.await_args.kwargs["data"]
 
 
+_UNUSABLE_BUDGET_DURATIONS: Final = ("2mo", "1y", "abc", "0d", "9999999d")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_new_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    _enforced_new_project_mocks(monkeypatch, team_models=[], llm_router=None, quota_setting=False)
+
+    with pytest.raises(ProxyException) as error:
+        await _run_new_project(NewProjectRequest(team_id="test-team", max_budget=5, budget_duration=budget_duration))
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_budgettable.create.mock_calls == []
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_projecttable.create.mock_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_update_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-project"
+    budget_table: Final = mock.MagicMock()
+    budget_table.update = mock.AsyncMock()
+    mock_prisma.db.litellm_budgettable = budget_table
+
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-bad-duration", budget_duration=budget_duration)
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert budget_table.mock_calls == []
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_update_project_object_permission_validation_precedes_budget_write(
     monkeypatch: pytest.MonkeyPatch,
@@ -1321,18 +1360,12 @@ _UPDATED_AT: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
         ("30d", None, "30d", True),
         ("7d", _STORED_RESET_AT, "30d", True),
         ("30d", _STORED_RESET_AT, "30d", False),
-        (None, None, "2mo", False),
-        (None, None, "abc", False),
-        (None, None, "0d", False),
     ],
     ids=[
         "duration added",
         "same duration, no reset date yet",
         "duration changed",
         "same duration keeps its reset date",
-        "2mo stored undated as before",
-        "abc stored undated as before",
-        "0d stored undated as before",
     ],
 )
 async def test_update_project_sets_reset_time_when_the_budget_duration_starts_a_new_window(

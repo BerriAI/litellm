@@ -526,21 +526,21 @@ async fn resolve_with_stored(
 pub(crate) enum Unkeyed {
     #[error("general_settings.fips_mode is not a boolean")]
     FipsModeNotABoolean,
-    #[error("general_settings.fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("fips_mode is on and LITELLM_SALT_KEY is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),
 }
 
 /// The key the proxy decrypts stored values with, `None` when it decrypts nothing. With
-/// `general_settings.fips_mode` on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
+/// fips_mode on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
 /// `fips_mode_refusal` and `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key
 /// of `LITELLM_SALT_KEY`, else of the master key the proxy runs with, which is the file's
 /// `general_settings.master_key` with its `os.environ/` reference read, else
 /// `LITELLM_MASTER_KEY`.
 fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>, Unkeyed> {
     let salt_key = environment.get(SALT_KEY).map(SecretValue::new);
-    match FipsMode::of(&file.general_settings) {
+    match FipsMode::of(&file.general_settings, environment) {
         FipsMode::NotABoolean => Err(Unkeyed::FipsModeNotABoolean),
         FipsMode::On => {
             let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
@@ -1049,6 +1049,12 @@ mod tests {
     #[case::fips_mode_decrypts_a_value_written_in_fips_mode(
         "true",
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
+        StoredConfig::Loaded(StoredObjects::default()),
+        Some("fips-key")
+    )]
+    #[case::the_fips_mode_variable_decrypts_a_value_written_in_fips_mode(
+        "false",
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
         StoredConfig::Loaded(StoredObjects::default()),
         Some("fips-key")
     )]

@@ -12165,7 +12165,12 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         ),
     ):
         result = await GatewayOperations().execute(ListToolsRequest(), prepare_context(user_api_key_auth=credential))
-    assert [listed.name for listed in result.tools] == ["eng_server-list_repos"]
+    assert [listed.name for listed in result.tools] == [
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+        "eng_server-list_repos",
+    ]
     assert rust_auth_stores.user.sign_ins
     database.writer_db.litellm_verificationtoken.find_unique.assert_not_awaited()
     assert credential.team_id == "team-eng" and credential.allowed_routes == list(granted.allowed_routes or ())
