@@ -10,16 +10,18 @@ export default function ConsumptionRanking({
   results,
   dimension,
   money,
+  selected,
+  onSelect,
 }: {
   results: readonly DailyData[];
   dimension: "models" | "api_keys";
   money: (value: number) => string;
+  selected: string | null;
+  onSelect: (key: string, label: string) => void;
 }) {
   const { t, i18n } = useTranslation();
   const number = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
-  const rows = rollUpBreakdown(results, dimension)
-    .sort((a, b) => b.tokens - a.tokens)
-    .slice(0, 10);
+  const rows = rollUpBreakdown(results, dimension).sort((a, b) => b.tokens - a.tokens);
   const label = (key: string) => {
     if (dimension === "models") return key;
     const alias = results.map((day) => day.breakdown.api_keys[key]?.metadata.key_alias).find(Boolean);
@@ -29,10 +31,10 @@ export default function ConsumptionRanking({
   return (
     <Panel
       title={t(dimension === "models" ? "home.consumption.byModel" : "home.consumption.byKey")}
-      subtitle={t("home.consumption.topTen")}
+      subtitle={t("home.consumption.selectHint")}
     >
       <BarChart
-        data={data}
+        data={data.slice(0, 10)}
         index="label"
         categories={["tokens"]}
         layout="vertical"
@@ -40,11 +42,14 @@ export default function ConsumptionRanking({
         categoryLabels={{ tokens: t("home.consumption.totalTokens") }}
         valueFormatter={number}
         showLegend={false}
+        onValueChange={(row) => onSelect(row.key, label(row.key))}
       />
       {data.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-sm tabular-nums">
-            <caption className="sr-only">{t("home.consumption.topTen")}</caption>
+            <caption className="sr-only">
+              {t(dimension === "models" ? "home.consumption.byModel" : "home.consumption.byKey")}
+            </caption>
             <thead>
               <tr className="border-b text-left text-muted-foreground">
                 <th scope="col" className="py-2">
@@ -62,7 +67,14 @@ export default function ConsumptionRanking({
               {data.map((row) => (
                 <tr key={row.key} className="border-b last:border-0">
                   <th scope="row" className="max-w-48 truncate py-3 text-left font-normal" title={label(row.key)}>
-                    {row.label}
+                    <button
+                      type="button"
+                      aria-pressed={selected === row.key}
+                      className="text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                      onClick={() => onSelect(row.key, label(row.key))}
+                    >
+                      {row.label}
+                    </button>
                   </th>
                   <td className="px-3 py-3 text-right">{number(row.tokens)}</td>
                   <td className="py-3 text-right">{money(row.spend)}</td>

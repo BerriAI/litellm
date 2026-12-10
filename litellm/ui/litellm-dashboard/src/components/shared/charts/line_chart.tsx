@@ -26,6 +26,7 @@ export type LineChartProps<TDatum extends Record<string, unknown>> = {
   connectNulls?: boolean;
   showDots?: boolean;
   curveType?: LineChartCurveType;
+  onCategoryClick?: (category: string) => void;
   className?: string;
   style?: React.CSSProperties;
 };
@@ -47,6 +48,7 @@ export function LineChart<TDatum extends Record<string, unknown>>({
   connectNulls = false,
   showDots = false,
   curveType = "linear",
+  onCategoryClick,
   className,
   style,
 }: LineChartProps<TDatum>) {
@@ -95,9 +97,11 @@ export function LineChart<TDatum extends Record<string, unknown>>({
             name={categoryLabels?.[category]}
             stroke={fills[i]}
             strokeWidth={2}
-            dot={showDots}
+            dot={showDots ? { onClick: onCategoryClick ? () => onCategoryClick(category) : undefined } : false}
             isAnimationActive={false}
             connectNulls={connectNulls}
+            onClick={onCategoryClick ? () => onCategoryClick(category) : undefined}
+            className={onCategoryClick ? "cursor-pointer" : undefined}
           />
         ))}
       </RechartsLineChart>

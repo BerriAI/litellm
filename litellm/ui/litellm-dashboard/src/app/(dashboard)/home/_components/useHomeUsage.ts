@@ -27,7 +27,11 @@ export interface HomeUsage {
   retry: () => void;
 }
 
-export function useHomeUsage(days = HOME_USAGE_DAYS): HomeUsage {
+export function useHomeUsage(
+  days = HOME_USAGE_DAYS,
+  model: string | null = null,
+  apiKey: string | null = null,
+): HomeUsage {
   const { accessToken, userRole, userId } = useAuthorized();
   const { data: currentUser } = useCurrentUser();
   const isAdmin = all_admin_roles.includes(userRole || "");
@@ -43,14 +47,14 @@ export function useHomeUsage(days = HOME_USAGE_DAYS): HomeUsage {
   const request = useMemo<DailyActivityRequest | null>(
     () =>
       accessToken && (isAdmin || userId)
-        ? { accessToken, ...range, entityIds: isAdmin ? null : [userId as string], apiKeyLimit: 1000 }
+        ? { accessToken, ...range, entityIds: isAdmin ? null : [userId as string], apiKeyLimit: 1000, model, apiKey }
         : null,
-    [accessToken, isAdmin, range, userId],
+    [accessToken, isAdmin, range, userId, model, apiKey],
   );
   const { data, loading, failed } = useAggregatedDailyActivity({
     fetch: () => ENTITY_API.user.aggregated(request as DailyActivityRequest),
     enabled: request !== null,
-    deps: [accessToken, isAdmin, userId, range.startTime.toISOString(), attempt],
+    deps: [accessToken, isAdmin, userId, range.startTime.toISOString(), model, apiKey, attempt],
   });
 
   const [gateway, setGateway] = useState<GatewayActivity | null>(null);

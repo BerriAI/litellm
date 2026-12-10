@@ -122,6 +122,70 @@ describe("HomePage", () => {
     expect(rate).toHaveAttribute("aria-invalid", "true");
   });
 
+  it("filters the other charts by clicked key and model, and recalculates the selected day", async () => {
+    network.aggregated.mockImplementation(async (_entity, request) => {
+      const results = activity.results.filter((day) => {
+        const model = Object.keys(day.breakdown?.models ?? {})[0];
+        return (!request.model || request.model === model) && (!request.apiKey || request.apiKey === model);
+      });
+      return {
+        results,
+        metadata: {
+          ...EMPTY_DAILY_ACTIVITY_METADATA,
+          total_tokens: results.reduce((sum, day) => sum + day.metrics.total_tokens, 0),
+          total_prompt_tokens: results.reduce((sum, day) => sum + day.metrics.prompt_tokens, 0),
+          total_spend: results.reduce((sum, day) => sum + day.metrics.spend, 0),
+        },
+      };
+    });
+    const { container } = renderHome();
+    await screen.findAllByText("1,000");
+    const lineChart = screen.getByRole("heading", { name: "Daily tokens by key" }).closest("section")!;
+    const firstLine = lineChart.querySelector("path.recharts-line-curve");
+    expect(firstLine).not.toBeNull();
+    fireEvent.click(firstLine!);
+    expect(await screen.findByRole("button", { name: "Remove filter: Key gpt-6.1-sol" })).toBeInTheDocument();
+    expect(network.aggregated).toHaveBeenLastCalledWith("user", expect.objectContaining({ apiKey: "gpt-6.1-sol" }));
+    expect((await screen.findAllByText("900")).length).toBeGreaterThan(0);
+    const modelTable = screen.getByRole("table", { name: "Tokens by model" });
+    const modelBar = modelTable.closest("section")!.querySelector("path.recharts-rectangle");
+    expect(modelBar).not.toBeNull();
+    fireEvent.click(modelBar!);
+    expect(await screen.findByRole("button", { name: "Remove filter: gpt-6.1-sol" })).toBeInTheDocument();
+    expect(network.aggregated).toHaveBeenLastCalledWith(
+      "user",
+      expect.objectContaining({
+        apiKey: "gpt-6.1-sol",
+        model: "gpt-6.1-sol",
+      }),
+    );
+    await screen.findByRole("combobox", { name: "Filter by day" });
+    const dailyChart = screen.getByRole("heading", { name: "Daily token consumption" }).closest("section")!;
+    const dailyBar = dailyChart.querySelector("path.recharts-rectangle");
+    expect(dailyBar).not.toBeNull();
+    fireEvent.click(dailyBar!);
+    expect(screen.getByRole("button", { name: "Remove filter: 2026-10-08" })).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Tokens by key" })).toHaveTextContent("Key gpt-6.1-sol");
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect((await screen.findAllByText("1,000")).length).toBeGreaterThan(0);
+    expect(container.querySelectorAll("path.recharts-line-curve")).toHaveLength(2);
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter by day" }), { target: { value: "2026-10-09" } });
+    expect(screen.getByRole("table", { name: "Tokens by model" })).toHaveTextContent("claude-haiku-5-5");
+    expect(screen.getByRole("table", { name: "Tokens by model" })).not.toHaveTextContent("gpt-6.1-sol");
+    expect(screen.getAllByText("100").length).toBeGreaterThan(0);
+  });
+
+  it("lists every returned key even when the ranking chart has more than ten", async () => {
+    const results = Array.from({ length: 12 }, (_, index) =>
+      dayResult(`2026-10-${String(index + 1).padStart(2, "0")}`, `model-${index}`, index + 1),
+    );
+    network.aggregated.mockResolvedValue({ ...activity, results });
+    renderHome();
+    const keyTable = await screen.findByRole("table", { name: "Tokens by key" });
+    expect(within(keyTable).getAllByRole("row")).toHaveLength(13);
+    expect(within(keyTable).getByRole("button", { name: /Key model-0/ })).toBeInTheDocument();
+  });
+
   it("loads and refreshes the automatic BCB quote, showing its source and publication date", async () => {
     renderHome();
     expect(await screen.findByText("$501.74")).toBeInTheDocument();

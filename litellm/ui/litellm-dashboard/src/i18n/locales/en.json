@@ -9305,6 +9305,15 @@
       "quoteFailed": "Could not refresh the exchange rate. A previously loaded rate, if available, is still shown with its publication date. Try again or use Manual.",
       "automaticNote": "Uses the latest available closing rate, including the preceding business day on weekends and holidays. Refreshes hourly while open. This rate estimates the whole selected period; billing remains in USD.",
       "refreshQuote": "Refresh exchange rate",
+      "activeFilters": "Active filters",
+      "removeFilter": "Remove filter: {{value}}",
+      "clearFilters": "Clear filters",
+      "allDays": "All days",
+      "selectLineHint": "Select a line to filter the dashboard by key.",
+      "selectDay": "Filter by day",
+      "selectHint": "Select a chart or row to filter the dashboard. The chart shows the top 10.",
+      "dailyByKey": "Daily tokens by key",
+      "noKeyData": "No key usage in this period.",
       "rateUnavailable": "Exchange rate unavailable"
     }
   },

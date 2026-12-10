@@ -9305,6 +9305,15 @@
       "quoteFailed": "Não foi possível atualizar a cotação. Se houver uma cotação carregada, ela continua exibida com a data de publicação. Tente novamente ou use o modo Manual.",
       "automaticNote": "Usa o último fechamento disponível, inclusive o dia útil anterior em fins de semana e feriados. Atualiza a cada hora enquanto a página estiver aberta. A taxa estima todo o período selecionado; a cobrança continua em USD.",
       "refreshQuote": "Atualizar cotação",
+      "activeFilters": "Filtros ativos",
+      "removeFilter": "Remover filtro: {{value}}",
+      "clearFilters": "Limpar filtros",
+      "allDays": "Todos os dias",
+      "selectLineHint": "Selecione uma linha para filtrar o painel pela chave.",
+      "selectDay": "Filtrar por dia",
+      "selectHint": "Selecione um gráfico ou uma linha para filtrar o painel. O gráfico mostra os 10 maiores.",
+      "dailyByKey": "Tokens diários por chave",
+      "noKeyData": "Nenhum consumo por chave neste período.",
       "rateUnavailable": "Cotação indisponível"
     }
   },
