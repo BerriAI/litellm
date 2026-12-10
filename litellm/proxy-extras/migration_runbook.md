@@ -114,7 +114,7 @@ rm -rf litellm/proxy-extras/litellm_proxy_extras/migrations/[empty_dir]
 
 ## Migration Numbers
 
-Every migration has one line in `litellm_proxy_extras/migration_numbers.txt`, written as `<number> <migration directory name>`. When you add a migration, append one line at the end of that file with the next number. Never insert a line in the middle, and never renumber an existing line.
+Every migration, including a deferred one, has one line in `litellm_proxy_extras/migration_numbers.txt`, written as `<number> <migration directory name>`. When you add a migration, append one line at the end of that file with the next number. Never insert a line in the middle, and never renumber an existing line.
 
 Each proxy worker reports the highest number its build ships, and a deferred migration runs only after every live worker has reported the same number for a day. Two branches that each add a migration both append at the end of the file, so the second one to merge gets a git conflict. Resolve it by keeping the other branch's line and giving yours the next number. A backport to a release branch keeps the number the migration has on the default branch.
 
@@ -124,7 +124,7 @@ A build that ships a migration with no line in the file reports no number, so no
 
 A normal migration runs at startup, while pods of the previous release are still serving. That is safe for a change that only adds things. A change that removes or tightens something the previous release still uses (dropping a column, a table or an index, or swapping a unique key) breaks those pods if it runs at startup. Write that change as a deferred migration.
 
-To write one, add a SQL file at `litellm_proxy_extras/deferred_migrations/<timestamp>_<name>/migration.sql`. It is plain SQL in the same layout as a normal migration, and it needs no Python and no line in `migration_numbers.txt`.
+To write one, add a SQL file at `litellm_proxy_extras/deferred_migrations/<timestamp>_<name>/migration.sql`. It is plain SQL in the same layout as a normal migration, and it needs no Python. Then append one line for it to `migration_numbers.txt` with the next number, the same as for a normal migration. That line is what makes the release report a number the previous release does not, so the file waits for those pods even when the release adds no other migration.
 
 ```sql
 -- litellm_proxy_extras/deferred_migrations/20270101000000_drop_old_column/migration.sql
