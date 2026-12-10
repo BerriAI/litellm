@@ -2679,12 +2679,14 @@ def _cli_sso_team_detail(team_row: Mapping[str, object]) -> CliSsoTeamDetail:
 async def fetch_cli_sso_team_details(
     prisma_client: PrismaClient,
     teams: Sequence[str],
+    *,
+    use_writer: bool = False,
 ) -> tuple[CliSsoTeamDetail, ...] | None:
     """``None`` means the lookup itself failed, which is not the same as the user having no teams."""
     if not teams:
         return ()
     try:
-        prisma_teams: Final = await _team_detail_db(TeamRepository(prisma_client)).find_many(
+        prisma_teams: Final = await _team_detail_db(TeamRepository(prisma_client, use_writer=use_writer)).find_many(
             where={"team_id": {"in": teams}},
             include={"litellm_model_table": True},
         )
@@ -2730,6 +2732,18 @@ def selected_cli_sso_team_detail(team_details: object, team_id: str | None) -> C
     return next((detail for detail in details if detail.team_id == team_id), None)
 
 
+async def resolve_claude_sso_team(
+    *, prisma_client: PrismaClient, user_id: str, team_id: str
+) -> CliSsoTeamDetail | None:
+    user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    if user is None or team_id not in user.teams:
+        return None
+    details: Final = await _cli_sso_team_details_or_raise(
+        prisma_client=prisma_client, teams=(team_id,), use_writer=True
+    )
+    return next(iter(details), None)
+
+
 async def _complete_cli_sso_callback_session(
     *,
     request: Request,
@@ -2748,6 +2762,13 @@ async def _complete_cli_sso_callback_session(
     user_id: Final = parsed_openid_result.get("user_id")
     if _configured_custom_sso() is None:
         _require_sso_user_id(user_id)
+    default_team_id: Final = _CliSsoTeamChoiceFlow.model_validate(flow).default_team_id
+    if default_team_id is not None and not await _cli_sso_team_details_or_raise(
+        prisma_client=prisma_client, teams=(default_team_id,), use_writer=True
+    ):
+        raise HTTPException(
+            status_code=403, detail=f"Ask your administrator to configure an existing team: {default_team_id}"
+        )
     user_email: Final = parsed_openid_result.get("user_email")
     user_info: Final = await get_user_info_from_db(
         result=result,
@@ -2772,7 +2793,13 @@ async def _complete_cli_sso_callback_session(
     if hasattr(user_info, "teams") and user_info.teams:
         teams = user_info.teams if isinstance(user_info.teams, list) else []
 
-    team_details: Final = await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
+    team_details: Final = (
+        await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
+        if default_team_id is None
+        else await _enroll_claude_sso_team(
+            prisma_client, user_api_key_cache, proxy_logging_obj, resolved_user_id, default_team_id
+        )
+    )
     from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
 
     await enroll_microsoft_subject(
@@ -2802,15 +2829,36 @@ async def _complete_cli_sso_callback_session(
 
 
 async def _cli_sso_team_details_or_raise(
-    *, prisma_client: PrismaClient, teams: Sequence[str]
+    *, prisma_client: PrismaClient, teams: Sequence[str], use_writer: bool = False
 ) -> tuple[CliSsoTeamDetail, ...]:
-    team_details: Final = await fetch_cli_sso_team_details(prisma_client=prisma_client, teams=teams)
+    team_details: Final = await fetch_cli_sso_team_details(
+        prisma_client=prisma_client, teams=teams, use_writer=use_writer
+    )
     if team_details is None:
         raise HTTPException(
             status_code=500,
             detail="Could not resolve team model grants for this login. Please try again",
         )
     return team_details
+
+
+async def _enroll_claude_sso_team(
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    user_id: str,
+    team_id: str,
+) -> tuple[CliSsoTeamDetail, ...]:
+    from litellm.proxy.auth.host.steps.team_member_add import add_team_member
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name
+
+    await add_team_member(
+        prisma_client, user_api_key_cache, proxy_logging_obj, litellm_proxy_admin_name, user_id, team_id
+    )
+    detail: Final = await resolve_claude_sso_team(prisma_client=prisma_client, user_id=user_id, team_id=team_id)
+    if detail is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    return (detail,)
 
 
 async def _complete_cli_sso_from_browser_session(

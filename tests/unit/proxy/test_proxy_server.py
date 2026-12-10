@@ -4836,6 +4836,9 @@ def test_claude_gateway_default_team_is_yaml_only_and_cleared_on_reload() -> Non
     assert config.claude_code_gateway_default_team_id == "team-default"
     config._load_yaml_settings_stores({})
     assert config.claude_code_gateway_default_team_id is None
+    config._load_yaml_settings_stores({"general_settings": {key: "team-default"}})
+    config._load_yaml_settings_stores({"general_settings": {key: None}})
+    assert config.claude_code_gateway_default_team_id is None
 
     app: Final = FastAPI()
     app.add_api_route("/config/update", proxy_server.update_config, methods=["POST"])

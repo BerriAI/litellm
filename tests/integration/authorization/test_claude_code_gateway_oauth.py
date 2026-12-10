@@ -659,18 +659,50 @@ def test_device_flow_mints_the_session_for_the_team_the_developer_picks_in_the_b
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("is_member", [True, False], ids=["member", "nonmember"])
-def test_device_sign_in_requires_membership_in_the_configured_default_team(
-    default_team_gateway: tuple[Gateway, str], identity_provider: Wire, is_member: bool
+@pytest.mark.parametrize(
+    "case", ["first-sign-in", "five-teams", "already-member", "missing-team", "failed-sso", "removed", "deleted"]
+)
+def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_configured_team(
+    default_team_gateway: tuple[Gateway, str], identity_provider: Wire, case: str
 ) -> None:
     gateway, default_team = default_team_gateway
-    with gateway.scenario() as scenario:
-        user_id: Final = scenario.user(user_id=_USER_ID, user_email=_USER_EMAIL, user_role="internal_user")
+    message_id: Final = f"msg_oauth_{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario, wire_server(
+        lambda request: Reply(body=cc.message_reply(message_id, _BACKEND, _REPLY_CONTENT, _REPLY_USAGE))
+    ) as upstream:
+        model: Final = scenario.model(model=f"anthropic/{_BACKEND}", api_base=upstream.url, api_key=_API_KEY)
         default_alias: Final = "Claude default team"
-        assert scenario.team(team_id=default_team, team_alias=default_alias) == default_team
-        other_team: Final = scenario.team()
-        for team in (other_team, default_team) if is_member else (other_team,):
+        if case == "deleted":
+            gateway.post("/team/new", {"team_id": default_team, "team_alias": default_alias, "models": [model]})
+
+            def delete_configured_team_if_present() -> None:
+                if gateway.rows('SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (default_team,)):
+                    scenario.delete_team(default_team)
+
+            scenario.cleanups.callback(delete_configured_team_if_present)
+        elif case != "missing-team":
+            assert scenario.team(team_id=default_team, team_alias=default_alias, models=[model]) == default_team
+        user_id: Final = _USER_ID
+        initial_teams: Final = (
+            [scenario.team() for _ in range(5)] if case == "five-teams"
+            else [default_team] if case == "already-member"
+            else []
+        )
+        if case not in {"first-sign-in", "missing-team", "failed-sso"}:
+            assert scenario.user(user_id=user_id, user_email=_USER_EMAIL, user_role="internal_user") == user_id
+        for team in initial_teams:
             gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user_id}})
+
+        def user_teams() -> list[dict[str, JsonValue]]:
+            return gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+
+        def delete_provisioned_user() -> None:
+            if user_teams():
+                scenario.delete_user(user_id)
+
+        if case in {"first-sign-in", "missing-team", "failed-sso"}:
+            scenario.cleanups.callback(delete_provisioned_user)
+        before: Final = user_teams()
 
         start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
         assert start.status_code == 200, start.text
@@ -678,20 +710,43 @@ def test_device_sign_in_requires_membership_in_the_configured_default_team(
         login_id, _, poll_secret = authorization.device_code.partition(".")
         browser: Final = gateway.client.get(authorization.verification_uri, follow_redirects=False)
         assert browser.status_code == 303, browser.text
+        assert user_teams() == before
+        if case == "failed-sso":
+            state: Final = parse_qs(urlsplit(browser.headers["location"]).query)["state"][0]
+            refused: Final = gateway.client.get(
+                "/sso/callback", params={"error": "access_denied", "state": state}, follow_redirects=False
+            )
+            assert refused.status_code >= 400, refused.text
+            assert user_teams() == before == []
+            pending: Final = _device_code_grant(gateway, authorization.device_code)
+            assert pending.json() == {"error": "authorization_pending"}, pending.text
+            return
         idp: Final = gateway.client.get(browser.headers["location"], follow_redirects=False)
         assert idp.status_code == 302, idp.text
         callback: Final = gateway.client.get(idp.headers["location"], follow_redirects=False)
         assert len(identity_provider.drain()) == 3
 
-        if not is_member:
+        if case == "missing-team":
             assert callback.status_code == 403, callback.text
-            assert f"Ask your administrator for access to team {default_team}" in callback.text
+            assert f"Ask your administrator to configure an existing team: {default_team}" in callback.text
+            assert user_teams() == before == []
             pending: Final = _device_code_grant(gateway, authorization.device_code)
             assert pending.status_code == 400, pending.text
             assert _JSON_OBJECT.validate_json(pending.content) == {"error": "authorization_pending"}
             return
 
         assert callback.status_code == 200, callback.text
+        assert user_teams() == [{"teams": list(dict.fromkeys([*initial_teams, default_team]))}]
+        assert gateway.rows(
+            'SELECT user_id, team_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s',
+            (user_id, default_team),
+        ) == [{"user_id": user_id, "team_id": default_team}]
+        assert gateway.rows(
+            'SELECT member->>\'role\' AS role FROM "LiteLLM_TeamTable" '
+            "CROSS JOIN LATERAL jsonb_array_elements(members_with_roles::jsonb) AS member "
+            "WHERE team_id = %s AND member->>'user_id' = %s",
+            (default_team, user_id),
+        ) == [{"role": "user"}]
         assert "<select" not in callback.text
         assert f"Requests are attributed to team <strong>{default_alias}</strong>" in callback.text
         browser_token: Final = _BROWSER_TOKEN.search(callback.text)
@@ -701,19 +756,41 @@ def test_device_sign_in_requires_membership_in_the_configured_default_team(
             data={
                 "user_code": authorization.user_code,
                 "browser_complete_token": html.unescape(browser_token[1]),
-                "team_id": other_team,
+                "team_id": initial_teams[0] if case == "five-teams" else "different-team",
             },
         )
         assert complete.status_code == 200, complete.text
         lite_poll: Final = gateway.client.get(
             f"/sso/cli/poll/{login_id}",
+            params={"team_id": "different-team"},
             headers={"x-litellm-cli-poll-secret": poll_secret},
         )
         assert lite_poll.status_code == 400, lite_poll.text
+        if case == "removed":
+            gateway.post("/team/member_delete", {"team_id": default_team, "user_id": user_id})
+        if case == "deleted":
+            scenario.delete_team(default_team)
         token: Final = _device_code_grant(gateway, authorization.device_code)
+        if case in {"removed", "deleted"}:
+            assert token.status_code == 400 and token.json()["error"] == "invalid_grant", token.text
+            return
         assert token.status_code == 200, token.text
         access: Final = _AccessToken.model_validate_json(token.content)
         assert (access.user_id, access.team_id) == (user_id, default_team)
+        reply: Final = gateway.client.post(
+            "/claude_code_gateway/v1/messages",
+            json={**cc.claude_code_request("default-team-usage"), "model": model, "stream": False},
+            headers={"authorization": f"Bearer {access.access_token}"},
+        )
+        assert reply.status_code == 200, reply.text
+        assert _MESSAGE.validate_json(reply.content).id == message_id
+        assert len(upstream.drain()) == 1
+        spend: Final = eventually(
+            lambda: gateway.rows('SELECT team_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (message_id,)),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+        assert spend == [{"team_id": default_team}]
 
 
 @pytest.mark.timeout(300)

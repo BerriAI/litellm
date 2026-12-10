@@ -7,7 +7,7 @@ from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import email_validator
 import httpx
@@ -22,6 +22,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
+    CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_JWTAuth,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -4230,7 +4231,6 @@ class TestCLIKeyRegenerationFlow:
     async def test_cli_sso_complete_records_the_team_chosen_in_the_browser(
         self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str], default_team_id: str | None
     ):
-        from litellm.proxy._types import CLI_SSO_DEFAULT_TEAM_ID
         from litellm.proxy.management_endpoints.ui_sso import (
             CLI_SSO_BROWSER_TEAM_CHOICE,
             CLI_SSO_CHOSEN_TEAM_ID,
@@ -10568,6 +10568,29 @@ def _cli_callback_user_info(teams):
     user_info.models = ["personal-only"]
     user_info.teams = teams
     return user_info
+
+
+@pytest.mark.asyncio
+async def test_cli_callback_checks_the_configured_team_on_the_writer_before_provisioning() -> None:
+    kwargs = _cli_callback_kwargs({CLI_SSO_DEFAULT_TEAM_ID: "missing-team"})
+    prisma = kwargs["prisma_client"]
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[])
+
+    with pytest.raises(HTTPException) as denied:
+        await _complete_cli_sso_callback_session(**kwargs)
+
+    assert (denied.value.status_code, denied.value.detail) == (
+        403,
+        "Ask your administrator to configure an existing team: missing-team",
+    )
+    prisma.writer_db.litellm_teamtable.find_many.assert_awaited_once_with(
+        where={"team_id": {"in": ("missing-team",)}}, include={"litellm_model_table": True}
+    )
+    assert prisma.mock_calls == [
+        call.writer_db.litellm_teamtable.find_many(
+            where={"team_id": {"in": ("missing-team",)}}, include={"litellm_model_table": True}
+        )
+    ]
 
 
 @pytest.mark.asyncio

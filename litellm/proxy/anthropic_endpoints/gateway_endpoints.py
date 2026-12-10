@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Final
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -55,6 +55,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     CLI_SSO_CHOSEN_TEAM_ID,
     CliSsoTeamDetail,
     cli_sso_default_team_access_message,
+    resolve_claude_sso_team,
 )
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     PROXY_API_AUDIENCE,
@@ -314,6 +315,26 @@ def _validate_login(flow: Mapping[str, object]) -> _GatewayLogin | _OAuthError:
     return _GatewayLogin(user_info=user_info, team_id=team_id, team=selected_team)
 
 
+async def _verify_default_team_membership(login: _GatewayLogin, default_team_id: object) -> _GatewayLogin | _OAuthError:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if not isinstance(default_team_id, str):
+        return login
+    if prisma_client is None:
+        return _OAuthError(status_code=503, error="temporarily_unavailable")
+    try:
+        team: Final = await resolve_claude_sso_team(
+            prisma_client=prisma_client, user_id=login.user_info.user_id, team_id=default_team_id
+        )
+    except HTTPException:
+        return _OAuthError(status_code=503, error="temporarily_unavailable")
+    if team is None:
+        return _OAuthError(
+            status_code=400, error="invalid_grant", description=cli_sso_default_team_access_message(default_team_id)
+        )
+    return _GatewayLogin(user_info=login.user_info, team_id=default_team_id, team=team)
+
+
 def _mint_access_token(login: _GatewayLogin) -> str:
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -377,8 +398,6 @@ def _proxy_credential_minter() -> MintProxyCredential:
 
 @with_service_target(CLI_SSO_SESSIONS_TARGET)
 async def _handle_device_code_grant(device_code: str | None) -> Response:
-    from fastapi import HTTPException
-
     from litellm.proxy.management_endpoints.ui_sso import (
         _get_cli_sso_flow_cache_key,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
         _get_cli_sso_flow_or_raise,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
@@ -408,7 +427,11 @@ async def _handle_device_code_grant(device_code: str | None) -> Response:
     if not flow.get("sso_complete") or not flow.get("user_code_verified"):
         return _oauth_error_response(_OAuthError(status_code=400, error="authorization_pending"))
 
-    login: Final = _validate_login(flow)
+    cached_login: Final = _validate_login(flow)
+    if isinstance(cached_login, _OAuthError):
+        return _oauth_error_response(cached_login)
+
+    login: Final = await _verify_default_team_membership(cached_login, flow.get(CLI_SSO_DEFAULT_TEAM_ID))
     if isinstance(login, _OAuthError):
         return _oauth_error_response(login)
 

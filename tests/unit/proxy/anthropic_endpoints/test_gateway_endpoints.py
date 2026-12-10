@@ -466,6 +466,19 @@ def test_device_grant_rejects_an_unverified_default_team(default_team_id: str, c
     }
 
 
+def test_configured_gateway_rejects_an_unstamped_device_grant() -> None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    with _gateway_env() as (client, cache):
+        device_code: Final = _start_device_flow(client)
+        _complete_flow(cache, device_code)
+        with patch.object(proxy_config, "claude_code_gateway_default_team_id", "company-team"):
+            response: Final = _request_token(client, device_code)
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "invalid_grant", "error_description": "Start a new Claude gateway sign-in"}
+
+
 def test_token_refuses_a_browser_choice_that_is_no_longer_one_of_the_session_teams():
     with _gateway_env() as (client, cache):
         resp: Final = _request_token_after_browser_choice(client, cache, "team-gone")
