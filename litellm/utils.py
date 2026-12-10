@@ -5169,13 +5169,10 @@ def _bedrock_route_for_request(
     passed_params: Mapping[str, object],
     additional_drop_params: Sequence[str] | None,
     model_info: Mapping[str, object] | None,
-    bridges_to_responses_api: bool,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(
-        model, passed_params, additional_drop_params, model_info, bridges_to_responses_api=bridges_to_responses_api
-    )
+    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
 
 
 def _get_non_default_params(
@@ -6516,8 +6513,10 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(
-            model, passed_params, additional_drop_params, model_info, _litellm_bridges_to_responses_api
+        (
+            "chat_completions"
+            if _litellm_bridges_to_responses_api
+            else _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         )
         if custom_llm_provider == "bedrock"
         else None
