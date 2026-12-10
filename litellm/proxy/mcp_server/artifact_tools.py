@@ -175,12 +175,20 @@ async def builtin_artifact_tools_for_caller(
 ) -> tuple[Tool, ...]:
     """Tool definitions exposed by the built-in artifacts MCP server. When called without a caller
     (e.g., dashboard tool preview), returns all artifact tools; when called by an MCP client,
-    requires a caller with a user_id."""
+    requires caller access and applies any per-tool restrictions."""
     if artifact_settings() is None:
         return ()
-    if user_api_key_auth is not None and not user_api_key_auth.user_id:
+    if user_api_key_auth is None:
+        return _ARTIFACT_TOOLS
+    if not await caller_may_use_artifacts(user_api_key_auth):
         return ()
-    return _ARTIFACT_TOOLS
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    allowed_tools: Final = await MCPRequestHandler.get_allowed_tools_for_server(ARTIFACTS_MCP_ID, user_api_key_auth)
+    if allowed_tools is None:
+        return _ARTIFACT_TOOLS
+    allowed_set: Final = frozenset(allowed_tools)
+    return tuple(tool for tool in _ARTIFACT_TOOLS if tool.name in allowed_set)
 
 
 def _scope_includes_artifacts(
@@ -309,6 +317,16 @@ async def _run(
             return GatewayNativeToolRun(_result(f"Deleted artifact {call.artifact_id}"), delete)
 
 
+async def _caller_may_use_artifact_tool(
+    user_api_key_auth: UserAPIKeyAuth,
+    tool_name: str,
+) -> bool:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    allowed_tools: Final = await MCPRequestHandler.get_allowed_tools_for_server(ARTIFACTS_MCP_ID, user_api_key_auth)
+    return allowed_tools is None or tool_name in allowed_tools
+
+
 async def dispatch_artifact_tool(
     name: str,
     arguments: Mapping[str, object] | None,
@@ -330,6 +348,8 @@ async def dispatch_artifact_tool(
         or user_api_key_auth is None
         or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
     ):
+        return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
+    if not await _caller_may_use_artifact_tool(user_api_key_auth, name):
         return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
     if not targeted:
         return _result(

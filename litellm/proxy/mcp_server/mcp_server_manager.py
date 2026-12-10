@@ -3434,6 +3434,8 @@ class MCPServerManager:
         )
 
     def server_exposes_tool(self, server: MCPServer, tool_name: str) -> bool:
+        if isinstance(server, BuiltinArtifactsServer):
+            return tool_name in ARTIFACT_TOOL_NAMES
         owned: Final = self.owned_mapping_values(server)
         mapped_owners: Final = (
             self.tool_name_to_mcp_server_name_mapping.get(spelling)
@@ -4864,7 +4866,9 @@ class MCPServerManager:
         if isinstance(server, BuiltinArtifactsServer):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
-            return ListToolsResult(tools=list(await builtin_artifact_tools_for_caller(user_api_key_auth)))
+            tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
+            self._register_tool_spellings(tools, server, register_bare_names=False)
+            return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
@@ -5358,7 +5362,7 @@ class MCPServerManager:
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
-        if self._skip_blocked_stdio_listing(server, "catalog"):
+        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "catalog"):
             if request.params is not None and request.params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
             match request:
@@ -7528,6 +7532,7 @@ class MCPServerManager:
                 candidate.alias,
                 candidate.server_name,
                 candidate.name,
+                candidate.server_id if isinstance(candidate, BuiltinArtifactsServer) else None,
             ):
                 if identifier and normalize_server_name(identifier) == (normalized_server_name):
                     return True
@@ -7706,8 +7711,27 @@ class MCPServerManager:
             verbose_logger.error("Guardrail blocked MCP tool call during result check: %s", e)
             raise e
 
+    @staticmethod
+    def _builtin_artifacts_scope(
+        server_name: str,
+        raw_headers: Mapping[str, str] | None,
+    ) -> tuple[str, ...] | None:
+        from litellm.proxy.mcp_server.mcp_context import mcp_gateway_server_name
+
+        path_scope: Final = mcp_gateway_server_name.get()
+        if path_scope:
+            return (path_scope,)
+        if raw_headers:
+            for key, value in raw_headers.items():
+                if key.lower() == "x-mcp-servers" and value:
+                    parsed = tuple(part.strip() for part in value.split(",") if part.strip())
+                    if parsed:
+                        return parsed
+        return (server_name,) if server_name else None
+
     async def _call_builtin_artifacts_tool(
         self,
+        server_name: str,
         name: str,
         arguments: _ToolArguments | None,
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -7721,6 +7745,7 @@ class MCPServerManager:
             name,
             arguments,
             user_api_key_auth,
+            scoped_to=self._builtin_artifacts_scope(server_name, raw_headers),
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
@@ -7782,6 +7807,7 @@ class MCPServerManager:
         )
         if isinstance(mcp_server, BuiltinArtifactsServer):
             return await self._call_builtin_artifacts_tool(
+                server_name,
                 name,
                 arguments,
                 user_api_key_auth,
@@ -8008,10 +8034,6 @@ class MCPServerManager:
         Returns:
             MCPServer if found, None otherwise
         """
-        builtin_artifacts: Final = self._builtin_artifacts_server_for_tool(tool_name)
-        if builtin_artifacts is not None:
-            return builtin_artifacts
-
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
         registered_tool: Final = global_mcp_tool_registry.get_tool(tool_name)
@@ -8045,7 +8067,7 @@ class MCPServerManager:
             ):
                 return matched_server
 
-        return None
+        return self._builtin_artifacts_server_for_tool(tool_name)
 
     _get_mcp_server_from_tool_name = get_mcp_server_from_tool_name
 
