@@ -524,7 +524,7 @@ if TYPE_CHECKING:
         ChatCompletionToolCallFunctionChunk,
     )
     from litellm.types.rerank import RerankResponse
-    from litellm.types.router import AllowedModelRegion, LiteLLM_Params
+    from litellm.types.router import LiteLLM_Params
 
     executor: BoundedLoggingThreadPoolExecutor
 
@@ -5165,11 +5165,14 @@ def _should_drop_param(k: object, additional_drop_params: object) -> bool:
 
 
 def _bedrock_route_for_request(
-    model: str, passed_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    passed_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(model, passed_params, additional_drop_params)
+    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
 
 
 def _get_non_default_params(
@@ -6508,7 +6511,7 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params)
+        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -7341,77 +7344,6 @@ def _get_model_region(custom_llm_provider: str, litellm_params: LiteLLM_Params) 
         if watsonx_region_name is not None:
             return watsonx_region_name
     return litellm_params.region_name
-
-
-def _infer_model_region(litellm_params: LiteLLM_Params) -> AllowedModelRegion | None:
-    """
-    Infer if a model is in the EU or US region
-
-    Returns:
-    - str (region) - "eu" or "us"
-    - None (if region not found)
-    """
-    model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-        model=litellm_params.model, litellm_params=litellm_params
-    )
-
-    model_region: Final = _get_model_region(custom_llm_provider=custom_llm_provider, litellm_params=litellm_params)
-
-    if model_region is None:
-        verbose_logger.debug("Cannot infer model region for model: %s", litellm_params.model)
-        return None
-
-    if custom_llm_provider == "azure":
-        eu_regions = litellm.AzureOpenAIConfig().get_eu_regions()
-        us_regions = litellm.AzureOpenAIConfig().get_us_regions()
-    elif custom_llm_provider == "vertex_ai":
-        eu_regions = litellm.VertexAIConfig().get_eu_regions()
-        us_regions = litellm.VertexAIConfig().get_us_regions()
-    elif custom_llm_provider == "bedrock":
-        eu_regions = litellm.AmazonBedrockGlobalConfig().get_eu_regions()
-        us_regions = litellm.AmazonBedrockGlobalConfig().get_us_regions()
-    elif custom_llm_provider == "watsonx":
-        eu_regions = litellm.IBMWatsonXAIConfig().get_eu_regions()
-        us_regions = litellm.IBMWatsonXAIConfig().get_us_regions()
-    else:
-        eu_regions = []
-        us_regions = []
-
-    for region in eu_regions:
-        if region in model_region.lower():
-            return "eu"
-    for region in us_regions:
-        if region in model_region.lower():
-            return "us"
-    return None
-
-
-def _is_region_eu(litellm_params: LiteLLM_Params) -> bool:
-    """
-    Return true/false if a deployment is in the EU
-    """
-    if litellm_params.region_name == "eu":
-        return True
-
-    ## Else - try and infer from model region
-    model_region: Final = _infer_model_region(litellm_params=litellm_params)
-    if model_region is not None and model_region == "eu":
-        return True
-    return False
-
-
-def _is_region_us(litellm_params: LiteLLM_Params) -> bool:
-    """
-    Return true/false if a deployment is in the US
-    """
-    if litellm_params.region_name == "us":
-        return True
-
-    ## Else - try and infer from model region
-    model_region: Final = _infer_model_region(litellm_params=litellm_params)
-    if model_region is not None and model_region == "us":
-        return True
-    return False
 
 
 def is_region_allowed(litellm_params: LiteLLM_Params, allowed_model_region: str) -> bool:

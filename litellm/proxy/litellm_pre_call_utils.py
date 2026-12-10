@@ -40,6 +40,7 @@ from litellm.constants import (
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
@@ -575,20 +576,6 @@ LITELLM_METADATA_ROUTES: Final = (
 )
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
-
-LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
-    {
-        "mask_input",
-        "mask_output",
-        "session_id",
-        "trace_id",
-        "trace_metadata",
-        "trace_name",
-        "trace_release",
-        "trace_user_id",
-        "trace_version",
-    }
-)
 
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
@@ -3752,22 +3739,16 @@ async def add_litellm_data_to_request(
     if user_api_key_dict.allowed_model_region is not None:
         data["allowed_model_region"] = user_api_key_dict.allowed_model_region
     start_time: Final = time.time()
-    ## [Enterprise Only]
-    # Add User-IP Address
     requester_ip_address = ""
-    if True:  # Always set the IP Address if available
-        # logic for tracking IP Address
-
-        # logic for tracking IP Address
-        if (
-            general_settings is not None
-            and general_settings.get("use_x_forwarded_for") is True
-            and hasattr(request, "headers")
-            and "x-forwarded-for" in request.headers
-        ):
-            requester_ip_address = request.headers["x-forwarded-for"]
-        elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
-            requester_ip_address = request.client.host
+    if (
+        general_settings is not None
+        and general_settings.get("use_x_forwarded_for") is True
+        and hasattr(request, "headers")
+        and "x-forwarded-for" in request.headers
+    ):
+        requester_ip_address = request.headers["x-forwarded-for"]
+    elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
+        requester_ip_address = request.client.host
     data[_metadata_variable_name]["requester_ip_address"] = requester_ip_address
 
     # Add User-Agent
