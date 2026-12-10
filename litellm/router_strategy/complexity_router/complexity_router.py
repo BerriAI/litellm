@@ -1966,18 +1966,22 @@ class ComplexityRouter(CustomLogger):
         classifier_failure_reason: ClassifierFailureReason | None,
         classifier_error_type: str | None,
     ) -> StandardLoggingRoutingDecision:
-        fields: StandardLoggingRoutingDecision = {}
-        if classifier_model is not None:
-            fields["classifier_model"] = classifier_model
-        if classifier_cost is not None:
-            fields["classifier_cost"] = classifier_cost
-        if classifier_latency_ms is not None:
-            fields["classifier_latency_ms"] = classifier_latency_ms
-        if classifier_failure_reason is not None:
-            fields["classifier_failure_reason"] = classifier_failure_reason
-        if classifier_error_type is not None:
-            fields["classifier_error_type"] = classifier_error_type
-        return fields
+        model: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_model": classifier_model} if classifier_model is not None else {}
+        )
+        cost: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_cost": classifier_cost} if classifier_cost is not None else {}
+        )
+        latency: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_latency_ms": classifier_latency_ms} if classifier_latency_ms is not None else {}
+        )
+        failure: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_failure_reason": classifier_failure_reason} if classifier_failure_reason is not None else {}
+        )
+        error: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_error_type": classifier_error_type} if classifier_error_type is not None else {}
+        )
+        return {**model, **cost, **latency, **failure, **error}
 
     def _build_routing_decision(
         self,

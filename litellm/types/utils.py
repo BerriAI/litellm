@@ -3518,7 +3518,7 @@ class StandardLoggingRoutingDecision(TypedDict, total=False):
     escalation_keyword: str
     classifier_model: str
     classifier_cost: float
-    classifier_latency_ms: float
+    classifier_latency_ms: ReadOnly[float]
     classifier_failure_reason: ReadOnly[ClassifierFailureReason]
     classifier_error_type: ReadOnly[str]
     classifier_input_budget_tokens: ReadOnly[int]
